@@ -1,13 +1,13 @@
 # Optional components
 
 An optional component is a backend piece that cutex installs, updates and removes on demand, on
-managed installs (`cutex service install`) only. Since cutex 0.1.1. Current components:
+managed installs (`cutex service install`). See release assets for the available builds.
 
 | Name | What it is | Platforms |
 |---|---|---|
-| `claude-runtime` | Claude agent runtime; bundles Python and, in claude-r40 release archives, the unmodified SDK-matched Claude Code CLI, needs a login ([README](claude-runtime/README.md)) | linux-x64, windows-x64, darwin-arm64 (source install only: releases package linux-x64 and windows-x64) |
-| `dsh-runtime` | DeepSeek Harness source adapter dsh-r3; separately installed upstream CLI and Node >=24.9.0 ([README](dsh-runtime/README.md)) | linux-x64 (glibc), windows-x64 |
-| `kimi-runtime` | Kimi source adapter kimi-r3; separately installed upstream CLI and Node >=24.9.0 ([README](kimi-runtime/README.md)) | linux-x64, windows-x64 |
+| `claude-runtime` | Claude agent runtime; bundles Python and, in signed archives, the unmodified SDK-matched Claude Code CLI, needs a login ([README](claude-runtime/README.md)) | linux-x64, windows-x64 (Apple silicon coming shortly) |
+| `dsh-runtime` | DeepSeek Harness adapter; separately installed upstream CLI and Node >=24.9.0 ([README](dsh-runtime/README.md)) | linux-x64 (glibc), windows-x64 |
+| `kimi-runtime` | Kimi adapter; separately installed upstream CLI and Node >=24.9.0 ([README](kimi-runtime/README.md)) | linux-x64, windows-x64 |
 | `job-service` | Job Service: long-running agent jobs, the desktop's Jobs page ([README](job-service/README.md)) | linux-x64 |
 
 The user-facing install steps are in the install guide

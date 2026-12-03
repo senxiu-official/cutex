@@ -6,7 +6,7 @@
 
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
-**0.2.7 Beautiful World** — See [CHANGELOG.md](CHANGELOG.md) for the release notes.
+[Releases](https://github.com/senxiu-official/cutex/releases) · [Changelog](CHANGELOG.md) · [Optional components](components/README.md)
 
 > **Current limitations:**
 > - **Phone push / pairing a phone**: there is no public phone app yet.
@@ -24,9 +24,7 @@ Clients talk to it through the Management v2 HTTP / SSE API. The main client is 
 [desktop app](https://github.com/senxiu-official/cutex-desktop). There is also a command line
 (`cutex …`) and a session TUI (`cutex` with no arguments).
 
-Supported hosts: Linux x64 and Windows x64.
-
-The 0.2 series is named **Beautiful World**; the 0.1 series is **First Take**.
+The first release batch supports Linux x64 and Windows x64 hosts. Apple silicon packages and installation instructions are coming shortly.
 
 ## Features
 
@@ -104,7 +102,7 @@ The 0.2 series is named **Beautiful World**; the 0.1 series is **First Take**.
 ## Install
 
 Install from the release binaries or build from source. The full guide covers both, for cutex,
-cute-codex, the optional components and the desktop on Linux and Windows. The guide includes complete commands for manual or agent-assisted installation:
+cute-codex, the optional components and the desktop. The guide includes complete commands for manual or agent-assisted installation:
 
 **[AGENT-INSTALL.md](https://github.com/senxiu-official/cutex-desktop/blob/release/docs/install/AGENT-INSTALL.md)**
 (in the cutex-desktop repository)
@@ -118,10 +116,8 @@ with the release key, the same key cutex trusts for backend updates (`src/upgrad
 minisign -Vm <file> -P RWRH9INhAb2gACJAg/h5EBjbudos2LXj6K+5hRBEGeVLDKaKzE+FICmS
 ```
 
-The guide's section B installs them as a managed install, which then updates through
-`cutex upgrade` / the desktop's backend updates. The desktop apps for Windows and macOS are not
-code-signed with a paid certificate, so Windows SmartScreen and macOS Gatekeeper warn on the first
-start (the guide says what to click); the command-line binaries here are not affected.
+On Linux and Windows, section B sets up a managed install with updates through
+`cutex upgrade` or the desktop's backend updates.
 
 **From source**, the cutex build itself, with Rust 1.95:
 

@@ -11,33 +11,21 @@ want Claude Profiles / Claude agents; Codex-based agents work without it.
 
 ## What you need
 
-The claude-r66 candidate (adapter 0.8.19) pairs Agent SDK 0.2.188 with its official
+The claude-r66 release (adapter 0.8.19) pairs Agent SDK 0.2.188 with its official
 bundled Claude Code 2.1.331. The tool-admission PreToolUse hook explicitly blocks
 on callback failure. Permission approvals use the SDK's rule type from
 `claude_agent_sdk.types` so both native session and workspace approvals can emit
 session-scoped rule updates.
 
-Claude r65 supports forwarded owner images when the host passes
+The adapter can receive forwarded owner images when the host passes
 `--external-input-images-sidecar` with a private snapshot binding for the
 current thread and generation. The runtime advertises the connected
 `externalInputImagesV1` capability once that binding is valid. The controller
 can replace the sidecar with `imageSidecarPath` on an authenticated rebind. An older host
 can still run this adapter with the existing ExternalInput v1 and v2 protocol.
 
-Private r52 carries r51 plus percent-only per-model compaction settings.
-It retains SDK 0.2.180 and bundled CLI 2.1.321.
 
-Private r51 adds one scoped delegation ANSWER turn after an owner Stop, while the
-owner's other queued inputs remain held. Scoped or internal interruptions do not
-authorize that turn. Task-stop receipts also retain the native stop outcome.
 
-Private r50 adds native subagent scope to the r49 line. A native child completes its assigned
-subtask and returns to its parent; it has no independent Cutex session or Director authority.
-Foreground and background children can use `agent_list`, `agent_name_history`, `artifact_list`,
-`artifact_read`, `service_list`, `delegation_read` (the parent's own delegations), and `owner_pins`
-read within their parent's visible scope. The companion backend verifies their live runtime
-identity. Every other Cutex call is refused before an execution grant, including communication,
-member management, publication, alarms, workflows and service changes.
 
 SubagentStart supplies the child boundary for every role. The general-purpose definition also
 hides management tools. Explore, Plan and user-defined prompts remain intact and may still show
@@ -70,7 +58,6 @@ and browser script features. Existing sessions keep their pins until explicitly 
 With matching cutex, warm runtime relaunches retain the captured MEMORY.md index
 for 70 minutes after conversation activity, preserving its system-prefix bytes.
 Cold relaunches refresh it; runtime restarts do not extend the idle window.
-See [memory relaunch policy](../../docs/MEMORY-RELAUNCH-INDEX.md).
 
 The UTF-8 file is private, written atomically once per thread and replaced at
 each runtime start, and stays available until the native process and its children
@@ -80,11 +67,9 @@ unchanged. Foreground native Agent children retain Claude Code's own independent
 system prompt, as with the original inline flag; this change does not inject
 the parent's append into children. Real CLI tests compare both transports.
 
-Visible-only history item pages remain included
-([storage and compatibility](docs/HISTORY_ORDER.md)).
+The adapter continues to provide visible-only history item pages.
 
-**Browser command surface** (cutex design 059, branch `feat/browser-repl`, needs a fresh
-component ID when integrated): `BROWSER_TOOLS` also covers `browser_visit` and the one-tool
+**Browser command surface**: `BROWSER_TOOLS` also covers `browser_visit` and the one-tool
 `browser`, so their image results keep the browser path; `features.browserCommand` tells cutex
 this adapter can be offered the one-tool surface (older pins keep the legacy tools).
 
@@ -94,7 +79,7 @@ hook and continues the same turn on resume (`tool_gate.py`, docs/agent-pause.md
 in cutex).
 
 The r275 component is **claude-r36**: adapter **0.8.9**, the r35 code plus committed
-usage totals (design 058 S2, `docs/USAGE_TOTALS.md`): `thread/tokenUsage/updated` reads
+usage totals: `thread/tokenUsage/updated` reads
 per-thread totals kept by difference instead of re-summing every turn, and adds
 `totalRevision`. Existing sessions stay on their pin; only new or explicitly repinned
 sessions get r36. The additive tables `usage_turn_totals`, `usage_thread_totals`,
@@ -130,9 +115,7 @@ SDK/CLI dependency pins are unchanged. Build r35 under its new immutable identit
 The SDK wheel's MIT metadata does not declare the separately licensed Claude Code binary as MIT.
 Anthropic's legal/compliance documentation permits preinstalling the unmodified binary in products
 subject to its Commercial Terms and conditions (including keeping built-in authentication available
-and having users use their own credentials and pay Anthropic directly). The release owner confirmed
-those conditions for claude-r28 / r259 on 2026-10-25; claude-r29 / r260 and claude-r30 / r263 keep the same unmodified,
-SDK-matched packaging policy. Consequently the release build defaults
+and having users use their own credentials and pay Anthropic directly). The release build defaults
 `CUTEX_CLAUDE_BUNDLE_CLI` to `1`: it carries Anthropic's unmodified platform wheel, marks the bundled
 executable and needs no second download from claude.ai. Set the flag explicitly to `0` to make a
 CLI-free archive; that build requires a system CLI.
@@ -292,10 +275,9 @@ pin in `requirements-runtime.txt` changes. A new `claude-agent-sdk` pin also nee
 wheel's sha256 and the CLI-free sdist's sha256 in `scripts/vendor_wheels.py`. Standalone-Python assets, byte sizes and sha256 values are pinned in
 `python-build-standalone-assets.json`; `CUTEX_PBS_CACHE` can name a verified asset or cache directory.
 
-Release builds (`Build binaries`) package linux-x64 and windows-x64 only: there is no darwin cutex
-release whose signed manifest could name a darwin-arm64 archive. On macOS (Apple silicon) build and
-install it from a checkout: `cutex component install claude-runtime --from-source <checkout>`. A
-signed release without a package for the host's platform answers `component_no_platform_package`.
+The first batch provides signed Linux x64 and Windows x64 archives. The Apple silicon archive is coming shortly.
+Check the backend's signed manifest for the platforms supported by your pinned version. A signed
+release without a package for the host's platform returns `component_no_platform_package`.
 
 Protocol notes: [docs/BUSY_DELIVERY.md](docs/BUSY_DELIVERY.md) (busy wakes and delegation results).
 

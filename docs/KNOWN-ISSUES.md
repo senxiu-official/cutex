@@ -1,17 +1,8 @@
-# macOS Apple silicon distribution notes
+# Release availability / 发行范围
 
-The Cutex daemon and available runtime archives for Apple silicon are signed with the Cutex release key. Their executables use ad-hoc macOS code signatures. This release has not been notarized by Apple.
+The first batch provides Windows x64 and Linux x64 host packages. Apple silicon downloads and install instructions are coming shortly.
 
-A browser download may carry the macOS quarantine attribute. Gatekeeper can block installation or first launch. Verify the downloaded archive and its signature before proceeding. When macOS offers **Open Anyway** in **System Settings → Privacy & Security**, use it for that verified item. For a command-line executable, you can first inspect the exact file with `xattr -p com.apple.quarantine /absolute/path/to/cutex`. If the attribute is present and you have verified the file, remove it from that file with `xattr -d com.apple.quarantine /absolute/path/to/cutex`. Apply this only to an individual artifact you verified.
-
-# macOS Apple 芯片发行说明
-
-面向 Apple 芯片的 Cutex 后端与可用运行时归档使用 Cutex 发布密钥签名。程序采用 macOS 即席代码签名。本发行版尚未经过 Apple 公证。
-
-浏览器下载可能带有 macOS 隔离标记，Gatekeeper 可能阻止安装或首次启动。请先核验归档和签名。如果「系统设置 → 隐私与安全性」显示「仍要打开」，可对已经验证的项目使用该选项。对于命令行程序，可用 `xattr -p com.apple.quarantine /absolute/path/to/cutex` 查看该文件的标记。如果标记存在且文件已经核验，可用 `xattr -d com.apple.quarantine /absolute/path/to/cutex` 只移除这个文件的标记。
-
-[Apple Support — Safely open apps on your Mac](https://support.apple.com/en-us/102445)
-
+首批提供 Windows x64 和 Linux x64 后端安装包。Apple 芯片 Mac 的下载和安装说明随后提供。
 
 # Known issues — 0.2.6
 
@@ -40,8 +31,7 @@ no HTTP response. Check host connectivity and provider status before retrying.
 
 ## Host and phone availability
 
-This release provides Windows x64 and Linux x64 hosts. macOS is a desktop client.
-No public phone app is included; cutex-mobile remains a separate private dependency.
+The 0.2.4 release provided Windows x64 and Linux x64 hosts. For current availability, see the [README](../README.md#install). Phone pairing and push require a public phone app.
 
 ## Manual return to 0.2.3
 
