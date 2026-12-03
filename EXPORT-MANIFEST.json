@@ -199,13 +199,13 @@
     },
     {
       "path": ".github/workflows/build-binaries.yml",
-      "sha256": "87b2c6825eed7425d708b4f92bf58b41840c477848d1118fc710673e11eb3562",
-      "size": 13769
+      "sha256": "72fad51c17e715450e424b77ac8bf823332fdf12aa6e384b27c4dc9cde270f57",
+      "size": 13943
     },
     {
       "path": ".github/workflows/component-e2e.yml",
-      "sha256": "d3f27a10337e9d4f7161c7a5d95cc3ad0bfad580c4639d868f087b2335210cd2",
-      "size": 13487
+      "sha256": "9fb176ac8c4869fd0e32c18b483834a26b99729f5ff308b31634f9c5df43a076",
+      "size": 13574
     },
     {
       "path": ".github/workflows/release.yml",

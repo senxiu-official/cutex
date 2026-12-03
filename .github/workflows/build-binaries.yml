@@ -63,9 +63,10 @@ jobs:
         shell: bash
         run: |
           test "$(uname -m)" = arm64
-          brew install gnu-tar coreutils
+          brew install gnu-tar coreutils findutils
           echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix findutils)/libexec/gnubin" >> "$GITHUB_PATH"
       - name: Keep LF line endings (embedded schemas are hashed byte for byte)
         run: git config --global core.autocrlf false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -142,9 +143,10 @@ jobs:
         shell: bash
         run: |
           test "$(uname -m)" = arm64
-          brew install gnu-tar coreutils
+          brew install gnu-tar coreutils findutils
           echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix findutils)/libexec/gnubin" >> "$GITHUB_PATH"
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
       # Full history: job-service's archive mtime is the last commit of its sources (components/

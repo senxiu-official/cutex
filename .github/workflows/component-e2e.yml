@@ -89,9 +89,10 @@ jobs:
         shell: bash
         run: |
           test "$(uname -m)" = arm64
-          brew install gnu-tar coreutils
+          brew install gnu-tar coreutils findutils
           echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix findutils)/libexec/gnubin" >> "$GITHUB_PATH"
       - name: Bootstrap/test Python and old Python for the explicit override check
         run: bash .github/ci/component-e2e-pythons.sh
       - name: Rust 1.95.0
