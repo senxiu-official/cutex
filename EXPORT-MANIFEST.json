@@ -114,8 +114,8 @@
     },
     {
       "path": ".github/ci/release-meta/0.2.7.json",
-      "sha256": "590553204cd1e8363620a40753706eb1556826d3d14deb01d3ed53ea6b5ddfa5",
-      "size": 3198
+      "sha256": "274151182864ccd6460cdd09e21727241c3ba1f5c3ca3a2e87749d443dcf2e8d",
+      "size": 3478
     },
     {
       "path": ".github/ci/release-meta/capabilities-0.1.0.json",
@@ -2499,7 +2499,7 @@
     },
     {
       "path": "src/agent_management/durable_adoption.rs",
-      "sha256": "3e836563e0b9adc91db50c9fd4d4f3dd8381d9d98685c954c3f52a4681360a1b",
+      "sha256": "33ddaa7e35977af70572ae110075e252c398f6536b8ef4533ecf57c6a6ff1193",
       "size": 46790
     },
     {

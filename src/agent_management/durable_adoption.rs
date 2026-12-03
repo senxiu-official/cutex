@@ -411,7 +411,7 @@ mod tests {
                 permissions: None,
             }),
             action_id: AgentActionId::new("creation-effort-replay").unwrap(),
-            native_id: uuid::Uuid::now_v7().to_string(),
+            native_id: uuid::Uuid::new_v4().to_string(),
             cwd: ".".into(),
             formal_name: "Creation effort".into(),
         };
@@ -419,7 +419,7 @@ mod tests {
         let creation_reasoning_resolution =
             take_creation_reasoning_resolution(&mut receipt_request);
         let mut record = crate::session::model::CutexSessionRecord::new(
-            format!("cutex.{}", uuid::Uuid::now_v7()),
+            format!("cutex.{}", uuid::Uuid::new_v4()),
             Some(request.native_id.clone()), "test".into(), request.cwd.clone(), None,
         ).unwrap();
         apply_creation_defaults(&mut record, request.creation_defaults.as_ref().unwrap()).unwrap();

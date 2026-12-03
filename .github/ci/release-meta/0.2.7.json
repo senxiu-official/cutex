@@ -44,8 +44,8 @@
       "class": "one-way",
       "since": "0.2.7",
       "notes": {
-        "en": "Restore the complete pre-upgrade backup to return to the older release.",
-        "zh-CN": "回到旧版本时需恢复完整的升级前备份。"
+        "en": "Older versions do not recognize staged images, attachment records, appearance fields or personal assistant roles written by 0.2.7. Keep a complete, consistent offline backup before upgrading and retain the upgrade backup.",
+        "zh-CN": "旧版无法识别 0.2.7 写入的图片暂存、附件记录、外观字段或个人助理角色。升级前请保留完整且一致的离线备份，并保留升级程序的备份。"
       }
     }
   ],
