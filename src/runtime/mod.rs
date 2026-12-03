@@ -5,6 +5,7 @@
 //! `host_foreground` are managed here, not in CLI or management HTTP handlers.
 
 pub mod alden;
+pub mod antigravity;
 pub mod args;
 pub mod codex_home;
 pub mod duplicate_resume;

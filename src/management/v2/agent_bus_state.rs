@@ -102,6 +102,9 @@ struct StoredAgentBusMessage {
     /// No expiry: unknown owner submissions stay reserved until explicit recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_carry: Option<String>,
+    /// A validated, independently readable passive note in a published batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_note_batch: Option<String>,
     /// Explicit per-input choice, independent of session stopHold/resume.
     #[serde(default, skip_serializing_if = "is_false")]
     owner_hold: bool,
@@ -425,7 +428,11 @@ fn passive_note(row: &StoredAgentBusMessage, session: &str) -> bool {
 fn automatic_wake(row: &StoredAgentBusMessage, session: &str) -> Option<bool> {
     row.snapshot.semantic_sha256.as_ref()?;
     let message = row.canonical_envelope.as_ref()?;
-    if crate::agent_bus::delivery::is_approval_notice(message) { return None; }
+    // Grant-scoped inputs use the per-message admission lanes, which can
+    // recheck contact without binding unrelated inputs to the same decision.
+    if crate::agent_bus::contact_delivery::requires_check(message, row.meta.as_ref()) { return None; }
+    if crate::agent_bus::delivery::is_approval_notice(message)
+        || crate::agent_bus::claude_task::is_claude_task(message) { return None; }
     if (message.sender_kind.is_agent() || message.sender_kind.is_alarm_system())
         && owner_carry_candidate(row, session) {
         return Some(true);
@@ -443,14 +450,26 @@ fn automatic_reservation(row: &StoredAgentBusMessage) -> bool {
 
 pub(crate) const AUTOMATIC_BINDING_REPLACED: &str = "automatic_input_binding_replaced";
 
-fn ordered_read_now_block(row: &StoredAgentBusMessage) -> Option<&'static str> {
-    if automatic_reservation(row) {
-        Some("orderedBatchPending")
-    } else if row.snapshot.error.as_ref().is_some_and(|error| error["code"] == AUTOMATIC_BINDING_REPLACED) {
-        Some("orderedBindingReplaced")
-    } else {
-        None
+fn ordered_note_pending(status: &crate::app_server::external_input::Status) -> bool {
+    use crate::app_server::external_input::{DeliveryState, ProcessingState};
+    status.delivery_state == DeliveryState::Pending && status.processing.state == ProcessingState::Pending
+}
+
+fn ordered_read_now_block(row: &StoredAgentBusMessage, binding: Option<(&str, u64)>) -> Option<&'static str> {
+    let snapshot = &row.snapshot;
+    if snapshot.error.as_ref().is_some_and(|error| error["code"] == AUTOMATIC_BINDING_REPLACED) {
+        return Some("orderedBindingReplaced");
     }
+    if !automatic_reservation(row) {
+        return None;
+    }
+    if binding.is_some_and(|(thread, generation)| snapshot.external_input.as_ref().is_some_and(|envelope|
+        envelope.thread_id != thread || envelope.runtime_generation != generation)) {
+        return Some("orderedBindingReplaced");
+    }
+    (row.accepted_note_batch != row.owner_carry || row.owner_hold
+        || !snapshot.external_input_last_observed.as_ref().is_some_and(ordered_note_pending))
+        .then_some("orderedBatchPending")
 }
 
 fn stale_release_allowed(row: &StoredAgentBusMessage) -> bool {
@@ -690,6 +709,7 @@ impl AgentBusMessageRepository {
                 return Ok(());
             }
             row.owner_carry = None;
+            row.accepted_note_batch = None;
             if matches!(row.snapshot.state.as_str(), "pending" | "inbox_accepted") && !settlement_closed(row) {
                 row.snapshot.error = Some(json!({"code":AUTOMATIC_BINDING_REPLACED,
                     "message":"The original runtime binding was replaced before context read could be confirmed."}));
@@ -1387,6 +1407,7 @@ impl AgentBusMessageRepository {
                     frozen_recipient_label,
                     owner_cutex_session_id: message.owner_cutex_session_id,
                     owner_carry: None,
+                    accepted_note_batch: None,
                     owner_hold: false,
                     from_runtime_agent_id: message.from_runtime_agent_id,
                     to_runtime_agent_id: message.to_runtime_agent_id,
@@ -1632,6 +1653,7 @@ impl AgentBusMessageRepository {
             stored.snapshot.error = None;
             if expected.is_some() && automatic_reservation(stored) {
                 stored.owner_carry = None;
+                stored.accepted_note_batch = None;
             }
             stored.updated_at = now.clone();
             let meta = stored.meta.get_or_insert_with(Default::default);
@@ -1664,17 +1686,17 @@ impl AgentBusMessageRepository {
     /// A read-now click captures identities, not message bodies. Startup-held
     /// and closed entries need their own explicit owner disposition first.
     pub fn pending_note_ids(&self, session: &str) -> anyhow::Result<Vec<String>> {
-        self.read_now_notes(session).map(|(available, _)| available)
+        self.read_now_notes(session, None).map(|(available, _)| available)
     }
 
-    pub(crate) fn read_now_notes(&self, session: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    pub(crate) fn read_now_notes(&self, session: &str, binding: Option<(&str, u64)>) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         self.read_admission(session, |rows| {
             let mut reserved = Vec::new();
             let mut rows: Vec<_> = rows.filter(|row| passive_note(row, session)
                 && !settlement_closed(row)
                 && matches!(row.snapshot.state.as_str(), "pending" | "inbox_accepted"))
                 .filter(|row| {
-                    if ordered_read_now_block(row).is_none() { return true; }
+                    if ordered_read_now_block(row, binding).is_none() { return true; }
                     reserved.push(row.snapshot.message_id.clone());
                     false
                 })
@@ -1703,9 +1725,10 @@ impl AgentBusMessageRepository {
         &self,
         session: &str,
         asks: &crate::asks::store::AskState,
+        pausing_tells: bool,
     ) -> anyhow::Result<Vec<super::automatic_input::Candidate>> {
         use super::automatic_input::{Candidate, Source};
-        let held = super::admission::ridealong_held(asks, session, false).is_some();
+        let held = !pausing_tells && super::admission::ridealong_held(asks, session, false).is_some();
         if held {
             return Ok(Vec::new());
         }
@@ -1713,6 +1736,9 @@ impl AgentBusMessageRepository {
             Ok(rows.filter_map(|row| {
                 let message = row.canonical_envelope.as_ref()?;
                 let wake = automatic_wake(row, session)?;
+                if pausing_tells && (wake || !crate::agent_bus::delivery::is_passive_tell(message)) {
+                    return None;
+                }
                 let received_at = row.queued_at.as_deref().and_then(crate::asks::parse_time)
                     .or_else(|| DateTime::from_timestamp(i64::try_from(message.created_at_epoch_secs).ok()?, 0))?;
                 Some(Candidate {
@@ -1740,6 +1766,10 @@ impl AgentBusMessageRepository {
                 let Some(row) = store.messages.get(&envelope.message.id) else { return Ok((false, false)); };
                 if row.snapshot.to_cutex_session_id != session || row.snapshot.semantic_sha256.as_deref() != Some(*source_digest) {
                     return Ok((false, false));
+                }
+                if row.canonical_envelope.as_ref().is_some_and(|message|
+                    crate::agent_bus::contact_delivery::requires_check(message, row.meta.as_ref())) {
+                    return Ok((false, false)); // A previously planned grant contact returns to per-message admission.
                 }
                 if row.owner_carry.as_deref() == Some(batch) && row.snapshot.external_input.as_ref() == Some(envelope) {
                     continue; // Recovered after the source commit.
@@ -1776,7 +1806,9 @@ impl AgentBusMessageRepository {
                 let row = store.messages.get(id).context("selected note absent")?;
                 anyhow::ensure!(passive_note(row, session), "selected note recipient or kind changed");
                 if settlement_closed(row) || matches!(row.snapshot.state.as_str(), "delivered" | "discarded" | "quarantined") { continue; }
-                anyhow::ensure!(ordered_read_now_block(row).is_none(), "selected note is awaiting ordered delivery recovery; dismiss remains available");
+                anyhow::ensure!(ordered_read_now_block(row, Some((thread, generation))).is_none(),
+                    "selected note is awaiting ordered delivery recovery; dismiss remains available");
+                if automatic_reservation(row) { continue; } // Already in the runtime inbox. Keep the original batch claim.
                 anyhow::ensure!(!row.owner_hold && row.owner_carry.is_none(), "selected note already reserved");
                 let s = &row.snapshot;
                 if let Some(status) = &s.external_input_last_observed {
@@ -1983,6 +2015,26 @@ impl AgentBusMessageRepository {
         frozen: &crate::app_server::external_input::Envelope,
         observed: &crate::app_server::external_input::Status,
     ) -> anyhow::Result<()> {
+        self.observe_external_input_inner(message_id, frozen, observed, None)
+    }
+
+    pub(crate) fn observe_ordered_note(
+        &self,
+        batch: &str,
+        frozen: &crate::app_server::external_input::Envelope,
+        observed: &crate::app_server::external_input::Status,
+        batch_accepted: bool,
+    ) -> anyhow::Result<()> {
+        self.observe_external_input_inner(&frozen.message.id, frozen, observed, Some((batch, batch_accepted)))
+    }
+
+    fn observe_external_input_inner(
+        &self,
+        message_id: &str,
+        frozen: &crate::app_server::external_input::Envelope,
+        observed: &crate::app_server::external_input::Status,
+        note_batch: Option<(&str, bool)>,
+    ) -> anyhow::Result<()> {
         // Repeated sweeps usually observe the same native status: no change,
         // no whole-store serialization.
         self.update_inner(DirtyRows::Messages(vec![message_id.to_string()]), true, |store| {
@@ -1990,6 +2042,9 @@ impl AgentBusMessageRepository {
                 .messages
                 .get_mut(message_id)
                 .context("native business record absent")?;
+            if note_batch.is_some_and(|(batch, _)| stored.owner_carry.as_deref() != Some(batch) || settlement_closed(stored)) {
+                return Ok(((), false));
+            }
             anyhow::ensure!(
                 stored.snapshot.external_input.as_ref() == Some(frozen)
                     && observed.message_id == frozen.message.id
@@ -1998,12 +2053,22 @@ impl AgentBusMessageRepository {
             );
             let context = observed.processing.state == crate::app_server::external_input::ProcessingState::OutputObserved
                 || observed.delivery_state == crate::app_server::external_input::DeliveryState::ContextPersisted;
+            let inbox = matches!(observed.delivery_state, crate::app_server::external_input::DeliveryState::Pending | crate::app_server::external_input::DeliveryState::ContextPersisted);
             let context_time_known = stored.meta.as_ref().and_then(|m|m.delivery_progress.as_ref()).is_some_and(|p|p["contextSince"].is_string());
             let last_error = stored.meta.as_ref().and_then(|m|m.delivery_progress.as_ref()).is_some_and(|p|!p["lastError"].is_null());
-            if stored.snapshot.external_input_last_observed.as_ref() == Some(observed)
-                && stored.inbox_accepted_at.is_some() && (!context || context_time_known) && !last_error { return Ok(((), false)); }
+            let mut acceptance_changed = false;
+            if let Some((batch, batch_accepted)) = note_batch {
+                let accepted = (batch_accepted && ordered_note_pending(observed) && passive_note(stored, &frozen.owner_id))
+                    .then_some(batch);
+                acceptance_changed = stored.accepted_note_batch.as_deref() != accepted;
+                if acceptance_changed { stored.accepted_note_batch = accepted.map(str::to_owned); }
+            }
+            let needs_inbox_progress = inbox && (stored.inbox_accepted_at.is_none() || (context && !context_time_known) || last_error);
+            if stored.snapshot.external_input_last_observed.as_ref() == Some(observed) && !needs_inbox_progress {
+                return Ok(((), acceptance_changed));
+            }
             stored.snapshot.external_input_last_observed = Some(observed.clone());
-            if matches!(observed.delivery_state, crate::app_server::external_input::DeliveryState::Pending | crate::app_server::external_input::DeliveryState::ContextPersisted) {
+            if inbox {
                 stored.inbox_accepted_at.get_or_insert_with(|| Utc::now().to_rfc3339());
                 let progress = stored.meta.get_or_insert_with(Default::default).delivery_progress.get_or_insert_with(|| json!({}));
                 progress["lastError"] = Value::Null;
@@ -2117,6 +2182,31 @@ impl AgentBusMessageRepository {
         Ok(true)
     }
 
+    /// The AskStore durably captured this Claude notice for an after wake.
+    /// This replaces ordinary redrive without claiming native context proof.
+    pub fn record_continuation_handoff(&self, owner: &str, id: &str, at: DateTime<Utc>) -> anyhow::Result<()> {
+        self.mutate_message(id, |store| {
+            let row = store.messages.get_mut(id).context("Claude task source absent")?;
+            anyhow::ensure!(
+                row.snapshot.to_cutex_session_id == owner
+                    && row.canonical_envelope.as_ref().is_some_and(crate::agent_bus::claude_task::is_claude_task),
+                "Claude task continuation source changed"
+            );
+            if row.snapshot.state == "continuation_handoff" {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                row.snapshot.state == "pending" && row.owner_carry.is_none()
+                    && !row.snapshot.may_have_reached_runtime() && !settlement_closed(row),
+                "Claude task already crossed native admission"
+            );
+            row.snapshot.state = "continuation_handoff".into();
+            row.snapshot.error = None;
+            row.updated_at = at.to_rfc3339();
+            Ok(())
+        })
+    }
+
     pub fn record_quarantined(
         &self,
         owner_cutex_session_id: &str,
@@ -2143,6 +2233,33 @@ impl AgentBusMessageRepository {
         })
         .and_then(emit_both)?;
         Ok(true)
+    }
+
+    /// A grant denial terminates only inputs that have not crossed native
+    /// admission. A concurrent receipt or owner reservation keeps custody.
+    pub(crate) fn quarantine_revoked_contact(&self, owner: &str, id: &str, error: Value) -> anyhow::Result<Option<bool>> {
+        let (outcome, event) = self.update_inner(DirtyRows::Messages(vec![id.to_owned()]), true, |store| {
+            let row = store.messages.get_mut(id).context("grant contact source absent")?;
+            anyhow::ensure!(row.snapshot.to_cutex_session_id == owner, "grant contact recipient changed");
+            let snapshot = &mut row.snapshot;
+            if snapshot.state == "quarantined" { return Ok(((Some(false), None), false)); }
+            if snapshot.state != "pending" || row.owner_carry.is_some()
+                || snapshot.a2_submission_id.is_some() || snapshot.a4_receipt.is_some()
+                || snapshot.external_input_receipt.is_some() || snapshot.local_inbox_receipt.is_some()
+                || snapshot.external_input_last_observed.as_ref().is_some_and(|status| {
+                    matches!(status.delivery_state, crate::app_server::external_input::DeliveryState::Pending
+                        | crate::app_server::external_input::DeliveryState::ContextPersisted)
+                }) {
+                return Ok(((None, None), false));
+            }
+            let now = Utc::now().to_rfc3339();
+            snapshot.state = "quarantined".into();
+            snapshot.error = Some(error.clone());
+            row.updated_at = now.clone();
+            Ok(((Some(true), failed_event(row, &error, &now)), true))
+        })?;
+        emit_both(event)?;
+        Ok(outcome)
     }
 
     /// Turn-triggering messages still waiting in cutex or the native inbox.
@@ -2703,6 +2820,7 @@ impl AgentBusMessageRepository {
             stored.snapshot.state = if native { "quarantined" } else { "discarded" }.into();
             if automatic_reservation(stored) {
                 stored.owner_carry = None;
+                stored.accepted_note_batch = None;
             }
             stored.snapshot.stale_release_authorized = false;
             stored.snapshot.error = Some(error.clone());
@@ -2842,7 +2960,9 @@ impl AgentBusMessageRepository {
             );
             // The owner discarded it (`cutex human bus-messages discard`):
             // ACK it wherever it is still queued, native evidence or not.
-            if settlement_closed(stored) || is_owner_discarded(&stored.snapshot) {
+            if settlement_closed(stored) || is_owner_discarded(&stored.snapshot)
+                || (stored.snapshot.state == "quarantined"
+                    && stored.snapshot.error.as_ref().is_some_and(|error| error["code"] == "grantRevoked")) {
                 return Ok(true);
             }
             let suppressed = matches!(stored.snapshot.state.as_str(), "stale_held" | "discarded");
@@ -3713,7 +3833,14 @@ fn stored_agent_fields(stored: &StoredAgentBusMessage) -> serde_json::Map<String
         &stored.snapshot.to_cutex_session_id,
         stored.meta.as_ref(),
     );
-    if let Some(diagnostic) = note_delivery_diagnostics(stored) { fields.insert("deliveryDiagnostics".into(), diagnostic); }
+    if let Some(mut diagnostic) = note_delivery_diagnostics(stored) {
+        if diagnostic["readNowRequiresBinding"] == true {
+            with_read_now_binding(&stored.snapshot.to_cutex_session_id, |binding| {
+                project_read_now_binding(&mut diagnostic, binding);
+            });
+        }
+        fields.insert("deliveryDiagnostics".into(), diagnostic);
+    }
     fields
 }
 
@@ -3870,10 +3997,31 @@ fn note_delivery_diagnostics(stored: &StoredAgentBusMessage) -> Option<Value> {
         "lastAttemptAt":last_attempt,"lastAttemptKind":progress.and_then(|p|p.get("lastAttemptKind")),"lastError":last_error,
         "waitingFor":waiting,"blockedByInputId":blocked_by,"binding":s.external_input.as_ref().map(|e|json!({"threadId":e.thread_id,"runtimeGeneration":e.runtime_generation})),
         "nativeReason":observed.and_then(|o|o.processing.reason.as_ref())});
-    if let Some(reason) = ordered_read_now_block(stored) {
+    if let Some(reason) = ordered_read_now_block(stored, None) {
         diagnostics["readNowDisabledReason"] = json!(reason);
+    } else if automatic_reservation(stored) {
+        diagnostics["readNowRequiresBinding"] = json!(true);
     }
     Some(diagnostics)
+}
+
+pub(super) fn with_read_now_binding<T>(session: &str, use_binding: impl FnOnce(Option<(&str, u64)>) -> T) -> T {
+    let sessions = crate::session::store::load_cutex_session_store_shared().ok();
+    let binding = sessions.as_ref().and_then(|store| store.sessions.get(session)).and_then(|record| {
+        record.app_server_thread_id().map(|thread| (thread, record.runtime_generation))
+    });
+    use_binding(binding)
+}
+
+pub(super) fn project_read_now_binding(diagnostics: &mut Value, binding: Option<(&str, u64)>) {
+    let frozen = diagnostics.get("binding").and_then(|value| {
+        value["threadId"].as_str().zip(value["runtimeGeneration"].as_u64())
+    });
+    match (binding, frozen) {
+        (Some(current), Some(original)) if current == original => {}
+        (Some(_), Some(_)) => diagnostics["readNowDisabledReason"] = json!("orderedBindingReplaced"),
+        _ => diagnostics["readNowDisabledReason"] = json!("orderedBindingRechecking"),
+    }
 }
 
 fn ledger_facts(stored: &StoredAgentBusMessage) -> super::input_ledger_bus::BusFacts {
@@ -5588,7 +5736,7 @@ mod tests {
                     owner_id: owner.clone(),
                     thread_id: "native-test".into(),
                     runtime_generation: 1,
-                    message: Message {
+                    message: Message { images:vec![],
                         id: m.id.clone(),
                         source: Source {
                             kind: SourceKind::Service,
@@ -6612,7 +6760,7 @@ mod tests {
                     owner_id: owner.into(),
                     thread_id: "native-test".into(),
                     runtime_generation: 1,
-                    message: Message {
+                    message: Message { images:vec![],
                         id: m.id.clone(),
                         source: Source {
                             kind: SourceKind::Service,
@@ -7044,6 +7192,7 @@ mod tests {
                         frozen_recipient_label:None,
                         owner_cutex_session_id: "cutex.target".to_string(),
                         owner_carry: None,
+                        accepted_note_batch: None,
                         owner_hold: false,
                         from_runtime_agent_id: Some("runtime-from".to_string()),
                         to_runtime_agent_id: Some("runtime-to".to_string()),
@@ -7292,7 +7441,7 @@ mod tests {
                     owner_id: owner.clone(),
                     thread_id: "11111111-1111-4111-8111-111111111111".into(),
                     runtime_generation: 1,
-                    message: crate::app_server::external_input::Message {
+                    message: crate::app_server::external_input::Message { images:vec![],
                         id: message.id.clone(),
                         source: crate::app_server::external_input::Source {
                             kind: crate::app_server::external_input::SourceKind::Service,
@@ -7346,7 +7495,7 @@ mod tests {
                     owner_id: owner.clone(),
                     thread_id: "11111111-1111-4111-8111-111111111111".into(),
                     runtime_generation: 1,
-                    message: crate::app_server::external_input::Message {
+                    message: crate::app_server::external_input::Message { images:vec![],
                         id: message.id.clone(),
                         source: crate::app_server::external_input::Source {
                             kind: crate::app_server::external_input::SourceKind::Service,
@@ -7412,7 +7561,7 @@ mod tests {
         let frozen = repository.freeze_external_input(&owner, "jsc_stable", |message| {
             let mut envelope = ei::Envelope {
                 version: 1, owner_id: owner.clone(), thread_id: "thread".into(), runtime_generation: 1,
-                message: ei::Message {
+                message: ei::Message { images:vec![],
                     id: message.id.clone(), source: ei::Source { kind: ei::SourceKind::Service, id: "cutex-alarm".into() },
                     event_type: "alarm".into(), delivery: ei::Delivery::Passive, text: message.content.clone(),
                 }, view: None, semantic_sha256: String::new(),
@@ -7450,7 +7599,7 @@ mod tests {
                 owner_id: owner.clone(),
                 thread_id: "11111111-1111-4111-8111-111111111111".into(),
                 runtime_generation: 1,
-                message: ei::Message {
+                message: ei::Message { images:vec![],
                     id: message.id.clone(),
                     source: ei::Source { kind: ei::SourceKind::Service, id: "cutex-alarm".into() },
                     event_type: "alarm".into(),
@@ -7678,7 +7827,7 @@ pub struct FinishedAgentBusMessage {
     pub record: Value,
 }
 
-const FINISHED_MESSAGE_STATES: &[&str] = &["delivered", "inbox_accepted", "quarantined", "discarded", "failed"];
+const FINISHED_MESSAGE_STATES: &[&str] = &["delivered", "inbox_accepted", "quarantined", "discarded", "failed", "continuation_handoff"];
 
 fn finished(stored: &StoredAgentBusMessage, cutoff: chrono::DateTime<chrono::Utc>) -> Option<FinishedAgentBusMessage> {
     // Closure audit and request-key history are never aged out or reopened.
@@ -7847,7 +7996,7 @@ mod owner_discard_tests {
                     owner_id: TO.to_string(),
                     thread_id: "11111111-1111-4111-8111-111111111111".into(),
                     runtime_generation: 1,
-                    message: crate::app_server::external_input::Message {
+                    message: crate::app_server::external_input::Message { images:vec![],
                         id: message.id.clone(),
                         source: crate::app_server::external_input::Source {
                             kind: crate::app_server::external_input::SourceKind::Service,

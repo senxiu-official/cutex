@@ -24,6 +24,7 @@ pub mod index_kit;
 pub mod index_model;
 pub mod job_service;
 pub mod kimi_runtime;
+pub mod antigravity_runtime;
 pub mod kit_layout;
 
 use std::collections::BTreeMap;
@@ -56,7 +57,7 @@ pub struct ComponentExec {
 }
 pub fn real_exec(name: &str) -> ComponentExec {
     ComponentExec {
-        bounded: matches!(name, "dsh-runtime" | "kimi-runtime"),
+        bounded: matches!(name, "dsh-runtime" | "kimi-runtime" | "antigravity-runtime"),
     }
 }
 impl Exec for ComponentExec {
@@ -164,6 +165,7 @@ pub fn handlers() -> Vec<Box<dyn Handler>> {
         Box::new(claude_runtime::ClaudeRuntime::default()),
         Box::new(dsh_runtime::DshRuntime::default()),
         Box::new(kimi_runtime::KimiRuntime::default()),
+        Box::new(antigravity_runtime::AntigravityRuntime::default()),
     ];
     #[cfg(test)]
     TEST_HANDLER.with(|extra| list.extend(extra.borrow().map(|make| make())));
@@ -342,7 +344,7 @@ fn installed_versions(layout: &Layout, name: &str) -> Vec<String> {
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
         .filter(|v| valid_label(v) && !v.contains(INCOMPLETE_MARK))
         .collect();
-    versions.sort_by(|a, b| crate::upgrade::manifest::compare_releases(a, b));
+    versions.sort_by_cached_key(|version| crate::upgrade::manifest::natural_key(version));
     versions
 }
 

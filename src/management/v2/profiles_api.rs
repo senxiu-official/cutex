@@ -873,7 +873,7 @@ pub(crate) fn parse_create(body: &[u8]) -> Result<NewProfile, String> {
         value
             .as_str()
             .and_then(NewProfileKind::parse)
-            .ok_or_else(|| "must be one of chatgpt, claude, dsh, apiKey, kimi".to_string())
+            .ok_or_else(|| "must be one of chatgpt, claude, dsh, apiKey, kimi, antigravity".to_string())
     })?
     .unwrap_or(NewProfileKind::ApiKey);
     let preset = optional(&body, "preset", |value| {

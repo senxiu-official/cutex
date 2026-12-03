@@ -164,7 +164,7 @@ pub fn bind(
         let path = base(&owner.directory).join("scratch");
         let expected = files::fingerprint(&home, &path)?;
         ensure!(
-            expected.only_regular_child(INGRESS) && expected.root_identity() == Some(identity),
+            (expected.only_regular_children(&[INGRESS]) || expected.only_regular_children(&[INGRESS,"external-input-images-v1.json"])) && expected.root_identity() == Some(identity),
             "stock scratch changed before launch publication"
         );
         owner.owned_scratch = Some(expected);

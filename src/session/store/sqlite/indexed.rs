@@ -3,7 +3,7 @@
 use super::*;
 use crate::store::metrics::{note, OpCounts};
 use crate::store::{ChangeCursor, Epoch, PageBudget, Scope, StoreHead};
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, Transaction};
 
 const STORE: &str = "session-store";
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -12,6 +12,7 @@ const CACHE_ROWS: usize = 1024;
 /// Cleanup authority only: no transcripts, usage, identity metadata or receipts.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) struct RuntimeReferences {
+    pub archived: bool,
     pub explicit_launch: Option<crate::agent_management::ExplicitLaunchContract>,
     pub claude_session: Option<ClaudeReferences>,
     pub dsh_session: Option<crate::runtime::dsh::DshSession>,
@@ -25,8 +26,10 @@ pub(crate) struct ClaudeReferences {
 }
 pub(crate) type RuntimeReferenceSnapshot = std::collections::BTreeMap<String, RuntimeReferences>;
 
+#[cfg(test)]
 pub(crate) fn runtime_references_from_store(store: &CutexSessionStore) -> RuntimeReferenceSnapshot {
     store.sessions.iter().map(|(key, row)| (key.clone(), RuntimeReferences {
+        archived: row.is_retired(),
         explicit_launch: row.explicit_launch.clone(),
         claude_session: row.claude_session.as_ref().map(|row| ClaudeReferences {
             deployment: row.deployment.clone(), state_dir: row.state_dir.clone(),
@@ -39,7 +42,15 @@ pub(crate) fn runtime_references_from_store(store: &CutexSessionStore) -> Runtim
 /// One consistent read transaction, fetching bounded key pages and projecting
 /// only fields consumed by runtime cleanup. Includes hidden/retired/orphan rows.
 pub(crate) fn runtime_references_at(path: &Path) -> anyhow::Result<RuntimeReferenceSnapshot> {
-    let Some(db) = ensure_ready(path, false, false)? else { return Ok(Default::default()); };
+    runtime_references(path, false)
+}
+
+pub(crate) fn runtime_references_locked_at(path: &Path) -> anyhow::Result<RuntimeReferenceSnapshot> {
+    runtime_references(path, true)
+}
+
+fn runtime_references(path: &Path, locked: bool) -> anyhow::Result<RuntimeReferenceSnapshot> {
+    let Some(db) = ensure_ready(path, false, locked)? else { return Ok(Default::default()); };
     with_connection(&db, |connection| {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut result = RuntimeReferenceSnapshot::new();
@@ -47,6 +58,7 @@ pub(crate) fn runtime_references_at(path: &Path) -> anyhow::Result<RuntimeRefere
         {
             let mut statement = tx.prepare_cached(
                 "SELECT key, json_object(
+                    'archived',json(CASE WHEN archive_state='retired' THEN 'true' ELSE 'false' END),
                     'explicit_launch',json_extract(record_json,'$.explicit_launch'),
                     'claude_session',CASE WHEN json_type(record_json,'$.claude_session')='object'
                         THEN json_object('deployment',json_extract(record_json,'$.claude_session.deployment'),
@@ -80,6 +92,32 @@ pub(crate) fn runtime_references_at(path: &Path) -> anyhow::Result<RuntimeRefere
 #[path = "indexed_repository.rs"]
 mod repository;
 pub use repository::{SessionFilter, SessionRepository};
+
+// Existing homes already have session_query_v1. Install these independently
+// to preserve their change feed and to support older writers on rollback.
+pub(super) fn install_stock_evidence_indexes(connection: &mut Connection) -> anyhow::Result<()> {
+    let installed: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='stock_evidence_indexes_v1')",
+        [],
+        |row| row.get(0),
+    )?;
+    if installed {
+        return Ok(());
+    }
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch("
+        CREATE INDEX IF NOT EXISTS receipts_launch_subject_kind
+            ON receipts(json_extract(json,'$.receipt.review.subject.cutex_session_id'),json_extract(json,'$.kind'))
+            WHERE map='explicit_launch';
+        CREATE INDEX IF NOT EXISTS sessions_display_name_hint
+            ON sessions(json_extract(record_json,'$.display_name_hint'));
+        CREATE INDEX IF NOT EXISTS sessions_thread_name
+            ON sessions(json_extract(record_json,'$.thread_name'));
+        INSERT OR IGNORE INTO meta VALUES('stock_evidence_indexes_v1','1');
+    ")?;
+    tx.commit()?;
+    Ok(())
+}
 
 pub(super) fn install(connection: &mut Connection) -> anyhow::Result<()> {
     let installed: bool = connection.query_row(
@@ -434,6 +472,123 @@ pub fn get_at(path: &Path, id: &str) -> anyhow::Result<Option<Arc<CutexSessionRe
     })
 }
 
+/// Read the target, Native identity matches and relevant launch receipts
+/// together so validation after a probe cannot mix evidence from different revisions.
+pub(crate) fn stock_evidence_at(
+    path: &Path,
+    record: &CutexSessionRecord,
+    actions: &[&str],
+    subject_kind: Option<&str>,
+) -> anyhow::Result<CutexSessionStore> {
+    let Some(db) = ensure_ready(path, false, false)? else {
+        anyhow::bail!("stock evidence store disappeared");
+    };
+    with_connection(&db, |connection| {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (instance, _) = head(&tx)?;
+        let mut evidence = CutexSessionStore::default();
+        read_evidence_sessions(
+            &tx, &db, &instance, &mut evidence,
+            "SELECT key,rev,record_json FROM sessions WHERE key=?1 UNION ALL
+             SELECT key,rev,record_json FROM sessions INDEXED BY sessions_codex WHERE
+                 codex_session_id=?2 AND key<>?1",
+            rusqlite::params![record.cutex_session_id, record.codex_session_id],
+        )?;
+        if evidence.sessions.get(record.cutex_session_id.as_str()) != Some(record) {
+            return Err(crate::asks::pause_admission::Deferred.into());
+        }
+        for action in actions {
+            if let Some(receipt) = evidence_receipt::<ExplicitLaunch>(&tx, action)? {
+                evidence.explicit_launch_receipts.insert((*action).to_owned(), receipt);
+            } else if let Some(tombstone) = evidence_receipt::<LaunchTombstone>(&tx, action)? {
+                evidence.explicit_launch_tombstones.insert((*action).to_owned(), tombstone);
+            }
+        }
+        if let Some(kind) = subject_kind {
+            let mut stmt = tx.prepare_cached(
+                "SELECT key,json FROM receipts INDEXED BY receipts_launch_subject_kind WHERE
+                 map='explicit_launch'
+                 AND json_extract(json,'$.receipt.review.subject.cutex_session_id')=?1
+                 AND json_extract(json,'$.kind')=?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![record.cutex_session_id, kind])?;
+            while let Some(row) = rows.next()? {
+                let json: String = row.get(1)?;
+                evidence.explicit_launch_receipts.insert(
+                    row.get::<_, String>(0)?, serde_json::from_str(&json)?,
+                );
+            }
+        }
+        Ok(evidence)
+    })
+}
+
+/// The exact Native ID can also be a legacy user-ID alias. Read the same
+/// candidates as the saved-adoption resolver, including retired rows.
+pub(crate) fn adoption_evidence_at(
+    path: &Path,
+    native: &str,
+    action: &str,
+) -> anyhow::Result<Option<CutexSessionStore>> {
+    let Some(db) = ensure_ready(path, false, false)? else {
+        return Ok(Some(CutexSessionStore::default()));
+    };
+    with_connection(&db, |connection| {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let replay: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE map='human_adoption' AND key=?1)",
+            [action],
+            |row| row.get(0),
+        )?;
+        if replay {
+            return Ok(None);
+        }
+        let (instance, _) = head(&tx)?;
+        let mut evidence = CutexSessionStore::default();
+        read_evidence_sessions(
+            &tx, &db, &instance, &mut evidence,
+            "SELECT key,rev,record_json FROM sessions WHERE key=?1
+             UNION SELECT key,rev,record_json FROM sessions INDEXED BY sessions_codex WHERE codex_session_id=?1
+             UNION SELECT key,rev,record_json FROM sessions INDEXED BY sessions_display_name_hint WHERE
+                 json_extract(record_json,'$.display_name_hint')=?1
+             UNION SELECT key,rev,record_json FROM sessions INDEXED BY sessions_thread_name WHERE
+                 json_extract(record_json,'$.thread_name')=?1",
+            [native],
+        )?;
+        Ok(Some(evidence))
+    })
+}
+
+fn read_evidence_sessions(
+    tx: &Transaction<'_>,
+    db: &Path,
+    instance: &str,
+    evidence: &mut CutexSessionStore,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> anyhow::Result<()> {
+    let mut stmt = tx.prepare_cached(sql)?;
+    let mut rows = stmt.query(params)?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let record = decode(db, instance, key.clone(), as_rev(row.get(1)?)?, row.get(2)?)?;
+        evidence.sessions.insert_shared(key, record);
+    }
+    Ok(())
+}
+
+fn evidence_receipt<M: ReceiptMap>(
+    tx: &Transaction<'_>,
+    action: &str,
+) -> anyhow::Result<Option<M::Value>> {
+    let json: Option<String> = tx.query_row(
+        "SELECT json FROM receipts WHERE map=?1 AND key=?2",
+        rusqlite::params![M::NAME, action],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(json.as_deref().map(serde_json::from_str).transpose()?)
+}
+
 /// A public host-catalog ID, never a map-key alias or substring search.
 pub fn host_row_at(path: &Path, host: &str, id: &str) -> anyhow::Result<Option<Arc<CutexSessionRecord>>> {
     let Some(db) = ensure_ready(path, false, false)? else { return Ok(None); };
@@ -553,7 +708,7 @@ pub(crate) fn mutate_at<T>(
             touched.values.sessions.insert(key.into(), record);
         }
         let mut changes = Changes::default();
-        write_touched_sessions(&tx, &base, &touched, rev, &mut changes)?;
+        write_touched_sessions(&tx, path.parent(), &base, &touched, rev, &mut changes)?;
         tx.execute(
             "UPDATE meta SET value=?1 WHERE key='store_revision'",
             [next.to_string()],

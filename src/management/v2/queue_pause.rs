@@ -102,6 +102,9 @@ pub(super) fn dispatch(
     }
     match request.method.as_str() {
         STOP_METHOD => {
+            let lane = super::user_input::session_input_lock(cutex_session_id)
+                .map_err(persistence_user_input_error)?;
+            let _reservation = lane.reserve().map_err(|error| persistence_user_input_error(error.into()))?;
             // Owner decision 2026-10-12: a stop holds everything. The hold
             // (asks, ask results, bus ride-alongs) is durable before the
             // interrupt, like the queue pause, so the interrupted turn's
@@ -131,6 +134,10 @@ pub(super) fn dispatch(
             Ok(decision)
         }
         RESUME_METHOD => {
+            let lane = super::user_input::session_input_lock(cutex_session_id)
+                .map_err(persistence_user_input_error)?;
+            let _reservation = lane.reserve().map_err(|error| persistence_user_input_error(error.into()))?;
+            require_owner_for_stopped_queue(queue, cutex_session_id, owner_authorized)?;
             // Release the stop hold first: ride-alongs then go by the usual
             // admission rules (idle ride-alongs before numbered owner turns).
             crate::asks::control::release_stop_hold_default(cutex_session_id);
@@ -146,6 +153,112 @@ pub(super) fn dispatch(
     }
 }
 
+pub(super) fn require_owner_for_stopped_queue(
+    queue: &UserInputRepository,
+    session: &str,
+    is_owner: bool,
+) -> Result<(), UserInputExecutionError> {
+    if !is_owner && (queue.pause_state(session).map_err(persistence_user_input_error)?
+        .is_some_and(|pause| pause.reason == REASON_INTERRUPTED)
+        || crate::asks::control::pause_state_default(session)["stopHold"] == true)
+    {
+        return Err(UserInputExecutionError {
+            stage: "queue".into(),
+            code: "owner_required".into(),
+            message: "only the owner can send a message paused by Stop".into(),
+            retryable: false,
+            details: json!({}),
+            outcome_unknown: false,
+        });
+    }
+    Ok(())
+}
+
+/// Persist each queue row before retiring its held record. Both stores use
+/// the original input identity, so a crash can safely repeat the transfer.
+fn park_held_inputs(
+    events: &EventRepository,
+    queue: &UserInputRepository,
+    session: &str,
+    pending: Vec<super::owner_held::HeldOwnerInput>,
+) -> Result<(), UserInputExecutionError> {
+    use super::user_input::{parse_user_input_submit_params, InputDelivery, QueueEnqueueDecision};
+
+    for held in pending {
+        let delivery = queue.delivery(session, &held.client_user_message_id)
+            .map_err(persistence_user_input_error)?;
+        if matches!(&delivery, Some(InputDelivery::Accepted { .. })) {
+            super::owner_held::finish(session, &held.client_user_message_id)
+                .map_err(persistence_user_input_error)?;
+            continue;
+        }
+        let params = parse_user_input_submit_params(&held.params)
+            .map_err(|error| invalid_user_input_error(&error))?;
+        let decision = queue.enqueue(session, &held.thread_id, &held.management_request_id, &params)
+            .map_err(persistence_user_input_error)?;
+        let item = match decision {
+            QueueEnqueueDecision::Queued(item) | QueueEnqueueDecision::Deduplicated(item) => item,
+            QueueEnqueueDecision::ClientMessageConflict => {
+                return Err(persistence_user_input_error(anyhow::anyhow!("held input identity changed")));
+            }
+        };
+        if delivery.is_none() {
+            publish_parked_input(events, session, &held.thread_id, &held.management_request_id,
+                &params, held.claude_backend, item)?;
+        }
+        super::owner_held::finish(session, &held.client_user_message_id)
+            .map_err(persistence_user_input_error)?;
+    }
+    Ok(())
+}
+
+pub fn publish_parked_input(
+    events: &EventRepository, session: &str, thread: &str, request: &str,
+    params: &super::user_input::UserInputSubmitParams, claude_backend: bool,
+    item: super::user_input::UserInputQueueItem,
+) -> Result<(), UserInputExecutionError> {
+    use super::user_input::{UserInputDisposition, UserInputSubmitExecution};
+    super::server::publish_submit_outcome(events, session, thread, request, params, claude_backend,
+        Ok(UserInputSubmitExecution {
+            disposition: UserInputDisposition::Queued,
+            app_server_accepted: false,
+            native_request_id: None,
+            native_method: None,
+            turn_id: None,
+            queue: Some(item),
+            queue_paused: true,
+            passive_notes: None,
+            join_refusal: None,
+            queued_reason: Some("paused"),
+        }))?;
+    Ok(())
+}
+
+/// Complete a Stop transfer interrupted by a daemon shutdown. The caller
+/// holds the session lane, and the timestamp excludes newer owner input.
+pub fn recover_held_after_stop(held: &super::owner_held::HeldOwnerInput) -> Result<bool, UserInputExecutionError> {
+    let session = &held.cutex_session_id;
+    let queue = super::user_input::user_input_repository().map_err(persistence_user_input_error)?;
+    let queue_pause = queue.pause_state(session).map_err(persistence_user_input_error)?;
+    let asks_pause = crate::asks::control::pause_state_default(session);
+    let cutoff = [
+        queue_pause.as_ref().filter(|pause| pause.reason == REASON_INTERRUPTED)
+            .and_then(|pause| crate::asks::parse_time(&pause.paused_at)),
+        asks_pause["since"].as_str().filter(|_| asks_pause["stopHold"] == true)
+            .and_then(crate::asks::parse_time),
+    ].into_iter().flatten().max();
+    let Some(cutoff) = cutoff else { return Ok(false) };
+    if crate::asks::parse_time(&held.held_since).is_some_and(|received| received > cutoff) {
+        return Ok(false);
+    }
+    if queue_pause.is_none() {
+        queue.stop_queue(session, None, true).map_err(persistence_user_input_error)?;
+    }
+    let events = super::repository::management_v2_repository().map_err(persistence_user_input_error)?;
+    park_held_inputs(events, queue, session, vec![held.clone()])?;
+    Ok(true)
+}
+
 /// Pause (if anything is queued) and report `{revision, paused, pause,
 /// alreadyPaused}`; the bool says whether this call created the pause.
 fn record_pause(
@@ -156,8 +269,12 @@ fn record_pause(
     reason: &str,
     turn_id: Option<String>,
 ) -> Result<(Value, bool), UserInputExecutionError> {
-    let decision = queue
-        .pause(cutex_session_id, reason, turn_id)
+    let decision = if reason == REASON_INTERRUPTED {
+        let pending = super::owner_held::has_session(cutex_session_id).map_err(persistence_user_input_error)?;
+        queue.stop_queue(cutex_session_id, turn_id, pending)
+    } else {
+        queue.pause(cutex_session_id, reason, turn_id)
+    }
         .map_err(persistence_user_input_error)?;
     let (revision, pause, already, created) = match decision {
         QueuePauseDecision::Paused { pause, revision } => (revision, Some(pause), false, true),
@@ -168,23 +285,7 @@ fn record_pause(
     };
     if created {
         let pause = pause.as_ref().expect("created pause");
-        append_cutex_event(
-            event_repository,
-            cutex_session_id,
-            super::model::EventCorrelation {
-                management_request_id: Some(request.request_id.clone()),
-                turn_id: pause.turn_id.clone(),
-                ..Default::default()
-            },
-            PAUSED_EVENT,
-            json!({
-                "pausedAt": pause.paused_at,
-                "reason": pause.reason,
-                "turnId": pause.turn_id,
-                "revision": revision,
-            }),
-        )
-        .map_err(post_operation_persistence_error)?;
+        publish_pause(event_repository, cutex_session_id, request, pause, revision)?;
     }
     let (paused, pause) = pause_fields(pause.as_ref());
     Ok((
@@ -196,6 +297,23 @@ fn record_pause(
         }),
         created,
     ))
+}
+
+fn publish_pause(
+    events: &EventRepository, session: &str, request: &ValidatedCutexRequest,
+    pause: &UserInputQueuePause, revision: u64,
+) -> Result<(), UserInputExecutionError> {
+    append_cutex_event(events, session, super::model::EventCorrelation {
+        management_request_id: Some(request.request_id.clone()),
+        turn_id: pause.turn_id.clone(),
+        ..Default::default()
+    }, PAUSED_EVENT, json!({
+        "pausedAt": pause.paused_at,
+        "reason": pause.reason,
+        "turnId": pause.turn_id,
+        "revision": revision,
+    })).map_err(post_operation_persistence_error)?;
+    Ok(())
 }
 
 pub(super) fn dispatch_stop(
@@ -228,11 +346,30 @@ pub(super) fn dispatch_stop(
         REASON_INTERRUPTED,
         active_turn_id,
     )?;
+    let held = super::owner_held::held_for(cutex_session_id).map_err(persistence_user_input_error)?;
+    if !held.is_empty() {
+        park_held_inputs(event_repository, queue, cutex_session_id, held)?;
+        result["revision"] = json!(queue.list(cutex_session_id).map_err(persistence_user_input_error)?.0);
+    }
+    for item in queue.list(cutex_session_id).map_err(persistence_user_input_error)?.1 {
+        super::input_ledger_owner::queue_stop_state(cutex_session_id, &item.client_user_message_id, true);
+    }
     // 2. Interrupt (an offline runtime has no running turn).
     let interrupted = match (connected, thread_id) {
         (true, Some(thread_id)) => interrupt(cutex_session_id, &thread_id)?,
         _ => None,
     };
+    let (revision, _) = queue.list(cutex_session_id).map_err(persistence_user_input_error)?;
+    let pause = queue.pause_state(cutex_session_id).map_err(persistence_user_input_error)?;
+    if result["paused"] == false {
+        if let Some(pause) = &pause {
+            publish_pause(event_repository, cutex_session_id, request, pause, revision)?;
+        }
+    }
+    let (paused, pause) = pause_fields(pause.as_ref());
+    result["revision"] = json!(revision);
+    result["paused"] = paused;
+    result["pause"] = pause;
     result
         .as_object_mut()
         .expect("pause result object")
@@ -257,6 +394,9 @@ pub(super) fn dispatch_resume(
         .resume(cutex_session_id)
         .map_err(persistence_user_input_error)?;
     if let Some((_, revision)) = &resumed {
+        for item in &before_items {
+            super::input_ledger_owner::queue_stop_state(cutex_session_id, &item.client_user_message_id, false);
+        }
         append_cutex_event(
             event_repository,
             cutex_session_id,
@@ -431,6 +571,33 @@ mod tests {
         assert!(methods(&events).is_empty());
         drop(queue);
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn another_stop_repauses_bypassed_inputs_without_reordering() {
+        let (root, events, queue) = fixture();
+        let first = enqueue(&queue, "before-stop");
+        let stop = || dispatch_stop(&events, &queue, |_, _| Ok(None), "session-a", &online_session(), &request(STOP_METHOD)).unwrap();
+        assert_eq!(stop()["paused"], true);
+        let fresh = parse_user_input_submit_params(&json!({
+            "clientUserMessageId": "fresh-after-stop",
+            "origin": {"kind":"other","clientId":"desktop"},
+            "strategy": "auto",
+            "input": [{"type":"text","text":"fresh"}]
+        })).unwrap();
+        let QueueEnqueueDecision::Queued(fresh) = queue
+            .enqueue_from_submit("session-a", "thread-a", "fresh-request", &fresh).unwrap()
+        else { panic!("new message should have a queue item") };
+        assert!(fresh.bypass_pause);
+        assert_eq!(queue.next_flushable("session-a", false).unwrap().unwrap().2.queue_id, fresh.queue_id);
+        assert_eq!(stop()["alreadyPaused"], true);
+        assert!(queue.next_flushable("session-a", false).unwrap().is_none());
+        let (_, rows) = queue.list("session-a").unwrap();
+        assert_eq!(rows.iter().map(|item| &item.queue_id).collect::<Vec<_>>(), [&first, &fresh.queue_id]);
+        assert!(rows.iter().all(|item| !item.bypass_pause));
+        assert_eq!(require_owner_for_stopped_queue(&queue, "session-a", false).unwrap_err().code, "owner_required");
+        drop(queue);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

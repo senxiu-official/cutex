@@ -724,7 +724,7 @@ mod tests {
                         owner_id: TO.into(),
                         thread_id: "11111111-1111-4111-8111-111111111111".into(),
                         runtime_generation: 1,
-                        message: Message {
+                        message: Message { images:vec![],
                             id: message.id.clone(),
                             source: Source {
                                 kind: SourceKind::Agent,

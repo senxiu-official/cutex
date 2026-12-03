@@ -103,6 +103,7 @@ fn assert_same(left: &CutexSessionStore, right: &CutexSessionStore) {
     assert_eq!(left.quick_chat_promotion_receipts, right.quick_chat_promotion_receipts);
     assert_eq!(left.agent_archive_receipts, right.agent_archive_receipts);
     assert_eq!(left.formal_name_receipts, right.formal_name_receipts);
+    assert_eq!(left.pa_self_effect_receipts, right.pa_self_effect_receipts);
     assert_eq!(
         left.explicit_launch_tombstones,
         right.explicit_launch_tombstones
@@ -114,6 +115,44 @@ fn assert_same(left: &CutexSessionStore, right: &CutexSessionStore) {
             serde_json::to_vec(&right.sessions[key]).unwrap()
         );
     }
+}
+
+#[test]
+fn an_unknown_receipt_map_survives_ordinary_session_reads_and_writes() {
+    let (root, path) = temp_store("unknown-receipt-map");
+    write_legacy(&path, &legacy_store());
+    load_cutex_session_store_from_path(&path).unwrap();
+    let db = database_path(&path);
+    let future_kind = "future_pa_self_effect";
+    let body = "future shape this reader cannot deserialize";
+    with_connection(&db, |conn| {
+        conn.execute(
+            "INSERT INTO receipts(map,key,rev,json) VALUES (?1,'one',1,?2)",
+            params![future_kind, body],
+        )?;
+        Ok(())
+    }).unwrap();
+    drop_pooled(&db);
+    let mut updater = load_cutex_session_store_from_path(&path).unwrap();
+    assert!(updater.pa_self_effect_receipts.is_empty());
+    updater.sessions.get_mut("cutex.a").unwrap().note = Some("ordinary owner edit".into());
+    save_cutex_session_store_to_path(&path, &updater).unwrap();
+    crate::session::store::with_locked_session_rows(&path, |rows| {
+        rows.session_mut("cutex.a").unwrap().note = Some("row edit".into());
+        rows.commit()?;
+        Ok(())
+    }).unwrap();
+    with_connection(&db, |conn| {
+        let retained: String = conn.query_row(
+            "SELECT json FROM receipts WHERE map=?1 AND key='one'",
+            [future_kind],
+            |row| row.get(0),
+        )?;
+        assert_eq!(retained, body);
+        Ok(())
+    }).unwrap();
+    drop_pooled(&db);
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn references(root: &Path) -> Vec<PathBuf> {

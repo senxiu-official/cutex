@@ -172,8 +172,8 @@ impl AskRuntime for LoadRuntime {
         Ok(())
     }
 
-    fn resume_gate(&self, _session: &str) -> anyhow::Result<()> {
-        Ok(())
+    fn resume_gate(&self, _session: &str, _command_id: &str) -> bool {
+        true
     }
 
     fn read_turn(&self, _session: &str, _turn_id: &str) -> Option<Value> {

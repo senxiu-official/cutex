@@ -48,6 +48,8 @@ mod instance_cli;
 mod management;
 mod management_archive;
 mod management_context;
+mod pa_self;
+mod pa_self_profile;
 mod terminal_qr;
 mod management_control_plane;
 mod management_focus;

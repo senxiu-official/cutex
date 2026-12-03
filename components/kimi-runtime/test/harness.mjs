@@ -67,14 +67,14 @@ function hostEnv() {
 }
 
 /** Private dirs + mock + the Kimi child environment, as cutex launches it. */
-export async function privateKimi(t, { label = 'kimi', models, config: extraConfig = '' } = {}) {
+export async function privateKimi(t, { label = 'kimi', models, config: extraConfig = '', retryStatuses } = {}) {
   const root = mkdtempSync(join(tmpdir(), `kimi-${label}-`));
   chmodSync(root, 0o700);
   writeFileSync(join(root, '.cutex-test-private-home'), 'Kimi adapter test\n');
   const dirs = { root, home: join(root, 'home'), kimiHome: join(root, 'home', 'kimi'), tmp: join(root, 'tmp'), cwd: join(root, 'workspace'), state: join(root, 'state') };
   for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
   execFileSync('git', ['init', '-q', dirs.cwd], { env: { ...hostEnv(), PATH: process.env.PATH ?? process.env.Path, GIT_CONFIG_GLOBAL: windows ? 'NUL' : '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
-  const mock = await startMock({ logFile: join(root, 'mock-requests.jsonl') });
+  const mock = await startMock({ logFile: join(root, 'mock-requests.jsonl'), retryStatuses });
   const baseUrl = `http://127.0.0.1:${mock.port}/v1`;
   writeFileSync(join(dirs.kimiHome, 'config.toml'), kimiConfig({ baseUrl, models }) + extraConfig);
   const env = {

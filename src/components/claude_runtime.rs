@@ -895,6 +895,91 @@ fn read_cli_metadata(path: &Path) -> Value {
     read().unwrap_or(Value::Null)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayVersion {
+    pub display_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk_version: Option<String>,
+}
+
+fn version_number(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let number = text.strip_suffix(" (Claude Code)").unwrap_or(text);
+    (number.len() <= 32
+        && number.split('.').count() == 3
+        && number
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+    .then_some(number)
+}
+
+fn installed_cli_sidecar(dir: &Path, receipt: &Value) -> Option<String> {
+    let path = Path::new(receipt["bundledClaudeCli"].as_str()?);
+    let venv = prepared_dir(dir).join(VENV_DIR);
+    let relative = path.strip_prefix(&venv).ok()?;
+    if !relative
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+        || !(relative.ends_with("claude_agent_sdk/_bundled/claude")
+            || relative.ends_with("claude_agent_sdk/_bundled/claude.exe"))
+    {
+        return None;
+    }
+    let sidecar = path.with_file_name("claude.version").canonicalize().ok()?;
+    if !sidecar.starts_with(venv.canonicalize().ok()?) {
+        return None;
+    }
+    let file = std::fs::File::open(sidecar).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(129).read_to_string(&mut text).ok()?;
+    if text.len() > 128 {
+        return None;
+    }
+    version_number(&text).map(str::to_owned)
+}
+
+/// Advisory readback of the bundled CLI. Existing pins stay usable when any
+/// display metadata is absent or malformed. Never start Python or Claude here.
+pub fn display_version(dir: &Path, release: &str) -> DisplayVersion {
+    let metadata = read_cli_metadata(&dir.join(BUNDLED_CLAUDE_CLI_METADATA));
+    let packaged = metadata["schema"] == "cutex/claude-cli-runtime/v1" && metadata["bundled"] == true;
+    let numeric_field = |value: &Value| value.as_str().and_then(version_number).map(str::to_owned);
+    let (mut cli_version, mut sdk_version) = if packaged {
+        (numeric_field(&metadata["cliVersion"]), numeric_field(&metadata["sdk"]))
+    } else {
+        (None, None)
+    };
+    if cli_version.is_none() || sdk_version.is_none() {
+        let receipt = read_cli_metadata(&prepared_dir(dir).join(PREPARE_RECEIPT));
+        sdk_version = sdk_version.or_else(|| numeric_field(&receipt["sdk"]));
+        cli_version = cli_version
+            .or_else(|| installed_cli_sidecar(dir, &receipt))
+            .or_else(|| numeric_field(&read_cli_status(dir)["bundled"]["version"]));
+    }
+    let revision = release
+        .strip_prefix("claude-r")
+        .map(|rest| rest.split_once("-source-").map_or(rest, |(number, _)| number))
+        .filter(|rest| {
+            !rest.is_empty() && rest.len() <= 20 && rest.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    let display_version = match (cli_version.as_deref(), revision) {
+        (Some(cli), Some(revision)) => format!("{cli}-r{revision}"),
+        (None, Some(revision)) => format!("r{revision}"),
+        (_, None) => release.to_owned(),
+    };
+    DisplayVersion {
+        display_version,
+        cli_version,
+        sdk_version,
+    }
+}
+
 fn fallback_cli_status(dir: &Path, selected: &Value) -> Value {
     let receipt = read_cli_metadata(&prepared_dir(dir).join(PREPARE_RECEIPT));
     let metadata = read_cli_metadata(&dir.join(BUNDLED_CLAUDE_CLI_METADATA));
@@ -912,8 +997,7 @@ fn fallback_cli_status(dir: &Path, selected: &Value) -> Value {
             || within(path, &dir.join("src/claude_agent_sdk/_bundled"))
             || recorded.is_some_and(|recorded| same_path(path, recorded))
     });
-    // `sdk` is the Python package version, never the CLI version. An archive
-    // may explicitly supply cliVersion; current archives omit it (unknown).
+    // `sdk` is the Python package version. An archive can supply cliVersion.
     let packaged_version = if metadata["schema"] == "cutex/claude-cli-runtime/v1"
         && metadata["bundled"] == true
     {

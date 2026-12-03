@@ -17,6 +17,8 @@ fn disposed_owner_input_never_reaches_the_real_native_send_closure() {
     assert_eq!(native.submits.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
+include!("stock_start_fence_tests.rs");
+
 fn callback_flush_probe(inline_baseline: bool) {
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;

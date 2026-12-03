@@ -12,7 +12,7 @@ pub(crate) fn input() -> ReceiptReadInput {
         owner_id: fixtures::TARGET.into(),
         thread_id: "thread".into(),
         runtime_generation: 7,
-        message: Message {
+        message: Message { images: vec![],
             id: "tell".into(),
             source: Source {
                 kind: SourceKind::Agent,

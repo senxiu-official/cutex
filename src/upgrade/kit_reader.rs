@@ -209,7 +209,7 @@ mod tests {
             owner_id: "owner".into(),
             thread_id: "thread".into(),
             runtime_generation: 3,
-            message: Message {
+            message: Message { images:vec![],
                 id: "message".into(),
                 source: Source {
                     kind: SourceKind::Agent,

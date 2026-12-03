@@ -4,14 +4,20 @@
 // continuation per session waits instead; manager shutdown never joins it.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
     generation: u64,
     thread: String,
 }
+struct Wake {
+    target: Target,
+    turn_ended: Option<Instant>,
+}
+
 struct Pending {
-    target: Option<Target>,
+    target: Option<Wake>,
     owner: Arc<()>,
 }
 static PENDING: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
@@ -20,27 +26,31 @@ fn pending() -> &'static Mutex<HashMap<String, Pending>> {
     PENDING.get_or_init(Default::default)
 }
 
-pub(super) fn defer(session: &str, generation: u64, thread: String) -> anyhow::Result<()> {
+pub(super) fn defer(
+    session: &str, generation: u64, thread: String, turn_ended: Option<Instant>,
+) -> anyhow::Result<()> {
     let target = Target { generation, thread };
     let mut entries = pending()
         .lock()
         .map_err(|_| anyhow::anyhow!("automatic flush coordination poisoned"))?;
+    let mut wake = Wake { target, turn_ended };
     if let Some(entry) = entries.get_mut(session) {
-        if entry
-            .target
-            .as_ref()
-            .is_some_and(|current| current.generation > target.generation)
-        {
-            return Ok(());
+        if let Some(current) = &entry.target {
+            if current.target.generation > generation {
+                return Ok(());
+            }
+            if current.target == wake.target {
+                wake.turn_ended = current.turn_ended.or(wake.turn_ended);
+            }
         }
-        entry.target = Some(target);
+        entry.target = Some(wake);
         return Ok(());
     }
     let owner = Arc::new(());
     entries.insert(
         session.into(),
         Pending {
-            target: Some(target),
+            target: Some(wake),
             owner: Arc::clone(&owner),
         },
     );
@@ -80,6 +90,83 @@ impl Drop for WorkerCleanup<'_> {
     }
 }
 
+struct QueueAttempt {
+    message_key: String,
+    outcome: &'static str,
+    native_ack: Option<Duration>,
+}
+
+#[derive(Default)]
+struct FlushTrace {
+    turn_ended: Option<Instant>,
+    lane_wait: Duration,
+    turn_to_lane: Option<Duration>,
+    attempts: Vec<QueueAttempt>,
+}
+
+thread_local! {
+    static FLUSH_TRACE: std::cell::RefCell<Option<FlushTrace>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn observe_head(id: &str) {
+    FLUSH_TRACE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(trace) = slot.as_mut() {
+            // Bound diagnostics on a recovery pass that removes many old rows.
+            if trace.attempts.len() == 16 {
+                trace.attempts.pop();
+            }
+            trace.attempts.push(QueueAttempt {
+                message_key: cutex::management::v2::control_timing::input_message_key(id),
+                outcome: "preflightFailed",
+                native_ack: None,
+            });
+        }
+    });
+}
+
+pub(super) fn observe_outcome(outcome: &'static str) {
+    with_attempt(|attempt| attempt.outcome = outcome);
+}
+
+pub(super) fn observe_native(elapsed: Duration) {
+    with_attempt(|attempt| attempt.native_ack = Some(elapsed));
+}
+
+fn with_attempt(run: impl FnOnce(&mut QueueAttempt)) {
+    FLUSH_TRACE.with(|slot| {
+        if let Some(attempt) = slot.borrow_mut().as_mut().and_then(|trace| trace.attempts.last_mut()) {
+            run(attempt);
+        }
+    });
+}
+
+fn observe_lane(started: Instant) {
+    FLUSH_TRACE.with(|slot| {
+        if let Some(trace) = slot.borrow_mut().as_mut() {
+            let at = Instant::now();
+            trace.lane_wait = at.duration_since(started);
+            trace.turn_to_lane = trace.turn_ended.map(|ended| at.saturating_duration_since(ended));
+        }
+    });
+}
+
+fn report_trace() {
+    let Some(trace) = FLUSH_TRACE.with(|slot| slot.borrow_mut().take()) else { return; };
+    let ns = |value: Duration| value.as_nanos().min(u128::from(u64::MAX)) as u64;
+    for attempt in trace.attempts {
+        eprintln!("cutex-owner-queue-flush {}", serde_json::json!({
+            "schema":1,
+            "timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "inputMessageKey":attempt.message_key,
+            "outcome":attempt.outcome,
+            "laneWaitNs":ns(trace.lane_wait),
+            "turnEndToLaneNs":trace.turn_to_lane.map(ns),
+            "nativeAckNs":attempt.native_ack.map(ns),
+        }));
+    }
+}
+
 fn run(session: &str) {
     loop {
         let target = {
@@ -97,9 +184,12 @@ fn run(session: &str) {
                 }
             }
         };
+        FLUSH_TRACE.with(|slot| {
+            *slot.borrow_mut() = Some(FlushTrace { turn_ended: target.turn_ended, ..Default::default() });
+        });
         let result = execute(
             session,
-            &target,
+            &target.target,
             || {
                 Ok(super::session_manager(session)
                     .status(session)?
@@ -111,6 +201,7 @@ fn run(session: &str) {
             },
             || super::flush_queued_in_reservation(session, false),
         );
+        report_trace();
         if let Err(error) = result {
             eprintln!("deferred queued input for {session} was not flushed: {error:#}");
         }
@@ -124,7 +215,9 @@ fn execute(
     flush: impl FnOnce() -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     let lane = super::session_input_lock(session)?;
+    let started = Instant::now();
     let _reservation = lane.reserve()?;
+    observe_lane(started);
     // Revalidate *after* admission. An event for a stopped/replaced runtime
     // cannot restart a queue in the next occurrence. No epoch/check/send gap:
     // the execution capability is retained through the native/store result.
@@ -152,7 +245,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let event_worker = std::thread::spawn(move || {
             for _ in 0..100 {
-                defer(&key, 1, "old-thread".into()).unwrap();
+                defer(&key, 1, "old-thread".into(), None).unwrap();
             }
             tx.send(()).unwrap();
         });

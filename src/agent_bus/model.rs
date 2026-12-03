@@ -422,6 +422,11 @@ pub struct AgentBusSendRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSenderFacts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_image_refs: Vec<String>,
+    /// True when the sending tool used a scoped mention grant for this tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mention_grant_contact: bool,
     /// The sender's capabilities are narrower than the recipient's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub narrower_capabilities: bool,

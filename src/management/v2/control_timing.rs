@@ -1,5 +1,6 @@
 //! Process-local, bounded-cardinality control-path diagnostics. Never accept
-//! request ids, session ids, payloads, error text, URLs or caller labels.
+//! payloads, error text, URLs or caller labels. Input-only slow logs may carry
+//! a fixed-size message correlation key; metrics remain unlabeled.
 //! Stages are sequential: repeated visits are summed for one request, then
 //! recorded once in that stage's histogram. Snapshots are approximate during
 //! concurrent updates; no global lock or per-request heap allocation is used.
@@ -62,8 +63,9 @@ pub enum Path {
     NativeEventSend,
     EventRepositoryLock,
     EventReplayLock,
+    OwnerHeldDelivery,
 }
-const PATHS: [Path; 34] = [
+const PATHS: [Path; 35] = [
     Path::InputSubmit,
     Path::InputHistory,
     Path::InputNative,
@@ -98,6 +100,7 @@ const PATHS: [Path; 34] = [
     Path::NativeEventSend,
     Path::EventRepositoryLock,
     Path::EventReplayLock,
+    Path::OwnerHeldDelivery,
 ];
 impl Path {
     pub fn from_tool(name: &str) -> Self {
@@ -154,6 +157,7 @@ impl Path {
             Self::NativeEventSend => "native.event_send",
             Self::EventRepositoryLock => "management.repository_lock",
             Self::EventReplayLock => "management.replay_lock",
+            Self::OwnerHeldDelivery => "input.held_delivery",
         }
     }
 }
@@ -309,10 +313,16 @@ impl Registry {
             6
         };
         counters.status_classes[class].fetch_add(1, Ordering::Relaxed);
+        // Owner-held retries are also diagnostic events. The two delivery
+        // workers back off on this result, so even fast deferrals are bounded.
+        let held_retry = path == Path::OwnerHeldDelivery && status == 503;
         if total < SLOW_NS {
-            return false;
+            return held_retry;
         }
         counters.slow.fetch_add(1, Ordering::Relaxed);
+        if held_retry {
+            return true;
+        }
         let next = counters.next_log_ns.load(Ordering::Relaxed);
         if now_ns >= next
             && counters
@@ -364,6 +374,83 @@ fn nanos(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
+#[derive(Clone, Copy)]
+pub enum InputPhase {
+    AskPrepare,
+    AdmissionCheck,
+    Reservation,
+    NativeAck,
+    Receipt,
+    OwnerClaim,
+}
+
+const INPUT_PHASES: [&str; 6] = [
+    "ask_prepare", "admission_check", "reservation", "native_ack", "receipt", "owner_claim",
+];
+
+struct InputAttempt {
+    message_key: String,
+    phase_ns: [u64; INPUT_PHASES.len()],
+    calls: [u64; INPUT_PHASES.len()],
+}
+
+thread_local! {
+    static INPUT_ATTEMPT: std::cell::RefCell<Option<InputAttempt>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Fixed-size correlation for a client message without logging arbitrary caller strings.
+pub fn input_message_key(id: &str) -> String {
+    uuid::Uuid::parse_str(id).map(|uuid| uuid.hyphenated().to_string())
+        .unwrap_or_else(|_| {
+            use sha2::Digest;
+            format!("sha256:{:x}", sha2::Sha256::digest(id.as_bytes()))
+        })
+}
+
+/// Reuse the outer attempt on nested synchronous calls. Arbitrary caller
+/// strings never enter logs; the desktop's canonical UUID is directly usable.
+pub fn start_input_attempt(message_id: Option<&str>) -> impl Drop {
+    struct Reset(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if self.0 {
+                INPUT_ATTEMPT.with(|slot| slot.borrow_mut().take());
+            }
+        }
+    }
+    let started = INPUT_ATTEMPT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() { return false; }
+        let Some(id) = message_id else { return false; };
+        let message_key = input_message_key(id);
+        *slot = Some(InputAttempt {
+            message_key, phase_ns: [0; INPUT_PHASES.len()], calls: [0; INPUT_PHASES.len()],
+        });
+        true
+    });
+    Reset(started, std::marker::PhantomData)
+}
+
+/// Record an overlapping phase separately from the sequential path histogram.
+pub fn input_phase<T>(phase: InputPhase, run: impl FnOnce() -> T) -> T {
+    let start = INPUT_ATTEMPT.with(|slot| slot.borrow().as_ref().map(|_| Instant::now()));
+    let result = run();
+    if let Some(start) = start {
+        record_input_phase(phase, start.elapsed());
+    }
+    result
+}
+
+pub fn record_input_phase(phase: InputPhase, elapsed: std::time::Duration) {
+    INPUT_ATTEMPT.with(|slot| {
+        if let Some(attempt) = slot.borrow_mut().as_mut() {
+            let i = phase as usize;
+            attempt.phase_ns[i] = attempt.phase_ns[i].saturating_add(nanos(elapsed));
+            attempt.calls[i] = attempt.calls[i].saturating_add(1);
+        }
+    });
+}
+
 pub struct Trace {
     registry: &'static Registry,
     path: Path,
@@ -372,6 +459,7 @@ pub struct Trace {
     current: Stage,
     elapsed: [u64; STAGES.len()],
     seen: [bool; STAGES.len()],
+    dispatch_steps: Vec<(&'static str, u64)>,
     status: u16,
     emit_slow_log: bool,
 }
@@ -403,6 +491,7 @@ impl Trace {
             current: Stage::Tool,
             elapsed: [0; STAGES.len()],
             seen,
+            dispatch_steps: Vec::new(),
             status: 0,
             emit_slow_log: true,
         }
@@ -421,6 +510,22 @@ impl Trace {
     pub fn status(&mut self, status: u16) {
         self.status = status;
     }
+    pub fn dispatch_step<T>(&mut self, step: &'static str, run: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = run();
+        let elapsed = nanos(started.elapsed());
+        if let Some((_, sum)) = self.dispatch_steps.iter_mut().find(|(name, _)| *name == step) {
+            *sum = sum.saturating_add(elapsed);
+        } else {
+            self.dispatch_steps.push((step, elapsed));
+        }
+        result
+    }
+
+    pub fn dispatch_steps(&self) -> Value {
+        Value::Object(self.dispatch_steps.iter().map(|&(step, ns)| (step.into(), json!(ns))).collect())
+    }
+
     fn slow_record(&self, total: u64) -> Value {
         let mut stages = serde_json::Map::new();
         for stage in STAGES {
@@ -428,10 +533,28 @@ impl Trace {
                 stages.insert(stage.name().into(), json!(self.elapsed[stage as usize]));
             }
         }
-        // Wall clock identifies when the completed slow sample was emitted;
-        // durations remain monotonic. Only fixed enum labels are serialized.
-        json!({"schema":1,"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "path":self.path.name(),"status":self.status,"totalNs":total,"stagesNs":stages})
+        // Wall clock identifies when the completed slow sample was emitted.
+        let mut record = json!({"schema":1,"timestamp":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "path":self.path.name(),"status":self.status,"totalNs":total,"stagesNs":stages});
+        if !self.dispatch_steps.is_empty() {
+            record["dispatchStepsNs"] = self.dispatch_steps();
+        }
+        if matches!(self.path, Path::UserInput | Path::OwnerHeldDelivery | Path::InputSubmit
+            | Path::InputHistory | Path::InputQueue | Path::InputNative | Path::AsksStoreRead) {
+            INPUT_ATTEMPT.with(|slot| {
+                let slot = slot.borrow();
+                let Some(attempt) = slot.as_ref() else { return; };
+                record["inputMessageKey"] = json!(attempt.message_key);
+                if matches!(self.path, Path::UserInput | Path::OwnerHeldDelivery) {
+                    let phases: serde_json::Map<_, _> = INPUT_PHASES.iter().enumerate()
+                        .filter(|(i, _)| attempt.calls[*i] > 0)
+                        .map(|(i, phase)| ((*phase).into(), json!({"ns":attempt.phase_ns[i],"count":attempt.calls[i]})))
+                        .collect();
+                    record["inputPhases"] = Value::Object(phases);
+                }
+            });
+        }
+        record
     }
     fn finish_stage(&mut self) {
         let now = Instant::now();
@@ -581,6 +704,24 @@ mod tests {
         assert_eq!(path["statusClasses"][2], 4000);
         assert_eq!(path["statusClasses"][5], 4000);
     }
+    #[test]
+    fn owner_held_retries_trace_the_same_bounded_message_key_and_phases() {
+        let local = Box::leak(Box::new(Registry::new()));
+        let id = "2fd87e01-3c51-4ab6-8c23-026179432861";
+        let _attempt = start_input_attempt(Some(id));
+        let _nested = start_input_attempt(Some("arbitrary caller data"));
+        record_input_phase(InputPhase::AskPrepare, std::time::Duration::from_millis(12));
+        let mut trace = Trace::with_registry(Path::OwnerHeldDelivery, local);
+        trace.emit_slow_log = false;
+        trace.status(503);
+        let record = trace.slow_record(15_000_000);
+        assert_eq!(record["inputMessageKey"], id);
+        assert_eq!(record["inputPhases"]["ask_prepare"]["ns"], 12_000_000);
+        assert_eq!(record["inputPhases"]["ask_prepare"]["count"], 1);
+        assert!(local.record(Path::OwnerHeldDelivery, 503, 15_000_000, &[0; STAGES.len()], &[false; STAGES.len()], 0));
+        assert!(!record.to_string().contains("arbitrary caller data"));
+    }
+
     #[test]
     fn slow_record_has_utc_time_and_only_fixed_labels() {
         let local = Box::leak(Box::new(Registry::new()));

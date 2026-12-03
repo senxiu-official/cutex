@@ -6,7 +6,7 @@
 //!
 //! Each step names the release that introduced its records (`since`) and
 //! runs when the rollback target is older. Supported target syntax is a plain
-//! `N.N.N` public version, r252..r259, r262, or the exact predecessors r263/r264;
+//! `N.N.N` public version, r252..r259, r262, or a supported exact predecessor;
 //! older/unknown/dev labels fail closed before any compatibility write.
 //! Public 0.2.0 and later already read the current stores: preparation is a no-op.
 //!
@@ -48,6 +48,8 @@ use serde_json::json;
 
 use crate::director_address::management::ExtensionStateStore;
 
+mod continuations;
+
 const APPROVALS: &str = "runtime/approvals/approvals.json";
 const SESSIONS: &str = "cutex-sessions.json";
 const CLIENT_TOKENS: &str = "management-clients";
@@ -64,7 +66,7 @@ enum RollbackTarget {
 
 impl RollbackTarget {
     fn reads_current_stores(self) -> bool {
-        self == Self::Release(295)
+        matches!(self, Self::Release(295 | 297 | 298 | 299 | 300 | 301))
             || matches!(self, Self::Public(major, minor, patch) if (major, minor, patch) >= (0, 2, 0))
     }
 
@@ -92,8 +94,16 @@ impl RollbackTarget {
 }
 
 fn rollback_target(target: &str) -> anyhow::Result<RollbackTarget> {
+    if target == "r301" { return Ok(RollbackTarget::Release(301)); }
+    if target == "r300" { return Ok(RollbackTarget::Release(300)); }
     if target == "r295" {
         return Ok(RollbackTarget::Release(295));
+    }
+    if target == "r297" {
+        return Ok(RollbackTarget::Release(297));
+    }
+    if matches!(target, "r298" | "r299") {
+        return Ok(RollbackTarget::Release(if target == "r298" { 298 } else { 299 }));
     }
     if let Some(number) = target.strip_prefix('r') {
         let number = number.parse::<u64>().with_context(|| format!("unknown rollback target {target:?}"))?;
@@ -133,12 +143,34 @@ pub(super) fn preflight_worker_services(home: &Path) -> anyhow::Result<()> {
 }
 
 pub(super) fn preflight_rollback(home: &Path, target: &str) -> anyhow::Result<()> {
-    if rollback_target(target).is_ok_and(RollbackTarget::r295_reader) {
-        preflight_r295(home, target)
-    } else {
-        preflight_worker_services(home)
+    if target.strip_prefix('r').and_then(|number| number.parse::<u64>().ok()).is_none_or(|number| number < 306) {
+        crate::personal_assistants::project_rules::preflight_legacy_reader(home)?;
     }
+    let reader = rollback_target(target).ok();
+    if reader.is_some() {
+        crate::personal_assistants::self_rollback::preflight(home)?;
+        crate::approvals::ApprovalStore::preflight_r298(&home.join(APPROVALS))?;
+        if let Some(snapshot) = crate::agent_management::read_committed_roster(&home.join("runtime/agent-management/v1"))? {
+            crate::agent_management::preflight_project_helper_rollback_at(&snapshot,&home.join("cutex-sessions.json"))?;
+        }
+    }
+    if reader == Some(RollbackTarget::Release(300)) {
+        crate::personal_assistants::rollback::preflight(home)?;
+    }
+    if reader == Some(RollbackTarget::Release(298)) {
+        crate::approvals::ApprovalStore::preflight_r298(&home.join(APPROVALS))?;
+    }
+    if reader == Some(RollbackTarget::Release(297)) {
+        crate::management::v2::text_rewrite::preflight_r297_export(home)?;
+    }
+    if reader.is_some_and(RollbackTarget::r295_reader) {
+        preflight_r295(home, target)?;
+    } else if !matches!(reader, Some(RollbackTarget::Release(297 | 298 | 299 | 300 | 301))) {
+        preflight_worker_services(home)?;
+    }
+    Ok(())
 }
+
 
 fn preflight_r295(home: &Path, target: &str) -> anyhow::Result<()> {
     let registry = home.join("services").join(crate::services::store::REGISTRY_FILE);
@@ -247,7 +279,7 @@ fn sqlite_rollback_inputs(source: &Path, destination: &Path) -> Vec<(PathBuf, Pa
         .collect()
 }
 
-fn inspect_rollback_database(
+pub(crate) fn inspect_rollback_database(
     path: &Path,
     inspect: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -402,15 +434,21 @@ fn preflight_claude_ordered_inboxes(home: &Path, target: &str) -> anyhow::Result
 /// compatibility mutation.
 pub fn preflight(home: &Path, target: &str) -> anyhow::Result<()> {
     preflight_rollback(home, target)?;
-    if rollback_target(target)?.r295_reader() { return Ok(()); }
-    // No existing target reads the SQLite roster (058 S4): its R1 export runs first.
-    crate::agent_management::ensure_roster_legacy_authoritative(&home.join("runtime/agent-management/v1"))?;
-    if rollback_target(target)?.reads_current_stores() { return Ok(()); }
-    preflight_kimi_profiles(home, target)?;
-    preflight_target_stores(home, target)?;
-    // After the target's own store checks (which refuse damaged stores first).
-    preflight_kimi_sessions(home, target)
+    let reader = rollback_target(target)?;
+    // These predecessor builds read the authoritative SQLite roster.
+    // Older rollback paths require the roster to have been exported first.
+    if !reader.r295_reader() && !matches!(reader, RollbackTarget::Release(297 | 298 | 299 | 300 | 301)) {
+        crate::agent_management::ensure_roster_legacy_authoritative(&home.join("runtime/agent-management/v1"))?;
+    }
+    if !reader.reads_current_stores() {
+        preflight_kimi_profiles(home, target)?;
+        preflight_target_stores(home, target)?;
+        // After the target's own store checks (which refuse damaged stores first).
+        preflight_kimi_sessions(home, target)?;
+    }
+    Ok(())
 }
+
 
 fn preflight_target_stores(home: &Path, target: &str) -> anyhow::Result<()> {
     match super::r265_rollback::Reader::for_target(target) {
@@ -644,16 +682,57 @@ fn preflight_r260_state(home: &Path, target: &str) -> anyhow::Result<()> {
 pub fn prepare(home: &Path, displaced: &Path, target: &str) -> anyhow::Result<Vec<String>> {
     preflight_rollback(home, target)?;
     let target_capabilities = rollback_target(target)?;
-    if target_capabilities.reads_current_stores() { return Ok(Vec::new()); }
-    preflight(home, target)?;
+    if !target_capabilities.reads_current_stores() {
+        preflight(home, target)?;
+    }
     let mut notes = Vec::new();
-    if !target_capabilities.supports_0_1_4_state() {
-        since_0_1_4(home, displaced, &mut notes)?;
+    if crate::approvals::ApprovalStore::at(home.join(APPROVALS)).export_project_role_approvals(displaced)? {
+        notes.push("pa-project-role-approvals.json: preserved exact role change approvals for the older reader".into());
     }
-    if !target_capabilities.supports_0_1_5_state() {
-        since_0_1_5(home, displaced, &mut notes)?;
+    if crate::approvals::ApprovalStore::at(home.join(APPROVALS)).export_r306_project_creation(displaced)? {
+        notes.push("r307-pa-project-creation-approvals.json: preserved project creation approvals for the older reader".into());
     }
-    notes.extend(export_hot_stores(home, target, true)?);
+    if crate::approvals::ApprovalStore::at(home.join(APPROVALS)).export_r305_director_runtime(displaced)? {
+        notes.push("r306-pa-director-runtime-approvals.json: preserved exact owner approvals for the older reader".into());
+    }
+    if crate::approvals::ApprovalStore::at(home.join(APPROVALS)).export_r301(displaced)? {
+        notes.push("r302-pa-self-expansion-approvals.json: preserved and removed owner-only PA settings cards and kind-bearing rules/audit for the older reader".into());
+    }
+    if target_capabilities==RollbackTarget::Release(300)
+        && crate::personal_assistants::rollback::export_r300(home,displaced)? {
+        notes.push("r301-pa-owner-state.json: retained dynamic scope and additive journals; affected assistants disabled with an empty legacy scope for r300".into());
+    }
+    if target_capabilities==RollbackTarget::Release(298) {
+        if crate::personal_assistants::phase1::export_r298(home,displaced)? {notes.push("r299-pa-runtime-policy.json: retained runtime policy, scope rules and briefs; legacy rows require explicit re-migration on roll-forward".into());}
+        if crate::agent_bus::alarms::export_pa_briefs_r298(home,displaced)? {notes.push("r299-pa-brief-alarms.json: retained and cancelled unqueued brief reminders".into());}
+        if crate::owner_pins::OwnerPinsStore::export_r298(home,displaced)? {notes.push("r299-owner-notes.json: retained original note addressing; owner notes remain visible as unassigned and cannot be edited by r298 agents".into());}
+    }
+    if target_capabilities == RollbackTarget::Release(298)
+        && crate::approvals::ApprovalStore::at(home.join(APPROVALS)).export_r298(displaced)? {
+        notes.push("r299-pa-approvals.json: preserved and removed r299-only PA approvals, rules and kind-bearing audit for r298".into());
+    }
+    if matches!(target_capabilities, RollbackTarget::Release(298 | 299)) {
+        let count = continuations::export(home, displaced)?;
+        if count > 0 {
+            notes.push(format!("asks: converted {count} rows for {target}; original bytes retained under displaced/older-stores"));
+        }
+    }
+    if target_capabilities == RollbackTarget::Release(297)
+        && crate::management::v2::text_rewrite::export_r297_templates(home, displaced)?
+    {
+        notes.push("text-rewrite-templates.json: exported r297 template catalog".into());
+    }
+    // Every release-specific exporter contributes to the same preparation.
+    // Readers that already handle the hot stores do not need pre-r257 exports.
+    if !target_capabilities.reads_current_stores() {
+        if !target_capabilities.supports_0_1_4_state() {
+            since_0_1_4(home, displaced, &mut notes)?;
+        }
+        if !target_capabilities.supports_0_1_5_state() {
+            since_0_1_5(home, displaced, &mut notes)?;
+        }
+        notes.extend(export_hot_stores(home, target, true)?);
+    }
     Ok(notes)
 }
 
@@ -1047,7 +1126,7 @@ mod tests {
     use super::*;
     use crate::approvals::{ApprovalKind, ApprovalRequest, ApprovalStore, GateOutcome};
 
-    fn temp(tag: &str) -> std::path::PathBuf {
+    pub(super) fn temp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("cutex-older-stores-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1064,6 +1143,51 @@ mod tests {
             details: json!({}),
             request_sha256: sha.into(),
         }
+    }
+
+    #[test]
+    fn r301_export_preserves_all_self_expansion_cards_and_removes_unknown_kind() {
+        use crate::approvals::{ApprovalState,StoreFile};
+        let home=temp("pa-self-card-r301");
+        let displaced=temp("pa-self-card-r301-displaced");
+        let path=home.join(APPROVALS);
+        let approvals=ApprovalStore::at(&path);
+        let now=chrono::Utc::now();
+        for i in 0..5 {
+            approvals.gate_pa_self_expansion(request(ApprovalKind::PersonalAssistantSelfExpansion,&format!("new-{i}")),now).unwrap();
+        }
+        approvals.gate(request(ApprovalKind::ManagedService,"old"),now).unwrap();
+        approvals.with_store(|state| {
+            for (i,row) in state.approvals.iter_mut().filter(|r|r.kind==ApprovalKind::PersonalAssistantSelfExpansion).enumerate() {
+                row.state=[ApprovalState::Pending,ApprovalState::Approved,ApprovalState::Consumed,ApprovalState::Denied,ApprovalState::Expired][i];
+            }
+            state.approval_rules.push(serde_json::from_value(json!({
+                "ruleId":"mixed","enabled":true,"subject":{"type":"agent","cutexSessionId":"cutex.a"},
+                "kinds":["managed_service","personal_assistant_self_expansion"],"expiry":{"mode":"revoked"},
+                "highRiskKindsExplicit":["managed_service","personal_assistant_self_expansion"],"revision":1,
+                "createdAt":now.to_rfc3339(),"updatedAt":now.to_rfc3339(),"createdBy":"owner"
+            })).unwrap());
+            state.approval_rule_audit.push(serde_json::from_value(json!({
+                "auditId":"audit-self","at":now.to_rfc3339(),"action":"matched","actor":"owner",
+                "kind":"personal_assistant_self_expansion","result":"approved"
+            })).unwrap());
+        }).unwrap();
+        approvals.export_previous().unwrap();
+        let before=approvals.export_state().unwrap();
+        assert_eq!(before.approvals.len(),6);
+        let notes=prepare(&home,&displaced,"r301").unwrap();
+        assert!(notes.iter().any(|n|n.contains("r302-pa-self-expansion-approvals")));
+        let kept:StoreFile=serde_json::from_slice(&std::fs::read(displaced.join("older-stores/r302-pa-self-expansion-approvals.json")).unwrap()).unwrap();
+        assert_eq!(kept,before);
+        let after=approvals.export_state().unwrap();
+        assert_eq!(after.approvals.len(),1);
+        assert_eq!(after.approvals[0].kind,ApprovalKind::ManagedService);
+        assert!(after.approval_rules.is_empty());assert!(after.approval_rule_audit.is_empty());
+        let mirror=std::fs::read_to_string(&path).unwrap();
+        assert!(!mirror.contains("personal_assistant_self_expansion"));
+        assert!(!serde_json::to_string(&after).unwrap().contains("personal_assistant_self_expansion"));
+        assert!(prepare(&home,&displaced,"r301").unwrap().is_empty());
+        assert_eq!(serde_json::from_slice::<StoreFile>(&std::fs::read(displaced.join("older-stores/r302-pa-self-expansion-approvals.json")).unwrap()).unwrap(),before);
     }
 
     fn file_tree(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
@@ -1630,7 +1754,29 @@ mod tests {
     }
 
     #[test]
+    fn r301_preflight_refuses_unresolved_helper_state_before_any_rollback_write() {
+        let home = temp("r301-pa-helper-preflight");
+        let roster = crate::agent_management::AgentManagementProvider::open(&home.join("runtime/agent-management/v1")).unwrap();
+        roster.store().with_state(true,|mut state| {
+            state.extra.insert("pa-project-helper-v1:pending".into(),json!({"incomplete":true}));
+            Ok((state,(),true))
+        }).unwrap();
+        let before = crate::agent_management::read_committed_roster(&home.join("runtime/agent-management/v1")).unwrap().unwrap();
+        assert!(preflight(&home,"r301").is_err());
+        assert!(prepare(&home,&home.join("displaced"),"r301").is_err());
+        // SQLite may checkpoint an existing WAL when a connection closes;
+        // compare committed business state rather than that physical layout.
+        let after = crate::agent_management::read_committed_roster(&home.join("runtime/agent-management/v1")).unwrap().unwrap();
+        assert_eq!(after,before);
+        assert!(!home.join("displaced").exists());
+    }
+
+    #[test]
     fn steps_run_for_older_targets_and_target_parser_is_fail_closed() {
+        assert!(rollback_target("r301").unwrap().reads_current_stores());
+        for spelling in ["r0301","r301 ","r301-dev"] {assert!(rollback_target(spelling).is_err());}
+        assert!(rollback_target("r300").unwrap().reads_current_stores());
+        for spelling in ["r0300","r300 ","r300-dev"] {assert!(rollback_target(spelling).is_err());}
         for (target, supports_0_1_4, supports_0_1_5) in [
             ("0.1.3", false, false), ("0.1.4", true, false), ("0.1.5", true, true),
             ("r252", true, true), ("r256", true, true), ("r258", true, true), ("r259", true, true), ("r262", true, true), ("r263", true, true), ("r264", true, true),

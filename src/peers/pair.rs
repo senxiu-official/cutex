@@ -17,15 +17,36 @@ pub const FEATURES: [&str; 4] = [
 
 /// Advertised and negotiated like [`FEATURES`], but never required by
 /// [`validate_hello`]: older peers keep working without them.
-pub const OPTIONAL_FEATURES: [&str; 4] = [
+const MENTION_GRANT_FEATURES: [&str; 6] = [
+    crate::mention_grants::peer::FEATURE,
+    "mention-grants.read.v1",
+    "mention-grants.see.v1",
+    "mention-grants.message.v1",
+    "mention-grants.delegate.v1",
+    crate::mention_grants::peer_child::FEATURE,
+];
+
+pub const OPTIONAL_FEATURES: [&str; 11] = [
+    super::owner_images::FEATURE,
+    super::pa_scope::FEATURE,
+    crate::personal_assistants::communications::peer::FEATURE,
+    crate::personal_assistants::project_admin::roles_peer::FEATURE,
+    crate::personal_assistants::default_target::FEATURE,
     super::tells::FEATURE,
     super::tells::FEATURE_V2,
     super::profiles::FEATURE,
     super::names::FEATURE,
+    crate::management::v2::session_avatars::PEER_FEATURE,
+    crate::browser_identities::PEER_FEATURE,
 ];
 
 pub fn features() -> Vec<String> {
-    let all = FEATURES.iter().chain(OPTIONAL_FEATURES.iter());
+    features_for_ledger(crate::management::v2::input_ledger::enabled())
+}
+
+fn features_for_ledger(enabled: bool) -> Vec<String> {
+    let grants: &[&str] = if enabled { &MENTION_GRANT_FEATURES } else { &[] };
+    let all = FEATURES.iter().chain(OPTIONAL_FEATURES.iter()).chain(grants);
     #[cfg(debug_assertions)]
     if crate::config::instance::is_isolated()
         && std::env::var_os("CUTEX_TEST_FORBID_REAL_HOME")
@@ -108,12 +129,27 @@ pub fn invite(body: &Value) -> Result<Value> {
     // one the peer defaults to owner, which a known person key may narrow
     // at pairing (person identity, see `person_binding`).
     let explicit = body.get("userId").is_some().then(|| local_user.clone());
-    let issued = codes()
-        .issue_for(name.map(str::to_string), explicit, Instant::now())
+    let issued = match managed_pair_target(body)? {
+        Some(instance) => codes().issue_owner_peer(name.map(str::to_string), instance, Instant::now()),
+        None => codes().issue_for(name.map(str::to_string), explicit, Instant::now()),
+    }
         .ok_or_else(|| Error::new("peer_rate_limited", 429))?;
     Ok(
         json!({"code":issued.code,"expiresAt":issued.expires_at,"instanceId":super::instance_id(),"hostId":host(),"urls":advertised_urls(),"userId":local_user}),
     )
+}
+/// Accepted only by the Management invite/add routes after the owner widening gate.
+fn managed_pair_target(body: &Value) -> Result<Option<&str>> {
+    let Some(target) = body.get("sameOwnerInstanceId") else { return Ok(None) };
+    let target = target.as_str().filter(|id| super::valid_id(id) && *id != super::instance_id())
+        .ok_or_else(|| Error::new("invalid_request", 400))?;
+    if !(super::policy::own_host_allowed() || crate::management::users::request_is_full_owner_device())
+        || requested_owner_user(body, "userId")? != super::store::OWNER_USER_ID
+        || requested_owner_user(body, "targetUserId")? != super::store::OWNER_USER_ID
+    {
+        return Err(Error::new("full_owner_pair_required", 403));
+    }
+    Ok(Some(target))
 }
 pub fn field<'a>(body: &'a Value, key: &str) -> Result<&'a str> {
     body.get(key)
@@ -198,6 +234,12 @@ fn make_peer(id: &str, host: &str, name: &str, url: &str, inbound: &str) -> Resu
         inbound_token_sha256: token::hash(inbound),
         policy: Policy::default(),
         policy_revision: 1,
+        mention_grant_revision: None,
+        owner_pair_epoch: None,
+        owner_pair_confirmed: false,
+        pa_scopes: Default::default(),
+        pa_outgoing: Default::default(),
+        pa_catalog: None,
         protocol: 1,
         features: vec![],
         negotiated_features: vec![],
@@ -230,8 +272,8 @@ pub fn receive(store: &Store, body: &Value) -> Result<Value> {
     requested_owner_user(body, "targetUserId")?;
     requested_owner_user(body, "userId")?;
     let source = crate::management::listeners::current_connection().map(|c| c.peer.ip());
-    let (invite_label, invite_user) = codes()
-        .redeem_with_user(field(body, "code")?, source, Instant::now())
+    let invitation = codes()
+        .redeem_code(field(body, "code")?, source, Instant::now())
         .map_err(|e| match e {
             PairError::InvalidCode => Error::new("invalid_pairing_code", 400),
             PairError::TooManyAttempts { retry_after } | PairError::Locked { retry_after } => {
@@ -242,6 +284,14 @@ pub fn receive(store: &Store, body: &Value) -> Result<Value> {
         })?;
     let allow_loopback = validate_callback(field(body, "url")?, source)?;
     let id = field(body, "instanceId")?;
+    let epoch = match (invitation.owner_peer_epoch, body.get("sameOwnerInstanceId")) {
+        (None, None) => None,
+        (Some((expected, epoch)), Some(Value::String(recipient)))
+            if expected == id && recipient == &super::instance_id() => Some(epoch),
+        _ => return Err(Error::new("owner_pair_mismatch", 403)),
+    };
+    let invite_label = invitation.label;
+    let invite_user = invitation.user;
     let outgoing = field(body, "tokenForYou")?;
     let inbound = token::generate();
     let mut peer = make_peer(
@@ -252,6 +302,7 @@ pub fn receive(store: &Store, body: &Value) -> Result<Value> {
         &inbound,
     )?;
     peer.allow_loopback = allow_loopback;
+    peer.owner_pair_epoch = epoch.map(|value| value.to_string());
     let auto = invite_user.is_none();
     let (user, keys) = person_binding(invite_user, body);
     peer.user_id = user.clone();
@@ -259,6 +310,9 @@ pub fn receive(store: &Store, body: &Value) -> Result<Value> {
     store.insert(peer, outgoing)?;
     record_person_binding(&peer_id, &user, &keys, auto);
     let mut response = hello();
+    if let Some(epoch) = epoch {
+        response["ownerPairEpoch"] = json!(epoch.to_string());
+    }
     response["tokenForYou"] = json!(inbound);
     response["ownerPersonKeys"] = json!(crate::management::persons::local_owner_keys());
     Ok(response)
@@ -343,6 +397,7 @@ pub fn confirm(store: &Store, peer: &Peer) -> Result<Value> {
     Ok(json!({"confirmed":true}))
 }
 pub fn add(store: &Store, body: &Value) -> Result<Value> {
+    let managed_target = managed_pair_target(body)?;
     let target_user = requested_owner_user(body, "targetUserId")?;
     let local_user = local_user(body)?;
     let url = field(body, "url")?;
@@ -361,7 +416,10 @@ pub fn add(store: &Store, body: &Value) -> Result<Value> {
     }
     let callback = callback_url(url)?;
     let inbound = token::generate();
-    let request = json!({"code":field(body,"code")?,"instanceId":super::instance_id(),"hostId":host(),"label":label(),"url":callback,"tokenForYou":inbound,"targetUserId":target_user,"ownerPersonKeys":crate::management::persons::local_owner_keys()});
+    let mut request = json!({"code":field(body,"code")?,"instanceId":super::instance_id(),"hostId":host(),"label":label(),"url":callback,"tokenForYou":inbound,"targetUserId":target_user,"ownerPersonKeys":crate::management::persons::local_owner_keys()});
+    if let Some(id) = managed_target {
+        request["sameOwnerInstanceId"] = json!(id);
+    }
     let response = client::request_with_settings(
         url,
         "POST",
@@ -392,7 +450,7 @@ pub fn add(store: &Store, body: &Value) -> Result<Value> {
         &inbound,
     )?;
     peer.allow_loopback = allow_loopback;
-    let explicit_user = body.get("userId").is_some().then_some(local_user);
+    let explicit_user = (managed_target.is_some() || body.get("userId").is_some()).then_some(local_user);
     let auto = explicit_user.is_none();
     let (user, person_keys) = person_binding(explicit_user, &response);
     peer.user_id = user.clone();
@@ -405,6 +463,13 @@ pub fn add(store: &Store, body: &Value) -> Result<Value> {
         .into();
     let result = (|| {
         validate_hello(&peer, &response)?;
+        if let Some(target) = managed_target {
+            if target != peer.peer_id {
+                return Err(Error::new("owner_pair_mismatch", 403));
+            }
+            peer.owner_pair_epoch = Some(field(&response, "ownerPairEpoch")?.parse::<uuid::Uuid>()
+                .map_err(|_| Error::new("owner_pair_mismatch", 403))?.to_string());
+        }
         store.insert(peer.clone(), outgoing)?;
         record_person_binding(&peer.peer_id, &user, &person_keys, auto);
         let hello = client::call(store, &peer, "GET", "/peer/v1/hello", None)?;
@@ -523,4 +588,15 @@ mod tests {
         assert_eq!(error.details["remoteProtocol"], 2);
         assert_eq!(error.details["supportedProtocol"], 1);
     }
+}
+#[cfg(test)]
+#[test]
+fn mention_grants_peer_features_follow_the_input_ledger() {
+    let off = features_for_ledger(false);
+    let on = features_for_ledger(true);
+    for feature in MENTION_GRANT_FEATURES {
+        assert!(!off.iter().any(|value| value == feature));
+        assert!(on.iter().any(|value| value == feature));
+    }
+    assert!(off.iter().any(|value| value == super::names::FEATURE));
 }

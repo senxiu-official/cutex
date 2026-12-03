@@ -33,6 +33,7 @@ pub mod im;
 pub mod launch;
 pub mod management;
 pub mod memory;
+pub mod mention_grants;
 pub mod peers;
 pub mod pan;
 pub mod notes;
@@ -52,6 +53,7 @@ pub mod runtime;
 // r290 P5 owner-created recurring schedules.
 pub mod schedules;
 pub mod personal_assistants;
+pub(crate) mod browser_identities;
 pub mod services;
 pub mod session;
 pub mod short_ids;

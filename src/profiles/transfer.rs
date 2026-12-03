@@ -153,7 +153,7 @@ fn lowercase_api_key_transfer_recognizes_legacy_auth_without_tokens() {
 
 /// Which credential `account` uses (from its auth.json, else its source).
 pub fn credential_kind(account: &StoredAccount) -> CredentialKind {
-    if account.cli_kind == CliKind::Dsh || account.cli_kind == CliKind::Kimi { return CredentialKind::None; }
+    if matches!(account.cli_kind, CliKind::Dsh | CliKind::Kimi | CliKind::Antigravity) { return CredentialKind::None; }
     if account.cli_kind == CliKind::Claude {
         return CredentialKind::Claude;
     }
@@ -298,7 +298,7 @@ pub fn export_profile(profile: &str, include_credentials: bool) -> Result<Export
 
     let codex = match account.cli_kind {
         CliKind::Codex => export_codex(&account, include_credentials, &mut dropped)?,
-        CliKind::Claude | CliKind::Dsh | CliKind::Kimi => Value::Null,
+        CliKind::Claude | CliKind::Dsh | CliKind::Kimi | CliKind::Antigravity => Value::Null,
     };
     let claude_account = match account.claude_account.as_deref() {
         None | Some(claude_accounts::DEFAULT_ACCOUNT_ID) => Value::Null,
@@ -646,6 +646,7 @@ pub fn import_profile(bundle: &Value, name: &str) -> Result<ImportOutcome, Trans
     // r266: a Kimi account is a login of the source host; the owner picks one here.
     account.variants.kimi_account = None;
     let mut warnings = Vec::new();
+    if account.cli_kind == CliKind::Antigravity { return Err(TransferError::Invalid("Antigravity owner subscription profiles are not portable".into())); }
     if account.cli_kind == CliKind::Kimi {
         warnings.push(json!({ "code": "kimiAccountRequired" }));
     }

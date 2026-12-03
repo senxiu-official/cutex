@@ -47,12 +47,10 @@ pub(crate) struct Lease {
     pub touched: Instant,
     pub pending_until: Instant,
     pub page_generation: Option<u64>,
+    pub identity: Option<super::results::TabIdentity>,
     pub refs: std::collections::HashSet<String>,
     /// The browser_claim approval this owner selection consumed.
     pub claim: Option<String>,
-    /// Last admission of the agent's own command (not turn-end shots):
-    /// a turn-end release keeps a lease the next turn already used.
-    pub agent_used: Instant,
     /// browser-popup-grant: the opener lease whose agent click opened this tab.
     pub opener: Option<String>,
     pub granted: Instant,
@@ -62,7 +60,6 @@ pub(crate) struct Lease {
 pub const ENDED_LEASE_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_ENDED_LEASES: usize = 256;
 pub const LEASE_ENDED_DESKTOP_RESTARTED: &str = "lease_ended_desktop_restarted";
-pub const LEASE_ENDED_TURN_END: &str = "lease_ended_turn_end";
 #[derive(Default)]
 pub(crate) struct State {
     pub devices: HashMap<String, Device>,
@@ -71,8 +68,6 @@ pub(crate) struct State {
     pub turn_shots: super::shots::Tracking,
     /// (cutex session, guest id) → when its lease ended with its desktop connection.
     pub ended: HashMap<(String, String), Instant>,
-    /// (cutex session, guest id) → when the trusted turn-end release ended it.
-    pub turn_released: HashMap<(String, String), Instant>,
 }
 impl State {
     fn remember_ended(&mut self, device: &str, now: Instant) {
@@ -96,11 +91,8 @@ impl State {
     /// The refusal for an agent call on a tab it holds no active lease for.
     pub(crate) fn missing_lease(&self, session: &str, guest: Option<&str>) -> RelayError {
         let recent = guest.and_then(|guest| self.ended.get(&(session.to_owned(), guest.to_owned())));
-        let released = guest.and_then(|guest| self.turn_released.get(&(session.to_owned(), guest.to_owned())));
         if recent.is_some_and(|at| at.elapsed() < ENDED_LEASE_TTL) {
             RelayError::new(LEASE_ENDED_DESKTOP_RESTARTED)
-        } else if released.is_some_and(|at| at.elapsed() < ENDED_LEASE_TTL) {
-            RelayError::new(LEASE_ENDED_TURN_END)
         } else {
             RelayError::new("lease_revoked")
         }
@@ -138,11 +130,12 @@ impl Relay {
     pub fn register(
         &self,
         identity: DesktopIdentity,
-        registration: Registration,
+        mut registration: Registration,
         heartbeat_ms: u64,
         offline_ms: u64,
     ) -> Result<Value> {
         registration.validate()?;
+        registration.capabilities.retain(|value| value == super::model::IDENTITIES_V1);
         identity.check()?;
         let mut state = self
             .state
@@ -369,7 +362,7 @@ impl Relay {
                     if v.view.state == "pending" {
                         now >= v.pending_until
                     } else {
-                        now.saturating_duration_since(v.touched) >= idle
+                        !idle.is_zero() && now.saturating_duration_since(v.touched) >= idle
                     }
                 })
                 .map(|(id, _)| id.clone())
@@ -451,10 +444,11 @@ impl Relay {
                             && lease.view.target.guest_id.as_deref() != Some(request.guest_id.as_str())
                     })
                     .ok_or(RelayError::new("permission_denied"))?;
-                Some(opener.view.origin.clone())
+                Some((opener.view.origin.clone(), opener.identity.clone()))
             }
             _ => None,
         };
+        let (origin, identity) = inherited.unzip();
         let view = LeaseView {
             lease_id: format!("bl-{}", uuid::Uuid::new_v4().simple()),
             cutex_session_id: request.cutex_session_id,
@@ -466,7 +460,7 @@ impl Relay {
             state: "pending".into(),
             title: request.title,
             url: safe_url(&request.url),
-            origin: inherited.unwrap_or_else(|| {
+            origin: origin.unwrap_or_else(|| {
                 if matches!(request.source, GrantSource::AgentOpen { .. }) {
                     "agent"
                 } else {
@@ -478,7 +472,6 @@ impl Relay {
         };
         if let Some(guest) = &view.target.guest_id {
             state.ended.remove(&(view.cutex_session_id.clone(), guest.clone()));
-            state.turn_released.remove(&(view.cutex_session_id.clone(), guest.clone()));
         }
         state.leases.insert(
             view.lease_id.clone(),
@@ -488,9 +481,9 @@ impl Relay {
                 touched: Instant::now(),
                 pending_until: Instant::now() + Duration::from_secs(10),
                 page_generation: None,
+                identity: identity.flatten(),
                 refs: Default::default(),
                 claim,
-                agent_used: Instant::now(),
                 opener,
                 granted: Instant::now(),
             },
@@ -613,29 +606,6 @@ pub(crate) fn event(device: &Device, kind: &str, fields: Value) -> Value {
         event.as_object_mut().unwrap().extend(fields.clone());
     }
     event
-}
-/// Trusted turn end (design 059, owner decision): the session's active leases
-/// not used since `ended_at` end; pages stay open. Returns how many ended.
-pub(crate) fn release_after_turn(state: &mut State, session: &str, ended_at: Instant) -> usize {
-    let now = Instant::now();
-    state.turn_released.retain(|_, at| now.saturating_duration_since(*at) < ENDED_LEASE_TTL);
-    let ids: Vec<(String, Option<String>)> = state
-        .leases
-        .iter()
-        .filter(|(_, lease)| {
-            lease.view.cutex_session_id == session && lease.view.state == "active" && lease.agent_used <= ended_at
-        })
-        .map(|(id, lease)| (id.clone(), lease.view.target.guest_id.clone()))
-        .collect();
-    for (id, guest) in &ids {
-        if let Some(guest) = guest {
-            if state.turn_released.len() < MAX_ENDED_LEASES {
-                state.turn_released.insert((session.to_owned(), guest.clone()), now);
-            }
-        }
-        revoke_lease(state, id, "lease_revoked");
-    }
-    ids.len()
 }
 pub(crate) fn revoke_lease(state: &mut State, id: &str, reason: &str) {
     super::commands::abort_matching(
@@ -803,6 +773,7 @@ mod tests {
             host_id: "local".into(),
             provider_id: "browser".into(),
             executor: "inApp".into(),
+            capabilities: Vec::new(),
         }
     }
     fn binding<'a>(identity: &'a DesktopIdentity, v: &'a Value) -> Binding<'a> {
@@ -1049,9 +1020,9 @@ mod tests {
                 touched: now,
                 pending_until: now,
                 page_generation: None,
+                identity: None,
                 refs: Default::default(),
                 claim: None,
-                agent_used: now,
                 opener: None,
                 granted: now,
             },
@@ -1059,38 +1030,6 @@ mod tests {
         state.remember_ended("d", now);
         assert_eq!(state.ended.len(), MAX_ENDED_LEASES);
         assert!(state.ended.contains_key(&("cutex.s".into(), "g".into())));
-    }
-    #[test]
-    fn turn_end_releases_unused_leases_keeps_pages_and_says_why() {
-        let r = Arc::new(Relay::new());
-        let i = identity();
-        let v = r.register(i.clone(), reg("d"), 10000, 30000).unwrap();
-        let b = binding(&i, &v);
-        let s = r.attach(&b, None).unwrap();
-        s.receiver.recv().unwrap();
-        let grant = |guest: &str| {
-            let lease = r.grant_checked(&b, GrantRequest { device_id: "d".into(), guest_id: guest.into(), cutex_session_id: "cutex.s".into(),
-                title: "page".into(), url: "http://localhost/".into(), source: GrantSource::Owner {} }, "Agent".into()).unwrap();
-            r.activate(&b, &lease.lease_id).unwrap();
-            lease.lease_id
-        };
-        let (old, reused) = (grant("g-old"), grant("g-new"));
-        let other = r.grant_checked(&b, GrantRequest { device_id: "d".into(), guest_id: "g-other".into(), cutex_session_id: "cutex.t".into(),
-            title: "page".into(), url: "http://localhost/".into(), source: GrantSource::Owner {} }, "Agent".into()).unwrap();
-        r.activate(&b, &other.lease_id).unwrap();
-        let ended_at = Instant::now();
-        std::thread::sleep(Duration::from_millis(5));
-        // The next turn already used one tab: it stays.
-        r.state.lock().unwrap().leases.get_mut(&reused).unwrap().agent_used = Instant::now();
-        let mut state = r.state.lock().unwrap();
-        assert_eq!(release_after_turn(&mut state, "cutex.s", ended_at), 1);
-        assert!(!state.leases.contains_key(&old) && state.leases.contains_key(&reused));
-        assert!(state.leases.contains_key(&other.lease_id), "another agent's lease is not touched");
-        assert_eq!(state.missing_lease("cutex.s", Some("g-old")).code, LEASE_ENDED_TURN_END);
-        assert_eq!(state.missing_lease("cutex.s", Some("g-elsewhere")).code, "lease_revoked");
-        drop(state);
-        let revoked = std::iter::from_fn(|| s.receiver.try_recv().ok()).find(|e| e["kind"] == "lease-revoked").expect("desktop told");
-        assert_eq!(revoked["leaseId"], old.as_str());
     }
     #[test]
     fn a_claim_waits_briefly_for_the_desktops_own_grant() {
@@ -1135,6 +1074,43 @@ mod tests {
         assert_eq!((lease.state.as_str(), lease.url.as_str()), ("active", "http://localhost:5173/"));
         drop(s);
     }
+    #[test]
+    fn active_lease_has_no_idle_expiry_by_default_but_honors_an_explicit_timeout() {
+        let relay = Arc::new(Relay::new());
+        let desktop = identity();
+        let registration = relay.register(desktop.clone(), reg("d"), 10000, 30000).unwrap();
+        let binding = binding(&desktop, &registration);
+        let _stream = relay.attach(&binding, None).unwrap();
+        let grant = relay.grant_checked(&binding, GrantRequest {
+            device_id: "d".into(),
+            guest_id: "g".into(),
+            cutex_session_id: "cutex.s".into(),
+            title: "Page".into(),
+            url: "about:blank".into(),
+            source: GrantSource::Owner {},
+        }, "Agent".into()).unwrap();
+        relay.activate(&binding, &grant.lease_id).unwrap();
+        let now = Instant::now() + Duration::from_secs(86_401);
+        relay.state.lock().unwrap().devices.get_mut("d").unwrap().seen = now;
+
+        let settings = crate::config::browser::BrowserSettings::default();
+        let sweep = |settings: crate::config::browser::BrowserSettings| {
+            relay.sweep_settings(
+                now,
+                Duration::from_millis(settings.offline_ms),
+                Duration::from_secs(settings.lease_idle_secs),
+                settings,
+            );
+        };
+        sweep(settings);
+        assert!(relay.state.lock().unwrap().leases.contains_key(&grant.lease_id));
+        sweep(crate::config::browser::BrowserSettings {
+            lease_idle_secs: 60,
+            ..settings
+        });
+        assert!(!relay.state.lock().unwrap().leases.contains_key(&grant.lease_id));
+    }
+
     #[test]
     fn pending_and_offline_expiry_are_monotonic() {
         let r = Arc::new(Relay::new());

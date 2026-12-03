@@ -389,6 +389,7 @@ pub(crate) fn skips_startup_migrations(cli: &Cli) -> bool {
                     | StorageCommand::RosterStatus
                     | StorageCommand::RosterImport { .. }
                     | StorageCommand::OwnerInputImport { .. }
+                    | StorageCommand::RewriteTemplatesImport { .. }
                     | StorageCommand::RosterExport { .. }
                     | StorageCommand::NotificationStore { .. }
                     | StorageCommand::ApprovalStore { .. }

@@ -170,9 +170,9 @@ pub fn runtime_changes(manifest: &ReleaseManifest, local: &LocalRuntimes) -> boo
     manifest.native.as_ref().is_some_and(|native| local.native.as_deref() != Some(native.version.as_str()))
 }
 
-pub fn available_from(manifest: &ReleaseManifest, manifest_sha256: &str, installed: &Installed, local: &LocalRuntimes) -> Available {
-    let classification = manifest::classify(manifest, Some(&installed.release), runtime_changes(manifest, local));
-    Available {
+pub fn available_from(manifest: &ReleaseManifest, manifest_sha256: &str, installed: &Installed, local: &LocalRuntimes) -> anyhow::Result<Available> {
+    let classification = manifest::classify(manifest, Some(&installed.release), runtime_changes(manifest, local))?;
+    Ok(Available {
         release: manifest.cutex.release.clone(),
         sequence: manifest.sequence,
         tag: manifest.tag(),
@@ -189,7 +189,7 @@ pub fn available_from(manifest: &ReleaseManifest, manifest_sha256: &str, install
         claude_runtime: manifest.claude_runtime_version().map(str::to_string),
         capabilities_removed: manifest.cutex.capabilities.removed.clone(),
         desktop_min_commit: manifest.desktop.min_commit.clone(),
-    }
+    })
 }
 
 fn cache_dir(layout: &Layout, release: &str) -> PathBuf {
@@ -207,11 +207,12 @@ pub fn check(layout: &Layout, source: &Source, keys: &[PublicKey], channel: &str
         }
         let (parsed, bytes, signature) = fetch_manifest(source, keys, channel, &pointer.tag(), Some(&pointer.manifest_sha256))?;
         ensure!(parsed.sequence == pointer.sequence && parsed.cutex.release == pointer.release, "manifest and channel pointer disagree");
+        let available = available_from(&parsed, &pointer.manifest_sha256, &installed, local)?;
         let cache = cache_dir(layout, &parsed.cutex.release);
         std::fs::create_dir_all(&cache)?;
         std::fs::write(cache.join(MANIFEST_FILE), &bytes)?;
         std::fs::write(cache.join(format!("{MANIFEST_FILE}{SIGNATURE_SUFFIX}")), &signature)?;
-        Ok(Some(available_from(&parsed, &pointer.manifest_sha256, &installed, local)))
+        Ok(Some(available))
     })();
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     State::update(layout, |state| {
@@ -381,6 +382,7 @@ pub fn stage(
         )));
     }
     let manifest_sha = manifest::sha256_hex(&bytes);
+    let available = available_from(&parsed, &manifest_sha, &installed, local)?;
     let artifact = parsed.cutex_artifact()?.clone();
     let staging = layout.staging_dir().join(format!("{release}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
     std::fs::create_dir_all(&staging)?;
@@ -466,7 +468,6 @@ pub fn stage(
         preflight: checks,
         native_version,
     };
-    let available = available_from(&parsed, &manifest_sha, &installed, local);
     State::update(layout, |state| {
         state.installed = Some(installed.clone());
         state.staged = Some(staged.clone());

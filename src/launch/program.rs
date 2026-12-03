@@ -36,6 +36,7 @@ pub fn cli_program(kind: &CliKind) -> String {
         CliKind::Dsh => "dsh".to_string(),
         // The standalone CLI name only; managed launches use the kimi-runtime component.
         CliKind::Kimi => "kimi".to_string(),
+        CliKind::Antigravity => "agy".to_string(),
     }
 }
 

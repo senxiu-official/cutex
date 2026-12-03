@@ -151,7 +151,18 @@ pub(crate) fn submit(session: &str, generation: u64, submission: &Submission) ->
         return SubmitOutcome::Unsupported(format!("{error:#}"));
     }
     super::turn_notes::synchronize_in_lane(session, &thread_id, Some(generation)).attach_to_input(session,&submission.message_id);
-    super::asks_claude::submit_outcome(handle.request("dsh/input/submit", submit_params(&thread_id, submission)))
+    let mut params = submit_params(&thread_id, submission);
+    if submission.view.as_ref().and_then(|v| v.pointer("/data/ownerImageRefs")).is_some() {
+        let binding = cutex::launch::stock::ExternalInputBinding {
+            version: 1, owner_id: session.to_owned(), thread_id,
+            runtime_generation: generation, canonical_byte_limit: Default::default(),
+        };
+        match submission.envelope(&binding, false) {
+            Ok(envelope) => params["text"] = json!(envelope.message.text),
+            Err(error) => return SubmitOutcome::Refused(format!("{error:#}")),
+        }
+    }
+    super::asks_claude::submit_outcome(handle.request("dsh/input/submit", params))
 }
 
 pub(crate) fn message_status(session: &str, generation: u64, submission: &Submission) -> NativeMessageStatus {
@@ -323,7 +334,7 @@ mod tests {
         use cutex::asks::project_control as p;
         let store = cutex::asks::store::AskStore::open_default().unwrap();
         store.with_state(|state| {
-            p::pause(state, &project_ctx(session), &p::PauseRequest { action_id: "pause".into(), expected_epoch: 0, mode: p::Mode::AfterTurn, scope: p::Scope::Members },
+            p::pause(state, &project_ctx(session), &p::PauseRequest { action_id: "pause".into(), expected_epoch: 0, mode: p::Mode::AfterTurn, scope: p::Scope::Members, note: None },
                 &p::Membership { revision: 0, members: [session.to_string()].into(), excluded: Default::default() }, "test-host", chrono::Utc::now()).unwrap();
             let control = &state.project_control.projects[&format!("project-{session}")];
             (control.pause_id.clone().unwrap(), control.epoch)

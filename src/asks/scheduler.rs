@@ -100,6 +100,10 @@ impl Submission {
         binding: &crate::launch::stock::ExternalInputBinding,
         structured_view: bool,
     ) -> anyhow::Result<crate::app_server::external_input::Envelope> {
+        self.envelope_for_runtime(binding,structured_view,false)
+    }
+    pub fn envelope_for_runtime(&self,binding:&crate::launch::stock::ExternalInputBinding, structured_view:bool, images:bool)
+        -> anyhow::Result<crate::app_server::external_input::Envelope> {
         use crate::app_server::external_input::{Delivery, Envelope, Message, Source, SourceKind};
         let source = match &self.source_agent {
             Some(agent) => Source { kind: SourceKind::Agent, id: agent.clone() },
@@ -110,7 +114,7 @@ impl Submission {
             owner_id: binding.owner_id.clone(),
             thread_id: binding.thread_id.clone(),
             runtime_generation: binding.runtime_generation,
-            message: Message {
+            message: Message { images: vec![],
                 id: self.message_id.clone(),
                 source,
                 event_type: self.event_type.to_string(),
@@ -134,8 +138,13 @@ impl Submission {
             envelope.version = 2;
             envelope.view = Some(view);
         }
+        if let Some(refs) = self.view.as_ref().and_then(|v|v.pointer("/data/ownerImageRefs")) {
+            let refs:Vec<String> = serde_json::from_value(refs.clone())?;
+            crate::management::v2::owner_images::project_to_envelope(&mut envelope,&refs,images)?;
+        }
         envelope.semantic_sha256 = envelope.digest();
         envelope.validate()?;
+        if self.view.as_ref().and_then(|v|v.pointer("/data/ownerImageRefs")).is_some(){crate::management::v2::owner_images::pin_ask_key(&envelope)?;}
         Ok(envelope)
     }
 }
@@ -403,8 +412,14 @@ pub trait AskRuntime {
     fn interrupt_exact(&self, _session: &str, _generation: u64, _turn_id: &str) -> anyhow::Result<()> {
         anyhow::bail!("exact_interrupt_unsupported")
     }
-    /// N2: reopen the native gate without a human turn.
-    fn resume_gate(&self, session: &str) -> anyhow::Result<()>;
+    /// Best-effort system context for the exact live turn. Implementations
+    /// without a no-wake receiver capability decline by default.
+    fn project_pause_notice(&self, _session: &str, _generation: u64, _turn: &str, _pause: &str, _text: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// N2: reopen the native gate without a human turn. Return true when this
+    /// command is settled; false keeps it queued for the next eligible attempt.
+    fn resume_gate(&self, session: &str, command_id: &str) -> bool;
     /// A turn of the thread from history (`thread/read` with turns):
     /// `{id, status, items, error}`; `None` when unknown or unreadable.
     fn read_turn(&self, session: &str, turn_id: &str) -> Option<Value>;
@@ -694,8 +709,8 @@ pub fn lease_held(store: &AskStore, session: &str) -> bool {
 /// Requester label as the target sees it.
 fn requester_label(directory: &Directory, ask: &AskRecord) -> RequesterLabel {
     match &ask.requester {
-        Requester::Owner => RequesterLabel { name: "the owner".into(), profile_model: None, narrower: false },
-        Requester::Peer { .. } => RequesterLabel { name: ask.requester.label(), profile_model: None, narrower: ask.gate.as_ref().is_some_and(|g|g.required) },
+        Requester::Owner => RequesterLabel { name: "the owner".into(), profile_model: None, narrower: false, ..Default::default() },
+        Requester::Peer { .. } => RequesterLabel { name: ask.requester.label(), profile_model: None, narrower: ask.gate.as_ref().is_some_and(|g|g.required), ..Default::default() },
         Requester::Agent { cutex_session_id, name } => {
             let info = directory.get(cutex_session_id);
             let name = info
@@ -715,6 +730,7 @@ fn requester_label(directory: &Directory, ask: &AskRecord) -> RequesterLabel {
             RequesterLabel {
                 name,
                 profile_model,
+                relationship: directory.sender_relationship(cutex_session_id, &ask.target_cutex_session_id),
                 narrower: ask.gate.as_ref().is_some_and(|gate| gate.required),
             }
         }
@@ -1629,6 +1645,12 @@ fn admit(
         Ok(controller) => controller,
         Err(_) => return Ok(()),
     };
+    if crate::personal_assistants::boundaries::is_assistant_session(target)? {
+        store.with_state(|state| fail_ask(state, ask_id,
+            crate::personal_assistants::boundaries::REQUEST_REQUIRED, now))?;
+        report.failed.push(ask_id.to_owned());
+        return Ok(());
+    }
     // A woken continuation / reopened delegation: same ask, next attempt;
     // boundary and gate were checked when it was first admitted (a handover
     // changes neither: only the controller may reopen / resume it).
@@ -1638,7 +1660,7 @@ fn admit(
     }
     // Boundary at admission: a link revoked while queued fails the ask.
     if let Some(requester) = controller.as_deref() {
-        if !directory.may_interact(requester, target) {
+        if !directory.may_delegate(requester, target) {
             store.with_state(|state| fail_ask(state, ask_id, "recipient_outside_boundary", now))?;
             report.failed.push(ask_id.to_string());
             return Ok(());
@@ -1891,6 +1913,7 @@ fn admit_continuation(
     // artifact of the delegation; the handler gets a preview and an explicit
     // pointer to it (never a silently cut note).
     let mut note_artifact: Option<String> = None;
+    let private_task = super::continuation::runtime::private_task_text(ask, resume.from_attempt);
     let fitted = fit_level(&budget, &message_id, ask.requester.session(), render::ASK_EVENT, render_floor(ask, attempt_n), &mut |level| {
         if level >= 1 && brief_artifact.is_none() && ask.body.text.len() > 200 {
             brief_artifact =
@@ -1899,7 +1922,7 @@ fn admit_continuation(
         if let Some(note) = resume.note.as_deref().filter(|note| note_artifact.is_none() && render::note_is_cut(note, level)) {
             note_artifact = Some(store.put_artifact(note.as_bytes(), "text/plain; charset=utf-8", &readers, Some(ask_id), now)?);
         }
-        Ok(render::continuation_text(
+        let mut rendered = render::continuation_text(
             ask,
             attempt_n,
             &label,
@@ -1913,7 +1936,12 @@ fn admit_continuation(
                 limit: Some(budget.notice_limit()),
                 note_artifact: note_artifact.as_deref(),
             },
-        ))
+        );
+        if let Some(task) = private_task {
+            rendered.push_str("\n[Claude Task result for the handler]\n");
+            rendered.push_str(task);
+        }
+        Ok(rendered)
     })?;
     let (text, render_info) = match fitted {
         Ok(fitted) => fitted,
@@ -1924,7 +1952,11 @@ fn admit_continuation(
             return Ok(());
         }
     };
-    let event_artifact = store.put_artifact(text.as_bytes(), "text/plain; charset=utf-8", &[], Some(ask_id), now)?;
+    let event_artifact = if private_task.is_some() {
+        store.put_artifact(text.as_bytes(), "text/plain; charset=utf-8", &[target.to_string()], None, now)?
+    } else {
+        store.put_artifact(text.as_bytes(), "text/plain; charset=utf-8", &[], Some(ask_id), now)?
+    };
     let gated = ask.gate.as_ref().is_some_and(|gate| gate.required);
     let view = super::views::continuation_view(ask, attempt_n, gated, resume);
     let target_info = directory.get(target);
@@ -2118,23 +2150,29 @@ fn end_stale_runtime_gates(runtime: &dyn AskRuntime, store: &AskStore, now: Date
 /// succeed (missing records).
 pub fn run_commands(runtime: &dyn AskRuntime, store: &AskStore, now: DateTime<Utc>) -> anyhow::Result<()> {
     let commands = store.shared()?.commands.clone();
+    let mut settled = std::collections::BTreeSet::new();
+    let flush = |settled: &mut std::collections::BTreeSet<String>| -> anyhow::Result<()> {
+        if !settled.is_empty() {
+            store.with_state(|state| state.commands.retain(|item| !settled.contains(&item.command_id)))?;
+            settled.clear();
+        }
+        Ok(())
+    };
     for queued in commands {
-        let done = match &queued.command {
-            RuntimeCommand::ResumeGate { cutex_session_id } => match runtime.resume_gate(cutex_session_id) {
-                Ok(()) => true,
-                Err(error) => {
-                    // Without N2 a human turn reopens the gate; don't retry forever.
-                    let message = format!("{error:#}");
-                    message.contains("unavailable") || message.contains("not connected") || message.contains("no such")
-                }
-            },
-            other => super::commands::run(runtime, store, other, now)?,
-        };
-        if done {
-            store.with_state(|state| state.commands.retain(|item| item.command_id != queued.command_id))?;
+        if let RuntimeCommand::ResumeGate { cutex_session_id } = &queued.command {
+            if runtime.resume_gate(cutex_session_id, &queued.command_id) {
+                settled.insert(queued.command_id);
+            }
+        } else {
+            // Preserve command order across different command kinds.
+            flush(&mut settled)?;
+            if super::commands::run(runtime, store, &queued.command, now)? {
+                settled.insert(queued.command_id);
+                flush(&mut settled)?;
+            }
         }
     }
-    Ok(())
+    flush(&mut settled)
 }
 
 /// The reminder steered into an attempt's turn after a compaction.
@@ -2257,7 +2295,7 @@ pub fn fit_note(budget: &crate::app_server::external_input::size::Budget, messag
     let lines: Vec<&str> = text.lines().collect();
     for keep in (1..lines.len()).rev() {
         let candidate = format!("{}
-- … ({} more line(s) left out to fit; agent_list my_delegations shows everything)", lines[..keep].join("
+- … ({} more line(s) left out to fit; agent_list sections=[\"delegations\"] shows all outgoing rows)", lines[..keep].join("
 "), lines.len() - keep);
         if fits(&candidate) {
             return Some(candidate);
@@ -2482,14 +2520,14 @@ pub fn diagnostics() -> Value {
     let stats = scan_diagnostics().lock().unwrap_or_else(|e| e.into_inner());
     json!({"schema":1,"samples":stats.samples,"totalNs":stats.total_ns,"lastPass":stats.last})
 }
-fn record_scan_diagnostics(report: &TickReport, now: DateTime<Utc>, elapsed: std::time::Duration) {
+fn record_scan_diagnostics(report: &TickReport, now: DateTime<Utc>, elapsed: std::time::Duration, dispatch_steps: Value) {
     let counts = |waits: &std::collections::BTreeMap<String, String>| {
         let mut counts = std::collections::BTreeMap::<String, usize>::new();
         for reason in waits.values() { *counts.entry(reason.clone()).or_default() += 1; }
         counts
     };
     let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-    let row = json!({"schema":1,"timestamp":now.to_rfc3339(),"elapsedNs":elapsed_ns,
+    let row = json!({"schema":1,"timestamp":now.to_rfc3339(),"elapsedNs":elapsed_ns,"dispatchStepsNs":dispatch_steps,
         "targets":report.targets_considered,"pausedSkipped":report.paused_targets_skipped,
         "targetsScanned":report.targets_scanned,"queueProjections":report.queue_projections,
         "scanDeferred":report.targets_deferred,"yieldedForResults":report.yielded_for_results,
@@ -2556,17 +2594,23 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
     let mut timing = ControlTrace::new(ControlPath::AsksAdmission);
     let mut report = TickReport::default();
     timing.stage(ControlStage::Dispatch);
-    run_commands(runtime, store, now)?;
-    end_stale_runtime_gates(runtime, store, now)?;
+    timing.dispatch_step("commands", || run_commands(runtime, store, now))?;
+    timing.dispatch_step("pauseNotices", || super::project_pause_notice::deliver(runtime, store))?;
+    timing.dispatch_step("staleRuntimeGates", || end_stale_runtime_gates(runtime, store, now))?;
     // Questions fall through to the owner after the timeout or when the
     // requester is offline (§5.9).
-    fall_through_questions(store, |requester| !runtime.target_status(requester).online, now)?;
-    review_pending(world, store, &mut report, now)?;
-    if store.inspect(|s| s.routing.approvals.values().any(|a|a.state==super::routing_policy::ApprovalState::Pending))? {
-        let notices=with_admission_state(world,store,|state,authority,controllers,host|
-            super::routing_policy::notifications::pending(state,authority,host,controllers))?;
-        super::routing_policy::notifications::publish(store.dir(),notices);
-    }
+    timing.dispatch_step("questionFallthrough", || {
+        fall_through_questions(store, |requester| !runtime.target_status(requester).online, now)
+    })?;
+    timing.dispatch_step("pendingReview", || review_pending(world, store, &mut report, now))?;
+    timing.dispatch_step("routingNotices", || {
+        if store.inspect(|s| s.routing.approvals.values().any(|a|a.state==super::routing_policy::ApprovalState::Pending))? {
+            let notices=with_admission_state(world,store,|state,authority,controllers,host|
+                super::routing_policy::notifications::pending(state,authority,host,controllers))?;
+            super::routing_policy::notifications::publish(store.dir(),notices);
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
     timing.stage(ControlStage::StoreRead);
     let state = store.shared()?;
     for lease in state.leases.values() {
@@ -2690,7 +2734,12 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
         let Some(directory) = directory.as_ref() else {
             break;
         };
-        if directory.get(&target).is_none_or(|info| info.archived) {
+        let unavailable = if directory.get(&target).is_none_or(|info| info.archived) {
+            Some("recipient_archived")
+        } else if crate::personal_assistants::boundaries::is_assistant_session(&target)? {
+            Some(crate::personal_assistants::boundaries::REQUEST_REQUIRED)
+        } else { None };
+        if let Some(reason) = unavailable {
             let ids: Vec<String> = state
                 .waiting_for_target(&target)
                 .iter()
@@ -2699,7 +2748,7 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
                 .collect();
             store.with_state(|state| {
                 for id in &ids {
-                    fail_ask(state, id, "recipient_archived", now);
+                    fail_ask(state, id, reason, now);
                 }
             })?;
             report.failed.extend(ids);
@@ -2775,7 +2824,9 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
         };
         if let Some(ask_id) = head {
             timing.stage(ControlStage::Dispatch);
-            admit(world, runtime, store, directory, &target, &status, &ask_id, &mut report, now)?;
+            timing.dispatch_step("admit", || {
+                admit(world, runtime, store, directory, &target, &status, &ask_id, &mut report, now)
+            })?;
         } else {
             if let Some(ask) = selected.as_deref().and_then(|id| planned.iter().find(|ask| ask.ask_id == id)).or_else(|| planned.first()) {
                 if let Some(reason) = target_wait_reason(&snapshot, &target, &status, ask, selected.as_deref(), now) {
@@ -2788,20 +2839,22 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
             }
             if !status.online && status.reconnectable {
                 timing.stage(ControlStage::Dispatch);
-                if let Err(error) = runtime.reconnect(&target) {
+                if let Err(error) = timing.dispatch_step("reconnect", || runtime.reconnect(&target)) {
                     eprintln!("asks: reconnect of {target} failed: {error:#}");
                 }
                 continue;
             }
             timing.stage(ControlStage::Dispatch);
-            maybe_wake(world, runtime, store, directory, &target, &status, &mut provenance, &mut report, now)?;
+            timing.dispatch_step("wake", || {
+                maybe_wake(world, runtime, store, directory, &target, &status, &mut provenance, &mut report, now)
+            })?;
         }
     }
     if !results_first {
         timing.stage(ControlStage::Fanout);
         super::returns::admit_events(world, runtime, store, &mut report, now)?;
     }
-    record_scan_diagnostics(&report, now, started.elapsed());
+    record_scan_diagnostics(&report, now, started.elapsed(), timing.dispatch_steps());
     Ok(report)
 }
 
@@ -3031,7 +3084,7 @@ pub(crate) mod tests {
         let paused=route::try_with_authority_for_world(&world,|snapshot| {
             let ctx=route::trusted_context(snapshot,"alpha",RoutingActor::Owner,&host)?;
             store.with_state(|s|control::pause(s,&ctx,&control::PauseRequest{action_id:"wake-pause".into(),expected_epoch:0,
-                mode:control::Mode::AfterTurn,scope:control::Scope::Members},&control::Membership{revision:1,members:[TARGET.into()].into(),excluded:Default::default()},&host,now)).unwrap()
+                mode:control::Mode::AfterTurn,scope:control::Scope::Members, note: None },&control::Membership{revision:1,members:[TARGET.into()].into(),excluded:Default::default()},&host,now)).unwrap()
         }).unwrap().unwrap();
         assert!(!reserve_auto_wake(&world,&store,TARGET,&head,"project:alpha",10,now).unwrap());
         assert!(!store.snapshot().unwrap().woken.contains_key(TARGET));
@@ -3366,9 +3419,9 @@ pub(crate) mod tests {
             self.interrupts.borrow_mut().push(format!("{session}:{turn_id}"));
             Ok(())
         }
-        fn resume_gate(&self, session: &str) -> anyhow::Result<()> {
+        fn resume_gate(&self, session: &str, _command_id: &str) -> bool {
             self.resumes.borrow_mut().push(session.to_string());
-            Ok(())
+            true
         }
         fn wake(&self, session: &str) -> anyhow::Result<()> {
             self.wakes.borrow_mut().push(session.to_string());
@@ -4019,7 +4072,7 @@ pub(crate) mod tests {
         let (mut ask, _) = state.create_ask(new, now).unwrap();
         ask.follow_up_of = Some("ask-previous".into());
         let previous = "Result line with \"quotes\" and \\paths\\\n".repeat(220);
-        let label = RequesterLabel { name: "Eva".into(), profile_model: None, narrower: false };
+        let label = RequesterLabel { name: "Eva".into(), profile_model: None, narrower: false, ..Default::default() };
         let budget = ReceiverLimit::Default.budget(10);
         let full = render::ask_text(&ask, 1, &label, Some(("ans-1", &previous)), false);
         let source = submission_source(Some(REQUESTER));

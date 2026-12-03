@@ -25,6 +25,7 @@ pub const STATE_FILES: &[&str] = &[
     "cutex-sessions.sqlite3",
     "usage-prices.json",
     "usage-prices-v2.json",
+    crate::management::v2::text_rewrite::TEMPLATE_FILE,
     "profile-name-history.json",
     "instance-id",
     "runtime/agent-bus-registry.json",
@@ -37,6 +38,7 @@ pub const STATE_FILES: &[&str] = &[
 /// Directories under the cutex home.
 pub const STATE_DIRS: &[&str] = &[
     "profiles",
+    crate::management::v2::session_avatars::DIR,
     "services",
     "pan",
     "claude-accounts",
@@ -56,6 +58,7 @@ pub const STATE_DIRS: &[&str] = &[
     "runtime/claude",
     "runtime/asks",
     "runtime/personal-assistants",
+    "personal-assistant-workspaces",
     "runtime/schedules",
     "runtime/owner-notify",
     "runtime/owner-pins",
@@ -68,6 +71,7 @@ pub const STATE_DIRS: &[&str] = &[
     "runtime/peers",
     "runtime/approvals",
     "runtime/browser",
+    "runtime/browser-identities",
     "runtime/inbound-mail",
     "runtime/nci-verification",
     "runtime/package-upgrade-runs",
@@ -115,6 +119,8 @@ pub struct BackupManifest {
     pub home: String,
     pub items: Vec<String>,
     pub files: Vec<FileRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered_sqlite_journals: Vec<String>,
 }
 
 fn is_sqlite(path: &Path) -> bool {
@@ -350,22 +356,69 @@ fn top_level_metadata(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> 
     }
 }
 
+fn recover_stopped_sqlite(source: &Path) -> anyhow::Result<bool> {
+    let mut journal_present = false;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut name = source.as_os_str().to_os_string();
+        name.push(suffix);
+        let sidecar = PathBuf::from(name);
+        if let Some(metadata) = top_level_metadata(&sidecar)? {
+            ensure!(metadata.is_file(), "nonregular SQLite sidecar {}", sidecar.display());
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(metadata.file_attributes() & 0x400 == 0, "reparse SQLite sidecar {}", sidecar.display());
+            }
+            journal_present |= suffix == "-journal";
+        }
+    }
+
+    // A persistent journal may be cold. Ask SQLite whether it needs recovery
+    // before the read-write connection performs it.
+    let needed_recovery = if journal_present {
+        let reader = open_snapshot_db(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        match reader.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
+            Ok(_) => false,
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK => true,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        false
+    };
+
+    let writer = open_snapshot_db(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let check: String = writer.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    ensure!(check == "ok", "SQLite integrity check failed: {check}");
+    writer.close().map_err(|(_, error)| error)?;
+    Ok(needed_recovery)
+}
+
+fn is_hot_journal_error(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(error, _))
+        if error.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+}
+
 /// Copy the state of `home` into `dest/home/` and write
 /// `dest/home-manifest.json`. Services must be stopped.
 pub fn backup(home: &Path, dest: &Path) -> anyhow::Result<BackupManifest> {
+    backup_impl(home, dest, None)
+}
+
+/// Create the pre-export snapshot after the caller has fenced every writer.
+/// A compatibility check blocked by a hot journal runs again after recovery.
+pub fn backup_for_stopped_rollback_export(home: &Path, dest: &Path,
+    preflight: impl Fn() -> anyhow::Result<()>) -> anyhow::Result<BackupManifest> {
+    backup_impl(home, dest, Some(&preflight))
+}
+
+fn backup_impl(home: &Path, dest: &Path, rollback_preflight: Option<&dyn Fn() -> anyhow::Result<()>>)
+    -> anyhow::Result<BackupManifest> {
     ensure!(top_level_metadata(&dest.join("home-manifest.json"))?.is_none(), "backup already has a committed manifest: {}", dest.display());
     let mut parents_to_sync = Vec::new();
     for parent in dest.ancestors().skip(1).filter(|path| !path.as_os_str().is_empty()) {
         parents_to_sync.push(parent.to_path_buf());
         if top_level_metadata(parent)?.is_some() { break; }
-    }
-    crate::management::client_tokens::ensure_private_dir(dest)?;
-    let target_home = dest.join("home");
-    std::fs::create_dir_all(&target_home)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o700))?;
     }
     let mut items = Vec::new();
     let mut sources = Vec::new();
@@ -380,6 +433,38 @@ pub fn backup(home: &Path, dest: &Path) -> anyhow::Result<BackupManifest> {
             continue;
         }
         items.push(item.to_string());
+    }
+    let mut recovered_sqlite_journals = Vec::new();
+    if let Some(preflight) = rollback_preflight {
+        let retry_preflight = match preflight() {
+            Ok(()) => false,
+            Err(error) if is_hot_journal_error(&error) => true,
+            Err(error) => return Err(error),
+        };
+        let canonical_home = std::fs::canonicalize(home)?;
+        for source in sources.iter().filter(|path| is_sqlite(path)) {
+            let relative = source.strip_prefix(home)?;
+            let canonical_source = std::fs::canonicalize(source)?;
+            ensure!(canonical_source == canonical_home.join(relative),
+                "linked SQLite rollback input {}", source.display());
+            if recover_stopped_sqlite(&canonical_source)
+                .with_context(|| format!("recover and verify stopped SQLite input {}", source.display()))? {
+                recovered_sqlite_journals.push(rel(home, source));
+            }
+        }
+        recovered_sqlite_journals.sort_unstable();
+        if retry_preflight {
+            preflight()?;
+        }
+    }
+
+    crate::management::client_tokens::ensure_private_dir(dest)?;
+    let target_home = dest.join("home");
+    std::fs::create_dir_all(&target_home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o700))?;
     }
     let mut files = Vec::new();
     for source in sources {
@@ -413,6 +498,7 @@ pub fn backup(home: &Path, dest: &Path) -> anyhow::Result<BackupManifest> {
         home: home.display().to_string(),
         items,
         files,
+        recovered_sqlite_journals,
     };
     // Commit point: every file and each nested directory entry precedes the
     // durable manifest. Sync the root and its parent for a newly created run.

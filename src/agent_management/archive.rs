@@ -6,6 +6,12 @@ use crate::session::{archive::record_has_runtime_claim, model::CutexSessionRecor
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use super::provider::project_helper::ArchiveAuthorizationBoundary;
+type ArchiveRecheck<'a> = dyn Fn(ArchiveAuthorizationBoundary, &AgentManagementSnapshot,
+    &CutexSessionId, AgentArchiveOperation) -> Result<(), AgentManagementError> + 'a;
+type ArchiveCommit<'a> = dyn Fn(&AgentManagementSnapshot,
+    &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> + 'a;
+
 /// Run `archive` (one provider archive call) with the r271 lock order
 /// (`fence_first`): the caller holds no session lane; the provider takes the
 /// host fence, then only tries the archived session's lane and `extra_lane`.
@@ -536,6 +542,7 @@ mod tests {
                             updated_at: super::super::store::now(),
                             archived_at: None,
                             workspace_root: None,
+                            allow_director_ultrafast: false,
                             last_director_epoch: None,
                         },
                     );
@@ -1189,6 +1196,40 @@ impl AgentManagementProvider {
         Ok(receipt)
     }
 
+    /// Delegated effects recheck the current grant at every effect boundary.
+    /// Only the final bounded projection commit holds the PA authority fence.
+    pub(crate) fn execute_authorized_agent_archive_rechecked(
+        &self, path: &Path, request: &AgentArchiveRequest,
+        runtime: &mut dyn AgentArchiveRuntime,
+        authorize: impl Fn(ArchiveAuthorizationBoundary, &AgentManagementSnapshot,
+            &CutexSessionId, AgentArchiveOperation) -> Result<(), AgentManagementError>,
+        commit_authorized: impl Fn(&AgentManagementSnapshot,
+            &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>,
+    ) -> Result<AgentArchiveReceipt, AgentManagementError> {
+        if request.review.operation == AgentArchiveOperation::PermanentRetire {
+            return Err(AgentManagementError::Unauthorized);
+        }
+        let receipt = {
+            let _reference = crate::runtime::reference_guard::acquire_shared()
+                .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
+            let lane = super::fence_first::fence_first_session_lane(Some(request.review.cutex_session_id.as_str()))?;
+            let _locks = self.entry_locks(lane.as_deref(), true, "archive")?;
+            authorize(ArchiveAuthorizationBoundary::Admit, &self.store().snapshot()?,
+                &request.review.cutex_session_id, request.review.operation)?;
+            self.execute_agent_archive_under_locks_rechecked(path,request,runtime,None,Some(&authorize),Some(&commit_authorized))?
+        };
+        if receipt.request.review.operation == AgentArchiveOperation::Archive
+            && receipt.stage == AgentArchiveStage::Committed {
+            settle_archive_if_current(path,&receipt);
+            if Some(path.to_path_buf()) == crate::session::store::cutex_sessions_path().ok() {
+                if let Some(record) = receipt.result.as_ref() {
+                    crate::management::v2::archive_jobs::after_archive(&record.cutex_session_id,record.durable_revision());
+                }
+            }
+        }
+        Ok(receipt)
+    }
+
     fn execute_agent_archive_guarded(
         &self,
         path: &Path,
@@ -1216,6 +1257,14 @@ impl AgentManagementProvider {
         &self, path: &Path, request: &AgentArchiveRequest,
         runtime: &mut dyn AgentArchiveRuntime,
         occurrence: Option<&ReviewedArchiveOccurrence>,
+    ) -> Result<AgentArchiveReceipt, AgentManagementError> {
+        self.execute_agent_archive_under_locks_rechecked(path,request,runtime,occurrence,None,None)
+    }
+
+    fn execute_agent_archive_under_locks_rechecked(
+        &self, path: &Path, request: &AgentArchiveRequest, runtime: &mut dyn AgentArchiveRuntime,
+        occurrence: Option<&ReviewedArchiveOccurrence>,
+        authorize: Option<&ArchiveRecheck<'_>>, commit_authorized: Option<&ArchiveCommit<'_>>,
     ) -> Result<AgentArchiveReceipt, AgentManagementError> {
         if let Some(receipt) = self.store().snapshot()?.agent_archive_actions.get(&request.action_id) {
             validate_archive_replay_target(request, receipt)?;
@@ -1255,7 +1304,7 @@ impl AgentManagementProvider {
         if launch_claimed {
             return Err(conflict("archive_runtime_launch_in_progress"));
         }
-        self.execute_agent_archive_locked(path, request, runtime, occurrence)
+        self.execute_agent_archive_locked_rechecked(path, request, runtime, occurrence, authorize, commit_authorized)
     }
 
     pub(super) fn save_agent_archive_receipt(

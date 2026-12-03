@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 fn create() -> model::Create {
     let mut value = model::Create {
+        mention_grant_id: None,
         requester: model::Requester {
             cutex_session_id: "director".into(),
             name: Some("Director".into()),
@@ -244,4 +245,20 @@ fn event_snapshot_boundary_is_independent_and_tolerant() {
     value["snapshot"]["futureSnapshotField"] = Value::Bool(true);
     let decoded: WireEventV1 = serde_json::from_value(value).unwrap();
     assert_eq!(event, model::Event::from(decoded));
+}
+
+#[test]
+fn mention_grants_create_preserves_contact_authority_only_in_stored_records() {
+    let mut value=create();
+    let digest=value.digest();
+    value.mention_grant_id=Some("granted-contact".into());
+    let json=serde_json::to_value(&value).unwrap();
+    assert_eq!(json["mentionGrantId"],"granted-contact");
+    let restored:model::Create=serde_json::from_value(json).unwrap();
+    assert_eq!(restored.mention_grant_id,value.mention_grant_id);
+    assert_eq!(restored.digest(),digest);
+    let wire=serde_json::to_value(WireCreateV1::from(&restored)).unwrap();
+    assert!(wire.get("mentionGrantId").is_none());
+    let ordinary:model::Create=serde_json::from_value(wire).unwrap();
+    assert!(ordinary.contact_proof("ask").is_none());
 }

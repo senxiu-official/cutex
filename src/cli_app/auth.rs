@@ -35,6 +35,7 @@ const KIMI_AUTH_UNSUPPORTED: &str = "Kimi profiles log in through a Kimi account
 fn refuse_dsh_auth(kind: &CliKind) -> anyhow::Result<()> {
     anyhow::ensure!(*kind != CliKind::Dsh, DSH_AUTH_UNSUPPORTED);
     anyhow::ensure!(*kind != CliKind::Kimi, KIMI_AUTH_UNSUPPORTED);
+    anyhow::ensure!(*kind != CliKind::Antigravity, "Use the official Antigravity CLI to sign in");
     Ok(())
 }
 
@@ -103,6 +104,7 @@ pub(crate) fn login(
         CliKind::Codex => login_codex_official(profile_name, &mut store),
         CliKind::Dsh => anyhow::bail!(DSH_AUTH_UNSUPPORTED),
         CliKind::Kimi => anyhow::bail!(KIMI_AUTH_UNSUPPORTED),
+        CliKind::Antigravity => anyhow::bail!("Use the official Antigravity CLI to sign in"),
     }
 }
 
@@ -147,6 +149,7 @@ pub(crate) fn login_interactive() -> anyhow::Result<()> {
             CliKind::Claude => "https://api.anthropic.com",
             CliKind::Dsh => anyhow::bail!(DSH_AUTH_UNSUPPORTED),
         CliKind::Kimi => anyhow::bail!(KIMI_AUTH_UNSUPPORTED),
+        CliKind::Antigravity => anyhow::bail!("Use the official Antigravity CLI to sign in"),
         };
         let url = prompt_line(&format!("{BOLD}Step 3:{RESET} API base URL"), default_url)?;
         println!();
@@ -185,6 +188,7 @@ pub(crate) fn login_interactive() -> anyhow::Result<()> {
         CliKind::Codex => login_codex_official(&name, &mut store),
         CliKind::Dsh => anyhow::bail!(DSH_AUTH_UNSUPPORTED),
         CliKind::Kimi => anyhow::bail!(KIMI_AUTH_UNSUPPORTED),
+        CliKind::Antigravity => anyhow::bail!("Use the official Antigravity CLI to sign in"),
     }
 }
 
@@ -256,6 +260,7 @@ fn login_api_key(
         CliKind::Claude => anyhow::bail!("Claude Code profiles use the shared official login"),
         CliKind::Dsh => anyhow::bail!(DSH_AUTH_UNSUPPORTED),
         CliKind::Kimi => anyhow::bail!(KIMI_AUTH_UNSUPPORTED),
+        CliKind::Antigravity => anyhow::bail!("Use the official Antigravity CLI to sign in"),
     }
 
     add_account_to_store(&mut store, account)?;

@@ -101,7 +101,7 @@ pub fn confirm(
                 template.project_ref.instance_id == source.config.home_instance_id,
                 "destination_scope_required",
             )?;
-            source.scoped(&template.project_ref.project_id)?;
+            source.requestable(&template.project_ref.project_id)?;
             require(
                 source.current_scope(
                     &template.project_ref.project_id,

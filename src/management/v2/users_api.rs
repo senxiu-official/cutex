@@ -675,9 +675,16 @@ fn owner_person(store: &UserStore, request: &SimpleHttpRequest, method: &str, ac
     }
     if method == "PUT" {
         let object = body(request)?;
-        only(&object, &["publicKey"])?;
+        only(&object, &["publicKey", "alsoKeys"])?;
         let key = object.get("publicKey").and_then(Value::as_str).ok_or_else(|| UserError::invalid("publicKey is required"))?;
-        store.set_owner_person(key, actor)?;
+        let also_keys = object.get("alsoKeys").map(|keys| {
+            serde_json::from_value::<Vec<String>>(keys.clone())
+                .map_err(|_| UserError::invalid("alsoKeys must be an array of public keys"))
+        }).transpose()?;
+        if also_keys.is_some() && crate::management::listeners::current_client_token().is_some() {
+            return Err(UserError::new(403, "root_required", "the host root credential is required to configure owner aliases"));
+        }
+        store.set_owner_person_keys(key, also_keys, actor)?;
     } else {
         store.clear_owner_person(actor)?;
     }
@@ -943,19 +950,30 @@ fn write_cover(stream: &mut TcpStream, request: &SimpleHttpRequest, homes: &Home
 
 /// An image answer with its ETag (`If-None-Match` → 304).
 fn write_image(stream: &mut TcpStream, request: &SimpleHttpRequest, image: &user_profiles::Avatar, bytes: &[u8]) -> anyhow::Result<()> {
-    let etag = format!("\"{}\"", image.etag);
+    write_versioned_image(stream, request, &image.etag, &image.content_type, bytes, false)
+}
+
+pub(super) fn write_versioned_image(
+    stream: &mut TcpStream,
+    request: &SimpleHttpRequest,
+    version: &str,
+    content_type: &str,
+    bytes: &[u8],
+    match_wildcard: bool,
+) -> anyhow::Result<()> {
+    let etag = format!("\"{version}\"");
     let matches = request
         .headers
         .get("if-none-match")
-        .is_some_and(|value| value.split(',').any(|tag| tag.trim().trim_start_matches("W/") == etag));
+        .is_some_and(|value| value.split(',').any(|tag| (match_wildcard && tag.trim() == "*") || tag.trim().trim_start_matches("W/") == etag));
     let previous = crate::http::server::extra_response_headers();
     crate::http::server::set_extra_response_headers(format!(
         "{previous}ETag: {etag}\r\nCache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\n"
     ));
     let result = if matches {
-        crate::http::server::write_http_response(stream, 304, "Not Modified", &image.content_type, &[])
+        crate::http::server::write_http_response(stream, 304, "Not Modified", content_type, &[])
     } else {
-        crate::http::server::write_http_response(stream, 200, "OK", &image.content_type, bytes)
+        crate::http::server::write_http_response(stream, 200, "OK", content_type, bytes)
     };
     crate::http::server::set_extra_response_headers(previous);
     result

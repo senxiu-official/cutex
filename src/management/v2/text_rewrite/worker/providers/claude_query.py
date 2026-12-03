@@ -16,12 +16,13 @@ ERRORS = {
 
 async def run():
     payload = json.load(sys.stdin)
+    model = payload.get("model") or MODEL
 
     async def prompt():
         yield {"type": "user", "message": {"role": "user", "content": payload["draft"]}}
 
     options = ClaudeAgentOptions(
-        cli_path=sys.argv[1], model=MODEL, effort="low", system_prompt=payload["system"],
+        cli_path=sys.argv[1], model=model, effort="low", system_prompt=payload["system"],
         tools=[], allowed_tools=[], strict_mcp_config=True, mcp_servers={},
         setting_sources=[], plugins=[], max_turns=1, permission_mode="dontAsk",
         extra_args={"no-session-persistence": None, "no-chrome": None, "disable-slash-commands": None},
@@ -46,7 +47,7 @@ async def run():
             if message.is_error or not isinstance(message.result, str):
                 return {"Err": "upstream"}
             result = {"Ok": {"text": message.result, "model": actual_model,
-                             "requested_model": MODEL, "provider": "anthropic", "startup_ms": startup_ms}}
+                             "requested_model": model, "provider": "anthropic", "startup_ms": startup_ms}}
     return result
 
 

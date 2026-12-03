@@ -145,6 +145,8 @@ pub struct Schedule {
     pub last_run: Option<Run>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_template: Option<crate::personal_assistants::recurring::Template>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<crate::personal_assistants::recurring_health::Health>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -172,7 +174,12 @@ pub struct Run {
     pub coalesced_until: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_local: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub transient_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_evidence: Option<crate::personal_assistants::recurring_health::SubmissionEvidence>,
 }
+fn is_zero(value: &u32) -> bool { *value==0 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page<T> {

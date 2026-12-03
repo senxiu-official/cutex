@@ -292,8 +292,8 @@ fn now_rfc3339() -> String {
 
 /// Session records the daemon imports on first start
 /// (`cutex-sessions.json`), shaped like tests/queue_order_smoke.py.
-pub fn seed_sessions(home: &PrivateHome, agents: &[(&SeededAgentSpec, &FakeRuntime, &Sleeper)]) -> Vec<String> {
-    let host = cutex::platform::host::current_host_name();
+pub fn seed_sessions(home: &PrivateHome, agents: &[(&SeededAgentSpec, &FakeRuntime, &Sleeper)], host: Option<String>) -> Vec<String> {
+    let host = host.unwrap_or_else(cutex::platform::host::current_host_name);
     let mut sessions = serde_json::Map::new();
     let mut ids = Vec::new();
     for (index, (spec, fake, sleeper)) in agents.iter().enumerate() {
@@ -380,6 +380,7 @@ pub struct SeededAgentSpec {
 
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
+    pub test_host_name: Option<String>,
     /// Exact previous build for private compatibility probes only.
     pub executable: Option<PathBuf>,
     /// Matching previous MCP facade when that build is the tool caller.
@@ -404,7 +405,7 @@ pub struct DaemonOptions {
 
 impl Default for DaemonOptions {
     fn default() -> Self {
-        Self { executable: None, mcp_executable: None, ledger_enabled: true, bus: false, fake_external_input: false, wake_busy_wait_secs: None, peers: false, turn_stall_secs: None }
+        Self { test_host_name: None, executable: None, mcp_executable: None, ledger_enabled: true, bus: false, fake_external_input: false, wake_busy_wait_secs: None, peers: false, turn_stall_secs: None }
     }
 }
 
@@ -491,7 +492,7 @@ impl Daemon {
             .env("TEMP", &tmp)
             .env("TMP", &tmp)
             .env("TMPDIR", &tmp)
-            .env("HOSTNAME", cutex::platform::host::current_host_name())
+            .env("HOSTNAME", self.options.test_host_name.clone().unwrap_or_else(cutex::platform::host::current_host_name))
             .env("CUTEX_MANAGEMENT_URL", format!("http://127.0.0.1:{}", self.port))
             .stdin(Stdio::null());
         for (key, _) in std::env::vars_os() {
@@ -614,6 +615,15 @@ impl Daemon {
     /// tests/stock_task_mcp_boundary.py. Returns the parsed tool result
     /// (`content[0].text` as JSON when it is JSON) or the raw reply.
     pub fn mcp_call(&self, runtime_agent_id: &str, generation: u64, thread: &str, tool: &str, arguments: Value) -> Result<Value, String> {
+        self.mcp_call_with_token(runtime_agent_id,generation,thread,tool,arguments,&self.bus_token_from_config())
+    }
+    pub fn mcp_call_as_agent(&self, runtime_agent_id:&str, session_id:&str, generation:u64,
+        thread:&str, tool:&str, arguments:Value) -> Result<Value,String> {
+        let token = cutex::agent_bus::agent_auth::agent_credential(&self.bus_token_from_config(),runtime_agent_id,session_id);
+        self.mcp_call_with_token(runtime_agent_id,generation,thread,tool,arguments,&token)
+    }
+    fn mcp_call_with_token(&self, runtime_agent_id:&str, generation:u64, thread:&str, tool:&str,
+        arguments:Value, token:&str) -> Result<Value,String> {
         let program = option_env!("CARGO_BIN_EXE_cutex-mcp").map(PathBuf::from).unwrap_or_else(|| {
             Path::new(env!("CARGO_BIN_EXE_cutex")).with_file_name(if cfg!(windows) { "cutex-mcp.exe" } else { "cutex-mcp" })
         });
@@ -623,7 +633,7 @@ impl Daemon {
             .env("CUTEX_AGENT_ID", runtime_agent_id)
             .env("CUTEX_RUNTIME_GENERATION", generation.to_string())
             .env("CUTEX_AGENT_BUS_URL", format!("http://127.0.0.1:{}/", self.bus_port))
-            .env("CUTEX_AGENT_BUS_TOKEN", self.bus_token_from_config())
+            .env("CUTEX_AGENT_BUS_TOKEN", token)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

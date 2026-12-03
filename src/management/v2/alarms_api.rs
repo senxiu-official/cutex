@@ -287,6 +287,7 @@ fn state_reason(state: &str) -> &'static str {
     match state {
         "queued" => "queued",
         "cancelled" => "cancelled",
+        "pausedPersonalAssistant" => "paused",
         _ => "scheduled",
     }
 }
@@ -436,6 +437,7 @@ mod tests {
             receipt: None,
             last_error: None,
             last_attempt: None,
+            system_notice_data: None,
         }
     }
 

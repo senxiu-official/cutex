@@ -1,6 +1,7 @@
 use chrono::Utc;
 
 use cutex::agent_bus::model::AgentBusAgent;
+use cutex::agent_bus::ready_reconnect::ReadyReconnect;
 use cutex::agent_bus::server::{
     RegistrationCommit, RegistrationDisposition,
 };
@@ -60,6 +61,7 @@ pub(crate) fn reconcile_cutex_session_from_agent(agent: &AgentBusAgent) -> anyho
 pub(crate) fn reconcile_cutex_session_registration(
     agent: &mut AgentBusAgent,
     commit_roster: &mut RegistrationCommit<'_>,
+    ready_reconnect: Option<&ReadyReconnect>,
 ) -> anyhow::Result<RegistrationDisposition> {
     let timestamp = Utc::now().to_rfc3339();
     let host_id = current_host_name();
@@ -67,7 +69,11 @@ pub(crate) fn reconcile_cutex_session_registration(
     // durable mapping must be resolved by the no-write precheck before the
     // generic runtime-identity resolver. Nothing is published until lane
     // admission below.
-    let fast_path = registration_without_store_write(agent, &host_id, &timestamp)?;
+    let fast_path = if ready_reconnect.is_some() {
+        None
+    } else {
+        registration_without_store_write(agent, &host_id, &timestamp)?
+    };
     let target = match fast_path.as_ref() {
         Some(fast_path) => Some(fast_path.cutex_session_id.clone()),
         None => with_cutex_session_store(|store| {
@@ -90,6 +96,32 @@ pub(crate) fn reconcile_cutex_session_registration(
         Err(ReservationError::WouldBlock) => None,
         Err(error) => return Err(error.into()),
     };
+    if let (None, Some(permit)) = (&reservation, ready_reconnect) {
+        // The reconnect owns the lane and only needs to refresh the roster.
+        // Revalidate and publish under the durable store fence without
+        // rewriting the session or allowing an ordinary heartbeat through.
+        return with_locked_session_rows(&cutex_sessions_path()?, |rows| {
+            let store = rows.committed();
+            if registration_cutex_session_id(store, agent)?.as_deref() != Some(target.as_str()) {
+                return Ok(RegistrationDisposition::Deferred);
+            }
+            let Some((record, contract)) =
+                cutex::session::reviewed_registration::preserve_reviewed_groups(store, agent, &host_id)?
+            else {
+                return Ok(RegistrationDisposition::Deferred);
+            };
+            if !permit.matches(&record, agent) {
+                return Ok(RegistrationDisposition::Deferred);
+            }
+            let bundle = cutex::launch::stock::StockBundle::load_running(&contract)?;
+            super::stock_lifecycle::verify_stock_process_with_bundle(
+                record.app_server_runtime.as_ref().expect("matched Ready reconnect binding"),
+                &bundle,
+            )?;
+            commit_roster(agent)?;
+            Ok(RegistrationDisposition::Committed)
+        });
+    }
     let fast_path_was_resolved = fast_path.is_some();
     let fast_path = if reservation.is_some() && fast_path.is_some() {
         // The lane may have changed hands after the optimistic snapshot. Once

@@ -46,13 +46,16 @@ pub const CONSUME_METHOD: &str = "account/rateLimitResetCredit/consume";
 pub enum ResetCreditsRoute {
     View,
     Consume,
+    Schedule,
 }
 
 /// `(profile, route)` for `/v2/profiles/{profile}/reset-credits[/consume]`.
 pub fn parse_path(path: &str) -> Option<(String, ResetCreditsRoute)> {
     let path = path.split_once('?').map_or(path, |(path, _)| path);
     let rest = path.strip_prefix("/v2/profiles/")?;
-    let (encoded, route) = if let Some(encoded) = rest.strip_suffix("/reset-credits/consume") {
+    let (encoded, route) = if let Some(encoded) = rest.strip_suffix("/reset-credits/schedule") {
+        (encoded, ResetCreditsRoute::Schedule)
+    } else if let Some(encoded) = rest.strip_suffix("/reset-credits/consume") {
         (encoded, ResetCreditsRoute::Consume)
     } else {
         (rest.strip_suffix("/reset-credits")?, ResetCreditsRoute::View)
@@ -114,7 +117,7 @@ pub fn target_of(
     }
 }
 
-fn target(profile: &StoredAccount) -> Target {
+pub(crate) fn target(profile: &StoredAccount) -> Target {
     let claude_account = (profile.cli_kind == CliKind::Claude).then(|| {
         let account = super::profile_quota_claude::profile_account(profile);
         let kind = crate::runtime::claude_accounts::load_cached()
@@ -450,7 +453,7 @@ pub fn consume_with(
 
 /// After a reset the windows changed: re-read the quota in the background
 /// (publishes `cutex/profile/quota/updated`).
-fn refresh_quota_after(profile: &StoredAccount, target: &Target) {
+pub(crate) fn refresh_quota_after(profile: &StoredAccount, target: &Target) {
     match target {
         Target::Codex => super::profile_quota_native::spawn_refresh(profile.clone()),
         Target::Claude { account } => {
@@ -510,6 +513,7 @@ pub(super) fn handle(
         }
     };
     let target = target(&account);
+    if route == ResetCreditsRoute::Schedule { return super::reset_credit_schedule::handle(stream, request, &account, &target); }
     match (request.method.as_str(), route) {
         ("GET", ResetCreditsRoute::View) => {
             let refresh = match refresh_requested(&request.path) {

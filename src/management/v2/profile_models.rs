@@ -27,13 +27,13 @@
 //! `unavailableModels`; feature `profileCatalogOverlay`, see
 //! `profiles::catalog_overlay`.
 
-use std::net::TcpStream;
+use std::{net::TcpStream, sync::Mutex};
 
 use serde_json::{json, Map, Value};
 
 use crate::http::server::write_json_response;
 use crate::http::server::SimpleHttpRequest;
-use crate::profiles::catalog_api::{self, ModelPatch, UNSUPPORTED_MODEL_FIELDS};
+use crate::profiles::catalog_api::{self, ModelPatch, ModelVisibility, UNSUPPORTED_MODEL_FIELDS};
 use crate::profiles::settings_api;
 
 use super::profiles_api::{tri_state, visible_string};
@@ -117,6 +117,8 @@ fn string_list(value: &Value, allowed: Option<&[&str]>) -> Result<Vec<String>, S
 const MODEL_FIELDS: &[&str] = &[
     "requestModel",
     "displayName",
+    "visibility",
+    "expectedRevision",
     "contextWindow",
     "maxContextWindow",
     "restorePreservedContextWindow", "restorePreservedAutoCompaction",
@@ -151,6 +153,12 @@ pub(super) fn parse_model_patch(body: &[u8]) -> Result<ModelPatch, String> {
     for key in ["restorePreservedContextWindow","restorePreservedAutoCompaction"] {
         if body.get(key).is_some_and(|v|!v.is_boolean()){return Err(format!("{key} must be a boolean"));}
     }
+    let visibility = match body.get("visibility").map(Value::as_str) {
+        None => None,
+        Some(Some("list")) => Some(ModelVisibility::List),
+        Some(Some("hide")) => Some(ModelVisibility::Hide),
+        _ => return Err("visibility must be list or hide".into()),
+    };
     let tokens = 100_000_000;
     Ok(ModelPatch {
         validation_profile:None,
@@ -162,6 +170,8 @@ pub(super) fn parse_model_patch(body: &[u8]) -> Result<ModelPatch, String> {
             Ok(id)
         })?,
         display_name: tri_state(body, "displayName", visible_string(200))?,
+        visibility,
+        expected_revision: expected_revision(body)?.map(str::to_owned),
         context_window: tri_state(body, "contextWindow", count(tokens))?,
         max_context_window: tri_state(body, "maxContextWindow", count(tokens))?,
         auto_compact_percent: tri_state(body, "autoCompactPercent", count(100))?,
@@ -181,12 +191,24 @@ pub(super) fn parse_model_patch(body: &[u8]) -> Result<ModelPatch, String> {
     })
 }
 
+fn expected_revision(body: &Map<String, Value>) -> Result<Option<&str>, String> {
+    body.get("expectedRevision").map(|value| value.as_str().filter(|revision| {
+        revision.len() == 64 && revision.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }).ok_or_else(|| "expectedRevision must be a catalog revision".to_string())).transpose()
+}
+
+// Serialize model catalog mutations through Management, including rediscovery.
+static CATALOG_WRITES: Mutex<()> = Mutex::new(());
+
 pub(super) fn handle(
     stream: &mut TcpStream,
     request: &SimpleHttpRequest,
     profile: &str,
     route: ModelsRoute,
 ) -> anyhow::Result<()> {
+    let _write = (request.method != "GET").then(|| {
+        CATALOG_WRITES.lock().unwrap_or_else(|e| e.into_inner())
+    });
     let store = match settings_api::load_store() {
         Ok(store) => store,
         Err(e) => return error(stream, 503, "profile_store_unavailable", &format!("{e:#}")),
@@ -251,6 +273,21 @@ pub(super) fn handle(
                 Ok(patch) => patch,
                 Err(message) => return error(stream, 400, "invalid_request", &message),
             };
+            if let Some(expected) = patch.expected_revision.as_deref() {
+                let view = match catalog_api::models_resource(&account) {
+                    Ok(view) => view,
+                    Err(e) => return error(stream, 503, "catalog_unavailable", &format!("{e:#}")),
+                };
+                let current = view["models"].as_array().into_iter().flatten()
+                    .find(|row| row["id"] == model).and_then(|row| row["revision"].as_str());
+                if current != Some(expected) {
+                    return write_json_response(stream, 409, "Conflict", &json!({
+                        "ok": false,
+                        "error": {"code": "revision_conflict", "message": "model catalog row changed",
+                            "details": {"revision": current}},
+                    }));
+                }
+            }
             match catalog_api::update_model(&account, &model, &patch) {
                 Ok(created) => respond(stream, json!({ "changedModel": model, "created": created })),
                 Err(e) => error(stream, 400, "invalid_request", &format!("{e:#}")),
@@ -316,6 +353,57 @@ mod tests {
         ] {
             assert!(parse_model_patch(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn model_visibility_patch_obeys_revision_and_keeps_hidden_rows_on_profile() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let (_home, account, _bundle, _native) = crate::profiles::model_variants::store_tests::fixture();
+        let url = format!("/v2/profiles/{}/models", account.id);
+        let call = |method: &str, path: &str, body: Value| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let (profile, route) = parse_path(path).unwrap();
+            handle(&mut server, &SimpleHttpRequest {
+                method: method.into(),
+                path: path.into(),
+                headers: Default::default(),
+                body: serde_json::to_vec(&body).unwrap(),
+            }, &profile, route).unwrap();
+            drop(server);
+            let mut output = String::new();
+            client.read_to_string(&mut output).unwrap();
+            let (header, data) = output.split_once("\r\n\r\n").unwrap();
+            let status = header.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+            (status, serde_json::from_str::<Value>(data).unwrap())
+        };
+        let (status, before) = call("GET", &url, Value::Null);
+        assert_eq!(status, 200);
+        assert_eq!(before["modelVisibilitySupported"], true);
+        let row = &before["models"][0];
+        assert_eq!(row["visibility"], "list");
+        assert_eq!(row["visibilityOwnerSet"], false);
+        let rev = &row["revision"];
+        let model = format!("{url}/gpt-6-astra");
+        let (status, hidden) = call("PATCH", &model, json!({"expectedRevision":rev,"visibility":"hide"}));
+        assert_eq!(status, 200, "{hidden}");
+        let hidden_row = &hidden["models"][0];
+        assert_eq!(hidden_row["visibility"], "hide");
+        assert_eq!(hidden_row["visibilityOwnerSet"], true);
+        assert_ne!(&hidden_row["revision"], rev);
+        let (status, stale) = call("PATCH", &model, json!({"expectedRevision":rev,"visibility":"list"}));
+        assert_eq!(status, 409);
+        assert_eq!(stale["error"]["code"], "revision_conflict");
+        assert_eq!(stale["error"]["details"]["revision"], hidden_row["revision"]);
+        let (_, persisted) = call("GET", &url, Value::Null);
+        assert_eq!(persisted["models"][0]["visibility"], "hide");
+        let (status, shown) = call("PATCH", &model, json!({"expectedRevision":hidden_row["revision"],"visibility":"list"}));
+        assert_eq!(status, 200, "{shown}");
+        assert_eq!(shown["models"][0]["visibility"], "list");
+        assert_eq!(shown["models"][0]["visibilityOwnerSet"], true);
     }
 
     #[test]

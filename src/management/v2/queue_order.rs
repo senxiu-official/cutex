@@ -1,9 +1,12 @@
 //! Atomic shared admission reordering and immediate owner delivery.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 
 use super::model::EventCorrelation;
 use super::repository::EventRepository;
+use super::session_coordination::ReservationError;
 use super::server::{
     allowed_params, append_cutex_event, exact_params, invalid_user_input_error,
     persistence_user_input_error, post_operation_persistence_error, queue_not_found_error,
@@ -38,7 +41,7 @@ pub type QueueSteerHandler = fn(
 pub(super) fn dispatch(
     events: &EventRepository,
     queue: &UserInputRepository,
-    steer: impl FnOnce(
+    mut steer: impl FnMut(
         &UserInputSubmitCommand,
         bool,
         &Value,
@@ -48,9 +51,55 @@ pub(super) fn dispatch(
     request: &ValidatedCutexRequest,
 ) -> Result<Value, UserInputExecutionError> {
     let lock = session_input_lock(session_id).map_err(persistence_user_input_error)?;
-    let _guard = lock.lock().map_err(|_| {
-        persistence_user_input_error(anyhow::anyhow!("session input lock poisoned"))
-    })?;
+    let mut result = {
+        let _guard = lock.lock().map_err(|error| persistence_user_input_error(error.into()))?;
+        dispatch_in_lane(events, queue, &mut steer, session_id, session, request)
+    };
+    if request.method != STEER_METHOD || !result.as_ref().is_err_and(steer_admission_busy) {
+        return result;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut delay = Duration::from_millis(50);
+    loop {
+        // Leave the lane free for native events and queue changes. The next
+        // attempt checks the original item and revision before calling native.
+        std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        if Instant::now() >= deadline {
+            return result;
+        }
+        delay = (delay * 2).min(Duration::from_millis(200));
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(ReservationError::WouldBlock) => continue,
+            Err(error) => return Err(persistence_user_input_error(error.into())),
+        };
+        result = dispatch_in_lane(events, queue, &mut steer, session_id, session, request);
+        if !result.as_ref().is_err_and(steer_admission_busy) {
+            return result;
+        }
+    }
+}
+
+fn steer_admission_busy(error: &UserInputExecutionError) -> bool {
+    error.code == "steer_unavailable"
+        && error.retryable
+        && !error.outcome_unknown
+        && error.details["reason"].as_str() == Some("admissionBusy")
+}
+
+fn dispatch_in_lane(
+    events: &EventRepository,
+    queue: &UserInputRepository,
+    steer: impl FnOnce(
+        &UserInputSubmitCommand,
+        bool,
+        &Value,
+    ) -> Result<UserInputSubmitExecution, UserInputExecutionError>,
+    session_id: &str,
+    session: &Value,
+    request: &ValidatedCutexRequest,
+) -> Result<Value, UserInputExecutionError> {
     match request.method.as_str() {
         MOVE_METHOD => {
             let params = exact_params(
@@ -83,6 +132,9 @@ pub(super) fn dispatch(
             Ok(json!({"admission": admission}))
         }
         STEER_METHOD => {
+            super::queue_pause::require_owner_for_stopped_queue(
+                queue, session_id, crate::management::users::caller_is_owner(),
+            )?;
             let params = allowed_params(
                 &request.params,
                 &["queueId", "expectedRevision"],
@@ -499,6 +551,83 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn queue_steer_retries_definite_admission_busy_with_the_original_item() {
+        let f = Fixture::new();
+        let item = f.enqueue("b");
+        let request = f.request(STEER_METHOD, json!({
+            "queueId": item.queue_id,
+            "expectedRevision": item.revision,
+            "expectedTurnId": "turn",
+            "ifIdle": "fail",
+        }));
+        let mut attempts = 0;
+        let result = dispatch(&f.events, &f.queue, |command, start_if_idle, _| {
+            attempts += 1;
+            assert_eq!(command.params.client_user_message_id, "b");
+            assert_eq!(command.params.expected_turn_id.as_deref(), Some("turn"));
+            assert!(!start_if_idle);
+            if attempts == 1 {
+                return Err(steer_unavailable("admissionBusy"));
+            }
+            Ok(UserInputSubmitExecution {
+                disposition: UserInputDisposition::Steered,
+                app_server_accepted: true,
+                native_request_id: Some(json!("native-1")),
+                native_method: Some("turn/steer".into()),
+                turn_id: Some("turn".into()),
+                queue: None,
+                queue_paused: false,
+                passive_notes: None,
+                join_refusal: None,
+                queued_reason: None,
+            })
+        }, "session", &json!({"native":{"threadId":"thread"}}), &request).unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(result["disposition"], "steered");
+        assert!(f.list().1.is_empty());
+        assert_eq!(f.events().len(), 2);
+    }
+
+    #[test]
+    fn queue_steer_releases_lane_and_rechecks_item_before_retry() {
+        let f = Fixture::new();
+        let item = f.enqueue("b");
+        let request = f.request(STEER_METHOD, json!({
+            "queueId": item.queue_id,
+            "expectedRevision": item.revision,
+        }));
+        let lane = session_input_lock("session").unwrap();
+        let (begin, ready) = std::sync::mpsc::channel();
+        let mut attempts = 0;
+        let error = std::thread::scope(|scope| {
+            let remove_lane = &lane;
+            let queue = &f.queue;
+            let queued = &item;
+            scope.spawn(move || {
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                let _guard = remove_lane.lock().unwrap();
+                assert!(queue.remove("session", &queued.queue_id, queued.revision).unwrap().is_some());
+            });
+            dispatch(&f.events, &f.queue, |_, _, _| {
+                attempts += 1;
+                assert_eq!(attempts, 1, "the removed item must never be sent");
+                begin.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while lane.snapshot().unwrap().waiting == 0 {
+                    assert!(Instant::now() < deadline, "queue removal did not reach the lane");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(steer_unavailable("admissionBusy"))
+            }, "session", &json!({"native":{"threadId":"thread"}}), &request)
+        }).unwrap_err();
+
+        assert_eq!(error.code, "queue_item_not_found");
+        assert_eq!(attempts, 1);
+        assert!(f.events().is_empty());
     }
 
     #[test]

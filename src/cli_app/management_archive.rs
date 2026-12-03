@@ -35,6 +35,9 @@ pub(super) fn mutate_management_v2_archive(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, UserInputExecutionError> {
+    if let Err(error)=cutex::personal_assistants::boundaries::individual_session(cutex_session_id) {
+        return Err(UserInputExecutionError{stage:"route".into(),code:"personal_assistant_lifecycle_managed".into(),message:error.to_string(),retryable:false,details:serde_json::json!({"cutexSessionId":cutex_session_id}),outcome_unknown:false});
+    }
     match method {
         "cutex/session/retire" => mutate_retire(cutex_session_id, params),
         "cutex/session/restore" => mutate_restore(cutex_session_id, params),

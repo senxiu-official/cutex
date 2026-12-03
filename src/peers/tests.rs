@@ -17,6 +17,12 @@ pub(crate) fn peer() -> store::Peer {
         inbound_token_sha256: String::new(),
         policy: Default::default(),
         policy_revision: 1,
+        mention_grant_revision: None,
+        owner_pair_epoch: None,
+        owner_pair_confirmed: false,
+        pa_scopes: Default::default(),
+        pa_outgoing: Default::default(),
+        pa_catalog: None,
         protocol: 1,
         created_at: now(),
         last_seen_at: None,
@@ -191,6 +197,7 @@ pub(super) fn remote_record() -> (AskState, AskRecord, store::Peer) {
         label: p.label.clone(),
         target_name: "worker".into(),
         request: model::Create {
+            mention_grant_id: None,
             requester: model::Requester {
                 cutex_session_id: "director".into(),
                 name: None,
@@ -647,4 +654,35 @@ fn peer_schemas_accept_actual_wire_shapes() {
         "askSummary",
         &crate::asks::view::summary(&s, &a),
     );
+}
+#[test]
+fn mention_grants_revision_tracks_authority_and_preserves_legacy_policy_revision() {
+    let dir = std::env::temp_dir().join(format!("xhost-grant-revision-{}", uuid::Uuid::new_v4()));
+    let store = store::Store::at(dir.join("runtime/peers"));
+    let mut original = peer();
+    original.policy_revision = 11;
+    let id = original.peer_id.clone();
+    store.insert(original, &token::generate()).unwrap();
+    let revision = || store.get(&id).unwrap().grant_revision();
+    assert_eq!(revision(), 11);
+    store.with(|state| {
+        let peer = state.peers.get_mut(&id).unwrap();
+        peer.policy.inbound.max_open_asks += 1;
+        peer.policy_revision += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(revision(), 11);
+    store.with(|state| {
+        let peer = state.peers.get_mut(&id).unwrap();
+        peer.policy.inbound.exports.push(policy::Export::Agent { agent: "new".into() });
+        peer.policy_revision += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(revision(), 12);
+    for enabled in [false, true] {
+        store.with(|state| {state.peers.get_mut(&id).unwrap().enabled = enabled; Ok(())}).unwrap();
+    }
+    assert_eq!(revision(), 14);
+    assert!(store.get(&id).unwrap().view().get("mentionGrantRevision").is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }

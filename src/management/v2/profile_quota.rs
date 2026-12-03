@@ -104,6 +104,9 @@ pub struct ProfileGauges {
 
 /// r290 P12: local snapshot only; management's refreshers own upstream polling.
 pub fn cached_gauges(account:&crate::profiles::model::StoredAccount)->anyhow::Result<ProfileGauges> {
+    if account.cli_kind == crate::profiles::model::CliKind::Antigravity {
+        return Ok(ProfileGauges { gauges: crate::runtime::antigravity::quota_gauges(false)?, native_quota: None, source: Some("antigravity") });
+    }
     let now=chrono::Utc::now().timestamp();
     let (gauges,source)=if super::profile_quota_native::native_quota_applies(account) {
         (super::profile_quota_native::load_at(&super::profile_quota_native::store_dir()?,&account.id).unwrap_or_default().gauges(now,super::profile_quota_native::display_interval_secs()),Some("native"))
@@ -119,6 +122,9 @@ pub fn cached_gauges(account:&crate::profiles::model::StoredAccount)->anyhow::Re
 
 /// Read a profile's gauges (`refresh` = force an upstream read now).
 pub fn read_gauges(account: &crate::profiles::model::StoredAccount, refresh: bool) -> anyhow::Result<ProfileGauges> {
+    if account.cli_kind == crate::profiles::model::CliKind::Antigravity {
+        return Ok(ProfileGauges { gauges: crate::runtime::antigravity::quota_gauges(refresh)?, native_quota: None, source: Some("antigravity") });
+    }
     // Precedence: an enabled quota-config (HTTP reader) wins; native
     // rate limits serve ChatGPT-login profiles without one.
     let native = super::profile_quota_native::native_quota_applies(account);
@@ -209,6 +215,15 @@ pub(super) fn handle(
             )
         }
     };
+    if account.cli_kind == crate::profiles::model::CliKind::Antigravity {
+        if crate::management::users::current_principal().is_some_and(|principal| !principal.is_owner()) {
+            return super::server::write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "Antigravity subscription belongs to the host owner", false, json!({}));
+        }
+        if route == ProfileQuotaRoute::Config && request.method == "PUT" {
+            return bad_request(stream, "Antigravity quota comes from the official CLI");
+        }
+    }
     match (request.method.as_str(), route) {
         ("GET", ProfileQuotaRoute::Gauges) => {
             let refresh = match refresh_requested(&request.path) {

@@ -2056,8 +2056,8 @@ def execute_formal_upgrade(host: FormalHost, docs: dict, fixture: dict, blobs: d
 
 
 def execute_formal_cases(args: argparse.Namespace, docs: dict) -> dict:
-    require(args.from_release == "0.2.5" and args.to_release == "0.2.6" and docs["expectedClass"] == "one-way",
-            "failure cases require the exact public 0.2.5 -> 0.2.6 one-way transition")
+    require((args.from_release, args.to_release) in {("0.2.5", "0.2.6"), ("0.2.6", "0.2.7")} and docs["expectedClass"] == "one-way",
+            "failure cases require a supported one-way public transition")
     result = None
     faults = []
     # A stopped service can leave connections in TIME_WAIT. Give each fixture

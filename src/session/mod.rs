@@ -18,6 +18,7 @@ pub mod im_bridge;
 pub mod im_exposure_migration;
 pub mod list_projection;
 pub mod metadata;
+pub mod pa_self_effects;
 pub mod model;
 pub mod offline_reconciliation;
 pub mod projection;

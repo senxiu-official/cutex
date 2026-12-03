@@ -343,6 +343,9 @@ fn runtimes_group_agents_by_native_version_and_claude_runtime() {
 
     let claude = serde_json::to_value(&built.claude).unwrap();
     assert_eq!(claude[0]["release"], "claude-r5");
+    assert_eq!(claude[0]["displayVersion"], "r5");
+    assert!(claude[0].get("cliVersion").is_none());
+    assert!(native[0].get("displayVersion").is_none());
     assert_eq!(claude[0]["selected"], true);
     assert_eq!(claude[0]["path"], "cute-claude");
     assert_eq!(claude[0]["agentCount"], 1);

@@ -177,7 +177,7 @@ impl AutomaticInputQueue {
         asks: &AskState,
         bus: &AgentBusMessageRepository,
     ) -> anyhow::Result<Vec<Candidate>> {
-        self.pending_for_boundary(session, asks, bus, false)
+        self.pending_for_boundary(session, asks, bus, false, false)
     }
 
     /// A receive committed between the two source reads invalidates the scan.
@@ -187,11 +187,12 @@ impl AutomaticInputQueue {
         store: &AskStore,
         bus: &AgentBusMessageRepository,
         rides_start: bool,
+        pausing_tells: bool,
     ) -> anyhow::Result<Option<(std::sync::Arc<AskState>, Vec<Candidate>)>> {
         for _ in 0..2 {
             let lower = hot_store::automatic_input_order::watermark(&self.database)?;
             let asks = store.shared()?;
-            let candidates = self.pending_for_boundary(session, &asks, bus, rides_start)?;
+            let candidates = self.pending_for_boundary(session, &asks, bus, rides_start, pausing_tells)?;
             if hot_store::automatic_input_order::watermark(&self.database)? == lower {
                 return Ok(Some((asks, candidates)));
             }
@@ -234,9 +235,10 @@ impl AutomaticInputQueue {
         asks: &AskState,
         bus: &AgentBusMessageRepository,
         rides_start: bool,
+        pausing_tells: bool,
     ) -> anyhow::Result<Vec<Candidate>> {
-        let mut candidates = bus.ordinary_automatic_inputs(session, asks)?;
-        if result_lane_open(asks, session, rides_start) {
+        let mut candidates = bus.ordinary_automatic_inputs(session, asks, pausing_tells)?;
+        if !pausing_tells && result_lane_open(asks, session, rides_start) {
             candidates.extend(asks.deliveries.values().filter_map(|delivery| {
                 if !crate::asks::returns::ordinary_automatic_result(asks, session, delivery) {
                     return None;

@@ -440,7 +440,8 @@ fn bounded_bus_all_optional_fields_match_full_mode_rows_in_both_directions() {
         runtime: Some("claude".into()),
     });
     meta.delivered_at = Some("2026-11-16T00:01:00Z".into());
-    meta.facts = crate::agent_bus::model::AgentSenderFacts {
+    meta.facts = crate::agent_bus::model::AgentSenderFacts { owner_image_refs:vec![],
+        mention_grant_contact: false,
         narrower_capabilities: true,
         reply_only: true,
         wake_chain: Some(2),

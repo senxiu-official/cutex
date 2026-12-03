@@ -137,6 +137,15 @@ pub(super) fn dispatch_owner_submit(
             .map_err(|error|super::input_ledger::route_error("input_disposed",error.to_string(),false))?;
     }
     let request = owner_starts_offline(owner.is_some() && crate::management::users::caller_is_owner() && super::input_ledger::enabled(), request);
+    if request.params.get("mentionGrants").is_some() {
+        let full_owner = owner.is_some() && crate::management::users::caller_is_owner()
+            && crate::management::listeners::current_client_token()
+                .is_none_or(|t|t.scope==crate::management::client_tokens::DeviceScope::Full);
+        let _claim=request.params.get("clientUserMessageId").and_then(Value::as_str)
+            .map(|id|super::mention_grants::claim_input(cutex_session_id,id,true)).transpose()?;
+        return super::mention_grants::submit(event_repository, cutex_session_id, &request, full_owner,
+            |clean| dispatch(event_repository, context, owner, cutex_session_id, session, clean));
+    }
     dispatch(event_repository, context, owner, cutex_session_id, session, &request)
 }
 

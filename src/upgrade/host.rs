@@ -296,13 +296,13 @@ impl Host for RealHost {
     }
 
     fn prepare_older_stores(&self, displaced: &Path, target: &str) -> anyhow::Result<Vec<String>> {
-        super::older_stores::prepare(&self.home, displaced, target)
+        super::older_stores::prepare(&self.home, displaced, rewrite_rollback_target(&self.layout, target))
     }
 
     fn rollback_prep(&self, target: &str, migrations: &[Migration]) -> anyhow::Result<Vec<String>> {
         // Refuse incompatible state before the runner stops services or backs up.
         // prepare_older_stores repeats the check after writers have stopped.
-        super::older_stores::preflight_rollback(&self.home, target)?;
+        super::older_stores::preflight_rollback(&self.home, rewrite_rollback_target(&self.layout, target))?;
         // No release so far ships a rollback-preparation step; a one-way
         // migration is the only known hazard.
         Ok(migrations
@@ -329,6 +329,14 @@ impl Host for RealHost {
 
     fn now(&self) -> Instant {
         Instant::now()
+    }
+}
+
+fn rewrite_rollback_target<'a>(layout: &Layout, target: &'a str) -> &'a str {
+    if crate::management::v2::text_rewrite::uses_r297_template_format(layout, target) {
+        "r297"
+    } else {
+        target
     }
 }
 

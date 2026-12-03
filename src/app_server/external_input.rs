@@ -16,6 +16,15 @@ use crate::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
 use crate::launch::stock::{ExternalInputBinding, StockBundle};
 use crate::session::model::CutexAppServerRuntimeBinding;
 
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+pub struct ExternalImageOrigin {pub kind:String, pub session_id:String, pub message_id:String}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+pub struct ExternalImage {
+    pub attachment_ref:String, pub mime:String, pub size:u64, pub sha256:String, pub local_path:PathBuf,
+    pub origin:ExternalImageOrigin,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
@@ -38,6 +47,8 @@ pub enum Delivery {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub images: Vec<ExternalImage>,
     pub id: String,
     pub source: Source,
     #[serde(rename = "type")]
@@ -90,6 +101,22 @@ fn framed(domain: &[u8], fields: &[&str]) -> Sha256 {
 }
 impl Envelope {
     pub fn digest(&self) -> String {
+        if self.version == 3 {
+            let mut h = framed(b"codex:external-input:v3\0",&[
+                &self.owner_id,&self.thread_id,&self.message.id,
+                match self.message.source.kind {SourceKind::Agent=>"agent",SourceKind::Service=>"service"},
+                &self.message.source.id,&self.message.event_type,
+                match self.message.delivery {Delivery::AfterTurn=>"after_turn",Delivery::Passive=>"passive",Delivery::Soon=>"soon"}, &self.message.text]);
+            fn append(h:&mut Sha256,s:&str){h.update((s.len() as u64).to_be_bytes());h.update(s.as_bytes());}
+            let view=match &self.view {Some(v)=>match v.canonical_json(){Ok(v)=>v,Err(_)=>return String::new()},None=>"null".into()};
+            append(&mut h,&view);
+            h.update((self.message.images.len() as u64).to_be_bytes());
+            for image in &self.message.images {
+                for value in [&image.attachment_ref,&image.mime,&image.size.to_string(),&image.sha256,
+                    &image.origin.kind,&image.origin.session_id,&image.origin.message_id] {append(&mut h,value);}
+            }
+            return format!("{:x}",h.finalize());
+        }
         if self.version == 2 {
             // Invalid views have no digest; validate reports the precise error
             // before comparison. Do not truncate or normalize invalid data.
@@ -148,13 +175,27 @@ impl Envelope {
     /// a too long text is fitted (moved to a document) before it is frozen.
     pub fn validate_shape(&self) -> anyhow::Result<()> {
         ensure!(
-            matches!(self.version, 1 | 2),
+            matches!(self.version, 1 | 2 | 3),
             "unsupported ExternalInput version"
         );
         ensure!(
-            self.version == 2 || self.view.is_none(),
+            self.version >= 2 || self.view.is_none(),
             "v1 cannot carry structured view"
         );
+        ensure!((self.version==3) == !self.message.images.is_empty(),"image envelope version mismatch");
+        if self.version==3 {
+            ensure!(self.message.source.kind==SourceKind::Agent && self.message.delivery!=Delivery::Soon && self.message.images.len()<=8,"invalid image envelope");
+            let mut seen=std::collections::HashSet::new();
+            for image in &self.message.images {
+                let id=image.attachment_ref.strip_prefix("cutex:attachment/").context("invalid image reference")?;
+                ensure!(uuid::Uuid::parse_str(id).is_ok_and(|u|u.to_string()==id) && seen.insert(id),"invalid image reference");
+                digest_hex(&image.sha256)?;
+                ensure!(image.size>0 && image.size<=8*1024*1024 && image.local_path.is_absolute() &&
+                    matches!(image.mime.as_str(),"image/png"|"image/gif"|"image/jpeg"|"image/webp") &&
+                    image.origin.kind=="owner" && image.origin.session_id==self.message.source.id,"invalid image metadata");
+                bounded(&image.origin.message_id,256)?;
+            }
+        }
         if let Some(view) = &self.view {
             view.canonical_json()?;
         }
@@ -261,6 +302,8 @@ pub enum ProcessingState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HoldReason {
+    #[serde(rename="attachmentUnavailable")]
+    AttachmentUnavailable,
     CanonicalSizePolicy,
     PlanMode,
     Interrupted,
@@ -628,6 +671,31 @@ fn occurrence_in(
 }
 const STATUS_CHANGED: &str = "thread/externalInput/statusChanged";
 
+pub const TURN_NOTICE_METHOD: &str = "thread/externalInput/turnNotice";
+
+pub fn supports_turn_notice(capabilities: &serde_json::Value) -> bool {
+    capabilities["externalInputTurnNotice"].as_u64() == Some(1)
+}
+
+pub fn send_turn_notice(
+    binding: &ExternalInputBinding,
+    turn: &str,
+    notice: &str,
+    text: &str,
+    request: impl FnOnce(serde_json::Value) -> anyhow::Result<serde_json::Value>,
+) -> anyhow::Result<bool> {
+    let reply = request(serde_json::json!({
+        "version": 1, "ownerId": binding.owner_id, "threadId": binding.thread_id,
+        "runtimeGeneration": binding.runtime_generation, "turnId": turn, "noticeId": notice,
+        "text": text,
+    }))?;
+    ensure!(reply["version"] == 1 && reply["ownerId"] == binding.owner_id
+         && reply["threadId"] == binding.thread_id
+         && reply["runtimeGeneration"] == binding.runtime_generation && reply["turnId"] == turn,
+        "project pause notice response binding changed");
+    reply["accepted"].as_bool().context("invalid project pause notice receipt")
+}
+
 impl ExternalInputClient {
     /// Persistent RPC-only control connection. The managed runtime owner still
     /// processes the authoritative event/approval stream; this connection must
@@ -643,12 +711,14 @@ impl ExternalInputClient {
 
     fn connect_with_control_drain(path: &Path, owner: &str, generation: u64, control: bool) -> anyhow::Result<Self> {
         let contract = crate::session::store::with_cutex_session_store_at(path, |store| {
-            store
-                .sessions
-                .get(owner)
-                .and_then(|r| r.explicit_launch.clone())
-        })?
-        .context("ingress explicit launch absent")?;
+            let record = store.sessions.get(owner).context("ingress owner absent")?;
+            ensure!(
+                record.runtime_generation == generation && record.app_server_launch_claim_id.is_none(),
+                "ingress owner stale/archived/not ready"
+            );
+            record.app_server_runtime.as_ref().context("ingress runtime offline")?;
+            record.explicit_launch.clone().context("ingress explicit launch absent")
+        })??;
         let artifacts = PinnedArtifacts::load(contract)?;
         let (binding, runtime) = occurrence(path, owner, generation, &artifacts)?;
         let endpoint = super::runtime::endpoint_from_runtime_binding(&runtime)?;
@@ -856,6 +926,25 @@ impl ExternalInputClient {
     /// The runtime takes v2 envelopes (structured `view`): `initialize`
     /// lists `externalInputVersions` with 2 (cute-codex r35+; both the queue
     /// and the exclusive-admission paths accept them).
+    pub fn model_accepts_images(&self, model: Option<&str>) -> bool {
+        let Some(model)=model.filter(|name| !name.is_empty()) else {return false};
+        if !self.supports_image_input(){return false}
+        let mut cursor=serde_json::Value::Null;
+        let mut seen=std::collections::HashSet::new();
+        loop {
+            let Ok(page)=self.request("model/list",serde_json::json!({"cursor":cursor,"limit":100})) else {return false};
+            let Some(models)=page["data"].as_array() else {return false};
+            if let Some(row)=models.iter().find(|r|r["model"].as_str()==Some(model)){
+                return row["inputModalities"].as_array().is_some_and(|m|m.iter().any(|s|s=="image"));
+            }
+            let Some(next)=page["nextCursor"].as_str().filter(|s|!s.is_empty()) else {return false};
+            if !seen.insert(next.to_owned()) {return false}
+            cursor=serde_json::json!(next);
+        }
+    }
+    pub fn supports_image_input(&self) -> bool {
+        self.supports_structured_view() && self.initialize_response()["externalInputImagesV1"] == true
+    }
     pub fn supports_structured_view(&self) -> bool {
         structured_view_supported(self.initialize_response())
     }
@@ -876,7 +965,9 @@ impl ExternalInputClient {
     fn submit_exclusive_with(&self, envelope: &Envelope, stop_answer: bool) -> anyhow::Result<ExclusiveSubmit> {
         ensure!(self.supports_exclusive_turn(), "native exclusive admission (N1) unavailable");
         envelope.validate()?;
-        exclusive_envelope_allowed(envelope, self.supports_structured_view())?;
+        if envelope.version==3 {
+            ensure!(self.supports_image_input() && envelope.message.delivery==Delivery::AfterTurn,"exclusive image admission unavailable");
+        } else { exclusive_envelope_allowed(envelope, self.supports_structured_view())?; }
         ensure!(
             envelope.owner_id == self.binding.owner_id
                 && envelope.thread_id == self.binding.thread_id
@@ -936,6 +1027,18 @@ impl ExternalInputClient {
         params["turnId"] = serde_json::Value::from(turn_id);
         self.request("thread/externalInput/interrupt", params)
     }
+    pub fn turn_notice(&self, turn: &str, notice: &str, text: &str) -> anyhow::Result<bool> {
+        if !supports_turn_notice(self.initialize_response()) {
+            return Ok(false);
+        }
+        self.fence()?;
+        send_turn_notice(&self.binding, turn, notice, text, |params| {
+            Ok(self.client.handle().request_with_timeout(
+                TURN_NOTICE_METHOD, params, Duration::from_secs(2),
+            )?)
+        })
+    }
+
     pub fn status(&self, keys: &[MessageKey]) -> anyhow::Result<Response> {
         ensure!(
             !keys.is_empty() && keys.len() <= 100,

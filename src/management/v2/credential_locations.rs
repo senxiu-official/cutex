@@ -102,6 +102,7 @@ pub(super) const CUTEX_TREES: &[&str] = &[
     "claude-home",
     "runtime/login",
     "runtime/profile-link",
+    crate::personal_assistants::calendar_subscription::CREDENTIAL_TREE,
     "management-relay",
     "pan",
 ];

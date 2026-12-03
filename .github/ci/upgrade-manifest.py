@@ -50,7 +50,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-PLATFORMS = ("linux-x64", "windows-x64")
+PLATFORMS = ("linux-x64", "windows-x64", "darwin-arm64")
 LABEL = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 COMPONENT_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 CLAUDE_RUNTIME_VERSION = re.compile(r"^claude-r[0-9]+$")

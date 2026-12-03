@@ -284,6 +284,10 @@ pub struct GateRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Activity {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continuation_tool_effect: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub continuation_tool_digests: std::collections::BTreeSet<String>,
     // r290 P6: keyed by native item id, scoped to this attempt's bound turn.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub in_flight_tools: std::collections::BTreeMap<String, String>,
@@ -1233,6 +1237,8 @@ pub enum DeliveryState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliveryRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<super::continuation::Actor>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub notice_ref: Option<String>,
     /// Frozen payload survives the bounded per-ask notice history.

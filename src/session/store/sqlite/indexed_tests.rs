@@ -645,6 +645,62 @@ fn keyed_cache_pages_and_cross_process_tombstones() {
 }
 
 #[test]
+fn stock_rechecks_only_materialize_target_evidence() {
+    let f = fixture(1180);
+    let key = "cutex.active-0000";
+    let other = "cutex.active-0001";
+    let target = get_at(&f.path, key).unwrap().unwrap();
+    for (action, id) in [("target", key), ("other", other)] {
+        let receipt = super::super::tests::runtime_receipt(action, id);
+        put_receipt_at::<ExplicitLaunch>(&f.path, action, Some(receipt)).unwrap();
+    }
+    FULL_READS.with(|count| count.set(0));
+    let evidence = stock_evidence_at(&f.path, &target, &[], Some("runtime")).unwrap();
+    assert_eq!(evidence.sessions.len(), 1);
+    assert_eq!(evidence.explicit_launch_receipts.len(), 1);
+    assert!(evidence.explicit_launch_receipts.contains_key("target"));
+    let evidence = stock_evidence_at(&f.path, &target, &["other"], None).unwrap();
+    assert!(evidence.explicit_launch_receipts.contains_key("other"));
+    assert_eq!(FULL_READS.with(|count| count.get()), 0);
+
+    let mut stale = (*target).clone();
+    stale.revision += 1;
+    assert!(stock_evidence_at(&f.path, &stale, &[], None)
+        .unwrap_err().is::<crate::asks::pause_admission::Deferred>());
+}
+
+#[test]
+fn stock_rechecks_adoption_aliases_and_retired_native_matches() {
+    let f = fixture(1180);
+    let alias = "018e0000-0000-7000-8000-0000c0004901";
+    let display = "cutex.active-0000";
+    let named = "cutex.active-0001";
+    let retired = "cutex.retired-000000";
+    crate::session::store::update_session_row(&f.path, display, |row| {
+        row.display_name_hint = Some(alias.to_string());
+        Ok(())
+    }).unwrap();
+    crate::session::store::update_session_row(&f.path, named, |row| {
+        row.thread_name = Some(alias.to_string());
+        Ok(())
+    }).unwrap();
+    crate::session::store::update_session_row(&f.path, retired, |row| {
+        row.codex_session_id = Some(alias.to_string());
+        Ok(())
+    }).unwrap();
+
+    FULL_READS.with(|count| count.set(0));
+    let observed = adoption_evidence_at(&f.path, alias, "new").unwrap().unwrap();
+    assert_eq!(observed.sessions.len(), 3);
+    assert!(observed.sessions.contains_key(display));
+    assert!(observed.sessions.contains_key(named));
+    assert!(observed.sessions[retired].is_retired());
+    let latest = adoption_evidence_at(&f.path, alias, "new").unwrap().unwrap();
+    assert_eq!(latest.sessions, observed.sessions);
+    assert_eq!(FULL_READS.with(|count| count.get()), 0);
+}
+
+#[test]
 fn prepared_claim_check_and_receipt_writes_never_load_other_receipts() {
     use crate::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
     let f = fixture(1180);

@@ -222,7 +222,14 @@ mod tests {
 
     fn resume_handlers() -> AgentBusRequestHandlers {
         AgentBusRequestHandlers {
-            reconcile_registration_agent: |_, _| anyhow::bail!("unused"),
+            personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
+            pa_read_accepts_images: |_,_,_| false,
+            personal_assistant_runtime_status: |_| Ok(None),
+            personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
+            plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
+            personal_assistant_standalone_archive: |_, _| anyhow::bail!("unused PA standalone archive"),
+            personal_assistant_project_helper: |_,_,_| anyhow::bail!("unused PA helper fixture"),
+            reconcile_registration_agent: |_, _, _| anyhow::bail!("unused"),
             reconcile_agent: |_| anyhow::bail!("unused"),
             redrive_ordinary_messages: |_| Ok(0),
             send_payload_response: |_, _| anyhow::bail!("unused"),
@@ -236,6 +243,7 @@ mod tests {
                     "result":{"kind":"created","agent":{"cutex_session_id":AGENT}}}}}))
             },
             managed_archive: |_, _| panic!("unused"),
+            member_settings: |_,_| panic!("unexpected member settings"),
             automatic_managed_online: |_, _| anyhow::bail!("unused"),
             job_service_completion: |_, _, _| anyhow::bail!("unused"),
             job_service_completion_query: |_, _| anyhow::bail!("unused"),

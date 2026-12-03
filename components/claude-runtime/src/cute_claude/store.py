@@ -412,7 +412,7 @@ class Store:
         taken = []
         rows = self.db.execute("""SELECT * FROM notes WHERE thread_id=? AND state='pending' AND
             (? IS NULL OR (json_extract(payload,'$.metadata.automaticNoteBatch') IS NOT NULL)=?)
-            AND (? IS NOT 1 OR json_extract(payload,'$.metadata.automaticNoteStartOnly') IS NULL)
+            AND (? IS NULL OR json_extract(payload,'$.metadata.automaticNoteStartOnly') IS NULL)
             ORDER BY seq""", (tid, automatic_only, automatic_only, automatic_only)).fetchall()
         for row in rows:
             payload = json.loads(row["payload"])
@@ -450,6 +450,9 @@ class Store:
         native = payload.get('metadata', {}).get('nativeExternalInput') is True
         kind = "message" if payload.get("eventType") == "agent_message" and not native else payload.get("eventType")
         output = {"source": payload["source"], "type": kind, "text": payload["text"]}
+        if payload.get('externalImages'):
+            output['attachments'] = [{key: image[key] for key in ('attachmentRef', 'mime', 'size', 'origin')}
+                                     for image in payload['externalImages']]
         return {"type": "functionCallOutput", "id": mid, "name": "external_event", "namespace": "external",
                 "output": json.dumps(output, ensure_ascii=False, separators=(",", ":")),
                 "externalInputView": payload.get("view")}
@@ -623,8 +626,11 @@ class Store:
         return [frame for _, frame in self._turn_notes(turn_id)]
 
     def _turn_notes(self, turn_id: str) -> list[tuple[str, str]]:
+        return [(mid, self.project_input(payload)[0]['text']) for mid, payload in self.turn_note_payloads(turn_id)]
+
+    def turn_note_payloads(self, turn_id: str) -> list[tuple[str, dict]]:
         rows = self.db.execute("SELECT message_id,payload FROM notes WHERE turn_id=? AND state='injected' ORDER BY seq", (turn_id,)).fetchall()
-        return [(row['message_id'], self.project_input(json.loads(row['payload']))[0]["text"]) for row in rows]
+        return [(row['message_id'], json.loads(row['payload'])) for row in rows]
 
     def turn_source(self, turn_id: str) -> dict | None:
         """Who started a turn: {kind, id, name} of its input; None if unknown."""

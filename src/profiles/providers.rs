@@ -493,6 +493,7 @@ pub fn family_label(id: &str) -> String {
 
 /// `(providerFamily, providerFamilyLabel)` of a stored profile.
 pub fn provider_family(account: &StoredAccount) -> (String, String) {
+    if account.cli_kind == CliKind::Antigravity { return ("google-antigravity".into(), "Google Antigravity".into()); }
     if account.cli_kind == CliKind::Dsh {
         return ("deepseek".into(), "DeepSeek".into());
     }

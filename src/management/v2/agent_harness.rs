@@ -34,7 +34,7 @@ pub fn harness_view(record: &CutexSessionRecord, enabled: bool) -> Value {
     let claude = record.runtime_backend == CutexSessionRuntimeBackend::ClaudeSubscription;
     let rendered = harness::render_cutex_harness(record);
     let sections: Vec<(&'static str, String)> = if claude {
-        harness::claude_system_append_sections(record)
+        match harness::claude_system_append_sections(record) {Ok(sections)=>sections,Err(error)=>return json!({"cutexSessionId":record.cutex_session_id,"error":error.to_string()})}
     } else {
         let cwd = std::path::Path::new(&record.cwd);
         let memory = crate::memory::launch_memory_context_or_warn(&record.cutex_session_id);

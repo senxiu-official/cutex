@@ -37,6 +37,9 @@
       "properties": {
         "release": { "type": "string" },
         "version": { "type": "string" },
+        "displayVersion": { "type": "string", "description": "Claude runtime label, e.g. 2.1.331-r64. Legacy metadata may yield r64." },
+        "cliVersion": { "type": "string", "description": "Bundled Claude Code CLI version when recorded." },
+        "sdkVersion": { "type": "string", "description": "Python Claude Agent SDK version when recorded." },
         "path": { "type": "string", "description": "<release dir>/<file> (native) or the adapter directory name (claude)." },
         "releaseDir": { "type": "string" },
         "sha256Prefix": { "type": "string" },

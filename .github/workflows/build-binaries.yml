@@ -48,6 +48,9 @@ jobs:
           - platform: linux-x64
             runner: ubuntu-22.04
             leak_policy: fail
+          - platform: darwin-arm64
+            runner: macos-15
+            leak_policy: fail
           - platform: windows-x64
             runner: windows-2022
             leak_policy: warn
@@ -55,6 +58,14 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Prepare ARM64 packaging tools
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          brew install gnu-tar coreutils
+          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
       - name: Keep LF line endings (embedded schemas are hashed byte for byte)
         run: git config --global core.autocrlf false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -74,7 +85,7 @@ jobs:
           echo "RELEASE_LABEL=$label" >> "$GITHUB_ENV"
       - name: Neutral build directory (the binary keeps the source path in one place)
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then d=/c/build; mkdir -p "$d"; else d=/build; sudo mkdir -p "$d"; sudo chown "$(id -u):$(id -g)" "$d"; fi
+          if [ "$RUNNER_OS" = Windows ]; then d=/c/build; mkdir -p "$d"; elif [ "$RUNNER_OS" = macOS ]; then d="$(mktemp -d /private/tmp/cutex-build.XXXXXX)"; else d=/build; sudo mkdir -p "$d"; sudo chown "$(id -u):$(id -g)" "$d"; fi
           echo "BUILD_ROOT=$d" >> "$GITHUB_ENV"
       - name: Rust 1.95.0
         run: rustup toolchain install 1.95.0 --profile minimal && rustc +1.95.0 --version
@@ -126,6 +137,14 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Prepare ARM64 packaging tools
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          brew install gnu-tar coreutils
+          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
       # Full history: job-service's archive mtime is the last commit of its sources (components/
@@ -144,7 +163,7 @@ jobs:
           persist-credentials: false
       - name: Neutral build directory (the binaries keep the source path in one place)
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then d=/c/build; mkdir -p "$d"; else d=/build; sudo mkdir -p "$d"; sudo chown "$(id -u):$(id -g)" "$d"; fi
+          if [ "$RUNNER_OS" = Windows ]; then d=/c/build; mkdir -p "$d"; elif [ "$RUNNER_OS" = macOS ]; then d="$(mktemp -d /private/tmp/cutex-build.XXXXXX)"; else d=/build; sudo mkdir -p "$d"; sudo chown "$(id -u):$(id -g)" "$d"; fi
           echo "BUILD_ROOT=$d" >> "$GITHUB_ENV"
       - name: Rust 1.95.0
         run: rustup toolchain install 1.95.0 --profile minimal && rustc +1.95.0 --version
@@ -223,13 +242,13 @@ jobs:
       (needs.component.result == 'success' || (needs.component.result == 'skipped' && needs.component-matrix.outputs.any == 'false'))
     runs-on: ubuntu-latest
     steps:
-      - if: inputs.release == '0.2.6' || github.ref == 'refs/tags/v0.2.6'
+      - if: inputs.release == '0.2.7' || github.ref == 'refs/tags/v0.2.7'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ inputs.source_ref || github.ref }}
           persist-credentials: false
       - name: Verify and stage original signed components
-        if: inputs.release == '0.2.6' || github.ref == 'refs/tags/v0.2.6'
+        if: inputs.release == '0.2.7' || github.ref == 'refs/tags/v0.2.7'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -237,7 +256,7 @@ jobs:
           sudo apt-get install -y -q minisign
           mkdir -p artifacts
           python3 .github/ci/fetch-retained-components.py artifacts/retained-components .github/ci/cutex-release.pub
-      - if: inputs.release == '0.2.6' || github.ref == 'refs/tags/v0.2.6'
+      - if: inputs.release == '0.2.7' || github.ref == 'refs/tags/v0.2.7'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: retained-components

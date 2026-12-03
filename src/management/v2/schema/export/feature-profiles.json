@@ -4,6 +4,143 @@
   "title": "Owner Feature Profiles",
   "$ref": "#/$defs/list",
   "$defs": {
+    "testRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profileId"
+          ],
+          "properties": {
+            "profileId": {
+              "type": "string",
+              "pattern": "^fp-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "draft"
+          ],
+          "properties": {
+            "draft": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "protocol",
+                "baseUrl",
+                "model",
+                "apiKey"
+              ],
+              "properties": {
+                "protocol": {
+                  "$ref": "#/$defs/create/properties/protocol"
+                },
+                "baseUrl": {
+                  "$ref": "#/$defs/create/properties/baseUrl"
+                },
+                "model": {
+                  "$ref": "#/$defs/create/properties/model"
+                },
+                "apiKey": {
+                  "$ref": "#/$defs/create/properties/apiKey"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "testResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contractVersion",
+        "ok",
+        "latencyMs",
+        "model",
+        "error"
+      ],
+      "properties": {
+        "contractVersion": {
+          "const": 2
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "latencyMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "class",
+                "message"
+              ],
+              "properties": {
+                "class": {
+                  "enum": [
+                    "auth",
+                    "modelNotFound",
+                    "quotaOrRateLimit",
+                    "network",
+                    "tls",
+                    "timeout",
+                    "badEndpoint",
+                    "other"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "maxLength": 128
+                }
+              }
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "model": {
+            "type": "null"
+          },
+          "error": {
+            "type": "object"
+          }
+        }
+      }
+    },
     "create": {
       "type": "object",
       "additionalProperties": false,

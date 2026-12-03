@@ -159,15 +159,16 @@ export async function startServer(config) {
   // the project files DSH loads itself), as cute-codex reports them.
   const instructionSources = Array.isArray(config.instructionSources) && config.instructionSources.every(value => typeof value === 'string') ? config.instructionSources : null;
   const mcpServers = config.mcpServers ?? [];
-  // The identity-aware runtime factory must run after session/new has supplied
-  // the native identity and before the final MCP-enabled resume.
   const nativeMcp = sessionId => mcpServers.map(server => server.name !== 'cutex' ? server : {
     ...server, env: [...(server.env ?? []).filter(entry => entry.name !== 'CUTEX_MCP_THREAD_ID'),
       { name: 'CUTEX_MCP_THREAD_ID', value: config.threadId ?? sessionId }],
   });
   try {
     if (!reader) {
-      await runtime.initialize(mcpServers.length ? nativeMcp : []);
+      // Managed sessions already have a facade identity. Legacy callers without one
+      // need to learn the native identity before starting their MCP servers.
+      const launchMcp = config.threadId !== undefined ? nativeMcp(config.threadId) : mcpServers.length ? nativeMcp : [];
+      await runtime.initialize(launchMcp);
       check(config.nativeSessionId == null || config.nativeSessionId === runtime.sessionId, 'native session identity differs from saved launch');
     }
   }
@@ -276,7 +277,7 @@ export async function startServer(config) {
       check(runtime.available, runtime.recovering ? 'DSH is restarting; retry shortly' : 'runtime unavailable', -32009);
       check(Array.isArray(params.input) && params.input.length && params.input.every(i => object(i) && ((i.type === 'text' && typeof i.text === 'string') || i.type === 'image' || i.type === 'localImage')), 'only text and image input is supported');
       const images = params.input.filter(i => i.type !== 'text');
-      check(!images.length || runtime.imagePrompts, 'this DSH model does not accept images', -32602);
+      check(!images.length || runtime.acceptsImages, 'this DSH model does not accept images', -32602);
       const decoded = images.map(readImage);
       // The owner's originals (a local file's path; a data URL only by digest, no bytes kept).
       const originals = images.map(i => i.type === 'localImage' ? { type: 'localImage', path: resolve(i.path) }
@@ -440,7 +441,17 @@ export function configFromEnv(env = process.env) {
   let redact = [];
   try { redact = JSON.parse(env.DSH_CUTEX_REDACT ?? '[]'); } catch {}
   redact = Array.isArray(redact) ? redact.filter(value => typeof value === 'string' && value.length) : [];
-  return { ...config, env: childEnv, token: env.DSH_CUTEX_TOKEN ?? config.token, ...(redact.length ? { redact } : {}) };
+  const args = config.args;
+  const imageSwitching = !config.readOnly && targets.has('DEEPSEEK_API_KEY')
+    && config.sessionsRoot && args[1] === '--profile' && args[2] === 'acp' && args[3] === '--patch'
+    && typeof args[4] === 'string' && isAbsolute(args[4]);
+  // DSH rc.3's bridge determines whether it can decode images at initialize.
+  // Use Flash for that handshake, then apply the saved session model before
+  // serving prompts. Keep any private debug overlay last.
+  const launchArgs = imageSwitching
+    ? [...args.slice(0, 5), '--patch', fileURLToPath(new URL('./acp-images.yml', import.meta.url)), ...args.slice(5)]
+    : args;
+  return { ...config, args: launchArgs, imageSwitching: Boolean(imageSwitching), env: childEnv, token: env.DSH_CUTEX_TOKEN ?? config.token, ...(redact.length ? { redact } : {}) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

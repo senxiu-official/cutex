@@ -46,6 +46,10 @@ pub(crate) fn envelope(
     generation: u64,
     legacy: &Value,
 ) -> anyhow::Result<Envelope> {
+    envelope_for_runtime(owner,thread,generation,legacy,false)
+}
+
+pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:&Value,images:bool)->anyhow::Result<Envelope>{
     // An Agent Management start / notice: the Codex native envelope's v1
     // shape (service source, no view).
     let management = matches!(legacy["eventType"].as_str(), Some("management_start" | "management_notice"))
@@ -56,7 +60,11 @@ pub(crate) fn envelope(
         &&legacy["source"]["kind"]=="service"
         &&legacy["source"]["id"]==cutex::agent_bus::rename_notice::SOURCE_ID
         &&legacy["metadata"]["deliveryMode"]=="passive"&&legacy.get("view").is_none();
-    let service_without_view=management||rename_notice;
+    let service_change = legacy["eventType"] == cutex::services::change_notice::EVENT
+        && legacy["source"]["kind"] == "service" && legacy["source"]["id"] == cutex::services::change_notice::SOURCE
+        && matches!(legacy["metadata"]["deliveryMode"].as_str(), Some("passive" | "after-turn" | "soon"))
+        && legacy.get("view").is_none();
+    let service_without_view = management || rename_notice || service_change;
     ensure!(
         legacy["threadId"] == thread
             && (legacy["eventType"] == "agent_message"
@@ -73,11 +81,14 @@ pub(crate) fn envelope(
                 || (legacy["eventType"] == cutex::agent_bus::claude_task::EVENT_TYPE
                     && legacy["source"]["kind"] == "service"
                     && legacy["source"]["id"] == cutex::agent_bus::claude_task::SOURCE_ID
-                    // A wake: after-turn, or soon when read at a busy step.
-                    && matches!(
+                    // A typed after-continue companion is a private note
+                    // carried by another turn. Ordinary task notices wake.
+                    && (matches!(
                         legacy["metadata"]["deliveryMode"].as_str(),
                         Some("after-turn" | "soon")
-                    ))
+                    ) || (legacy["metadata"]["deliveryMode"] == "passive"
+                        && legacy["metadata"]["continuationCompanion"] == true
+                        && legacy["view"]["schema"] == cutex::agent_bus::claude_task::VIEW_SCHEMA)))
                 || (legacy["eventType"] == "alarm"
                     && legacy["source"]["kind"] == "service"
                     && legacy["source"]["id"] == cutex::agent_bus::alarms::ALARM_SYSTEM_SENDER
@@ -95,7 +106,7 @@ pub(crate) fn envelope(
         owner_id: owner.into(),
         thread_id: thread.into(),
         runtime_generation: generation,
-        message: Message {
+        message: Message { images:vec![],
             id: legacy["messageId"]
                 .as_str()
                 .context("message id missing")?
@@ -131,6 +142,10 @@ pub(crate) fn envelope(
         },
         semantic_sha256: String::new(),
     };
+    if let Some(raw)=legacy.pointer("/view/data/ownerImageRefs"){
+        let refs:Vec<String>=serde_json::from_value(raw.clone())?;
+        cutex::management::v2::owner_images::project_to_envelope(&mut value,&refs,images)?;
+    }
     value.semantic_sha256 = value.digest();
     value.validate()?;
     Ok(value)
@@ -369,6 +384,20 @@ mod tests {
         agent["source"]["kind"] = json!("agent");
         assert!(envelope("owner", "thread", 7, &agent).is_err());
         assert!(envelope("owner", "thread", 7, &payload("management_other", "after-turn")).is_err());
+    }
+
+    #[test]
+    fn service_change_ingress_preserves_passive_and_unregister_delivery() {
+        for (label, expected) in [("passive", Delivery::Passive), ("after-turn", Delivery::AfterTurn)] {
+            let params = json!({"threadId":"thread","messageId":"service-change-fixture",
+                "source":{"kind":"service","id":cutex::services::change_notice::SOURCE},
+                "eventType":cutex::services::change_notice::EVENT,"text":"fixture",
+                "metadata":{"deliveryMode":label}});
+            let envelope = envelope("owner", "thread", 1, &params).unwrap();
+            assert_eq!(envelope.message.delivery, expected);
+            assert_eq!(envelope.message.source.id, cutex::services::change_notice::SOURCE);
+            assert!(envelope.view.is_none());
+        }
     }
 
     #[test]

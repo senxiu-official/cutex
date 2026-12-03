@@ -42,15 +42,9 @@ MAX_ARCHIVE_BYTES = 4 << 30
 # platform -> (runner, leak policy); same runners as the cutex build job.
 PLATFORMS = {
     "linux-x64": ("ubuntu-22.04", "fail"),
+    "darwin-arm64": ("macos-15", "fail"),
     "windows-x64": ("windows-2022", "warn"),
 }
-# Platforms a component may declare that the release does not build yet (no cutex release build for
-# them: macOS is an MVP backend host). Accepted in component.json (cutex's own platform check: the
-# component may be installed there with `--from-source`), left out of the build matrix, so a release
-# never has their component-<name>-<version>-<platform> asset. cutex answers an install on such a host
-# from a signed release with component_no_platform_package. Building them here only becomes useful
-# together with a cutex release build (and signed manifest entry) for that platform.
-UNRELEASED_PLATFORMS = {"darwin-arm64"}
 NODE_COMPONENTS = {
     "dsh-runtime": ({"@deepseek-ai/dsh": "0.2.1-rc.3", "@deepseek-ai/dsh-session-format-catalog": "0.2.1-rc.3", "ws": "8.22.0"},
                     "24.9.0", "@deepseek-ai/dsh/lib/bin.js"),
@@ -81,7 +75,7 @@ def check_version(name: str, version: str) -> str:
     return version
 
 
-def load_component(path: Path) -> dict:
+def load_component(path: Path, *, needs_build_files: bool = True) -> dict:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -103,9 +97,9 @@ def load_component(path: Path) -> dict:
             not all(isinstance(p, str) for p in platforms) or len(set(platforms)) != len(platforms)):
         raise ComponentError(f"{path}: platforms must be a non-empty list without duplicates")
     for p in platforms:
-        if p not in PLATFORMS and p not in UNRELEASED_PLATFORMS:
-            raise ComponentError(f"{path}: unknown platform `{p}` (allowed: {', '.join([*PLATFORMS, *sorted(UNRELEASED_PLATFORMS)])})")
-    for f in ("build.sh", "README.md"):
+        if p not in PLATFORMS:
+            raise ComponentError(f"{path}: unknown platform `{p}` (allowed: {', '.join(PLATFORMS)})")
+    for f in (("build.sh", "README.md") if needs_build_files else ()):
         if not (path.parent / f).is_file():
             raise ComponentError(f"{path.parent}: missing {f}")
     return raw
@@ -135,16 +129,15 @@ def release_policy(path: Path, known_names: set[str]) -> dict[str, str]:
 
 def matrix(root: Path, policy: Path | None = None) -> dict:
     include = []
-    discovered = [load_component(path) for path in sorted((root / "components").glob("*/component.json"))]
+    paths = sorted((root / "components").glob("*/component.json"))
     default_policy = root / ".github" / "ci" / "component-release-policy.json"
     selected_policy = policy if policy is not None else (default_policy if default_policy.exists() else None)
-    omitted = release_policy(selected_policy, {c["name"] for c in discovered}) if selected_policy is not None else {}
-    for c in discovered:
+    omitted = release_policy(selected_policy, {path.parent.name for path in paths}) if selected_policy is not None else {}
+    for path in paths:
+        c = load_component(path, needs_build_files=path.parent.name not in omitted)
         if c["name"] in omitted:
             continue
         for p in c["platforms"]:
-            if p not in PLATFORMS:
-                continue
             runner, leak = PLATFORMS[p]
             include.append({"name": c["name"], "version": c["version"], "platform": p,
                             "runner": runner, "leak_policy": leak})
@@ -329,7 +322,8 @@ def pack_node(name: str, version: str, platform: str, source: Path, out: Path, c
     if source.is_symlink() or any(p.is_symlink() for p in source.rglob("*")):
         raise ComponentError("pack-node: links in exported inputs or dependency tree")
     lock = node_lock(name, runtime)
-    target_os = "win32" if platform == "windows-x64" else "linux"
+    target_os = {"windows-x64": "win32", "linux-x64": "linux", "darwin-arm64": "darwin"}[platform]
+    target_cpu = "arm64" if platform == "darwin-arm64" else "x64"
     inventory = []
     missing_notices = []
     for path, locked in sorted(lock["packages"].items()):
@@ -343,7 +337,7 @@ def pack_node(name: str, version: str, platform: str, source: Path, out: Path, c
         package = json.loads((directory / "package.json").read_text(encoding="utf-8"))
         if package.get("version") != locked["version"]:
             raise ComponentError(f"installed package differs from lock: {path}")
-        for axis, want in (("os", target_os), ("cpu", "x64"), ("libc", "glibc")):
+        for axis, want in (("os", target_os), ("cpu", target_cpu), ("libc", "glibc" if target_os == "linux" else "")):
             values = locked.get(axis, [])
             positive = [v for v in values if not v.startswith("!")]
             if (positive and want not in positive) or "!" + want in values:

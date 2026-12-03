@@ -260,3 +260,32 @@ fn layout_refuses_operation_lane() {
     drop(held);
     assert!(result.is_err());
 }
+
+#[test]
+fn attention_requires_a_person_on_multi_owner_hosts_and_groups_confirmed_aliases() {
+    use crate::management::persons::{fingerprint, OwnerPerson, PersonKey, State};
+    let mut state = State::default();
+    let key = |value: &str| PersonKey {
+        public_key: value.into(),
+        added_at: String::new(),
+        label: None,
+    };
+    state.users.insert(users::OWNER.into(), vec![key("primary")]);
+    assert_eq!(attention_owner_bucket(&state, None).unwrap(), users::OWNER);
+    state.users.get_mut(users::OWNER).unwrap().extend([key("tablet"), key("other")]);
+    assert_eq!(attention_owner_bucket(&state, None).unwrap_err().code, "attention_owner_identity_unconfirmed");
+
+    state.owner_person = Some(OwnerPerson {
+        public_key: Some("primary".into()),
+        also_keys: vec!["tablet".into()],
+        set_at: String::new(),
+        source: "local".into(),
+    });
+    assert_eq!(attention_owner_bucket(&state, None).unwrap_err().code, "attention_person_binding_required");
+    assert_eq!(attention_owner_bucket(&state, Some("removed")).unwrap_err().code, "attention_person_binding_required");
+    assert_eq!(attention_owner_bucket(&state, Some("tablet")).unwrap(), users::OWNER);
+    assert_eq!(attention_owner_bucket(&state, Some("other")).unwrap(),
+        format!("owner~{}", fingerprint("other")));
+    state.users.get_mut(users::OWNER).unwrap().retain(|key| key.public_key != "other");
+    assert_eq!(attention_owner_bucket(&state, None).unwrap(), users::OWNER);
+}

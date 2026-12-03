@@ -23,6 +23,34 @@ pub(super) struct ManagementControlClient {
     root_bearer: String,
 }
 
+pub(super) fn read_pa_project_activity(
+    projects: &[String],
+) -> anyhow::Result<std::collections::BTreeMap<String, cutex::personal_assistants::project_activity::Sample>> {
+    use cutex::personal_assistants::project_activity::LOCAL_PATH;
+    let config = cutex::config::store::load_codez_config_checked()?;
+    let root = management_root_credential(&config, None)?;
+    let base = match cutex::config::instance::management_url_override(&config)? {
+        Some(value) => {
+            let endpoint = url::Url::parse(&value)?;
+            anyhow::ensure!(endpoint.scheme() == "http" && endpoint.username().is_empty()
+                && endpoint.password().is_none() && endpoint.path() == "/" && endpoint.query().is_none()
+                && endpoint.fragment().is_none() && match endpoint.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    _ => false,
+                }, "project activity requires local Management TCP");
+            value
+        }
+        None => management_base_url(cutex::management::service::management_port(&config)),
+    };
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(projects.iter().map(|id| ("projectId", id)))
+        .finish();
+    let response = management_http_json_with_timeout(&base, "GET", &format!("{LOCAL_PATH}?{query}"),
+        Some(root), None, Duration::from_secs(2))?;
+    Ok(serde_json::from_value(response)?)
+}
+
 impl ManagementControlClient {
     pub(super) fn reapprove_paths(&self, id: &str) -> anyhow::Result<serde_json::Value> {
         let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
@@ -517,4 +545,23 @@ mod tests {
             config.agent_bus_token.as_deref().unwrap()
         );
     }
+}
+
+
+pub(super) fn change_member_settings(
+    invocation: cutex::agent_management::AgentManagementInvocation,
+    args: cutex::management::v2::member_settings::Args,
+) -> anyhow::Result<serde_json::Value> {
+    use cutex::management::v2::member_settings::{DIRECTOR_PATH, Forward};
+    let client = ManagementControlClient::connect()?;
+    let endpoint = url::Url::parse(&client.base_url)?;
+    anyhow::ensure!(
+        matches!(endpoint.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(endpoint.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback()),
+        "member settings require local Management TCP",
+    );
+    client.request_with_timeout(
+        "POST", DIRECTOR_PATH, Some(&serde_json::to_vec(&Forward { invocation, args })?),
+        Duration::from_secs(20),
+    )
 }

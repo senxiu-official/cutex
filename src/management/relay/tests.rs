@@ -1140,7 +1140,10 @@ fn r290_p10_owner_relay_actions_are_classified() {
     assert_eq!(owner_relay_action("POST", "/v2/pairing/invites/rpi-1/deny", b""), TurnOff("pairingInviteCancel"));
     assert_eq!(owner_relay_action("POST", "/v2/pairing/invites/rpi-1/approve", b""), Widen("pairingInviteApprove"));
     assert_eq!(owner_relay_action("POST", "/v2/pairing/invites", b""), Widen("pairingInvite"));
-    assert_eq!(owner_relay_action("POST", "/v2/relay/certificates", b""), Widen("relayCertificateApprove"));
+    for (method,path) in [("GET", "/v2/relay/enrollments"), ("POST", "/v2/relay/certificates")] {
+        assert_eq!(owner_relay_action(method,path,b""), LocalOnly);
+        assert!(!owner_device_relay_route(method,path));
+    }
     assert_eq!(owner_relay_action("GET", "/v2/relay/certificates", b""), Read);
     for (method, path) in [("POST", "/v2/relay/setup"), ("POST", "/v2/relay/tailnet"), ("POST", "/v2/relay/rotate-server"), ("POST", "/v2/relay/bootstrap")] {
         assert_eq!(owner_relay_action(method, path, b""), LocalOnly, "{method} {path}");
@@ -1151,4 +1154,32 @@ fn r290_p10_owner_relay_actions_are_classified() {
     for action in ["publicPairingOn", "pairingInviteApprove", "pairingInvite", "relayCertificateApprove"] {
         assert!(crate::management::users::OWNER_WIDENING_ACTIONS.contains(&action));
     }
+}
+
+#[test]
+fn relay_enrollment_admin_rejects_nonlocal_and_paired_owners() {
+    use crate::management::client_tokens::{DeviceScope, IssuedVia};
+    use crate::management::listeners::{set_current_client_token, set_current_connection};
+    for (remote, via, scope, allowed) in [
+        (false, IssuedVia::HostCli, DeviceScope::Full, true),
+        (false, IssuedVia::HostCli, DeviceScope::Read, false),
+        (false, IssuedVia::Pairing, DeviceScope::Full, false),
+        (true, IssuedVia::HostCli, DeviceScope::Full, false),
+        (true, IssuedVia::Pairing, DeviceScope::Full, false),
+    ] {
+        let mut token = VerifiedClientToken::test_token("test-device");
+        token.scope = scope;
+        token.issued_via = via;
+        set_current_connection(Some(ConnectionInfo {remote,peer:"127.0.0.1:41000".parse().unwrap()}));
+        set_current_client_token(Some(token));
+        for (method,path) in [("GET","/v2/relay/enrollments"),("POST","/v2/relay/certificates")] {
+            let request = crate::http::server::SimpleHttpRequest {
+                method:method.into(), path:path.into(), headers:Default::default(), body:Vec::new(),
+            };
+            let outcome = owner_relay_gate(&request, path);
+            assert_eq!(outcome.is_ok(), allowed, "{method} {path} ({remote:?}, {scope:?})");
+        }
+    }
+    set_current_client_token(None);
+    set_current_connection(None);
 }

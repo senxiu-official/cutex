@@ -7,7 +7,7 @@ const NANOS_PER_UNIT: u128 = 1_000_000_000;
 const TOKENS_PER_MILLION: u128 = 1_000_000;
 
 pub const CODEX_CREDIT_RATE_CARD_ID: &str = "openai-codex-credits-2026-08-13";
-pub const API_EQUIVALENT_RATE_CARD_ID: &str = "provider-api-2026-10-03";
+pub const API_EQUIVALENT_RATE_CARD_ID: &str = "provider-api-2026-12-01";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -109,12 +109,13 @@ pub(super) fn rate_cards() -> Vec<UsageRateCard> {
         UsageRateCard {
             id: API_EQUIVALENT_RATE_CARD_ID.to_string(),
             unit: "USD".to_string(),
-            description: "Public API-equivalent estimate from current provider rate cards; unknown models and tiers remain unpriced.".to_string(),
+            description: "Public API-equivalent estimate from current provider rate cards. DeepSeek uses peak rates when neither a manual price nor a library price is available. Unknown models and tiers remain unpriced.".to_string(),
             source_urls: vec![
                 "https://platform.openai.com/docs/pricing".to_string(),
                 "https://learn.chatgpt.com/docs/agent-configuration/speed".to_string(),
                 "https://docs.z.ai/guides/overview/pricing".to_string(),
                 "https://platform.moonshot.ai/docs/pricing/chat".to_string(),
+                "https://api-docs.deepseek.com/quick_start/pricing/".to_string(),
             ],
         },
     ]
@@ -177,6 +178,8 @@ fn api_provider(provider: Option<&str>) -> Option<&'static str> {
         Some("glm")
     } else if is_kimi_provider(provider) {
         Some("kimi")
+    } else if is_deepseek_provider(provider) {
+        Some("deepseek")
     } else {
         None
     }
@@ -193,6 +196,13 @@ fn is_kimi_provider(provider: Option<&str>) -> bool {
     provider.is_some_and(|provider| {
         let provider = provider.trim().to_ascii_lowercase();
         provider == "kimi" || provider == "moonshot"
+    })
+}
+
+fn is_deepseek_provider(provider: Option<&str>) -> bool {
+    provider.is_some_and(|provider| {
+        let provider = provider.trim().to_ascii_lowercase();
+        matches!(provider.as_str(), "deepseek" | "dsh")
     })
 }
 
@@ -244,6 +254,17 @@ fn api_rates(provider: Option<&str>, model: &str, long_context: bool) -> Option<
             _ => return None,
         };
         return Some(rates);
+    }
+    if is_deepseek_provider(provider) {
+        // The provider bills less during off-peak hours and local holidays.
+        // Use the published peak rate for this fallback estimate.
+        return match model {
+            "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => {
+                Some(TokenRates::new(300_000_000, 6_000_000, 1_200_000_000))
+            }
+            "deepseek-v4-pro" => Some(TokenRates::new(1_320_000_000, 44_000_000, 3_960_000_000)),
+            _ => None,
+        };
     }
     let rates = match model {
         "gpt-6-astra" => TokenRates::with_cache_write(
@@ -342,6 +363,15 @@ fn api_multiplier(
 ) -> Option<Multiplier> {
     match normalize_tier(service_tier).as_deref() {
         None | Some("default") => Some(Multiplier::STANDARD),
+        // The Claude adapter emits priority for Fast. Opus 5.5 charges twice
+        // the standard API rates; the same cache ratios apply to Fast.
+        // https://platform.claude.com/docs/en/about-claude/pricing (2026-12-03)
+        Some("priority" | "fast") if provider.is_some_and(|provider| {
+            matches!(provider.trim().to_ascii_lowercase().as_str(), "cute-claude" | "anthropic" | "claude")
+        }) && super::catalog::model_candidates(model).iter().any(|model| model == "claude-opus-5-5") =>
+        {
+            Some(Multiplier { numerator: 2, denominator: 1 })
+        }
         _ if !is_openai_provider(provider) => None,
         Some("fast" | "priority") => match model {
             "gpt-5.5" => Some(Multiplier {
@@ -642,10 +672,41 @@ mod tests {
             SampleEstimates::default()
         );
     }
+
+    #[test]
+    fn deepseek_uses_peak_api_rates_for_dsh_and_official_model_ids() {
+        let tokens = TokenUsageBreakdown {
+            total_tokens: 1_100_000,
+            input_tokens: 1_000_000,
+            cached_input_tokens: 200_000,
+            cache_write_input_tokens: 0,
+            output_tokens: 100_000,
+            reasoning_output_tokens: 40_000,
+        };
+        for provider in ["dsh", "DeepSeek"] {
+            for (model, expected) in [
+                ("deepseek-flash", 361_200_000),
+                ("deepseek-v4-flash", 361_200_000),
+                ("deepseek-v4-flash-vision-exp", 361_200_000),
+                ("deepseek-v4-pro", 1_460_800_000),
+            ] {
+                let attribution = UsageAttribution {
+                    provider: Some(provider.to_string()),
+                    model: Some(model.to_string()),
+                    ..UsageAttribution::default()
+                };
+                assert_eq!(
+                    derive_sample_estimates(&attribution, &tokens),
+                    SampleEstimates { codex_credit_nanos: None, api_equivalent_usd_nanos: Some(expected) },
+                    "{provider}/{model}",
+                );
+            }
+        }
+    }
 }
 
 /// Service-tier multiplier for library / built-in API prices: 1 for the
-/// default tier, the published OpenAI priority / fast multipliers, `None`
+/// default tier, the published priority / fast multipliers, `None`
 /// for tiers without a known multiplier (the sample stays unpriced).
 pub(super) fn api_tier_multiplier(provider: Option<&str>, model: &str, service_tier: Option<&str>) -> Option<f64> {
     api_multiplier(provider, &normalize_model(model), service_tier)

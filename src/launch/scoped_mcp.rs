@@ -37,6 +37,8 @@ use serde_json::Value;
 
 use crate::launch::command::LaunchCommand;
 
+pub mod registered;
+
 pub const STORE_FILE: &str = "scoped-mcp.json";
 pub const REDACTED: &str = "<redacted>";
 /// Built-in servers Cutex injects itself; never overridable or disableable.
@@ -68,6 +70,8 @@ pub struct ScopedMcpStore {
     pub projects: BTreeMap<String, ScopeEntry>,
     #[serde(default)]
     pub sessions: BTreeMap<String, ScopeEntry>,
+    #[serde(default, skip_serializing_if = "registered::Catalog::is_empty")]
+    pub registered: registered::Catalog,
 }
 
 fn store_version() -> u32 {
@@ -447,25 +451,7 @@ pub fn replace_scope_at(
     disabled: Vec<String>,
     expected_revision: Option<u64>,
 ) -> Result<ScopeEntry, UpdateError> {
-    use fs2::FileExt;
-    let _guard = STORE_PROCESS_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let lock_path = path.with_extension("lock");
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| UpdateError::Store(error.into()))?;
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|error| UpdateError::Store(error.into()))?;
-    lock.lock_exclusive()
-        .map_err(|error| UpdateError::Store(error.into()))?;
-    let result = (|| {
-        let mut store = load_store_at(path).map_err(UpdateError::Store)?;
+    update_store_at(path, |store| {
         let map = match scope {
             Scope::Project => &mut store.projects,
             Scope::Session => &mut store.sessions,
@@ -473,10 +459,7 @@ pub fn replace_scope_at(
         let current = map.get(id).cloned().unwrap_or_default();
         if let Some(expected) = expected_revision {
             if expected != current.revision {
-                return Err(UpdateError::RevisionConflict {
-                    expected,
-                    actual: current.revision,
-                });
+                return Err(UpdateError::RevisionConflict { expected, actual: current.revision });
             }
         }
         for (name, config) in servers.iter_mut() {
@@ -489,15 +472,110 @@ pub fn replace_scope_at(
             disabled,
         };
         validate_scope(scope, &next).map_err(UpdateError::Invalid)?;
-        if next.servers.is_empty() && next.disabled.is_empty() {
-            // Keep the revision so CAS stays monotonic.
-            map.insert(id.to_string(), ScopeEntry { servers: BTreeMap::new(), ..next.clone() });
-        } else {
-            map.insert(id.to_string(), next.clone());
+        // Preserve an empty entry's revision so compare-and-swap stays monotonic.
+        map.insert(id.to_string(), next.clone());
+        if scope == Scope::Session {
+            registered::reconcile_manual_replacement(store, id, &next);
         }
-        crate::config::atomic::write_private_pretty_json_atomic(path, &store, "scoped MCP store")
-            .map_err(UpdateError::Store)?;
         Ok(next)
+    })
+}
+
+pub fn register_service(
+    id: &str,
+    definition: registered::Definition,
+    expected_revision: u64,
+) -> Result<registered::Service, UpdateError> {
+    update_store_at(&store_path().map_err(UpdateError::Store)?, |store| {
+        registered::register(store, id, definition, expected_revision)
+    })
+}
+
+pub fn delete_registered_service(
+    id: &str,
+    expected_revision: u64,
+) -> Result<registered::DeleteResult, UpdateError> {
+    update_store_at(&store_path().map_err(UpdateError::Store)?, |store| {
+        registered::delete(store, id, expected_revision)
+    })
+}
+
+pub fn replace_registered_grants(
+    grants: Vec<registered::Grant>,
+    expected_revision: u64,
+) -> Result<u64, UpdateError> {
+    update_store_at(&store_path().map_err(UpdateError::Store)?, |store| {
+        registered::replace_grants(store, grants, expected_revision)
+    })
+}
+
+pub fn toggle_registered(
+    request: registered::Toggle<'_>,
+    inherited: &BTreeMap<String, Value>,
+    project_id: Option<&str>,
+) -> Result<registered::ToggleResult, UpdateError> {
+    let path = store_path().map_err(UpdateError::Store)?;
+    let try_only = request.actor_session_id.is_some();
+    update_store_inner(&path, try_only, |store| {
+        registered::toggle(store, request, inherited, project_id)
+    })
+}
+
+fn update_store_at<T>(
+    path: &Path,
+    change: impl FnOnce(&mut ScopedMcpStore) -> Result<T, UpdateError>,
+) -> Result<T, UpdateError> {
+    update_store_inner(path, false, change)
+}
+
+fn update_store_inner<T>(
+    path: &Path,
+    try_only: bool,
+    change: impl FnOnce(&mut ScopedMcpStore) -> Result<T, UpdateError>,
+) -> Result<T, UpdateError> {
+    use fs2::FileExt;
+    let _guard = if try_only {
+        match STORE_PROCESS_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(UpdateError::Invalid("registered_mcp_store_busy".into()));
+            }
+        }
+    } else {
+        STORE_PROCESS_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    };
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| UpdateError::Store(error.into()))?;
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| UpdateError::Store(error.into()))?;
+    if try_only {
+        match FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => (),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                return Err(UpdateError::Invalid("registered_mcp_store_busy".into()));
+            }
+            Err(error) => return Err(UpdateError::Store(error.into())),
+        }
+    } else {
+        FileExt::lock_exclusive(&lock).map_err(|error| UpdateError::Store(error.into()))?;
+    }
+    let result = (|| {
+        let current = load_store_at(path).map_err(UpdateError::Store)?;
+        let mut next = current.clone();
+        let output = change(&mut next)?;
+        if current != next {
+            crate::config::atomic::write_private_pretty_json_atomic(path, &next, "scoped MCP store")
+                .map_err(UpdateError::Store)?;
+        }
+        Ok(output)
     })();
     let _ = FileExt::unlock(&lock);
     result
@@ -686,35 +764,45 @@ pub fn render_launch(
 /// The session's current active project, if any.
 pub fn session_project_id(cutex_session_id: &str) -> anyhow::Result<Option<String>> {
     let store = crate::agent_management::AgentManagementStore::open_default()?;
-    let snapshot = store.snapshot().map_err(anyhow::Error::new)?;
-    let Ok(session_id) = crate::role_revision::CutexSessionId::new(cutex_session_id.to_string())
-    else {
-        return Ok(None);
-    };
+    let snapshot = store.snapshot_shared().map_err(anyhow::Error::new)?;
+    Ok(session_project_in(&snapshot, cutex_session_id).map(|project| project.as_str().to_owned()))
+}
+
+fn session_project_in(
+    snapshot: &crate::agent_management::AgentManagementSnapshot,
+    cutex_session_id: &str,
+) -> Option<crate::agent_management::ProjectId> {
+    let session_id = crate::role_revision::CutexSessionId::new(cutex_session_id.to_owned()).ok()?;
     let project = match snapshot.current_project_memberships.get(&session_id) {
         Some(membership) => membership.project_id.clone(),
         None => snapshot
             .agents
             .get(&session_id)
-            .and_then(|agent| crate::agent_management::current_project_id(&snapshot, agent)),
+            .and_then(|agent| crate::agent_management::current_project_id(snapshot, agent)),
     };
-    Ok(project.filter(|project| {
-        crate::agent_management::project_exists(&snapshot, project)
+    project.filter(|project| {
+        crate::agent_management::project_exists(snapshot, project)
             && snapshot.project_states.get(project).is_none_or(|state| {
                 state.lifecycle == crate::agent_management::ProjectLifecycle::Active
             })
     })
-    .map(|project| project.as_str().to_string()))
 }
 
 /// Everything Cutex injects for this session's scoped MCP at launch.
 pub fn launch_injection_for_session(cutex_session_id: &str) -> anyhow::Result<LaunchInjection> {
     let store = load_store()?;
     let project = session_project_id(cutex_session_id)?;
-    render_launch(
-        project.as_ref().and_then(|project| store.projects.get(project)),
-        store.sessions.get(cutex_session_id),
-    )
+    let project = project.as_ref().and_then(|project| store.projects.get(project));
+    if !registered::attachments(&store, cutex_session_id).is_empty() {
+        let home = match crate::launch::local_deployment::LocalDeployment::selected()? {
+            Some(deployment) => deployment.native_home,
+            None => crate::config::paths::host_codex_home_dir()?,
+        };
+        let global = global_servers(&home)?;
+        anyhow::ensure!(registered::launch_collisions(&store, cutex_session_id, &global, project).is_empty(),
+            "registered_mcp_name_collision");
+    }
+    render_launch(project, store.sessions.get(cutex_session_id))
 }
 
 // ---------------------------------------------------------------------------

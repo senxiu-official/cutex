@@ -70,7 +70,7 @@
       "type": "object", "additionalProperties": false, "required": ["text"],
       "properties": {
         "text": {"type": "string", "minLength": 1, "maxLength": 8, "description": "Display width 1..4; at most 32 UTF-8 bytes; no controls, whitespace, zero-width or format/default-ignorable scalars"},
-        "tint": {"enum": [null, "blue", "green", "amber", "pink", "violet"]}
+        "tint": {"anyOf": [{"enum": [null, "blue", "green", "amber", "pink", "violet"]}, {"type": "string", "maxLength": 7, "pattern": "^#[0-9a-f]{6}$"}]}
       }
     },
     "safeInteger": {
@@ -111,7 +111,7 @@
       "maxProperties": 0
     },
     "runtimeBackend": {
-      "enum": ["host", "host_foreground", "docker", "cute_alden", "claude_subscription", "dsh", "kimi", "future"]
+      "enum": ["host", "host_foreground", "docker", "cute_alden", "claude_subscription", "dsh", "kimi", "antigravity", "future"]
     },
     "origin": {
       "type": "object",
@@ -291,6 +291,16 @@
         "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" }
       }
     },
+    "sessionPictureAvatar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "value", "version"],
+      "properties": {
+        "kind": { "const": "picture" },
+        "value": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "version": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
     "sessionMetadataUpdate": {
       "type": "object",
       "additionalProperties": false,
@@ -307,7 +317,7 @@
           "oneOf": [{ "type": "string", "maxLength": 280 }, { "type": "null" }]
         },
         "avatar": {
-          "oneOf": [{ "$ref": "#/$defs/sessionAvatar" }, { "type": "null" }]
+          "oneOf": [{ "$ref": "#/$defs/sessionAvatar" }, { "$ref": "#/$defs/sessionPictureAvatar" }, { "type": "null" }]
         }
       }
     },
@@ -316,6 +326,7 @@
       "additionalProperties": false,
       "required": ["cutexSessionId", "revision", "displayName", "displayNameOverride", "note", "avatar"],
       "properties": {
+        "avatarPicture": { "oneOf": [{ "$ref": "#/$defs/sessionPictureAvatar" }, { "type": "null" }] },
         "avatarMode": { "enum": ["fixed", "inherit", null] },
         "badge": {"oneOf": [{"$ref": "#/$defs/sessionBadge"}, {"type": "null"}]},
         "cutexSessionId": { "$ref": "#/$defs/nonEmptyString" },
@@ -668,6 +679,7 @@
             "phase": { "enum": ["pausing", "paused"] },
             "requestedAt": { "$ref": "#/$defs/timestamp" },
             "pausedAt": { "$ref": "#/$defs/timestamp" },
+            "pauseId": { "$ref": "#/$defs/nonEmptyString" },
             "by": { "enum": ["owner", "director"] },
             "byCutexSessionId": { "$ref": "#/$defs/nonEmptyString" },
             "at": { "enum": ["toolBoundary", "turnEnd"] },
@@ -692,6 +704,24 @@
         },
         { "type": "null" }
       ]
+    },
+    "agentResumeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "expectedPause": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["requestedAt", "pausedAt", "by"],
+          "properties": {
+            "requestedAt": { "$ref": "#/$defs/timestamp" },
+            "pausedAt": { "$ref": "#/$defs/timestamp" },
+            "pauseId": { "$ref": "#/$defs/nonEmptyString" },
+            "by": { "enum": ["owner", "director"] },
+            "byCutexSessionId": { "$ref": "#/$defs/nonEmptyString" }
+          }
+        }
+      }
     },
     "agentPauseResult": {
       "type": "object",
@@ -811,6 +841,7 @@
       "additionalProperties": false,
       "required": ["sessionRevision", "displayName", "displayNameOverride", "note", "avatar", "updatedAt"],
       "properties": {
+        "avatarPicture": { "oneOf": [{ "$ref": "#/$defs/sessionPictureAvatar" }, { "type": "null" }] },
         "avatarMode": { "enum": ["fixed", "inherit", null] },
         "badge": {"oneOf": [{"$ref": "#/$defs/sessionBadge"}, {"type": "null"}]},
         "sessionRevision": { "$ref": "#/$defs/positiveSafeInteger" },
@@ -916,6 +947,23 @@
       "additionalProperties": false,
       "required": ["clientUserMessageId", "origin", "strategy", "input"],
       "properties": {
+        "mentionGrants": {
+          "type": "object", "additionalProperties": false, "required": ["version", "items"],
+          "properties": {
+            "version": {"const": 1},
+            "items": {"type": "array", "minItems": 1, "maxItems": 32, "items": {
+              "type": "object", "additionalProperties": false, "required": ["intent"],
+              "properties": {
+                "intent": {"type":"object","additionalProperties":false,"required":["chipId","recipient","resource","rights","duration"],
+                  "properties":{"chipId":{"type":"string","minLength":1,"maxLength":128},
+                    "recipient":{"type":"object"},"resource":{"type":"object"},
+                    "rights":{"type":"array","minItems":1,"items":{"enum":["see","read","message","delegate"]}},
+                    "duration":{"enum":["untilRevoked","24h","7d","30d"]}}},
+                "preparationId": {"type":"string","minLength":1,"maxLength":128}
+              }
+            }}
+          }
+        },
         "clientUserMessageId": { "$ref": "#/$defs/nonEmptyString" },
         "origin": { "$ref": "#/$defs/origin" },
         "strategy": { "enum": ["auto", "queue", "interrupt"] },
@@ -1149,6 +1197,21 @@
         }
       }
     },
+    "ownerAttachmentRefs": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ref", "mime", "size", "inputIndex"],
+        "properties": {
+          "ref": { "type": "string", "pattern": "^cutex:attachment/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" },
+          "mime": { "enum": ["image/png", "image/jpeg", "image/gif", "image/webp"] },
+          "size": { "type": "integer", "minimum": 1, "maximum": 8388608 },
+          "inputIndex": { "$ref": "#/$defs/safeInteger" }
+        }
+      }
+    },
     "imageDelivery": {
       "enum": ["pathText", "nativeImage"],
       "description": "Native acceptance mode for this image input, not proof the model has inspected it. Absent for queued, unconfirmed or receipt-less deduplicated input."
@@ -1375,6 +1438,7 @@
         "updatedAt"
       ],
       "properties": {
+        "attachmentRefs": { "$ref": "#/$defs/ownerAttachmentRefs" },
         "queueId": {
           "$ref": "#/$defs/nonEmptyString"
         },
@@ -1755,6 +1819,7 @@
         "submittedAt"
       ],
       "properties": {
+        "attachmentRefs": { "$ref": "#/$defs/ownerAttachmentRefs" },
         "passiveNotes": { "$ref": "#/$defs/passiveNoteAdmissionReport" },
         "imageDelivery": { "$ref": "#/$defs/imageDelivery" },
         "managementRequestId": { "$ref": "#/$defs/requestId" },
@@ -1812,7 +1877,7 @@
       "properties": {
         "id": { "$ref": "#/$defs/nonEmptyString" },
         "name": { "type": ["string", "null"], "maxLength": 160 },
-        "runtime": { "enum": ["codex", "claude", "dsh", "kimi", null] }
+        "runtime": { "enum": ["codex", "claude", "dsh", "kimi", "antigravity", null] }
       }
     },
     "agentBusIdentity": {
@@ -2623,6 +2688,10 @@
         "queue"
       ],
       "properties": {
+        "attachmentRefs": { "$ref": "#/$defs/ownerAttachmentRefs" },
+        "mentionGrantReceipt": {"type":"object","additionalProperties":false,"required":["messageId","state","grantIds"],
+          "properties":{"messageId":{"type":"string"},"state":{"enum":["accepted","pending","failed"]},
+            "grantIds":{"type":"array","items":{"type":"string"}}}},
         "passiveNotes": { "$ref": "#/$defs/passiveNoteAdmissionReport" },
         "imageDelivery": { "$ref": "#/$defs/imageDelivery" },
         "clientUserMessageId": { "$ref": "#/$defs/nonEmptyString" },
@@ -2706,6 +2775,72 @@
         "input": {"$ref":"#/$defs/inputRecord"}
       }
     },
+    "memberSettingsChanged": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actionId", "projectId", "targetSessionId", "actor", "changedAt", "effectiveWhen", "changes"],
+      "properties": {
+        "actionId": { "type": "string", "minLength": 1 },
+        "projectId": { "type": "string", "minLength": 1 },
+        "targetSessionId": { "type": "string", "minLength": 1 },
+        "actor": {
+          "type": "object", "required": ["kind"], "additionalProperties": false,
+          "properties": {
+            "kind": { "enum": ["director", "owner"] },
+            "sessionId": { "type": "string" },
+            "displayName": { "type": "string" }
+          }
+        },
+        "changedAt": { "type": "string", "format": "date-time" },
+        "effectiveWhen": { "enum": ["nextTurn", "nextStart"] },
+        "changes": {
+          "type": "object", "minProperties": 1, "additionalProperties": false,
+          "properties": {
+            "model": { "$ref": "#/$defs/memberSettingsValueChange" },
+            "reasoningEffort": { "$ref": "#/$defs/memberSettingsValueChange" },
+            "serviceTier": { "$ref": "#/$defs/memberSettingsValueChange" }
+          }
+        },
+        "revertsEventId": { "type": "string" }
+      }
+    },
+    "memberSettingsOutcomeUnknown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actionId", "projectId", "targetSessionId", "actor", "changedAt", "effectiveWhen", "code", "requestedChanges"],
+      "properties": {
+        "actionId": { "type": "string", "minLength": 1 },
+        "projectId": { "type": "string", "minLength": 1 },
+        "targetSessionId": { "type": "string", "minLength": 1 },
+        "actor": {
+          "type": "object", "required": ["kind"], "additionalProperties": false,
+          "properties": {
+            "kind": { "enum": ["director", "owner"] },
+            "sessionId": { "type": "string" },
+            "displayName": { "type": "string" }
+          }
+        },
+        "changedAt": { "type": "string", "format": "date-time" },
+        "effectiveWhen": { "enum": ["nextTurn", "nextStart"] },
+        "code": { "const": "member_settings_outcome_unknown" },
+        "requestedChanges": {
+          "type": "object", "minProperties": 1, "additionalProperties": false,
+          "properties": {
+            "model": { "$ref": "#/$defs/memberSettingsValueChange" },
+            "reasoningEffort": { "$ref": "#/$defs/memberSettingsValueChange" },
+            "serviceTier": { "$ref": "#/$defs/memberSettingsValueChange" }
+          }
+        },
+        "revertsEventId": { "type": "string" }
+      }
+    },
+    "memberSettingsValueChange": {
+      "type": "object", "required": ["before", "after"], "additionalProperties": false,
+      "properties": {
+        "before": { "type": ["string", "null"] },
+        "after": { "type": ["string", "null"] }
+      }
+    },
     "eventMessage": {
       "type": "object",
       "additionalProperties": false,
@@ -2731,6 +2866,8 @@
         { "if": { "properties": { "method": { "const": "cutex/session/unregistered" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionUnregistered" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/retired" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionRetired" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/restored" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionRestored" } } } },
+        { "if": { "properties": { "method": { "const": "cutex/session/memberSettingsChanged" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/memberSettingsChanged" } } } },
+        { "if": { "properties": { "method": { "const": "cutex/session/memberSettingsOutcomeUnknown" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/memberSettingsOutcomeUnknown" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/defaultsUpdated" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionDefaultsUpdated" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/groupsUpdated" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/groupsUpdated" } } } },
         { "if": { "properties": { "method": { "const": "cutex/storage/walkChanged" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/storageWalkChanged" } } } },
@@ -2814,6 +2951,7 @@
                 "cutex/session/retire",
                 "cutex/session/restore",
                 "cutex/session/defaults/update",
+                "cutex/session/memberSettings/revert",
                 "cutex/session/profile/set",
                 "cutex/session/profile/clear",
                 "cutex/session/metadata/update",
@@ -2851,7 +2989,9 @@
       },
       "allOf": [
         { "if": { "properties": { "method": { "const": "cutex/agentBus/wake" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/agentBusWakeInput" } } } },
-        { "if": { "properties": { "method": { "enum": ["cutex/session/get", "cutex/session/groups/get", "cutex/focus/get", "cutex/userInput/queue/list", "cutex/userInput/queue/yield", "cutex/userInput/queue/pause", "cutex/userInput/queue/resume", "cutex/turn/stop", "cutex/asks/pause", "cutex/asks/resume", "cutex/agent/pause", "cutex/agent/resume"] } } }, "then": { "properties": { "params": { "$ref": "#/$defs/empty" } } } },
+        { "if": { "properties": { "method": { "enum": ["cutex/session/get", "cutex/session/groups/get", "cutex/focus/get", "cutex/userInput/queue/list", "cutex/userInput/queue/yield", "cutex/userInput/queue/pause", "cutex/userInput/queue/resume", "cutex/turn/stop", "cutex/asks/pause", "cutex/asks/resume", "cutex/agent/pause"] } } }, "then": { "properties": { "params": { "$ref": "#/$defs/empty" } } } },
+        { "if": { "properties": { "method": { "const": "cutex/agent/resume" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/agentResumeParams" } } } },
+        { "if": { "properties": { "method": { "const": "cutex/session/memberSettings/revert" } } }, "then": { "properties": { "params": { "type": "object", "required": ["eventId"], "additionalProperties": false, "properties": { "eventId": { "type": "string", "minLength": 1, "maxLength": 36 } } } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/defaults/update" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionDefaultsUpdate" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/profile/set" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionProfileSet" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/profile/clear" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/expectedRevision" } } } },
@@ -2914,6 +3054,7 @@
             "cutex/session/retire",
             "cutex/session/restore",
             "cutex/session/defaults/update",
+            "cutex/session/memberSettings/revert",
             "cutex/session/profile/set",
             "cutex/session/profile/clear",
             "cutex/session/metadata/update",

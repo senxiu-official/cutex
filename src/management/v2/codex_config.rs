@@ -823,7 +823,7 @@ impl CodexEndpointFactory for RuntimeEndpointFactory {
 
 static HOST: OnceLock<Arc<CodexConfigHost>> = OnceLock::new();
 
-fn host() -> Arc<CodexConfigHost> {
+pub(super) fn host() -> Arc<CodexConfigHost> {
     HOST.get_or_init(|| Arc::new(CodexConfigHost::new(Box::new(RuntimeEndpointFactory { explicit: None }), KEEP_WARM)))
         .clone()
 }

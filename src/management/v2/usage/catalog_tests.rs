@@ -323,6 +323,37 @@ fn estimate_prefers_manual_then_library_then_builtin_and_converts() {
 }
 
 #[test]
+fn public_catalog_prices_gemini_aliases_and_claude_opus_fast() {
+    let settings = UsageSettings::default().effective();
+    let models = parse_litellm(&json!({
+        "gemini/gemini-3.8-flash": {"input_cost_per_token":0.00000075,"cache_read_input_token_cost":0.000000075,"output_cost_per_token":0.00000375},
+        "gemini/gemini-4-argon": {"input_cost_per_token":0.000004,"cache_read_input_token_cost":0.0000002,"output_cost_per_token":0.000020},
+        "claude-opus-5-5": {"input_cost_per_token":0.000004,"cache_read_input_token_cost":0.0000002,"cache_creation_input_token_cost":0.000005,"output_cost_per_token":0.000020},
+        "unrelated/gemini-4-argon": {"input_cost_per_token":0.000011,"output_cost_per_token":0.000012},
+    })).unwrap();
+    let library = std::sync::Arc::new(CatalogCache { models, ..Default::default() });
+    assert_eq!(library.lookup(Some("unrelated"), None, "gemini-4-argon").unwrap().0,
+        "unrelated/gemini-4-argon");
+    assert!(library.lookup(Some("custom"), None, "gemini-4-argon-tiered").is_none());
+    let context = PriceContext::new(&settings, None, Some(library), ExchangeRates::default());
+    for (model, expected) in [("gemini-3.8-flash-tiered", 4.4325), ("gemini-4-argon", 23.62)] {
+        let usage = sample("custom", model, "p", 1_000_000, 100_000, 1_000_000);
+        let (cost, origin) = context.price(&usage).unwrap();
+        assert_eq!(origin, PriceOrigin::Litellm);
+        assert!((cost - expected).abs() < 1e-9, "{model}: {cost}");
+    }
+    let mut opus = sample("cute-claude", "claude-opus-5-5", "p", 1_000_000, 100_000, 1_000_000);
+    opus.tokens.cache_write_input_tokens = 100_000;
+    assert!((context.price(&opus).unwrap().0 - 23.72).abs() < 1e-9);
+    opus.attribution.service_tier = Some("priority".into());
+    let (cost, origin) = context.price(&opus).unwrap();
+    assert_eq!(origin, PriceOrigin::Litellm);
+    assert!((cost - 47.44).abs() < 1e-9, "{cost}");
+    opus.attribution.service_tier = Some("unknown".into());
+    assert_eq!(context.price(&opus), None);
+}
+
+#[test]
 fn configurations_use_real_model_prices_and_service_tiers_without_merging_names() {
     use crate::management::v2::usage::pricing::derive_sample_estimates;
     let settings = UsageSettings::default().effective();

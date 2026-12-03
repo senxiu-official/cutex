@@ -23,6 +23,8 @@ pub struct AgentInfo {
     pub runtime_generation: u64,
     pub thread_id: Option<String>,
     pub note: Option<String>,
+    pub avatar: Option<crate::session::model::CutexSessionAvatar>,
+    pub avatar_picture: Option<serde_json::Value>,
 }
 
 impl AgentInfo {
@@ -35,6 +37,7 @@ impl AgentInfo {
 pub struct Directory {
     pub agents: BTreeMap<String, AgentInfo>,
     pub boundary: AgentBoundary,
+    roster: Option<std::sync::Arc<crate::agent_management::AgentManagementSnapshot>>,
 }
 
 impl Directory {
@@ -176,13 +179,21 @@ impl Directory {
                             runtime_generation: record.runtime_generation,
                             thread_id: record.app_server_thread_id().map(str::to_string),
                             note: record.note.clone(),
+                            avatar: record.avatar.clone(),
+                            avatar_picture: crate::session::model::session_avatar_picture(record),
                         },
                     )
                 })
                 .collect::<BTreeMap<_, _>>()
         })
         .map_err(|error| AskError::new("persistence_unavailable", format!("session store: {error:#}")))?;
-        Ok(Self { agents, boundary })
+        Ok(Self { agents, boundary, roster: Some(roster) })
+    }
+
+    pub(super) fn sender_relationship(&self, sender: &str, recipient: &str)
+        -> Option<crate::agent_bus::delivery::SenderRelationship>
+    {
+        crate::agent_bus::delivery::SenderRelationship::of(self.roster.as_deref()?, sender, recipient)
     }
 
     pub fn get(&self, session: &str) -> Option<&AgentInfo> {
@@ -348,6 +359,17 @@ impl Directory {
         self.agents.get(&id).ok_or_else(|| AskError::new("id_not_found", "agent disappeared"))
     }
 
+    /// Exact local ID reached only for the requested grant-bearing operation.
+    pub(crate) fn grant_contact(&self,caller:&str,target:&str,right:crate::mention_grants::Contact) -> Option<&AgentInfo> {
+        self.get(target.trim()).filter(|agent| agent.agent_enabled && !agent.archived
+            && !self.may_interact(caller,&agent.cutex_session_id)
+            && crate::mention_grants::permits_contact(caller,&agent.cutex_session_id,right))
+    }
+
+    pub(crate) fn may_delegate(&self,caller:&str,target:&str) -> bool {
+        self.may_interact(caller,target) || self.grant_contact(caller,target,crate::mention_grants::Contact::Delegate).is_some()
+    }
+
     /// Resolve a note recipient: like [`Self::resolve`], plus exact ids the
     /// caller may message without seeing them (a granted external agent
     /// writing back to the project's agents, as with the bus `send`).
@@ -465,6 +487,7 @@ pub(crate) mod tests {
                 })
                 .collect(),
             boundary: AgentBoundary::new(&AgentSecurityConfig::default(), project_of, HashMap::new()),
+            roster: None,
         }
     }
 
@@ -538,7 +561,80 @@ pub(crate) mod tests {
         });
         assert!(Directory::creation_registered(&record,&roster));
         assert!(!Directory::target_archived(&record,&roster));
-        roster.agents.get_mut(&CutexSessionId::new(record.cutex_session_id.clone()).unwrap()).unwrap().retired_at=
+
+        use crate::agent_bus::delivery::SenderRelationship;
+        use crate::agent_management::{ProjectAuthority, ProjectId};
+        let member = CutexSessionId::new(record.cutex_session_id.clone()).unwrap();
+        let creator = CutexSessionId::new("cutex.creator").unwrap();
+        let successor = CutexSessionId::new("cutex.new-director").unwrap();
+        let project = ProjectId::new("project-owned").unwrap();
+        let agent = roster.agents.get_mut(&member).unwrap();
+        agent.created_by_director_session = Some(creator.clone());
+        assert_eq!(
+            SenderRelationship::of(&roster, creator.as_str(), member.as_str()),
+            Some(SenderRelationship::Creator)
+        );
+        roster.agents.get_mut(&member).unwrap().project_id = Some(project.clone());
+        roster.projects.insert(project.clone(), ProjectAuthority {
+            project_id: project.clone(),
+            authorized_director_session: creator.clone(),
+            authority_epoch: 1,
+            updated_at: Rfc3339::new("2026-11-05T00:00:00Z").unwrap(),
+        });
+        assert_eq!(
+            SenderRelationship::of(&roster, creator.as_str(), member.as_str()),
+            Some(SenderRelationship::Director)
+        );
+        let seat = roster.projects.get_mut(&project).unwrap();
+        seat.authorized_director_session = successor.clone();
+        seat.authority_epoch += 1;
+        assert_eq!(
+            SenderRelationship::of(&roster, successor.as_str(), member.as_str()),
+            Some(SenderRelationship::Director)
+        );
+        assert_eq!(SenderRelationship::of(&roster, creator.as_str(), member.as_str()), None);
+        assert_eq!(SenderRelationship::of(&roster, "cutex.unrelated", member.as_str()), None);
+
+        use crate::agent_management::{AgentOperatorGrant, ProjectLifecycle, ProjectStateRecord};
+        let at = Rfc3339::new("2026-11-05T00:00:00Z").unwrap();
+        roster.operator_grants.entry(project.clone()).or_default().insert(creator.clone(), AgentOperatorGrant {
+            project_id: project.clone(),
+            operator_cutex_session_id: creator.clone(),
+            grant_revision: 1,
+            granted_at: at.clone(),
+            granted_by_primary_director_session: successor.clone(),
+            performed_by_human_management: false,
+        });
+        assert_eq!(
+            SenderRelationship::of(&roster, creator.as_str(), member.as_str()),
+            Some(SenderRelationship::Operator)
+        );
+        roster.operator_grants.get_mut(&project).unwrap().remove(&creator);
+        assert_eq!(SenderRelationship::of(&roster, creator.as_str(), member.as_str()), None);
+
+        let mut colleague = roster.agents.get(&member).unwrap().clone();
+        colleague.cutex_session_id = creator.clone();
+        roster.agents.insert(creator.clone(), colleague);
+        assert_eq!(
+            SenderRelationship::of(&roster, creator.as_str(), member.as_str()),
+            Some(SenderRelationship::ProjectMember)
+        );
+        roster.agents.get_mut(&creator).unwrap().retired_at = Some(at.clone());
+        assert_eq!(SenderRelationship::of(&roster, creator.as_str(), member.as_str()), None);
+
+        roster.project_states.insert(project.clone(), ProjectStateRecord {
+            project_id: project,
+            lifecycle: ProjectLifecycle::Archived,
+            revision: 1,
+            created_at: at.clone(),
+            updated_at: at.clone(),
+            archived_at: Some(at),
+            workspace_root: None,
+            allow_director_ultrafast: false,
+            last_director_epoch: None,
+        });
+        assert_eq!(SenderRelationship::of(&roster, successor.as_str(), member.as_str()), None);
+        roster.agents.get_mut(&member).unwrap().retired_at=
             Some(Rfc3339::new("2026-11-06T00:00:00Z").unwrap());
         assert!(!record.is_retired(),"simulate a stale active session projection");
         assert!(Directory::target_archived(&record,&roster),"permanent authority retirement must close all local name/ID routes");

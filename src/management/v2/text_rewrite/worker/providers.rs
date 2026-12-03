@@ -1,6 +1,6 @@
 use std::{io::Read, path::Path, time::Duration};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     config::proxy_outbound::OutboundProxy,
@@ -12,8 +12,7 @@ use crate::{
     runtime::{claude::ClaudeDeployment, claude_accounts},
 };
 
-use super::super::INSTRUCTIONS;
-use super::{Answer, Failure};
+use super::{Answer, Failure, ModelPrompt};
 
 mod subscriptions;
 
@@ -29,11 +28,15 @@ pub(super) fn uses_native_subscription(profile: &StoredAccount) -> bool {
         && crate::profiles::inspect::account_uses_chatgpt_auth(profile)
 }
 
-pub(super) fn run(profile: &StoredAccount, draft: &str, work: &Path) -> Result<Answer, Failure> {
+pub(super) fn run(
+    profile: &StoredAccount,
+    prompt: &ModelPrompt,
+    work: &Path,
+) -> Result<Answer, Failure> {
     let proxy = OutboundProxy::for_profile(profile, &crate::config::store::load_codez_config());
     match profile.cli_kind {
         CliKind::Codex if uses_native_subscription(profile) => {
-            subscriptions::native(profile, draft, work, &proxy)
+            subscriptions::native(profile, prompt, work, &proxy)
         }
         CliKind::Codex => {
             let base = crate::profiles::inspect::account_model_api_base(profile)
@@ -42,8 +45,10 @@ pub(super) fn run(profile: &StoredAccount, draft: &str, work: &Path) -> Result<A
                 .map_err(|_| Failure::ProfileUnavailable)?;
             let key = crate::profiles::catalog_api::api_key(profile)
                 .map_err(|_| Failure::Authentication)?;
-            let model = settings_api::codex_snapshot(profile)
+            let model = prompt
                 .model
+                .clone()
+                .or_else(|| settings_api::codex_snapshot(profile).model)
                 .filter(|s| !s.is_empty())
                 .ok_or(Failure::ProfileUnavailable)?;
             let model = crate::profiles::catalog_api::load(profile)
@@ -73,7 +78,7 @@ pub(super) fn run(profile: &StoredAccount, draft: &str, work: &Path) -> Result<A
                 &format!("Bearer {key}"),
                 &model,
                 provider,
-                draft,
+                prompt,
                 &proxy,
             )
         }
@@ -114,11 +119,13 @@ pub(super) fn run(profile: &StoredAccount, draft: &str, work: &Path) -> Result<A
                     record["apiKey"].as_str().ok_or(Failure::Authentication)?,
                 )
                 .map_err(|_| Failure::Authentication)?;
-                let model = if config.base_url.is_none() {
-                    "claude-haiku-5-5"
-                } else {
-                    profile.options.claude.model.as_str()
-                };
+                let model = prompt.model.as_deref().unwrap_or_else(|| {
+                    if config.base_url.is_none() {
+                        "claude-haiku-5-5"
+                    } else {
+                        profile.options.claude.model.as_str()
+                    }
+                });
                 let (header, value) = match config.key_env {
                     claude_accounts::ApiKeyEnv::ApiKey => ("x-api-key", key.expose().to_owned()),
                     claude_accounts::ApiKeyEnv::AuthToken => {
@@ -132,7 +139,7 @@ pub(super) fn run(profile: &StoredAccount, draft: &str, work: &Path) -> Result<A
                     &value,
                     model,
                     "anthropic",
-                    draft,
+                    prompt,
                     &proxy,
                 );
             }
@@ -141,15 +148,15 @@ pub(super) fn run(profile: &StoredAccount, draft: &str, work: &Path) -> Result<A
             let (_, home) =
                 claude_accounts::home_for_profile(Some(&profile.id), &deployment.claude_home)
                     .map_err(|_| Failure::Authentication)?;
-            subscriptions::claude(&deployment, &home, draft, work, &proxy)
+            subscriptions::claude(&deployment, &home, prompt, work, &proxy)
         }
-        CliKind::Dsh | CliKind::Kimi => Err(Failure::ProfileUnavailable),
+        CliKind::Dsh | CliKind::Kimi | CliKind::Antigravity => Err(Failure::ProfileUnavailable),
     }
 }
 
 pub(super) fn run_feature(
     profile: crate::management::v2::feature_profiles::Provider,
-    draft: &str,
+    prompt: &ModelPrompt,
 ) -> Result<Answer, Failure> {
     use crate::management::v2::feature_profiles::Protocol;
     let config = crate::config::store::load_codez_config();
@@ -177,9 +184,9 @@ pub(super) fn run_feature(
         &profile.endpoint,
         header,
         &credential,
-        &profile.model,
+        prompt.model.as_deref().unwrap_or(&profile.model),
         provider,
-        draft,
+        prompt,
         &proxy,
     )
 }
@@ -238,64 +245,47 @@ fn api(
     credential: &str,
     model: &str,
     provider: &str,
-    draft: &str,
+    prompt: &ModelPrompt,
     proxy: &OutboundProxy,
 ) -> Result<Answer, Failure> {
     if model.trim().is_empty() {
         return Err(Failure::ProfileUnavailable);
     }
-    let body = match wire {
+    let mut body = match wire {
         Wire::Responses => {
-            let mut body = json!({"model":model, "instructions":INSTRUCTIONS, "input":draft,
+            let mut body = json!({"model":model, "instructions":prompt.system, "input":prompt.draft,
                 "tools":[], "stream":false, "store":false, "max_output_tokens":6144});
-            if provider == "openai" && model.starts_with("gpt-5") {
+            if prompt.http_timeout_ms.is_some()
+                || (provider == "openai" && model.starts_with("gpt-5"))
+            {
                 body["reasoning"] = json!({"effort":"low"});
             }
             body
         }
         Wire::Messages => {
-            json!({"model":model,"system":INSTRUCTIONS,"messages":[{"role":"user","content":draft}],
-            "tools":[],"stream":false,"max_tokens":6144})
+            let mut body = json!({"model":model,"system":prompt.system,"messages":[{"role":"user","content":prompt.draft}],
+                "tools":[],"stream":false,"max_tokens":6144});
+            if prompt.http_timeout_ms.is_some() {
+                body["output_config"] = json!({"effort":"low"});
+            }
+            body
         }
     };
-    let agent = crate::profiles::model_discovery::provider_agent(Duration::from_secs(10), proxy)
+    let timeout = Duration::from_millis(prompt.http_timeout_ms.unwrap_or(10_000));
+    let agent = crate::profiles::model_discovery::provider_agent(timeout, proxy)
         .map_err(|_| Failure::ProfileUnavailable)?;
-    let mut request = agent
-        .post(endpoint.as_str())
-        .header(auth_header, credential);
-    if matches!(wire, Wire::Messages) {
-        request = request.header("anthropic-version", "2023-06-01");
+    let (mut status, mut value) =
+        send_wire(&agent, wire, endpoint, auth_header, credential, &body)?;
+    let effort_field = match wire {
+        Wire::Responses => "reasoning",
+        Wire::Messages => "output_config",
+    };
+    if body.get(effort_field).is_some() && matches!(status, 400 | 422) {
+        body.as_object_mut()
+            .expect("provider body")
+            .remove(effort_field);
+        (status, value) = send_wire(&agent, wire, endpoint, auth_header, credential, &body)?;
     }
-    let mut reply = request.send_json(body).map_err(|error| match error {
-        ureq::Error::Timeout(_) => Failure::Timeout,
-        _ => Failure::Upstream,
-    })?;
-    let status = reply.status().as_u16();
-    let mut bytes = Vec::new();
-    reply
-        .body_mut()
-        .as_reader()
-        .take(super::MAX_WIRE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| describe_error(wire, status, &Value::Null))?;
-    if bytes.len() as u64 > super::MAX_WIRE {
-        return Err(Failure::InvalidOutput);
-    }
-    let value = serde_json::from_slice::<Value>(&bytes).ok().or_else(|| {
-        std::str::from_utf8(&bytes)
-            .ok()?
-            .lines()
-            .filter_map(|line| {
-                let event: Value = serde_json::from_str(line.strip_prefix("data:")?.trim()).ok()?;
-                match event["type"].as_str() {
-                    Some("response.completed" | "response.failed" | "response.incomplete") => {
-                        Some(event["response"].clone())
-                    }
-                    _ => None,
-                }
-            })
-            .next_back()
-    });
     if !(200..300).contains(&status) {
         return Err(describe_error(
             wire,
@@ -314,6 +304,59 @@ fn api(
     })
 }
 
+fn send_wire(
+    agent: &ureq::Agent,
+    wire: Wire,
+    endpoint: &url::Url,
+    auth_header: &str,
+    credential: &str,
+    body: &Value,
+) -> Result<(u16, Option<Value>), Failure> {
+    let mut request = agent
+        .post(endpoint.as_str())
+        .header(auth_header, credential);
+    if matches!(wire, Wire::Messages) {
+        request = request.header("anthropic-version", "2023-06-01");
+    }
+    let mut reply = request.send_json(body).map_err(|error| match error {
+        ureq::Error::Timeout(_) => Failure::Timeout,
+        _ => Failure::Upstream,
+    })?;
+    let status = reply.status().as_u16();
+    let mut bytes = Vec::new();
+    reply
+        .body_mut()
+        .as_reader()
+        .take(super::MAX_WIRE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                Failure::Timeout
+            } else {
+                describe_error(wire, status, &Value::Null)
+            }
+        })?;
+    if bytes.len() as u64 > super::MAX_WIRE {
+        return Err(Failure::InvalidOutput);
+    }
+    let value = serde_json::from_slice::<Value>(&bytes).ok().or_else(|| {
+        std::str::from_utf8(&bytes)
+            .ok()?
+            .lines()
+            .filter_map(|line| {
+                let event: Value = serde_json::from_str(line.strip_prefix("data:")?.trim()).ok()?;
+                match event["type"].as_str() {
+                    Some("response.completed" | "response.failed" | "response.incomplete") => {
+                        Some(event["response"].clone())
+                    }
+                    _ => None,
+                }
+            })
+            .next_back()
+    });
+    Ok((status, value))
+}
+
 fn extract(wire: Wire, value: &Value) -> Result<String, Failure> {
     if !value["error"].is_null() {
         return Err(describe_error(wire, 200, &value["error"]));
@@ -323,6 +366,7 @@ fn extract(wire: Wire, value: &Value) -> Result<String, Failure> {
         for row in rows.as_array().ok_or(Failure::InvalidOutput)? {
             match row["type"].as_str() {
                 Some("refusal") => return Err(Failure::ContentRefused),
+                Some("thinking" | "redacted_thinking") if matches!(wire, Wire::Messages) => {}
                 Some(kind) if kind == text_kind => {
                     text.push_str(row["text"].as_str().ok_or(Failure::InvalidOutput)?)
                 }
@@ -374,7 +418,7 @@ mod tests {
     use super::*;
     #[test]
     fn feature_profiles_use_both_api_protocols_without_a_runtime() {
-        use crate::management::v2::feature_profiles::{endpoint, Protocol, Provider};
+        use crate::management::v2::feature_profiles::{Protocol, Provider, endpoint};
         use std::net::TcpListener;
 
         let _home = crate::profiles::lifecycle::tests::TestHome::new();
@@ -383,15 +427,15 @@ mod tests {
                 Protocol::Responses,
                 "/v1/responses",
                 "authorization",
-                "Bearer fixture-key",
+                "Bearer demo",
                 json!({"status":"completed","model":"fixture","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"result"}]}]}),
             ),
             (
                 Protocol::Messages,
                 "/v1/messages",
                 "x-api-key",
-                "fixture-key",
-                json!({"stop_reason":"end_turn","model":"fixture","content":[{"type":"text","text":"result"}]}),
+                "demo",
+                json!({"stop_reason":"end_turn","model":"fixture","content":[{"type":"thinking","thinking":"fixture reasoning"},{"type":"text","text":"result"}]}),
             ),
         ] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -419,25 +463,36 @@ mod tests {
                 let request = crate::http::server::read_simple_http_request(&mut stream).unwrap();
                 assert_eq!(request.method, "POST");
                 assert_eq!(request.path, expected_path);
-                assert!(request
-                    .headers
-                    .get(auth_header)
-                    .is_some_and(|value| value == authorization));
+                assert!(
+                    request
+                        .headers
+                        .get(auth_header)
+                        .is_some_and(|value| value == authorization)
+                );
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 assert_eq!(body["model"], "fixture");
                 assert_eq!(body["tools"], json!([]));
+                let effort_field = if expected_path.ends_with("/messages") {
+                    "output_config"
+                } else {
+                    "reasoning"
+                };
+                assert_eq!(body[effort_field]["effort"], "low");
                 assert!(body.to_string().contains("masked-draft"));
                 crate::http::server::write_json_response(&mut stream, 200, "OK", &answer).unwrap();
             });
+            let mut prompt =
+                ModelPrompt::new(super::super::super::INSTRUCTIONS, "masked-draft", None);
+            prompt.http_timeout_ms = Some(2000);
             let result = run_feature(
                 Provider {
                     protocol,
                     endpoint: endpoint(protocol, &base).unwrap(),
                     model: "fixture".into(),
-                    key: crate::profiles::stored_keys::SecretKey::new("fixture-key")
+                    key: crate::profiles::stored_keys::SecretKey::new("demo")
                         .unwrap(),
                 },
-                "masked-draft",
+                &prompt,
             );
             server.join().unwrap();
             let answer = result.unwrap();

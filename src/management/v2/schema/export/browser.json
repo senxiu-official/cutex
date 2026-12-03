@@ -610,6 +610,12 @@
           "minLength": 1,
           "maxLength": 8192,
           "pattern": "^(https?://[^\\s]+|about:blank|cutex:service/[^\\s]+)$"
+        },
+        "identity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
         }
       },
       "required": [
@@ -744,6 +750,15 @@
             "inApp",
             "extension"
           ]
+        },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"
+          }
         }
       },
       "required": [
@@ -892,6 +907,22 @@
               "properties": {
                 "kind": {
                   "const": "agent-open"
+                },
+                "requestId": {
+                  "$ref": "#/$defs/id"
+                }
+              },
+              "required": [
+                "kind",
+                "requestId"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "agent-claim"
                 },
                 "requestId": {
                   "$ref": "#/$defs/id"
@@ -1119,6 +1150,26 @@
             "tool",
             "arguments"
           ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requestId": {
+              "$ref": "#/$defs/id"
+            },
+            "tool": {
+              "const": "browser_identities"
+            },
+            "arguments": {
+              "$ref": "#/$defs/browser_identitiesArguments"
+            }
+          },
+          "required": [
+            "requestId",
+            "tool",
+            "arguments"
+          ]
         }
       ]
     },
@@ -1136,6 +1187,12 @@
               "minLength": 1,
               "maxLength": 8192,
               "pattern": "^(https?://[^\\s]+|about:blank|cutex:service/[^\\s]+)$"
+            },
+            "identity": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
             }
           },
           "required": [
@@ -1218,6 +1275,43 @@
               "minLength": 1,
               "maxLength": 256,
               "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "tabs.claim"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+            },
+            "urlHint": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192,
+              "pattern": "^(https?://[^\\s]+|about:blank|cutex:service/[^\\s]+)$"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "identities.list"
             }
           },
           "required": [
@@ -1677,6 +1771,9 @@
                   "minLength": 1,
                   "maxLength": 256,
                   "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+                },
+                "identity": {
+                  "$ref": "#/$defs/tabIdentity"
                 }
               },
               "required": [
@@ -1684,6 +1781,12 @@
                 "url",
                 "title",
                 "pageGeneration"
+              ]
+            },
+            "loadState": {
+              "enum": [
+                "loading",
+                "loaded"
               ]
             }
           },
@@ -1806,6 +1909,135 @@
             "imageScale",
             "displayScale"
           ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "tabs.claim"
+            },
+            "tab": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "guestId": {
+                  "$ref": "#/$defs/id"
+                },
+                "url": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8192,
+                  "pattern": "^(https?://[^\\s]+|about:blank|cutex:service/[^\\s]+)$"
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+                },
+                "pageGeneration": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "tabRef": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+                },
+                "identity": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "owner"
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 40,
+                      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name"
+                  ]
+                }
+              },
+              "required": [
+                "guestId",
+                "url",
+                "title",
+                "pageGeneration",
+                "identity"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "tab"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "identities.list"
+            },
+            "identities": {
+              "type": "array",
+              "maxItems": 66,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/id"
+                  },
+                  "kind": {
+                    "enum": [
+                      "own",
+                      "once",
+                      "owner"
+                    ]
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 40,
+                    "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+                  },
+                  "confirmSends": {
+                    "type": "boolean"
+                  },
+                  "signedInSites": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 253,
+                      "pattern": "^\\.?[A-Za-z0-9.-]+$"
+                    }
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "name",
+                  "confirmSends"
+                ]
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "identities"
+          ]
         }
       ]
     },
@@ -1830,7 +2062,9 @@
                 "tab.find",
                 "tab.act",
                 "tab.navigate",
-                "tab.screenshot"
+                "tab.screenshot",
+                "tabs.claim",
+                "identities.list"
               ]
             },
             "status": {
@@ -1867,7 +2101,9 @@
                 "tab.find",
                 "tab.act",
                 "tab.navigate",
-                "tab.screenshot"
+                "tab.screenshot",
+                "tabs.claim",
+                "identities.list"
               ]
             },
             "status": {
@@ -1904,7 +2140,9 @@
                 "tab.find",
                 "tab.act",
                 "tab.navigate",
-                "tab.screenshot"
+                "tab.screenshot",
+                "tabs.claim",
+                "identities.list"
               ]
             },
             "status": {
@@ -1957,7 +2195,9 @@
                 "tab.find",
                 "tab.act",
                 "tab.navigate",
-                "tab.screenshot"
+                "tab.screenshot",
+                "tabs.claim",
+                "identities.list"
               ]
             },
             "status": {
@@ -2111,6 +2351,9 @@
                 "agent",
                 "owner-turn-shot"
               ]
+            },
+            "actor": {
+              "$ref": "#/$defs/actor"
             }
           },
           "required": [
@@ -2278,6 +2521,107 @@
       },
       "required": [
         "content"
+      ]
+    },
+    "browser_identitiesArguments": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {},
+      "required": []
+    },
+    "actor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "assistant"
+            },
+            "assistantId": {
+              "$ref": "#/$defs/id"
+            }
+          },
+          "required": [
+            "kind",
+            "assistantId"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "director"
+            },
+            "projectId": {
+              "$ref": "#/$defs/id"
+            }
+          },
+          "required": [
+            "kind",
+            "projectId"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "agent"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "tabIdentity": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "owner"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "own"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "once"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
       ]
     }
   }

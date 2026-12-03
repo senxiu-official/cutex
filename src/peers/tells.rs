@@ -115,7 +115,7 @@ pub(crate) fn wake_refusal(
     review.then_some("review")
 }
 
-fn production_target_caps(target: &str) -> Option<super::policy::Caps> {
+pub(crate) fn production_target_caps(target: &str) -> Option<super::policy::Caps> {
     crate::asks::gate::GateInputs::load(None, target)
         .ok()
         .map(|inputs| super::policy::Caps::from(&inputs.target.caps))
@@ -208,6 +208,15 @@ pub(crate) fn receive_with(
     deliver: &dyn Fn(&Delivery<'_>) -> Result<String>,
     target_caps: &dyn Fn(&str) -> Option<super::policy::Caps>,
 ) -> Result<Value> {
+    receive_checked(store,peer,data,deliver,target_caps,None)
+}
+
+pub(crate) fn receive_granted(store:&Store,peer:&Peer,data:Value,grant:String)->Result<Value>{
+    receive_checked(store,peer,data,&bus_delivery,&production_target_caps,Some(grant))
+}
+
+fn receive_checked(store:&Store,peer:&Peer,data:Value,deliver:&dyn Fn(&Delivery<'_>)->Result<String>,
+    target_caps:&dyn Fn(&str)->Option<super::policy::Caps>,grant:Option<String>)->Result<Value>{
     let request: WireTellV1 =
         serde_json::from_value(data).map_err(|_| Error::new("peer_protocol_error", 400))?;
     // v1 is a note; v2 (`tells.v2`) may carry `wake`.
@@ -233,6 +242,10 @@ pub(crate) fn receive_with(
     }
     // Same boundary as incoming asks: exported/visible target, accept switch.
     super::asks::validate_inbound(peer, &request.target)?;
+    if crate::personal_assistants::boundaries::is_assistant_session(&request.target)
+        .map_err(|_| Error::new("persistence_unavailable", 503))? {
+        return Err(Error::new(crate::personal_assistants::boundaries::REQUEST_REQUIRED, 403));
+    }
     if request.wake {
         let directory = crate::asks::directory::Directory::load()
             .map_err(|_| Error::new("persistence_unavailable", 503))?;
@@ -246,6 +259,13 @@ pub(crate) fn receive_with(
         }
     }
     let digest = request.digest();
+    let proof=grant.map(|grant_id|crate::mention_grants::peer_contact::Proof {
+        grant_id,kind:crate::mention_grants::peer_contact::Kind::Message,operation_id:request.tell_id.clone(),
+        sender:request.requester.cutex_session_id.clone(),target:request.target.clone(),digest:digest.clone(),
+    });
+    if let Some(proof)=&proof {
+        crate::mention_grants::peer_contact::inbound(peer,proof).map_err(crate::mention_grants::peer_contact::error)?;
+    }
     let now = chrono::Utc::now();
     with_receipts(store, |receipts| {
         let mine = receipts.peers.entry(peer.peer_id.clone()).or_default();
@@ -292,6 +312,7 @@ pub(crate) fn receive_with(
             .get(&request.target)
             .ok_or_else(|| Error::new("recipient_outside_boundary", 403))?;
         let facts = crate::agent_bus::peer_tell::PeerTellFacts {
+            grant_proof: proof.clone(),
             peer_id: peer.peer_id.clone(),
             host: peer.label.clone(),
             sender_id: request.requester.cutex_session_id.clone(),
@@ -341,6 +362,13 @@ pub(crate) fn receive_with(
             "recipientState": recipient_state,
             "target": {"cutexSessionId": target.cutex_session_id, "name": target.name.as_deref().map(super::wire::sanitize_name)},
         });
+        if crate::personal_assistants::communications::peer::pair_supports(store,peer) {
+            if let Ok(directors) = crate::personal_assistants::communications::current_directors(&request.target) {
+                if !directors.is_empty() {
+                    response["assistantDirectorSeats"] = json!(directors);
+                }
+            }
+        }
         if wake && recipient_state == "busy" { response["busyWake"] = crate::asks::tell_busy_detail::policy_hint(&target.cutex_session_id); }
         if downgraded {
             response["wakeDowngraded"] = json!(true);
@@ -391,6 +419,8 @@ pub fn check_options(args: &Value) -> std::result::Result<(), AskError> {
             "wake" if object[key].is_boolean() => {}
             "wake" => return Err(crate::asks::tools::invalid("wake: true or false")),
             "delegation" | "supersedes" => return Err(unsupported("delegation revisions are unavailable across hosts (remote brief revisions are unsupported)")),
+            "attachments" if args["attachments"].as_array().is_some_and(|items|items.iter().any(|v|v.as_str().is_some_and(|s|s.starts_with("cutex:attachment/")))) =>
+                return Err(AskError::new("attachmentForwardDenied","不能把图片转给其他主机上的成员")),
             "attachments" => return Err(unsupported("cross-host tells carry inline text only (no attachments)")),
             other => return Err(crate::asks::tools::invalid(format!("unknown field `{other}`"))),
         }
@@ -476,13 +506,17 @@ pub fn send(
                     wake,
                 };
                 let store = Store::open()?;
-                let response = super::client::call(
-                    &store,
-                    &peer,
-                    "POST",
-                    ROUTE,
-                    Some(&serde_json::to_value(&wire)?),
-                )
+                let mut body=serde_json::to_value(&wire)?;
+                let route=if let Some(grant)=target["mentionGrantId"].as_str() {
+                    let proof=crate::mention_grants::peer_contact::Proof {
+                        grant_id:grant.into(),kind:crate::mention_grants::peer_contact::Kind::Message,
+                        operation_id:tell_id.clone(),sender:ctx.caller.into(),target:target_id.clone(),digest:wire.digest(),
+                    };
+                    crate::mention_grants::peer_contact::outbound(&peer,&proof).map_err(crate::mention_grants::peer_contact::error)?;
+                    body=json!({"grantId":grant,"request":body});
+                    "/peer/v1/mention-grants/tell"
+                } else {ROUTE};
+                let response = super::client::call(&store,&peer,"POST",route,Some(&body))
                 .map_err(|e| {
                     if e.status == 404 && e.code == "not_found" {
                         Error::new("remote_unsupported", 404)
@@ -548,6 +582,12 @@ pub fn send(
                 if let Some(reason) = downgrade {
                     value["wakeDowngraded"] = json!(true);
                     value["reason"] = json!(reason);
+                }
+                if let Some(epoch) = peer.owner_pair_epoch.as_deref() {
+                    if crate::personal_assistants::communications::told_remote_director(ctx.caller,
+                        &target_id,&peer.peer_id,&tell_id,response["messageId"].as_str(),epoch,&response["assistantDirectorSeats"]).is_err() {
+                        value["assistantReplyGrantPending"] = json!(true);
+                    }
                 }
                 super::receipt::insert(&mut value, CrossHost::new(
                     Direction::Outbound, &peer.peer_id, &peer.label,

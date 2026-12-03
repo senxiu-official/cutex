@@ -1,14 +1,12 @@
 //! r271 owner admission worker (desktop design 050 §5, `owner-admission-held-v1`).
 //!
-//! One thread per Management process, never a bridge worker; lifecycle never
-//! joins it. Lock protocol: it waits for the host authority fence holding no
-//! session lane, then only TRIES the session lane (debug-enforced by
-//! `session_coordination::set_thread_lane_try_only`). With both held it re-runs
-//! the ordinary owner route; the fence is dropped right after the re-check and
-//! the C-010 reservation, before any native call (`send_user_input_native_request`).
-//! Held inputs past `owner_held::HELD_BUDGET` fail visibly (`admission_timeout`).
+//! Two independent delivery workers per Management process. They wait for the
+//! host authority fence holding no session lane, then only try a session lane.
+//! Release the fence after claiming the head. The ordinary submit route
+//! revalidates authority at C-010 before dispatching outside the fence.
+//! Keep the session lane through dispatch and settlement for per-session FIFO.
 use std::cell::Cell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cutex::management::v2::owner_held::{self, HeldOwnerInput};
 use cutex::management::v2::user_input::{
@@ -17,6 +15,8 @@ use cutex::management::v2::user_input::{
 use serde_json::{json, Value};
 
 use super::app_server_user_input;
+
+const WORKER_COUNT: usize = 2;
 
 thread_local! {
     static ON_WORKER: Cell<bool> = const { Cell::new(false) };
@@ -63,6 +63,11 @@ pub(crate) fn wire_params(command: &UserInputSubmitCommand) -> Value {
 pub(crate) fn hold(
     command: &UserInputSubmitCommand,
 ) -> Result<UserInputSubmitExecution, UserInputExecutionError> {
+    if on_worker_thread() {
+        // The existing durable claim will be released back to its original
+        // queue position. A transient fence miss needs no second hold write.
+        return Ok(held_execution());
+    }
     owner_held::hold(HeldOwnerInput::new(
         &command.cutex_session_id,
         &command.params.client_user_message_id,
@@ -86,30 +91,33 @@ pub(crate) fn hold(
 pub(crate) fn spawn() -> anyhow::Result<()> {
     // A claim of a previous process re-runs; C-010 decides whether it was sent.
     owner_held::unclaim_all()?;
-    std::thread::Builder::new()
-        .name("cutex-owner-admission".into())
-        .spawn(|| {
-            ON_WORKER.with(|flag| flag.set(true));
-            cutex::management::v2::session_coordination::set_thread_lane_try_only(true);
-            let mut backoff = Duration::from_millis(50);
-            loop {
-                owner_held::wait_for_work(Duration::from_secs(1));
-                if !owner_held::any_waiting().unwrap_or(false) {
-                    continue;
-                }
-                match admit_one(&app_server_user_input::submit_v2) {
-                    Ok(true) => backoff = Duration::from_millis(50),
-                    Ok(false) => {
-                        std::thread::sleep(backoff);
-                        backoff = (backoff * 2).min(Duration::from_millis(200));
+    for worker in 0..WORKER_COUNT {
+        std::thread::Builder::new()
+            .name(format!("cutex-owner-admission-{worker}"))
+            .spawn(move || {
+                cutex::management::v2::session_coordination::set_thread_lane_try_only(true);
+                let mut backoff = Duration::from_millis(50);
+                loop {
+                    owner_held::wait_for_work(Duration::from_secs(1));
+                    if !owner_held::any_waiting().unwrap_or(false) {
+                        continue;
                     }
-                    Err(error) => {
-                        eprintln!("owner admission: {error:#}");
-                        std::thread::sleep(Duration::from_secs(1));
+                    match admit_one(&app_server_user_input::submit_v2) {
+                        Ok(true) => backoff = Duration::from_millis(50),
+                        Ok(false) => {
+                            // Stagger retries if another worker owned the fence
+                            // when this submission tried to reserve delivery.
+                            std::thread::sleep(backoff + Duration::from_millis(23 * worker as u64));
+                            backoff = (backoff * 2).min(Duration::from_millis(200));
+                        }
+                        Err(error) => {
+                            eprintln!("owner admission: {error:#}");
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
                     }
                 }
-            }
-        })?;
+            })?;
+    }
     // r271 (051 §2 decision A): dead launch claims a lane holder could not
     // clear (busy fence) are cleared here, lane-free, once the fence is free.
     // Rules (051 §2): queued only on hostBusy; lane-free; under the fence only
@@ -140,40 +148,68 @@ pub(crate) fn spawn() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One fence hold: the first waiting session whose lane is free gets its head
-/// input admitted. `Ok(false)`: no lane was free (fence released, back off).
 pub(crate) type Submit<'a> =
     &'a dyn Fn(UserInputSubmitCommand) -> Result<UserInputSubmitExecution, UserInputExecutionError>;
 
 pub(crate) fn admit_one(submit: Submit<'_>) -> anyhow::Result<bool> {
-    // Blocking FIFO wait for the fence; this thread holds no lane here.
-    cutex::asks::pause_admission::acquire_worker_fence()?;
-    let result = (|| -> anyhow::Result<Option<(String, Option<String>,bool)>> {
-        for session in owner_held::sessions_in_order()? {
-            let lane = cutex::management::v2::session_coordination::session_lane(&session)?;
-            let Ok(_lane) = lane.try_lock() else { continue };
-            let Some(held) = owner_held::claim_head(&session)? else {
-                continue;
-            };
-            let id=held.client_user_message_id.clone();
-            let landed=admit(held,submit)?;
-            let deferred=owner_held::find(&session,&id)?.is_some_and(|h|!h.claimed);
-            return Ok(Some((session,landed,deferred)));
-        }
-        Ok(None)
-    })();
-    cutex::asks::pause_admission::release_worker_fence();
-    let Some((session, landed, deferred)) = result? else {
-        return Ok(false);
+    use cutex::asks::pause_admission::{acquire_worker_fence, release_worker_fence};
+    use cutex::management::v2::control_timing::{
+        record_input_phase, start_input_attempt, InputPhase, Path, Trace,
     };
-    // The owner's held message landed: as for an HTTP submit, it ends the
-    // session's delegation pause, and (started / steered) the stop hold or
-    // closed-gate pause an interrupt-and-send left. Until then that hold kept
-    // deliveries from going ahead of it. Outside the lane and the fence.
-    if let Some(disposition) = landed {
-        cutex::asks::control::owner_message_default(&session, &disposition);
+    use cutex::management::v2::session_coordination::session_lane;
+    // Sort the candidate heads before the authority fence. claim_head rechecks
+    // under the lane and fence, so a stale candidate cannot overtake its head.
+    let sessions = owner_held::sessions_in_order()?;
+    if sessions.is_empty() {
+        return Ok(false);
     }
-    Ok(!deferred)
+    let claim_started = Instant::now();
+    acquire_worker_fence()?;
+    struct FenceRelease;
+    impl Drop for FenceRelease {
+        fn drop(&mut self) {
+            release_worker_fence();
+        }
+    }
+    let fence_release = FenceRelease;
+    for session in sessions {
+        let lane = session_lane(&session)?;
+        let Ok(reservation) = lane.try_lock() else { continue };
+        let Some(held) = owner_held::claim_head(&session)? else { continue };
+        drop(fence_release);
+        let _attempt = start_input_attempt(Some(&held.client_user_message_id));
+        record_input_phase(InputPhase::OwnerClaim, claim_started.elapsed());
+        let mut timing = Trace::new(Path::OwnerHeldDelivery);
+        let outcome = admit(&held, submit, &mut timing).or_else(|error| {
+            // A failed queue write must not strand a head in the claimed
+            // state. A later pass still consults the durable C-010 record.
+            owner_held::unclaim(&session, &held.client_user_message_id)?;
+            Err(error)
+        });
+        drop(reservation);
+        drop(timing);
+        let (landed, deferred) = outcome?;
+        if let Some(disposition) = landed {
+            // As for HTTP submit, lift the owner's holds after delivery and
+            // after releasing both locks.
+            cutex::asks::control::owner_message_default(&session, &disposition);
+        }
+        return Ok(!deferred);
+    }
+    Ok(false)
+}
+
+/// The worker role is scoped to re-running the route. It skips the outer
+/// duplicate-hold lookup and treats a fresh fence miss as definitely unsent.
+fn with_worker<T>(run: impl FnOnce() -> T) -> T {
+    struct RestoreWorker(bool);
+    impl Drop for RestoreWorker {
+        fn drop(&mut self) {
+            ON_WORKER.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = RestoreWorker(ON_WORKER.with(|flag| flag.replace(true)));
+    run()
 }
 
 /// Sets the current principal; the previous one is restored when dropped
@@ -194,71 +230,68 @@ impl Drop for RestorePrincipal {
     }
 }
 
-/// Re-run the ordinary route for `held` (lane + fence held), publish its
-/// outcome as the HTTP submit would have, and drop the held record.
-fn admit(held: HeldOwnerInput, submit: Submit<'_>) -> anyhow::Result<Option<String>> {
-    let execution =
-        match cutex::management::v2::user_input::parse_user_input_submit_params(&held.params) {
-            Ok(params) => {
-                let command = UserInputSubmitCommand {
-                    management_request_id: held.management_request_id.clone(),
-                    cutex_session_id: held.cutex_session_id.clone(),
-                    thread_id: held.thread_id.clone(),
-                    params: params.clone(),
-                };
-                // r290 P1: re-run the route as a non-owner unless the record
-                // proves the owner held it (a shared-access user's input, or a
-                // record without provenance): it must not reopen a closed
-                // Claude input gate or release the owner's carries.
-                let principal = (!held.proven_owner())
-                    .then(|| RestorePrincipal::set(cutex::management::users::Principal::Pending));
-                let execution = submit(command);
-                drop(principal);
-                Some((params, execution))
+/// Re-run the route with only the session lane held. If authority is busy
+/// again, put the same head back without extending its original expiry.
+fn admit(
+    held: &HeldOwnerInput, submit: Submit<'_>, timing: &mut cutex::management::v2::control_timing::Trace,
+) -> anyhow::Result<(Option<String>, bool)> {
+    use cutex::management::v2::control_timing::Stage;
+
+    if cutex::management::v2::queue_pause::recover_held_after_stop(held)
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))? {
+        timing.status(200);
+        return Ok((None, false));
+    }
+    timing.stage(Stage::Dispatch);
+    let execution = match cutex::management::v2::user_input::parse_user_input_submit_params(&held.params) {
+        Ok(params) => {
+            let command = UserInputSubmitCommand {
+                management_request_id: held.management_request_id.clone(),
+                cutex_session_id: held.cutex_session_id.clone(),
+                thread_id: held.thread_id.clone(),
+                params: params.clone(),
+            };
+            let principal = (!held.proven_owner())
+                .then(|| RestorePrincipal::set(cutex::management::users::Principal::Pending));
+            let deadline = Instant::now() + owner_held::CLAIM_BUDGET;
+            let execution = with_worker(|| owner_held::with_allow_held(true, held.claude_backend, || {
+                cutex::app_server::client::with_rpc_deadline(deadline, || submit(command))
+            }));
+            drop(principal);
+            if execution.as_ref().is_ok_and(|result| result.disposition == UserInputDisposition::Held) {
+                timing.status(503);
+                owner_held::unclaim(&held.cutex_session_id, &held.client_user_message_id)?;
+                return Ok((None, true));
             }
-            Err(message) => {
-                eprintln!(
-                    "owner admission: {}: unreadable held input: {message}",
-                    held.cutex_session_id
-                );
-                None
-            }
-        };
-    // Never publish under the fence (the route already released it before
-    // native IO; release again for the queue/failure paths).
-    cutex::asks::pause_admission::release_worker_fence();
+            timing.status(if Instant::now() >= deadline { 504 } else if execution.is_ok() { 200 } else { 500 });
+            Some((params, execution))
+        }
+        Err(message) => {
+            timing.status(500);
+            eprintln!("owner admission: {}: unreadable held input: {message}", held.cutex_session_id);
+            None
+        }
+    };
+
     let mut landed = None;
     if let Some((params, execution)) = execution {
-        let deferred=execution.as_ref().is_ok_and(|result|result.disposition==UserInputDisposition::Held);
-        let events = cutex::management::v2::repository::management_v2_repository()?;
-        match cutex::management::v2::server::publish_submit_outcome(
-            events,
-            &held.cutex_session_id,
-            &held.thread_id,
-            &held.management_request_id,
-            &params,
-            held.claude_backend,
-            execution,
-        ) {
-            Ok(result) if held.proven_owner() && cutex::management::v2::server::owner_message_landed(&result) => {
-                landed = result
-                    .get("disposition")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }
-            Ok(_) => {}
-            Err(error) => eprintln!(
-                "owner admission: {}: {}: {}",
-                held.cutex_session_id, error.code, error.message
-            ),
-        }
-        if deferred {
-            owner_held::unclaim(&held.cutex_session_id,&held.client_user_message_id)?;
-            return Ok(landed);
+        timing.stage(Stage::StoreWrite);
+        match cutex::management::v2::repository::management_v2_repository() {
+            Ok(events) => match cutex::management::v2::server::publish_submit_outcome(
+                events, &held.cutex_session_id, &held.thread_id, &held.management_request_id,
+                &params, held.claude_backend, execution,
+            ) {
+                Ok(result) if held.proven_owner() && cutex::management::v2::server::owner_message_landed(&result) => {
+                    landed = result.get("disposition").and_then(Value::as_str).map(str::to_owned);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("owner admission: {}: {}: {}", held.cutex_session_id, error.code, error.message),
+            },
+            Err(error) => eprintln!("owner admission: {}: outcome repository: {error:#}", held.cutex_session_id),
         }
     }
     owner_held::finish(&held.cutex_session_id, &held.client_user_message_id)?;
-    Ok(landed)
+    Ok((landed, false))
 }
 
 /// Lane-free follow-ups of work a lane holder could not do with the host
@@ -384,14 +417,29 @@ pub(crate) fn launch_claim_sweep_pending(key: &str) -> bool {
 /// claimed) fail visibly. Nothing was sent; the owner decides (no automatic
 /// queue or mode change).
 pub(crate) fn expire_held() {
-    let expired = match owner_held::take_expired(chrono::Utc::now()) {
-        Ok(expired) => expired,
+    let now = chrono::Utc::now();
+    let sessions = match owner_held::expired_sessions(now) {
+        Ok(sessions) => sessions,
         Err(error) => {
             eprintln!("owner admission: expiry: {error:#}");
             return;
         }
     };
-    for held in expired {
+    for session in sessions {
+        if let Err(error) = expire_held_session(&session, now) {
+            eprintln!("owner admission: {session}: expiry: {error:#}");
+        }
+    }
+}
+
+fn expire_held_session(session: &str, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+    let lane = cutex::management::v2::session_coordination::session_lane(session)?;
+    let Ok(_reservation) = lane.try_lock() else { return Ok(()) };
+    for held in owner_held::held_for(session)?.into_iter().filter(|held| !held.claimed && held.expired(now)) {
+        cutex::management::v2::queue_pause::recover_held_after_stop(&held)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+    }
+    for held in owner_held::take_expired(now, session)? {
         let result = cutex::management::v2::repository::management_v2_repository().and_then(|events| {
             events.append(cutex::management::v2::model::PendingEvent {
                 cutex_session_id: held.cutex_session_id.clone(),
@@ -435,4 +483,5 @@ pub(crate) fn expire_held() {
         // 054 §2.9: held past its budget → failed{admission_timeout}.
         cutex::management::v2::user_input::ledger::held_expired(&held.cutex_session_id, &held.client_user_message_id);
     }
+    Ok(())
 }

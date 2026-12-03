@@ -28,6 +28,7 @@ fn push(state: &mut AskState, ask: &AskRecord, kind: DeliveryKind, ref_id: Strin
     state.deliveries.insert(
         delivery_id.clone(),
         DeliveryRecord {
+            decided_by: None,
             notice_ref: None,
             terminal_notice: None,
             delivery_id: delivery_id.clone(),

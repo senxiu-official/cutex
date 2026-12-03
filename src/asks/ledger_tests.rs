@@ -427,6 +427,7 @@ fn request_to_another_host_is_recorded_there() {
     use crate::peers::model as peer;
     let mut remote = run.state.asks[&ask].clone();
     let request = peer::Create {
+        mention_grant_id: None,
         requester: peer::Requester { cutex_session_id: REQUESTER.into(), name: None, caps: Default::default() },
         target: TARGET.into(), title: "x".into(), text: "x".into(),
         options: remote.options.clone(), hops: 0, request_sha256: String::new(),

@@ -20,6 +20,35 @@ pub struct AgentContext {
     pub credential_identity: String,
 }
 
+/// Resolve the actor from the verified session. Storage failures never add grants.
+pub(crate) fn actor(session: &str) -> Actor {
+    use crate::personal_assistants::{Fault, Store};
+
+    match Store::present() {
+        Ok(true) => match Store::open_default().and_then(|store| store.for_session(session)) {
+            Ok(row) if identifier(&row.id)
+                && row.session_id.as_deref() == Some(session)
+                && row.require_active().is_ok()
+                && row.runtime_transition.is_none() => return Actor::Assistant { assistant_id: row.id },
+            Err(error) if matches!(error.downcast_ref::<Fault>(), Some(Fault("assistant_required"))) => {}
+            Ok(_) => return Actor::Agent,
+            Err(_) => return actor_store_unavailable("assistant_lookup"),
+        },
+        Ok(false) => {}
+        Err(_) => return actor_store_unavailable("assistant_presence"),
+    }
+    match crate::approval_rules::browser_director_project(session) {
+        Ok(Some(project_id)) if identifier(&project_id) => Actor::Director { project_id },
+        Ok(_) => Actor::Agent,
+        Err(_) => actor_store_unavailable("director_snapshot"),
+    }
+}
+
+fn actor_store_unavailable(source: &'static str) -> Actor {
+    eprintln!("browser relay actor store unavailable ({source}); using agent authority");
+    Actor::Agent
+}
+
 pub fn desktop(request: &SimpleHttpRequest, root: Option<&str>) -> Result<DesktopIdentity> {
     if !crate::management::v2::server::authenticated_root_request(request, root) {
         return Err(RelayError::new("permission_denied"));

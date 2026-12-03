@@ -7,6 +7,7 @@ A crash between claiming and SDK acknowledgement is uncertain, never replayed.
 from __future__ import annotations
 
 import asyncio
+from html import escape
 import json
 from .store import identifier
 
@@ -46,6 +47,7 @@ class BusyDelivery:
         self.stage_tasks = {}
         self.item_tasks = {}
         self.claimed = {}
+        self.turn_notices = {}
         from .context_receipts import ContextReceipts
         self.context_receipts = ContextReceipts(server, self.acknowledge_messages)
         # No receipt can be inferred from a previous process offering a hook.
@@ -125,6 +127,36 @@ class BusyDelivery:
         return {**receipt, 'deliveryMode': 'soon', 'contextPersisted': bool(row['persisted']),
                 'contextTurnId': context if row['context_turn_id'] or row['persisted'] else None}
 
+    def register_turn_notice(self, tid, turn_id, notice_id, notice):
+        """Bind a controller notice to this live turn, outside all FIFO queues."""
+        thread = self.store.thread(tid)
+        live = self.store.db.execute(
+            "SELECT 1 FROM turns WHERE thread_id=? AND id=? AND state='inProgress'", (tid, turn_id),
+        ).fetchone()
+        owner = getattr(getattr(self.server.engine, 'driver', None), 'owners', {}).get(tid)
+        if (not live or thread['archived'] or thread['halted']
+                or getattr(owner, 'finishing_turn_id', None) == turn_id):
+            return False
+        prior_turn, pending = self.turn_notices.get(tid, (None, {}))
+        if prior_turn != turn_id:
+            pending = {}
+        if notice_id not in pending:
+            if len(pending) >= 32:
+                return False
+            pending[notice_id] = escape(notice, quote=False)
+        self.turn_notices[tid] = (turn_id, pending)
+        return True
+
+    def _take_turn_notices(self, tid, turn_id):
+        incoming = self.turn_notices.get(tid)
+        if not incoming or incoming[0] != turn_id:
+            return []
+        pending = incoming[1]
+        texts = [notice for notice in pending.values() if notice is not None]
+        for key in pending:
+            pending[key] = None
+        return texts
+
     def inject(self, tid, turn_id):
         taken = []
         with self.store.transaction():
@@ -183,7 +215,8 @@ class BusyDelivery:
         self.claimed[(tid, turn_id)] = tuple(item['id'] for item, _ in taken)
         if taken:
             self._schedule_items(tid, turn_id, [item for item, _ in taken])
-        return '\n\n'.join(frame for _, frame in taken)
+        notices = self._take_turn_notices(tid, turn_id) if not past_answer else []
+        return '\n\n'.join([*notices, *(frame for _, frame in taken)])
 
     def _schedule_items(self, tid, turn_id, items):
         """Publish claimed items in claim order, after any earlier claim's items."""
@@ -305,6 +338,9 @@ class BusyDelivery:
                     self.stage(tid, mid, turn, 'contextPersisted')
         if method == 'turn/completed':
             turn = params.get('turn') or {}
+            pending = self.turn_notices.get(tid)
+            if pending is not None and pending[0] == turn.get('id'):
+                self.turn_notices.pop(tid)
             self.store.db.execute('''UPDATE inputs SET state=? WHERE thread_id=? AND state='injecting'
                 AND message_id IN (SELECT message_id FROM busy_inputs WHERE thread_id=? AND context_turn_id=?)''',
                 (turn.get('status', 'uncertain'), tid, tid, turn.get('id')))

@@ -23,8 +23,17 @@ pub fn locate(store: &ArtifactStore, version: &ArtifactVersion) -> Located {
         return Located { path, external_changed: None };
     }
     let path = PathBuf::from(&version.source_path);
-    let current = super::paths::canonical(&path).filter(|real| super::paths::forbidden_reason(real).is_none());
-    let unchanged = current.as_ref().and_then(|real| std::fs::metadata(real).ok()).is_some_and(|metadata| {
+    let workspace = super::paths::PrivateWorkspace::published(version);
+    let current = super::paths::validate_local_path(&path).ok()
+        .and_then(|_| super::paths::canonical(&path))
+        .filter(|real| super::paths::forbidden_reason_with_workspace(real, workspace.as_ref()).is_none());
+    let unchanged = current.as_ref().and_then(|real| {
+        if let Some(workspace) = workspace.as_ref().filter(|workspace| workspace.contains(real)) {
+            workspace.open(real).and_then(|file| file.metadata()).ok()
+        } else {
+            std::fs::metadata(real).ok()
+        }
+    }).is_some_and(|metadata| {
         metadata.is_file() && metadata.len() == version.bytes && super::paths::mtime_ms(&metadata) == version.source_mtime_ms
     });
     Located { path: if unchanged { current } else { None }, external_changed: Some(!unchanged) }
@@ -32,13 +41,33 @@ pub fn locate(store: &ArtifactStore, version: &ArtifactVersion) -> Located {
 
 /// Up to `max` bytes from `offset`, and the file's size.
 pub fn window(path: &std::path::Path, offset: u64, max: usize) -> std::io::Result<(Vec<u8>, u64)> {
-    let mut file = std::fs::File::open(path)?;
+    file_window(std::fs::File::open(path)?, offset, max, None)
+}
+
+pub fn window_for_version(path: &std::path::Path, offset: u64, max: usize, version: &ArtifactVersion) -> std::io::Result<(Vec<u8>, u64)> {
+    let workspace = (version.storage == "external").then(|| super::paths::PrivateWorkspace::published(version)).flatten();
+    if version.storage == "external" {
+        super::paths::validate_local_path(path).map_err(|error| std::io::Error::other(error.to_string()))?;
+        if super::paths::forbidden_reason_with_workspace(path, workspace.as_ref()).is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the external artifact source is no longer permitted"));
+        }
+    }
+    let workspace = workspace.as_ref().filter(|workspace| workspace.contains(path));
+    let file = match workspace {
+        Some(workspace) => workspace.open(path)?,
+        None => std::fs::File::open(path)?,
+    };
+    file_window(file, offset, max, workspace)
+}
+
+fn file_window(mut file: std::fs::File, offset: u64, max: usize, workspace: Option<&super::paths::PrivateWorkspace>) -> std::io::Result<(Vec<u8>, u64)> {
     let total = file.metadata()?.len();
     let mut bytes = Vec::new();
     if offset < total {
         file.seek(SeekFrom::Start(offset))?;
-        file.take(max as u64).read_to_end(&mut bytes)?;
+        (&mut file).take(max as u64).read_to_end(&mut bytes)?;
     }
+    if let Some(workspace) = workspace { workspace.validate_file(&file)?; }
     Ok((bytes, total))
 }
 

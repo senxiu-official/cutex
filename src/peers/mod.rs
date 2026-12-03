@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod accounts_prep_tests;
 pub mod asks;
+pub(crate) mod owner_images;
 pub mod audit;
 pub mod client;
 #[cfg(test)]
@@ -14,6 +15,8 @@ mod name_bindings;
 #[cfg(test)]
 mod names_tests;
 pub mod pair;
+pub mod pa_scope;
+pub(crate) mod pa_catalog;
 pub mod policy;
 pub mod profiles;
 pub(crate) mod receipt;
@@ -89,6 +92,50 @@ impl Error {
             return receipt::RoutingRefusal::Destination.code();
         }
         match code {
+            "director_changed" => "director_changed",
+            "director_required" => "director_required",
+            "pair_changed" => "pair_changed",
+            "stale_project_authority" => "stale_project_authority",
+            "project_revision_conflict" => "project_revision_conflict",
+            "operator_grant_revision_conflict" => "operator_grant_revision_conflict",
+            "operator_already_granted" => "operator_already_granted",
+            "operator_not_granted" => "operator_not_granted",
+            "project_outside_scope" => "project_outside_scope",
+            "destination_scope_stale" => "destination_scope_stale",
+            "target_unavailable" => "target_unavailable",
+            "communication_not_found" => "communication_not_found",
+            "communication_revoked" => "communication_revoked",
+            "communication_not_allowed" => "communication_not_allowed",
+            "communication_attachment_not_granted" => "communication_attachment_not_granted",
+            "communication_inbox_full" => "communication_inbox_full",
+            "communication_identity_changed" => "communication_identity_changed",
+            "action_conflict" => "action_conflict",
+            "scope_changed" => "scope_changed",
+            "grant_replaced" => "grant_replaced",
+            "outside_scope" => "outside_scope",
+            "owner_pair_mismatch" => "owner_pair_mismatch",
+            "scope_revision_conflict" => "scope_revision_conflict",
+            "owner_proof_invalid" => "owner_proof_invalid",
+            "catalog_changed" => "catalog_changed",
+            "revision_conflict" => "revision_conflict",
+            "observe_only" => "observe_only",
+            "intent_mismatch" => "intent_mismatch",
+            "intent_unavailable" => "intent_unavailable",
+            "grantRevoked" => "grantRevoked",
+            "grantNotFound" => "grantNotFound",
+            "staleRevision" => "staleRevision",
+            "peerPolicyDenied" => "peerPolicyDenied",
+            "peerUnavailable" => "peerUnavailable",
+            "persistenceUnavailable" => "persistenceUnavailable",
+            "featureUnsupported" => "featureUnsupported",
+            "preparationExpired" => "preparationExpired",
+            "actionConflict" => "actionConflict",
+            "receiptPending" => "receiptPending",
+            "targetOutsideManagement" => "targetOutsideManagement",
+            "roleChanged" => "roleChanged",
+            "scopeEscalation" => "scopeEscalation",
+            "resourceNotFound" => "resourceNotFound",
+            "invalidIntent" => "invalidIntent",
             "invalid_request" => "invalid_request",
             "request_too_large" => "request_too_large",
             "not_found" => "not_found",

@@ -8,9 +8,21 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const PATH: &str = "/v2/runtimes/prune";
 pub const CAPABILITY: &str = "runtime-prune-v1";
+const RECHECK_TIMEOUT: &str = "runtime_prune_recheck_timeout";
+const RECHECK_UNAVAILABLE: &str = "runtime_prune_recheck_unavailable";
+
+#[derive(Debug)]
+struct RecheckUnavailable;
+impl std::fmt::Display for RecheckUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("runtime cleanup could not verify current references")
+    }
+}
+impl std::error::Error for RecheckUnavailable {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,14 +63,24 @@ fn restore(staged: Staged, reason: &str) -> Value {
 fn prepare(version: &Version) -> Result<Staged, Value> {
     let mut moved = Vec::<(PathBuf, PathBuf)>::new();
     let result = (|| -> anyhow::Result<()> {
-        ensure!(version.targets.len() == version.target_identities.len(), "runtime target identity missing");
+        ensure!(
+            version.targets.len() == version.target_identities.len(),
+            "runtime target identity missing"
+        );
         for (target, identity) in version.targets.iter().zip(&version.target_identities) {
-            ensure!(inventory::inspect_target(target)?.1 == *identity, "runtime target changed");
+            inventory::budget::check()?;
+            ensure!(
+                inventory::inspect_target(target)?.1 == *identity,
+                "runtime target changed"
+            );
             let parent = target.parent().context("runtime target parent missing")?;
             let quarantine = parent.join(format!(".runtime-prune-{}", uuid::Uuid::new_v4()));
             std::fs::rename(target, &quarantine)?;
             moved.push((target.clone(), quarantine.clone()));
-            ensure!(inventory::inspect_target(&quarantine)?.1 == *identity, "staged runtime target changed");
+            ensure!(
+                inventory::inspect_target(&quarantine)?.1 == *identity,
+                "staged runtime target changed"
+            );
         }
         Ok(())
     })();
@@ -67,7 +89,10 @@ fn prepare(version: &Version) -> Result<Staged, Value> {
         kind: version.kind.clone(),
         moved,
     };
-    if result.is_err() {
+    if let Err(error) = result {
+        if error.is::<inventory::budget::DeadlineExceeded>() {
+            return Err(restore(staged, RECHECK_TIMEOUT));
+        }
         let mut value = restore(staged, "io_error");
         value["status"] = json!("failed");
         return Err(value);
@@ -115,10 +140,13 @@ fn process_recheck(
         return slots;
     }
     targets.extend_from_slice(context);
-    let running = super::runtime_prune_processes::running_paths(&targets);
+    let running = inventory::budget::check()
+        .and_then(|()| super::runtime_prune_processes::running_paths(&targets));
+    let expired = inventory::budget::check().is_err();
     slots
         .into_iter()
         .map(|slot| match slot {
+            Ok(staged) if expired => Err(restore(staged, RECHECK_TIMEOUT)),
             Ok(staged) => match &running {
                 Err(_) => Err(restore(staged, "inspection_failed")),
                 Ok(paths)
@@ -155,19 +183,34 @@ fn delete(version: &Version) -> Value {
         .unwrap_or_else(|value| value)
 }
 
+fn before_deadline<T>(
+    mut try_operation: impl FnMut() -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<T> {
+    loop {
+        inventory::budget::check()?;
+        if let Some(result) = try_operation()? {
+            inventory::budget::check()?;
+            return Ok(result);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn inspect_snapshot<T>(
     path: &Path,
     inspect: impl FnOnce(&crate::session::store::RuntimeReferenceSnapshot) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let snapshot = crate::session::store::runtime_references_at(path)?;
+    let current = || {
+        crate::session::store::try_with_session_store_lock(path, || {
+            crate::session::store::runtime_references_locked_at(path)
+        })
+    };
+    let snapshot = before_deadline(current)?;
     let result = inspect(&snapshot)?;
-    crate::session::store::with_session_store_lock(path, || {
-        ensure!(
-            crate::session::store::runtime_references_at(path)? == snapshot,
-            "session references changed during inspection; retry"
-        );
-        Ok(())
-    })?;
+    ensure!(
+        before_deadline(current)? == snapshot,
+        "session references changed during inspection"
+    );
     Ok(result)
 }
 
@@ -186,7 +229,8 @@ pub fn execute(ids: &[String]) -> anyhow::Result<Value> {
         ids.iter().all(|id| unique.insert(id)),
         "duplicate runtime id"
     );
-    let home = crate::config::paths::runtime_dir()?;
+    let budget = inventory::budget::Scope::enter(plan::DEADLINE, Default::default());
+    let home = crate::config::paths::runtime_dir().context(RecheckUnavailable)?;
     let layout = layout();
     let _upgrade = layout
         .as_ref()
@@ -194,16 +238,26 @@ pub fn execute(ids: &[String]) -> anyhow::Result<Value> {
             crate::upgrade::state::OperationLock::try_acquire(layout)
                 .and_then(|guard| guard.context("runtime operation busy"))
         })
-        .transpose()?;
-    let _references = crate::runtime::reference_guard::exclusive()?;
-    let path = crate::session::store::cutex_sessions_path()?;
+        .transpose()
+        .context(RecheckUnavailable)?;
+    let _references = before_deadline(crate::runtime::reference_guard::try_exclusive)
+        .context(RecheckUnavailable)?;
+    let path = crate::session::store::cutex_sessions_path().context(RecheckUnavailable)?;
     // Snapshot under the store's normal read lock, then do all filesystem/process
     // work outside the writer lock. Component/reference fences still exclude pins.
     let current = inspect_snapshot(&path, |snapshot| {
-        inventory::inspect_reference_snapshot(&home, layout.as_ref(), snapshot, None)
-    })?;
+        inventory::inspect_reference_snapshot(&home, layout.as_ref(), snapshot, None, false)
+    })
+    .context(RecheckUnavailable)?;
+    inventory::budget::check()?;
     let mut slots = Vec::new();
     for id in ids {
+        if inventory::budget::check().is_err() {
+            slots.push(Err(
+                json!({"id":id,"status":"refused","freedBytes":0,"reason":RECHECK_TIMEOUT}),
+            ));
+            continue;
+        }
         let slot = match current.versions.iter().find(|version| version.id == *id) {
             None => Err(json!({"id":id,"status":"refused","freedBytes":0,"reason":"not_found"})),
             Some(version) if !version.can_prune => Err(
@@ -218,7 +272,14 @@ pub fn execute(ids: &[String]) -> anyhow::Result<Value> {
         .iter()
         .flat_map(|v| v.targets.iter().cloned())
         .collect::<Vec<_>>();
-    let slots = process_recheck(slots, &context);
+    let mut slots = process_recheck(slots, &context);
+    if inventory::budget::check().is_err() {
+        slots = slots
+            .into_iter()
+            .map(|slot| slot.and_then(|staged| Err(restore(staged, RECHECK_TIMEOUT))))
+            .collect();
+    }
+    drop(budget);
     // Unlink outside the session writer lock. The reference + component fences still exclude new
     // references, while unrelated session persistence can proceed during a large directory removal.
     let results = slots
@@ -239,14 +300,20 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
     let result = match request.method.as_str() {
         "GET" => (|| {
             let home = crate::config::paths::runtime_dir()?;
-            let snapshot_stage = inventory::timing::stage("session_snapshot");
-            let store = crate::session::store::load_cutex_session_store()?;
-            drop(snapshot_stage);
             let layout = layout();
+            let path = crate::session::store::cutex_sessions_path()?;
             let key = home.clone();
-            let job = plan::start(key, move |cancel| {
-                let _budget = inventory::budget::Scope::enter(plan::DEADLINE, cancel);
-                let list = inventory::inspect(&home, layout.as_ref(), &store)?;
+            let job = plan::start(key, move || {
+                let snapshot_stage = inventory::timing::stage("session_snapshot");
+                let store = crate::session::store::runtime_references_at(&path)?;
+                drop(snapshot_stage);
+                let list = inventory::inspect_reference_snapshot(
+                    &home,
+                    layout.as_ref(),
+                    &store,
+                    None,
+                    true,
+                )?;
                 Ok(json!({"versions":list.versions}))
             })?;
             timing = Some(job.trace.clone());
@@ -272,6 +339,30 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
         timing.map(|trace| super::error_log::operation_scope("runtimePrune", trace.snapshot()));
     match result {
         Ok(body) => write_json_response(stream, 200, "OK", &body),
+        Err(error)
+            if error.is::<inventory::budget::DeadlineExceeded>() && request.method == "POST" =>
+        {
+            super::server::write_v2_error(
+                stream,
+                503,
+                "Service Unavailable",
+                RECHECK_TIMEOUT,
+                "runtime cleanup recheck exceeded its deadline; refresh and retry",
+                true,
+                json!({}),
+            )
+        }
+        Err(error) if request.method == "POST" && error.is::<RecheckUnavailable>() => {
+            super::server::write_v2_error(
+                stream,
+                503,
+                "Service Unavailable",
+                RECHECK_UNAVAILABLE,
+                "runtime cleanup could not verify current references; refresh and retry",
+                true,
+                json!({}),
+            )
+        }
         Err(_) => super::server::write_v2_error(
             stream,
             if request.method == "GET" { 503 } else { 409 },

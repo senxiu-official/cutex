@@ -85,6 +85,8 @@ struct State {
     fork_outcome_unknown: bool,
     status: &'static str,
     active_turn: Option<String>,
+    superseding_turn: bool,
+    turn_signal_revision: u64,
     updated_at: String,
     revision: u64,
     events: VecDeque<Value>,
@@ -109,6 +111,8 @@ impl State {
             fork_outcome_unknown: false,
             status: "opening",
             active_turn: None,
+            superseding_turn: false,
+            turn_signal_revision: 0,
             updated_at: now(),
             revision: 1,
             events: VecDeque::new(),
@@ -158,22 +162,32 @@ impl State {
             _ => return,
         };
         let params_value = params.unwrap_or(&Value::Null);
+        let turn_id = params_value.pointer("/turn/id").and_then(Value::as_str);
         match method {
             // Contains inherited turns on legacy natives; never send it to UI.
             "thread/started" => return,
             "turn/started" => {
-                self.active_turn = params_value
-                    .pointer("/turn/id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                self.status = "running";
+                if let Some(id) = turn_id.filter(|id| {
+                    self.active_turn.as_deref() == Some(*id) || !self.knows_turn(id)
+                }) {
+                    if self.active_turn.as_deref() != Some(id) {
+                        self.superseding_turn = self.active_turn.is_some();
+                        self.active_turn = Some(id.to_owned());
+                    }
+                    self.status = "running";
+                    self.turn_signal_revision = self.revision + 1;
+                }
             }
             "turn/completed" => {
-                if self.active_turn.as_deref()
-                    == params_value.pointer("/turn/id").and_then(Value::as_str)
-                {
+                let matching = turn_id.is_some() && self.active_turn.as_deref() == turn_id;
+                let unattributed = !self.superseding_turn
+                    && turn_id.is_some_and(|id| !self.knows_turn(id))
+                    && self.status == "running";
+                if matching || unattributed {
                     self.active_turn = None;
                     self.status = "ready";
+                    self.superseding_turn = false;
+                    self.turn_signal_revision = self.revision + 1;
                 }
             }
             "serverRequest/resolved" => {
@@ -184,6 +198,40 @@ impl State {
             _ => {}
         }
         self.push(method, params);
+    }
+
+    fn knows_turn(&self, id: &str) -> bool {
+        self.sent.values().any(|(_, sent)| sent.as_deref() == Some(id))
+            || self.events.iter().any(|event| {
+                matches!(event["method"].as_str(), Some("turn/started" | "turn/completed"))
+                    && event.pointer("/params/turn/id").and_then(Value::as_str) == Some(id)
+            })
+    }
+
+    fn record_start_response(
+        &mut self,
+        message_id: &str,
+        text_hash: String,
+        turn: &str,
+        observed_revision: u64,
+    ) {
+        self.sent
+            .insert(message_id.to_owned(), (text_hash, Some(turn.to_owned())));
+        // Before the response, an exact completion can arrive without a start
+        // notification. An unrelated completion while idle is only history.
+        let completed = self.events.iter().any(|event| {
+            event["method"] == "turn/completed"
+                && event.pointer("/params/turn/id").and_then(Value::as_str) == Some(turn)
+        });
+        if !completed
+            && self.turn_signal_revision == observed_revision
+            && !matches!(self.status, "closed" | "stale")
+        {
+            self.active_turn = Some(turn.to_owned());
+            self.status = "running";
+            self.superseding_turn = false;
+        }
+        self.touch();
     }
 }
 
@@ -673,11 +721,17 @@ fn claude_side_error(error: cutex::runtime::claude::side::SideError) -> Workspac
             "side_runtime_offline",
             "start the main conversation before opening Side",
         ),
+        SideError::Unreachable => WorkspaceError::new(
+            503,
+            "side_runtime_unreachable",
+            "the Claude runtime is busy or reconnecting; retry shortly",
+        ),
         SideError::Failed(error) => native_error(error),
         SideError::Refused { rpc_code, code, message, mut data } => {
             let (status, code) = match code.as_str() {
                 "side_chat_already_open" => (409, "side_chat_already_open"),
                 "side_chat_opening" => (409, "side_chat_opening"),
+                "side_chat_open_timeout" => (504, "side_chat_open_timeout"),
                 "side_chat_not_ready" => (409, "side_chat_not_ready"),
                 "side_chat_busy" => (409, "side_chat_busy"),
                 "side_message_id_conflict" => (409, "side_message_id_conflict"),
@@ -839,7 +893,7 @@ fn open(session: &str, params: &Value) -> Result<Value> {
                         409,
                         "side_chat_opening",
                         "Side is still opening",
-                    ));
+                    ).with_details(json!({"chatId":existing.id})));
                 }
                 return Ok(json!({"chat":snapshot(existing,&state)}));
             }
@@ -1158,7 +1212,7 @@ fn send(chat: &Chat, params: &Value) -> Result<Value> {
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .ok_or_else(|| WorkspaceError::bad_request("clientMessageId must contain 1..128 bytes"))?;
     let text_hash = format!("{:x}", Sha256::digest(text.as_bytes()));
-    let thread = {
+    let (thread, turn_signal_revision) = {
         let mut state = chat.state.lock().map_err(|_| poisoned())?;
         if let Some((old_hash, turn)) = state.sent.get(message_id) {
             if old_hash != &text_hash {
@@ -1194,7 +1248,7 @@ fn send(chat: &Chat, params: &Value) -> Result<Value> {
         state
             .sent
             .insert(message_id.to_owned(), (text_hash.clone(), None));
-        state.thread.clone()
+        (state.thread.clone(), state.turn_signal_revision)
     };
     let result = chat.handle.request(
         "turn/start",
@@ -1225,19 +1279,7 @@ fn send(chat: &Chat, params: &Value) -> Result<Value> {
         .ok_or_else(|| native_error("turn/start returned no turn id"))?
         .to_owned();
     let mut state = chat.state.lock().map_err(|_| poisoned())?;
-    state
-        .sent
-        .insert(message_id.to_owned(), (text_hash, Some(turn.clone())));
-    // The completed event can beat the synchronous request response.
-    let completed = state.events.iter().any(|event| {
-        event["method"] == "turn/completed"
-            && event.pointer("/params/turn/id").and_then(Value::as_str) == Some(&turn)
-    });
-    if !completed && !matches!(state.status, "closed" | "stale") {
-        state.active_turn = Some(turn.clone());
-        state.status = "running";
-    }
-    state.touch();
+    state.record_start_response(message_id, text_hash, &turn, turn_signal_revision);
     chat.changed.notify_all();
     Ok(json!({"chat":snapshot(chat,&state),"turnId":turn}))
 }
@@ -1476,13 +1518,81 @@ mod tests {
         ));
         assert!(state.pending.is_empty());
         state.ingest(&notification(
-            "turn/completed",
-            json!({"threadId":"side","turn":{"id":"other"}}),
+            "turn/started",
+            json!({"threadId":"side","turn":{"id":"newer"}}),
         ));
-        assert_eq!(state.active_turn.as_deref(), Some("turn"));
         state.ingest(&notification(
             "turn/completed",
             json!({"threadId":"side","turn":{"id":"turn"}}),
+        ));
+        assert_eq!(state.active_turn.as_deref(), Some("newer"));
+        state.ingest(&notification(
+            "turn/completed",
+            json!({"threadId":"side","turn":{"id":"newer"}}),
+        ));
+        assert_eq!(state.status, "ready");
+        assert!(state.active_turn.is_none());
+    }
+
+    #[test]
+    fn mismatched_completion_recovers_without_a_newer_start() {
+        let mut state = State::new();
+        state.ingest(&notification(
+            "turn/started",
+            json!({"threadId":"side","turn":{"id":"started"}}),
+        ));
+        let running_revision = state.turn_signal_revision;
+        state.ingest(&notification(
+            "turn/completed",
+            json!({"threadId":"side","turn":{"id":"actual-completion"}}),
+        ));
+        assert_eq!(state.status, "ready");
+        assert!(state.active_turn.is_none());
+        assert!(state.turn_signal_revision > running_revision);
+        state.ingest(&notification(
+            "turn/started",
+            json!({"threadId":"side","turn":{"id":"next"}}),
+        ));
+        state.ingest(&notification(
+            "turn/completed",
+            json!({"threadId":"side","turn":{"id":"actual-completion"}}),
+        ));
+        assert_eq!(state.active_turn.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn start_response_after_an_unknown_completion_tracks_the_real_turn() {
+        let mut state = State::new();
+        state.status = "ready";
+        let before_send = state.turn_signal_revision;
+        state.ingest(&notification(
+            "turn/completed",
+            json!({"threadId":"side","turn":{"id":"unattributed"}}),
+        ));
+        state.record_start_response("m1", "hash".into(), "current", before_send);
+        assert_eq!(state.active_turn.as_deref(), Some("current"));
+        state.ingest(&notification(
+            "turn/started",
+            json!({"threadId":"side","turn":{"id":"current"}}),
+        ));
+        assert_eq!(state.status, "running");
+        assert_eq!(state.active_turn.as_deref(), Some("current"));
+    }
+
+    #[test]
+    fn exact_completion_before_start_response_does_not_revive_the_turn() {
+        let mut state = State::new();
+        state.status = "ready";
+        let before_send = state.turn_signal_revision;
+        state.ingest(&notification(
+            "turn/completed",
+            json!({"threadId":"side","turn":{"id":"current"}}),
+        ));
+        state.record_start_response("m1", "hash".into(), "current", before_send);
+        assert_eq!(state.sent["m1"].1.as_deref(), Some("current"));
+        state.ingest(&notification(
+            "turn/started",
+            json!({"threadId":"side","turn":{"id":"current"}}),
         ));
         assert_eq!(state.status, "ready");
         assert!(state.active_turn.is_none());
@@ -1661,6 +1771,9 @@ mod tests {
         assert_eq!(native.details["nativeError"]["code"], -32020);
         assert_eq!(claude_side_error(SideError::Unsupported).code, "side_runtime_unsupported");
         assert_eq!(claude_side_error(SideError::Offline).code, "side_runtime_offline");
+        let unreachable = claude_side_error(SideError::Unreachable);
+        assert_eq!((unreachable.status, unreachable.code), (503, "side_runtime_unreachable"));
+
     }
 
     #[test]

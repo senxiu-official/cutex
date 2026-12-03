@@ -42,6 +42,20 @@ const MAX_RECORDS: usize = 500;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalKind {
+    /// A concrete PA settings expansion, decided by the authenticated owner.
+    PersonalAssistantSelfExpansion,
+    /// One interruption of a specific current project Director.
+    PersonalAssistantDirectorRuntime,
+    /// A Personal Assistant's exact local project creation proposal.
+    PersonalAssistantProjectCreation,
+    /// One exact PA change to a project's Director or Agent Operators.
+    PersonalAssistantProjectRoles,
+    /// One frozen set of standalone agent lifecycle actions.
+    PersonalAssistantStandaloneBatch,
+    /// A single selected reset credit on one verified account.
+    PersonalAssistantResetCredit,
+    /// One explicit PA file write into another canonical project workspace.
+    PersonalAssistantWrite,
     /// `service_register|update` with a managed (cutex-run) command.
     ManagedService,
     /// Keep a service beyond its ephemeral lifetime (optionally a managed launch).
@@ -278,6 +292,34 @@ pub struct ApprovalRequest {
     pub request_sha256: String,
 }
 
+impl ApprovalRequest {
+    fn into_pending(self, approval_id: String, now: DateTime<Utc>) -> ApprovalRecord {
+        let risk = crate::approval_rules::risk_for(&self);
+        ApprovalRecord {
+            approval_id,
+            kind: self.kind,
+            reason: self.reason,
+            requester_cutex_session_id: self.requester_cutex_session_id,
+            requester_name: self.requester_name,
+            project_id: self.project_id,
+            summary: self.summary,
+            details: self.details,
+            request_sha256: self.request_sha256,
+            state: ApprovalState::Pending,
+            created_at: now.to_rfc3339(),
+            decided_at: None,
+            note: None,
+            decided_by: None,
+            consumed_at: None,
+            wait: None,
+            risk: Some(risk),
+            matched_rule_id: None,
+            auto_decision: false,
+            rule_revision: None,
+        }
+    }
+}
+
 /// What the gate decided for one call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GateOutcome {
@@ -438,6 +480,8 @@ pub fn facade_takes_approval_note(header: Option<&str>) -> bool {
 pub enum DecideError {
     NotFound,
     NotPending(ApprovalState),
+    ProjectCreationDecisionRequired,
+    ProjectCreationProposalChanged,
     Store(String),
 }
 
@@ -448,10 +492,14 @@ impl std::fmt::Display for DecideError {
             Self::NotPending(state) => {
                 write!(formatter, "approval is no longer pending ({state:?})")
             }
+            Self::ProjectCreationDecisionRequired => formatter.write_str("project creation requires its typed owner decision"),
+            Self::ProjectCreationProposalChanged => formatter.write_str("project creation proposal or decision changed"),
             Self::Store(error) => write!(formatter, "approval store unavailable: {error}"),
         }
     }
 }
+
+impl std::error::Error for DecideError {}
 
 /// SHA-256 of a JSON value with object keys sorted at every level.
 pub fn request_digest(value: &Value) -> String {
@@ -546,7 +594,10 @@ pub fn read_all_at(path: &Path) -> anyhow::Result<Vec<ApprovalRecord>> {
 pub fn decision_needs_retry(kind: ApprovalKind) -> bool {
     matches!(
         kind,
-        ApprovalKind::ManagedService
+        ApprovalKind::PersonalAssistantWrite
+            | ApprovalKind::PersonalAssistantDirectorRuntime
+            | ApprovalKind::PersonalAssistantStandaloneBatch
+            | ApprovalKind::ManagedService
             | ApprovalKind::ServiceLifetime
             | ApprovalKind::StaticRoot
             | ApprovalKind::AgentProfile
@@ -599,6 +650,105 @@ impl ApprovalStore {
         );
         self.gate_inner(request, now, false)
     }
+    pub(crate) fn gate_pa_self_expansion(
+        &self, request: ApprovalRequest, now: DateTime<Utc>,
+    ) -> anyhow::Result<GateOutcome> {
+        anyhow::ensure!(request.kind==ApprovalKind::PersonalAssistantSelfExpansion,"PA self expansion required");
+        self.gate_inner(request,now,false)
+    }
+    pub(crate) fn gate_pa_director_runtime(
+        &self, request: ApprovalRequest, now: DateTime<Utc>,
+    ) -> anyhow::Result<GateOutcome> {
+        anyhow::ensure!(request.kind == ApprovalKind::PersonalAssistantDirectorRuntime,
+            "PA Director runtime confirmation required");
+        self.gate_inner(request, now, false)
+    }
+
+    pub(crate) fn gate_pa_standalone_batch(
+        &self, request: ApprovalRequest, now: DateTime<Utc>,
+    ) -> anyhow::Result<GateOutcome> {
+        anyhow::ensure!(request.kind == ApprovalKind::PersonalAssistantStandaloneBatch,
+            "PA standalone batch confirmation required");
+        self.gate_inner(request, now, false)
+    }
+
+    pub(crate) fn gate_pa_reset_credit(
+        &self, request: ApprovalRequest, now: DateTime<Utc>,
+    ) -> anyhow::Result<GateOutcome> {
+        anyhow::ensure!(request.kind == ApprovalKind::PersonalAssistantResetCredit,
+            "PA reset credit confirmation required");
+        self.gate_inner(request, now, false)
+    }
+
+    pub(crate) fn ensure_pa_project_creation_card(
+        &self,
+        proposal: &crate::personal_assistants::project_admin::creation::Proposal,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<(ApprovalRecord, bool)> {
+        let pending = ApprovalRequest {
+            kind: ApprovalKind::PersonalAssistantProjectCreation,
+            reason: "personal_assistant_project_creation".into(),
+            requester_cutex_session_id: proposal.session_id().as_str().into(),
+            requester_name: None,
+            project_id: Some(proposal.request.project_ref.project_id.clone()),
+            summary: format!("Create project {}", proposal.proposed_plan.presentation.display_name),
+            details: proposal.approval_details()?,
+            request_sha256: proposal.card_digest()?,
+        }.into_pending(proposal.approval_id.clone(), proposal.reserved_at);
+        self.edit_id(&proposal.approval_id, now, |store| {
+            expire_and_prune(&mut store.approvals, now);
+            if let Some(prior) = store.approvals.iter().find(|row| row.approval_id == proposal.approval_id) {
+                anyhow::ensure!(prior.kind == pending.kind && prior.request_sha256 == pending.request_sha256,
+                    "project creation approval binding changed");
+                return Ok((prior.clone(), false));
+            }
+            anyhow::ensure!(proposal.decision.is_none(), "project creation approval already settled");
+            anyhow::ensure!(now - proposal.reserved_at <= Duration::hours(APPROVAL_TTL_HOURS),
+                "project creation approval expired");
+            store.approvals.push(pending.clone());
+            Ok((pending, true))
+        })?
+    }
+
+    pub(crate) fn ensure_pa_project_roles_card(
+        &self,
+        id: &str,
+        request: ApprovalRequest,
+        auto_confirm: bool,
+        proposed_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<(ApprovalRecord, bool)> {
+        anyhow::ensure!(
+            request.kind == ApprovalKind::PersonalAssistantProjectRoles,
+            "PA project role approval required"
+        );
+        self.edit_id(id, now, |store| {
+            expire_and_prune(&mut store.approvals, now);
+            if let Some(existing) = store.approvals.iter().find(|record| record.approval_id == id) {
+                anyhow::ensure!(
+                    existing.kind == request.kind && existing.request_sha256 == request.request_sha256,
+                    "PA project role approval binding changed"
+                );
+                return Ok((existing.clone(), false));
+            }
+            anyhow::ensure!(now - proposed_at <= Duration::hours(APPROVAL_TTL_HOURS),
+                "PA project role proposal expired");
+            let mut record = request.into_pending(id.into(), proposed_at);
+            if auto_confirm {
+                record.state = ApprovalState::Approved;
+                record.decided_at = Some(now.to_rfc3339());
+                record.decided_by = Some(ApprovalDecider {
+                    by: "owner-setting".into(),
+                    connection: None,
+                    peer: None,
+                    client: Default::default(),
+                });
+            }
+            store.approvals.push(record.clone());
+            Ok((record, true))
+        })?
+    }
+
     fn gate_inner(
         &self,
         request: ApprovalRequest,
@@ -659,29 +809,7 @@ impl ApprovalStore {
             if let Some(record) = crate::approval_rules::auto_decide(store, &request, now, consume, director_grant.as_ref()) {
                 return Ok(GateOutcome::Approved(record));
             }
-            let risk = crate::approval_rules::risk_for(&request);
-            let record = ApprovalRecord {
-                approval_id: format!("apr-{}", uuid::Uuid::new_v4().simple()),
-                kind: request.kind,
-                reason: request.reason,
-                requester_cutex_session_id: request.requester_cutex_session_id,
-                requester_name: request.requester_name,
-                project_id: request.project_id,
-                summary: request.summary,
-                details: request.details,
-                request_sha256: request.request_sha256,
-                state: ApprovalState::Pending,
-                created_at: now.to_rfc3339(),
-                decided_at: None,
-                note: None,
-                decided_by: None,
-                consumed_at: None,
-                wait: None,
-                risk: Some(risk),
-                matched_rule_id: None,
-                auto_decision: false,
-                rule_revision: None,
-            };
+            let record = request.into_pending(format!("apr-{}", uuid::Uuid::new_v4().simple()), now);
             store.approvals.push(record.clone());
             Ok(GateOutcome::Pending {
                 record,
@@ -943,6 +1071,39 @@ impl ApprovalStore {
         decided_by: Option<ApprovalDecider>,
         now: DateTime<Utc>,
     ) -> Result<ApprovalRecord, DecideError> {
+        self.decide_record(approval_id, approve, note, decided_by, now, None)
+    }
+
+    pub(crate) fn decide_pa_project_creation(
+        &self,
+        proposal: &crate::personal_assistants::project_admin::creation::Proposal,
+        final_plan: Option<&crate::personal_assistants::project_admin::creation::CreationPlan>,
+        selection: Option<&crate::personal_assistants::project_admin::creation::OwnerSelection>,
+        note: Option<String>,
+        owner: ApprovalDecider,
+        now: DateTime<Utc>,
+    ) -> Result<ApprovalRecord, DecideError> {
+        if owner.by != "owner" {
+            return Err(DecideError::ProjectCreationDecisionRequired);
+        }
+        let digest = proposal.card_digest().map_err(|error| DecideError::Store(format!("{error:#}")))?;
+        let approved_plan = final_plan.map(serde_json::to_value).transpose()
+            .map_err(|error| DecideError::Store(format!("{error:#}")))?;
+        let owner_selection = selection.map(serde_json::to_value).transpose()
+            .map_err(|error| DecideError::Store(format!("{error:#}")))?;
+        self.decide_record(&proposal.approval_id, final_plan.is_some(), note,
+            Some(owner), now, Some((&digest, approved_plan, owner_selection)))
+    }
+
+    fn decide_record(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        note: Option<String>,
+        decided_by: Option<ApprovalDecider>,
+        now: DateTime<Utc>,
+        creation: Option<(&str, Option<Value>, Option<Value>)>,
+    ) -> Result<ApprovalRecord, DecideError> {
         self.edit_id(approval_id, now, |store| {
             expire_and_prune(&mut store.approvals, now);
             let record = store
@@ -950,6 +1111,31 @@ impl ApprovalStore {
                 .iter_mut()
                 .find(|record| record.approval_id == approval_id)
                 .ok_or(DecideError::NotFound)?;
+            if let Some((digest, approved_plan, owner_selection)) = creation {
+                if record.kind != ApprovalKind::PersonalAssistantProjectCreation || record.request_sha256 != digest {
+                    return Err(DecideError::ProjectCreationProposalChanged);
+                }
+                if matches!(record.state, ApprovalState::Approved | ApprovalState::Consumed | ApprovalState::Denied) {
+                    let approved = record.state != ApprovalState::Denied;
+                    if approved == approve && record.details.get("approvedPlan") == approved_plan.as_ref()
+                        && record.details.get("ownerSelection") == owner_selection.as_ref()
+                    {
+                        return Ok(record.clone());
+                    }
+                    return Err(DecideError::ProjectCreationProposalChanged);
+                }
+                if record.state == ApprovalState::Pending {
+                    let details = record.details.as_object_mut().ok_or(DecideError::ProjectCreationProposalChanged)?;
+                    if let Some(plan) = approved_plan {
+                        details.insert("approvedPlan".into(), plan);
+                    }
+                    if let Some(selection) = owner_selection {
+                        details.insert("ownerSelection".into(), selection);
+                    }
+                }
+            } else if record.kind == ApprovalKind::PersonalAssistantProjectCreation {
+                return Err(DecideError::ProjectCreationDecisionRequired);
+            }
             if record.state != ApprovalState::Pending {
                 return Err(DecideError::NotPending(record.state));
             }

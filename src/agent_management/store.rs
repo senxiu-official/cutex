@@ -231,6 +231,29 @@ impl AgentManagementStore {
         self.snapshot_view(true)
     }
 
+    /// Annotation during external-input freeze must never wait on a roster
+    /// writer or run a migration while holding a delivery or repository lock.
+    pub(crate) fn try_default_directory_for_sender_header() -> Option<Arc<AgentManagementSnapshot>> {
+        let root = crate::config::paths::runtime_dir().ok()?.join("agent-management/v1");
+        Self::try_directory_for_sender_header(&root)
+    }
+
+    fn try_directory_for_sender_header(root: &Path) -> Option<Arc<AgentManagementSnapshot>> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        set_private_open_options(&mut options);
+        let lock = options.open(root.join(LOCK_FILE)).ok()?;
+        FileExt::try_lock_shared(&lock).ok()?;
+        if !sql_authoritative(root).ok()? {
+            return None;
+        }
+        let path = super::roster_sql::database_path(root);
+        if !with_read_connection(&path, super::roster_sql::directory_index_ready).ok()? {
+            return None;
+        }
+        read_snapshot_selection(root, true, &[], &[]).ok()
+    }
+
     pub fn directory_snapshot(&self) -> Result<AgentManagementSnapshot, AgentManagementError> {
         Ok((*self.directory_snapshot_shared()?).clone())
     }
@@ -520,6 +543,42 @@ impl AgentManagementStore {
             write_snapshot(&self.root, &base, state)?;
         }
         Ok(value)
+    }
+
+    /// Update a receipt and its outbox row without opening unrelated roster
+    /// collections. Both changes advance the roster revision together.
+    pub(crate) fn edit_extra_pair(
+        &self,
+        receipt: &str,
+        outbox: &str,
+        edit: impl FnOnce(&mut Option<serde_json::Value>, &mut Option<serde_json::Value>) -> Result<(), AgentManagementError>,
+    ) -> Result<(), AgentManagementError> {
+        if receipt == outbox { return Err(AgentManagementError::InvalidStore); }
+        let _lock = self.exclusive_store_lock().map_err(sql_error)?;
+        ensure_imported(&self.root)?;
+        let path = super::roster_sql::database_path(&self.root);
+        let (meta, mut first, mut second) = with_read_connection(&path, |db| {
+            let meta = super::roster_sql::meta(db)?.context("roster metadata missing")?;
+            let spec = super::roster_sql::spec_by_field("extra").context("roster extra field missing")?;
+            let read = |key| -> anyhow::Result<Option<serde_json::Value>> {
+                super::roster_sql::get_body(db, spec, key)?.map(|raw| serde_json::from_slice(&raw).map_err(Into::into)).transpose()
+            };
+            Ok((meta, read(receipt)?, read(outbox)?))
+        })?;
+        let mut before = AgentManagementSnapshot::empty();
+        let mut after = AgentManagementSnapshot::empty();
+        if let Some(value) = first.clone() { before.extra.insert(receipt.into(), value); }
+        if let Some(value) = second.clone() { before.extra.insert(outbox.into(), value); }
+        edit(&mut first, &mut second)?;
+        if let Some(value) = first { after.extra.insert(receipt.into(), value); }
+        if let Some(value) = second { after.extra.insert(outbox.into(), value); }
+        let diff = super::roster_sql::diff(&before, &after).map_err(sql_error)?;
+        if diff.is_empty() { return Ok(()); }
+        let revision = meta.store_revision.checked_add(1).filter(|value| *value <= crate::role_revision::MAX_JSON_SAFE_INTEGER)
+            .ok_or(AgentManagementError::Conflict("store_revision_overflow"))?;
+        let schema = serde_json::from_value(serde_json::Value::String(meta.schema)).map_err(|_| AgentManagementError::InvalidStore)?;
+        super::roster_sql::commit(&path, meta.store_revision, &schema, revision, &diff).map_err(sql_error)?;
+        Ok(())
     }
 }
 
@@ -911,6 +970,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn personal_assistants_keyed_receipt_and_outbox_commit_as_one_revision() {
+        let root = std::env::temp_dir().join(format!("cutex-roster-pair-{}", uuid::Uuid::new_v4()));
+        let store = AgentManagementStore::open(&root).unwrap();
+        let queued = serde_json::json!({"state":"pending"});
+        store.edit_extra_pair("receipt", "outbox", |receipt, outbox| {
+            *receipt = Some(queued.clone());
+            *outbox = Some(serde_json::json!("director-1"));
+            Ok(())
+        }).unwrap();
+        let before = store.directory_snapshot_shared().unwrap();
+        assert_eq!(before.extra["receipt"], queued);
+
+        assert!(store.edit_extra_pair("receipt", "outbox", |receipt, outbox| {
+            *receipt = None;
+            *outbox = None;
+            Err(AgentManagementError::InvalidStore)
+        }).is_err());
+        assert_eq!(store.directory_snapshot_shared().unwrap().store_revision, before.store_revision);
+        store.edit_extra_pair("receipt", "outbox", |receipt, outbox| {
+            *receipt = Some(serde_json::json!({"state":"queued"}));
+            *outbox = None;
+            Ok(())
+        }).unwrap();
+        let after = store.directory_snapshot_shared().unwrap();
+        assert_eq!(after.store_revision, before.store_revision + 1);
+        assert_eq!(after.extra["receipt"]["state"], "queued");
+        assert!(!after.extra.contains_key("outbox"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     #[ignore = "EVA-sized private roster scale probe"]
     fn waste_scale_a04_roster() {
         let root=std::env::temp_dir().join(format!("scale-roster-{}",uuid::Uuid::new_v4()));
@@ -1011,6 +1101,23 @@ mod tests {
         drop(held);
         assert!(store.try_lock_delivery_mutations().expect("free").is_some());
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn sender_header_directory_does_not_wait_for_a_roster_writer_or_import_a_fresh_store() {
+        let root = std::env::temp_dir().join(format!(
+            "cutex-sender-header-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = AgentManagementStore::open(&root).unwrap();
+        assert!(AgentManagementStore::try_directory_for_sender_header(&root).is_none());
+        store.with_state(true, |state| Ok((state, (), true))).unwrap();
+        assert!(AgentManagementStore::try_directory_for_sender_header(&root).is_some());
+        let (_process, held) = store.exclusive_store_lock().unwrap();
+        assert!(AgentManagementStore::try_directory_for_sender_header(&root).is_none());
+        drop(held);
+        drop(_process);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// r271 guard (a): never block on the fence while holding a session lane

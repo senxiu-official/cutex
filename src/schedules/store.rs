@@ -4,13 +4,28 @@ use anyhow::{ensure, Context};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::PathBuf;
+mod pa_own;
+#[cfg(test)]
+#[path="recurring_health_tests.rs"]
+mod recurring_health_tests;
+const DB: &str = "schedules-v1.sqlite3";
 const PAGE_BYTES: usize = 1024 * 1024;
+fn ensure_personal_assistant_active(target:&str)->anyhow::Result<()> {
+    if crate::personal_assistants::lifecycle::holds_session(target)? {
+        return Err(Error::Conflict("assistant_lifecycle_locked".into()).into());
+    }
+    Ok(())
+}
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
     publish_host_events: bool,
 }
 impl Store {
+    pub(crate) fn default_database_path() -> anyhow::Result<PathBuf> {
+        Ok(crate::config::paths::runtime_dir()?.join("schedules").join(DB))
+    }
+
     pub fn open_default() -> anyhow::Result<Self> {
         let mut store = Self::open(crate::config::paths::runtime_dir()?.join("schedules"))?;
         store.publish_host_events = true;
@@ -26,6 +41,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        tx.execute_batch(crate::personal_assistants::recurring_health::SCHEMA)?;
         ensure!(version <= 2, "schedules database needs a newer cutex");
         if version == 0 {
             tx.execute_batch("CREATE TABLE schedules(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,target TEXT NOT NULL,enabled INTEGER NOT NULL,next_due INTEGER,deleted_at INTEGER,last_run INTEGER,body TEXT NOT NULL);
@@ -46,7 +62,7 @@ impl Store {
         Ok(store)
     }
     fn connection(&self) -> anyhow::Result<Connection> {
-        let conn = Connection::open(self.root.join("schedules-v1.sqlite3"))?;
+        let conn = Connection::open(self.root.join(DB))?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(conn)
@@ -76,7 +92,10 @@ impl Store {
         zone: &T,
         validate: impl FnOnce(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<Schedule> {
-        self.create_linked(a, None, now, zone, validate)
+        self.create_linked(a, None, now, zone, |target| {
+            ensure_personal_assistant_active(target)?;
+            validate(target)
+        })
     }
     pub(crate) fn create_linked<T: TimeZone>(
         &self,
@@ -96,40 +115,15 @@ impl Store {
         if let Some(row) = replay(&conn, &a.action_id, &digest)? {
             return Ok(row);
         }
-        validate(&a.target_session_id)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(row) = replay(&tx, &a.action_id, &digest)? {
             return Ok(row);
         }
-        let now = if template.is_some() {
-            enable_templates(&tx)?;
-            DateTime::from_timestamp_millis(now.timestamp_millis())
-                .context("invalid template timestamp")?
-        } else {
-            now
-        };
-        let row = Schedule {
-            id: format!("schedule-{}", uuid::Uuid::new_v4().simple()),
-            revision: 1,
-            target_session_id: a.target_session_id,
-            message: a.message,
-            next_run_at: if a.enabled {
-                Some(a.rule.next_after(zone, now, now).map_err(invalid)?)
-            } else {
-                None
-            },
-            rule: a.rule,
-            timezone: "host".into(),
-            enabled: a.enabled,
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-            last_run: None,
-            assistant_template: template,
-        };
-        tx.execute("INSERT INTO schedules(id,revision,target,enabled,next_due,body) VALUES(?1,?2,?3,?4,?5,?6)",params![row.id,signed(row.revision)?,row.target_session_id,row.enabled,row.next_run_at.map(|d|d.timestamp_millis()),serde_json::to_string(&row)?])?;
-        save_action(&tx, &a.action_id, &digest, &row)?;
-        log_template(&tx, &a.action_id, "confirm", None, &row)?;
+        validate(&a.target_session_id)?;
+        let action_id = a.action_id.clone();
+        let row = pa_own::insert_schedule(&tx, a, template, now, zone)?;
+        save_action(&tx, &action_id, &digest, &row)?;
+        log_template(&tx, &action_id, "confirm", None, &row)?;
         self.commit_schedule_change(tx, row)
     }
     pub fn update<T: TimeZone>(
@@ -140,7 +134,12 @@ impl Store {
         zone: &T,
         validate: impl FnOnce(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<Schedule> {
-        self.update_linked(id, a, None, now, zone, validate)
+        let before=self.get(id)?;
+        self.update_linked(id, a, None, now, zone, |target| {
+            ensure_personal_assistant_active(&before.target_session_id)?;
+            ensure_personal_assistant_active(target)?;
+            validate(target)
+        })
     }
     pub(crate) fn update_linked<T: TimeZone>(
         &self,
@@ -161,40 +160,22 @@ impl Store {
         if let Some(row) = replay(&conn, &a.action_id, &digest)? {
             return Ok(row);
         }
-        validate(&a.target_session_id)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(row) = replay(&tx, &a.action_id, &digest)? {
             return Ok(row);
         }
-        let mut row = read_schedule(&tx, id)?;
+        let row = read_schedule(&tx, id)?;
+        validate(&a.target_session_id)?;
         if row.assistant_template.as_ref().map(|t| &t.assistant_id)
             != template.as_ref().map(|t| &t.assistant_id)
         {
             return Err(Error::Conflict("use the assistant's confirmed template".into()).into());
         }
-        check_revision(&row, a.expected_revision)?;
         let prior = row.assistant_template.as_ref().map(|_| row.clone());
-        row.assistant_template = template;
-        row.revision = row.revision.checked_add(1).context("revision overflow")?;
-        row.target_session_id = a.target_session_id;
-        row.message = a.message;
-        row.rule = a.rule;
-        row.enabled = a.enabled;
-        row.updated_at = now;
-        row.next_run_at = if row.enabled {
-            Some(
-                row.rule
-                    .next_after(zone, row.created_at, now)
-                    .map_err(invalid)?,
-            )
-        } else {
-            None
-        };
-        cancel_unreserved(&tx, id, now)?;
-        row.last_run = read_last_run(&tx, id)?;
-        save_schedule(&tx, &row)?;
-        save_action(&tx, &a.action_id, &digest, &row)?;
-        log_template(&tx, &a.action_id, "confirm", prior.as_ref(), &row)?;
+        let action_id = a.action_id.clone();
+        let row = pa_own::update_schedule(&tx, row, a, template, now, zone)?;
+        save_action(&tx, &action_id, &digest, &row)?;
+        log_template(&tx, &action_id, "confirm", prior.as_ref(), &row)?;
         self.commit_schedule_change(tx, row)
     }
     pub fn delete(&self, id: &str, a: DeleteArgs, now: DateTime<Utc>) -> anyhow::Result<Schedule> {
@@ -227,7 +208,8 @@ impl Store {
         if let Some(row) = replay(&tx, &a.action_id, &digest)? {
             return Ok(row);
         }
-        let mut row = read_schedule(&tx, id)?;
+        let row = read_schedule(&tx, id)?;
+        ensure_personal_assistant_active(&row.target_session_id)?;
         if row
             .assistant_template
             .as_ref()
@@ -236,16 +218,8 @@ impl Store {
         {
             return Err(Error::Conflict("use the assistant's template controls".into()).into());
         }
-        check_revision(&row, a.expected_revision)?;
         let prior = row.assistant_template.as_ref().map(|_| row.clone());
-        row.revision = row.revision.checked_add(1).context("revision overflow")?;
-        row.enabled = false;
-        row.next_run_at = None;
-        row.deleted_at = cancel.then_some(now);
-        row.updated_at = now;
-        cancel_unreserved(&tx, id, now)?;
-        row.last_run = read_last_run(&tx, id)?;
-        save_schedule(&tx, &row)?;
+        let row = pa_own::stop_schedule(&tx, row, a.expected_revision, cancel, now)?;
         save_action(&tx, &a.action_id, &digest, &row)?;
         log_template(
             &tx,
@@ -265,8 +239,12 @@ impl Store {
         if let (true, Some(template)) = (self.publish_host_events, &row.assistant_template) {
             crate::management::v2::documents::publish_host_event(
                 crate::personal_assistants::CHANGED_EVENT,
-                serde_json::json!({"assistantId": template.assistant_id, "areas": ["templates"]}),
+                serde_json::json!({"assistantId": template.assistant_id, "areas": ["templates","agenda"]}),
             );
+        }
+        if self.publish_host_events {
+            crate::management::v2::documents::publish_host_event("cutex/schedules/changed",
+                serde_json::json!({"scheduleId":row.id,"targetSessionId":row.target_session_id,"revision":row.revision}));
         }
         Ok(row)
     }
@@ -501,6 +479,8 @@ impl Store {
                         .as_ref()
                         .map(|_| due.with_timezone(zone).fixed_offset().to_rfc3339()),
                     assistant_template: row.assistant_template,
+                    transient_failures: 0,
+                    submission_evidence: None,
                 };
                 tx.execute("INSERT INTO schedule_runs(id,schedule_id,outcome,next_attempt,body) VALUES(?1,?2,'pending',?3,?4)",params![run.id,id,now.timestamp_millis(),serde_json::to_string(&run)?])?;
                 run.sequence =
@@ -545,6 +525,12 @@ impl Store {
         receipt_id: Option<String>,
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
+        self.finish_with_cause(run,outcome,error,receipt_id,now,None,None)
+    }
+    pub(crate) fn finish_with_cause(
+        &self, run: &Run, outcome: &str, error: Option<String>, receipt_id: Option<String>,
+        now: DateTime<Utc>, cause: Option<&str>, bus_queued: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<bool> {
         ensure!(
             ["held", "retrying", "refused", "handedOff", "cancelled"].contains(&outcome),
             "invalid run outcome"
@@ -554,6 +540,19 @@ impl Store {
         let mut current = read_run(&tx, run.sequence)?;
         if current.outcome != "dispatching" || current.lease_token != run.lease_token {
             return Ok(false);
+        }
+        use crate::personal_assistants::recurring_health as health;
+        let pa_owned=health::is_pa_schedule(&tx,&current)?;
+        let mut outcome=outcome;
+        let busy_until = (outcome == "retrying" && cause == Some(super::runtime::REGISTRATION_BUSY_CAUSE))
+            .then(|| current.started_at.unwrap_or(now) + Duration::minutes(5));
+        if let Some(deadline) = busy_until {
+            if now >= deadline {
+                outcome = "refused";
+            }
+        } else if pa_owned && outcome=="retrying" {
+            current.transient_failures=current.transient_failures.saturating_add(1);
+            if current.transient_failures>=health::MAX_TRANSIENT_FAILURES { outcome="refused"; }
         }
         current.outcome = outcome.into();
         current.last_error = error.map(|s| s.chars().take(2048).collect());
@@ -586,9 +585,30 @@ impl Store {
         };
         let delay = 30_i64.saturating_mul(1_i64 << current.attempts.saturating_sub(1).min(5));
         current.next_attempt_at = now + Duration::seconds(delay.min(600));
+        if let Some(deadline) = busy_until.filter(|_| outcome == "retrying") {
+            current.next_attempt_at = current.next_attempt_at.min(deadline);
+        }
         current.lease_token = None;
+        if pa_owned {
+            let source=health::Source { key:format!("schedule:{}",current.schedule_id),revision:current.schedule_revision,session:current.target_session_id.clone() };
+            let mut evidence=health::SubmissionEvidence::attempted(current.started_at.unwrap_or(now));
+            if outcome=="handedOff" {
+                if current.assistant_template.is_some() { evidence.director_request_admitted_at=Some(now); }
+                else { evidence.alarm_recorded_at=Some(now); }
+                evidence.bus_queued_observed_at=bus_queued;
+                health::submitted(&tx,&source,&current.id,now)?;
+            } else if outcome=="refused" && !matches!(current.last_error.as_deref(),Some("confirmation_stale"|"director_changed")) {
+                // These two already have a durable template-review notification.
+                health::failed(&tx,&source,cause.unwrap_or("dispatch:unavailable"),current.last_error.as_deref().unwrap_or("Submission refused"),&current.id,now)?;
+            }
+            current.submission_evidence=Some(evidence);
+        }
         save_run(&tx, &current, None)?;
         tx.commit()?;
+        if self.publish_host_events {
+            crate::management::v2::documents::publish_host_event("cutex/schedules/changed",
+                serde_json::json!({"scheduleId":current.schedule_id,"targetSessionId":current.target_session_id,"runId":current.id,"outcome":outcome}));
+        }
         Ok(true)
     }
     pub(crate) fn deliver_template_reviews(
@@ -620,6 +640,13 @@ impl Store {
             conn.execute("UPDATE schedule_template_reviews SET delivered=1 WHERE schedule_id=?1 AND revision=?2",params![review.schedule_id,review.template_revision])?;
         }
         Ok(())
+    }
+    pub(crate) fn deliver_recurring_health_notices(&self, now: DateTime<Utc>) -> anyhow::Result<()> {
+        crate::personal_assistants::recurring_health::deliver(&self.connection()?,now,
+            crate::personal_assistants::recurring_health::send_owner_notice)
+    }
+    pub(crate) fn pa_owned_run(&self, run: &Run) -> anyhow::Result<bool> {
+        crate::personal_assistants::recurring_health::is_pa_schedule(&self.connection()?,run)
     }
 
     pub(crate) fn maintain_templates(
@@ -789,6 +816,8 @@ fn read_schedule(conn: &Connection, id: &str) -> anyhow::Result<Schedule> {
         .optional()?;
     let (body, next) = raw.ok_or(Error::NotFound)?;
     let mut row: Schedule = serde_json::from_str(&body)?;
+    row.health=crate::personal_assistants::recurring_health::read(conn,&format!("schedule:{id}"))?
+        .filter(|health|health.source_revision==row.revision);
     row.next_run_at = next
         .map(|n| DateTime::from_timestamp_millis(n).context("invalid next run"))
         .transpose()?;

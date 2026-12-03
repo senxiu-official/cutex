@@ -5,6 +5,7 @@ pub(super) mod budget;
 mod path_index;
 #[path = "runtime_prune_timing.rs"]
 pub(super) mod timing;
+#[cfg(test)]
 use crate::session::model::CutexSessionStore;
 use crate::upgrade::layout::Layout;
 use anyhow::{ensure, Context};
@@ -22,6 +23,8 @@ pub struct Version {
     pub release: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(flatten)]
+    pub claude_display: Option<crate::components::claude_runtime::DisplayVersion>,
     pub bytes: u64,
     /// Directory sizes are advisory and are not recursively walked by the plan.
     pub bytes_estimated: bool,
@@ -231,41 +234,74 @@ fn contracts(value: &Value, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct SessionPaths {
+    pins: BTreeSet<PathBuf>,
+    data: BTreeSet<PathBuf>,
+}
+
 fn session_references(
     store: &crate::session::store::RuntimeReferenceSnapshot,
-    pins: &mut Vec<PathBuf>,
-    data: &mut Vec<PathBuf>,
+    live: &mut SessionPaths,
+    archived: &mut SessionPaths,
 ) -> anyhow::Result<()> {
+    let mut bundles = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    let mut claude_states = BTreeMap::<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)>::new();
+    let mut pins = Vec::new();
+    let mut data = Vec::new();
     // All durable rows, including hidden, paused, offline and restorable retired rows.
     for record in store.values() {
         budget::check()?;
+        let paths = if record.archived {
+            &mut *archived
+        } else {
+            &mut *live
+        };
         if let Some(contract) = &record.explicit_launch {
-            bundle(&contract.bundle_manifest, pins)?;
-            data.push(contract.native_home.clone());
+            if !bundles.contains_key(&contract.bundle_manifest) {
+                let mut artifacts = Vec::new();
+                bundle(&contract.bundle_manifest, &mut artifacts)?;
+                bundles.insert(contract.bundle_manifest.clone(), artifacts);
+            }
+            paths
+                .pins
+                .extend(bundles[&contract.bundle_manifest].iter().cloned());
+            paths.data.insert(contract.native_home.clone());
         }
         if let Some(session) = &record.claude_session {
-            data.push(session.state_dir.clone());
-            data.push(session.deployment.claude_home.clone());
-            references(&serde_json::to_value(&session.deployment)?, pins);
-            // A malformed retained pin cannot be treated as no pin.
-            for name in [
-                crate::runtime::claude_pin::PENDING_FILE,
-                crate::runtime::claude_pin::PREVIOUS_FILE,
-            ] {
-                if let Some(value) = optional_json(&session.state_dir.join(name))? {
-                    references(&value, pins);
-                    data_references(&value, data);
+            paths.data.extend([
+                session.state_dir.clone(),
+                session.deployment.claude_home.clone(),
+            ]);
+            references(&serde_json::to_value(&session.deployment)?, &mut pins);
+            // Shared state directories and their missing pins need only one lookup per inspection.
+            if !claude_states.contains_key(&session.state_dir) {
+                let (mut state_pins, mut state_data) = (Vec::new(), Vec::new());
+                for name in [
+                    crate::runtime::claude_pin::PENDING_FILE,
+                    crate::runtime::claude_pin::PREVIOUS_FILE,
+                ] {
+                    if let Some(value) = optional_json(&session.state_dir.join(name))? {
+                        references(&value, &mut state_pins);
+                        data_references(&value, &mut state_data);
+                    }
                 }
+                claude_states.insert(session.state_dir.clone(), (state_pins, state_data));
             }
+            let (state_pins, state_data) = &claude_states[&session.state_dir];
+            paths.pins.extend(state_pins.iter().cloned());
+            paths.data.extend(state_data.iter().cloned());
         }
         if let Some(session) = &record.dsh_session {
             data.push(session.state_dir.clone());
-            references(&serde_json::to_value(session)?, pins);
+            references(&serde_json::to_value(session)?, &mut pins);
         }
         data.push(PathBuf::from(&record.cwd));
         if let Some(binding) = &record.profile_binding {
-            references(&serde_json::to_value(binding)?, pins);
+            references(&serde_json::to_value(binding)?, &mut pins);
         }
+        paths.pins.extend(pins.drain(..));
+        paths.data.extend(data.drain(..));
     }
     Ok(())
 }
@@ -341,6 +377,7 @@ fn rollback(home: &Path, layout: Option<&Layout>, out: &mut Vec<PathBuf>) -> any
         .context("rollback paths missing")?;
     ensure!(!paths.is_empty(), "empty rollback proof");
     for path in paths {
+        budget::check()?;
         let path = PathBuf::from(path.as_str().context("invalid rollback path")?);
         ensure!(path.is_absolute(), "relative rollback path");
         out.push(path);
@@ -434,8 +471,10 @@ pub(super) fn inspect_target(path: &Path) -> anyhow::Result<(std::fs::Metadata, 
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let opened = file.metadata()?;
-        ensure!(opened.file_attributes() & 0x400 == 0 && opened.is_dir() == metadata.is_dir(),
-            "runtime root changed while opening");
+        ensure!(
+            opened.file_attributes() & 0x400 == 0 && opened.is_dir() == metadata.is_dir(),
+            "runtime root changed while opening"
+        );
         let (volume, index) = crate::platform::private_fs::identity(&file)?.publication_key();
         let identity = [volume, index, opened.creation_time()];
         Ok((opened, identity))
@@ -443,7 +482,9 @@ pub(super) fn inspect_target(path: &Path) -> anyhow::Result<(std::fs::Metadata, 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let created = metadata.created().ok()
+        let created = metadata
+            .created()
+            .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |age| age.as_nanos() as u64);
         let identity = [metadata.dev(), metadata.ino(), created];
@@ -500,6 +541,7 @@ fn candidate(
         kind: kind.into(),
         release,
         version,
+        claude_display: None,
         bytes: 0,
         bytes_estimated: false,
         can_prune: false,
@@ -510,14 +552,7 @@ fn candidate(
     }
 }
 
-pub fn inspect(
-    home: &Path,
-    layout: Option<&Layout>,
-    store: &CutexSessionStore,
-) -> anyhow::Result<Inventory> {
-    inspect_with_processes(home, layout, store, None)
-}
-
+#[cfg(test)]
 pub(super) fn inspect_with_processes(
     home: &Path,
     layout: Option<&Layout>,
@@ -529,6 +564,7 @@ pub(super) fn inspect_with_processes(
         layout,
         &crate::session::store::runtime_references_from_store(store),
         known_processes,
+        false,
     )
 }
 
@@ -537,6 +573,7 @@ pub(super) fn inspect_reference_snapshot(
     layout: Option<&Layout>,
     store: &crate::session::store::RuntimeReferenceSnapshot,
     known_processes: Option<anyhow::Result<Vec<PathBuf>>>,
+    preview: bool,
 ) -> anyhow::Result<Inventory> {
     let discovery_stage = timing::stage("candidate_discovery");
     let _scope = budget::Scope::enter(
@@ -612,7 +649,11 @@ pub(super) fn inspect_reference_snapshot(
                     .unwrap_or("")
                     .to_owned();
                 if !label.starts_with('.') && crate::components::read_receipt(&path).is_some() {
-                    versions.push(candidate(kind, label, None, vec![path]));
+                    let display = (kind == "claude")
+                        .then(|| crate::components::claude_runtime::display_version(&path, &label));
+                    let mut version = candidate(kind, label, None, vec![path]);
+                    version.claude_display = display;
+                    versions.push(version);
                 }
             }
         }
@@ -622,35 +663,38 @@ pub(super) fn inspect_reference_snapshot(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_owned();
-            if label
+            if !label
                 .strip_prefix("claude-r")
                 .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                && [
-                    path.join("src/cute_claude/__main__.py"),
-                    path.join("adapter/src/cute_claude/__main__.py"),
-                    path.join("cute-claude/src/cute_claude/__main__.py"),
-                ]
-                .iter()
-                .any(|p| p.is_file())
-                && optional_json(&path.join("runtime-receipt.json"))
+                || !optional_json(&path.join("runtime-receipt.json"))
                     .ok()
                     .flatten()
                     .is_some_and(|receipt| receipt["runtime"].as_str() == Some(label.as_str()))
             {
-                versions.push(candidate("claude", label, None, vec![path]));
+                continue;
             }
+            let Some(adapter) = [path.clone(), path.join("adapter"), path.join("cute-claude")]
+                .into_iter()
+                .find(|dir| dir.join("src/cute_claude/__main__.py").is_file())
+            else {
+                continue;
+            };
+            let display = crate::components::claude_runtime::display_version(&adapter, &label);
+            let mut version = candidate("claude", label, None, vec![path]);
+            version.claude_display = Some(display);
+            versions.push(version);
         }
     }
     drop(discovery_stage);
     let authority_stage = timing::stage("authority_references");
     let mut chosen = Vec::new();
-    let mut pins = Vec::new();
+    let (mut live, mut archived) = (SessionPaths::default(), SessionPaths::default());
     let mut recovery = Vec::new();
     let mut data = Vec::new();
     // Keep generic inspection_failed for existing clients, and report which
     // authority was unavailable without exposing paths or credential metadata.
     let selected_complete = selected(home, layout, &mut chosen, &mut data).is_ok();
-    let pins_complete = session_references(store, &mut pins, &mut data).is_ok();
+    let pins_complete = session_references(store, &mut live, &mut archived).is_ok();
     let rollback_complete = rollback(home, layout, &mut recovery).is_ok();
     drop(authority_stage);
     let all_targets = versions
@@ -659,6 +703,7 @@ pub(super) fn inspect_reference_snapshot(
         .collect::<Vec<_>>();
     let inspection = match known_processes {
         Some(paths) => paths.map(super::runtime_prune_processes::ProcessInspection::from_paths),
+        None if preview => super::runtime_prune_processes::preview_processes(&all_targets),
         None => super::runtime_prune_processes::inspect_processes(&all_targets),
     };
     let (processes, unresolved_claude) = match inspection {
@@ -669,13 +714,25 @@ pub(super) fn inspect_reference_snapshot(
     timing::count("versions", versions.len());
     timing::count("targets", all_targets.len());
     timing::count("selectedReferences", chosen.len());
-    timing::count("pinReferences", pins.len());
+    timing::count("pinReferences", live.pins.len() + archived.pins.len());
     timing::count("rollbackReferences", recovery.len());
-    timing::count("dataReferences", data.len());
+    timing::count(
+        "dataReferences",
+        data.len() + live.data.len() + archived.data.len(),
+    );
     let index = |paths: Vec<PathBuf>| path_index::Index::new(paths.iter().map(|p| normalized(p)));
     let chosen = index(chosen);
-    let pins = index(pins);
-    let recovery = index(recovery);
+    let live_pins = index(live.pins.into_iter().collect());
+    let archived_pins = index(archived.pins.into_iter().collect());
+    let live_data = index(live.data.into_iter().collect());
+    let archived_data = index(archived.data.into_iter().collect());
+    let recovery = index(
+        recovery
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+    );
     let data = index(data);
     let unresolved = processes.as_ref().is_ok_and(|paths| {
         paths
@@ -728,6 +785,8 @@ pub(super) fn inspect_reference_snapshot(
         }
         let mut hash = Sha256::new();
         hash.update(version.id.as_bytes());
+        let mut protected_by_other = false;
+        let mut protected_by_archived = false;
         for target in &version.targets {
             let canonical = normalized(target);
             let managed = roots.iter().any(|root| canonical.starts_with(root));
@@ -767,9 +826,11 @@ pub(super) fn inspect_reference_snapshot(
             if chosen.either(&canonical) {
                 reasons.insert("selected");
             }
-            if pins.either(&canonical) || data.descendant(&canonical) {
-                reasons.insert("pinned");
-            }
+            protected_by_other |= live_pins.either(&canonical)
+                || live_data.descendant(&canonical)
+                || data.descendant(&canonical);
+            protected_by_archived |=
+                archived_pins.either(&canonical) || archived_data.descendant(&canonical);
             if recovery.either(&canonical) {
                 reasons.insert("rollback");
             }
@@ -807,6 +868,12 @@ pub(super) fn inspect_reference_snapshot(
         }
         if version.target_identities.len() == version.targets.len() {
             version.id = format!("{:x}", hash.finalize());
+        }
+        if protected_by_other || protected_by_archived {
+            reasons.insert("pinned");
+        }
+        if pins_complete && selected_complete && protected_by_archived && !protected_by_other {
+            reasons.insert("pinned_archived_only");
         }
         version.blocked_reasons = reasons.into_iter().map(str::to_owned).collect();
         if version

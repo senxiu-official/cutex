@@ -55,6 +55,7 @@ tomlkit==0.15.1
 trove-classifiers==2026.9.21.13
 """
 SDK_SDIST_SHA256 = {
+    "0.2.188": "0937793651dcde582f83adf81f0e89a7209bcf2684b8a193326903fd1c743ffc",
     "0.2.187": "40558f133cb57286989521d6b4e89afb1fb9a853268d009716d35d7a9580ae21",
     "0.2.180": "1c0935c881a1b5232e6b6b894078ee79b315d75d449408af2202bddfa990a16c",
     "0.2.175": "cb4739bd91ace43b9a52810a6f1821b9043f1964a40e154b28f6c39c6700337c",
@@ -62,6 +63,9 @@ SDK_SDIST_SHA256 = {
 SOURCE_DATE_EPOCH = "1735689600"
 # sha256 of Anthropic's platform wheels on PyPI. A new SDK pin needs all three wheels reviewed.
 SDK_WHEEL_SHA256 = {
+    ("0.2.188", "windows-x64"): "48de5deefa6b45f6e81c122db9adf221715f691419ead530b0dce87d78c78c9b",
+    ("0.2.188", "linux-x64"): "00a6ee72f8d7eb3b027ba8883ecd32108106ecf46068cb632c4401be465c9364",
+    ("0.2.188", "darwin-arm64"): "065ad1fca7275cea50b628f35ce4ebd96cf5d237c1b6a8db2fdc8796757da31e",
     ("0.2.187", "windows-x64"): "53e570a9b20849778cd5a8b8f53ca4881609e25e05a680da00bbc8eaf7e3ae55",
     ("0.2.187", "linux-x64"): "693132296d1ffca857b5d393e449fd138a89bd08024d9a3e519615ba4040d9c3",
     ("0.2.187", "darwin-arm64"): "83e3a0471f116e08f31dd2c60d5002ff3ea34943fb4cd72a0f57147d93cb97c2",
@@ -72,7 +76,10 @@ SDK_WHEEL_SHA256 = {
     ("0.2.175", "linux-x64"): "5f7401b9057face095334e0858ef98ed5b458c2a1852f63df515d5edd49c1ffd",
     ("0.2.175", "darwin-arm64"): "5f1fa909d9885a8af2992e1146c7d1cfc2947602d64f0d3ee0275e8465a9a7a9",
 }
-SDK_CLI_VERSION_METADATA = {"0.2.187": b"2.1.330 (Claude Code)"}
+SDK_CLI_VERSION_METADATA = {
+    "0.2.188": b"2.1.331 (Claude Code)",
+    "0.2.187": b"2.1.330 (Claude Code)",
+}
 REQ = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([^\s;#]+)")
 
 
@@ -130,7 +137,7 @@ def build_sdk_wheel(version: str, sdist_sha256: str, out: Path, work: Path) -> P
     return target
 
 
-def download_sdk_wheel(platform: str, version: str, expected_sha256: str, out: Path, work: Path) -> Path:
+def download_sdk_wheel(platform: str, version: str, expected_sha256: str, out: Path, work: Path) -> str | None:
     downloaded = work / "sdk-wheel"
     platform_args = [arg for tag in PLATFORM_TAGS[platform] for arg in ("--platform", tag)]
     pip("download", "--no-deps", "--only-binary=:all:", "--implementation", "cp",
@@ -153,8 +160,11 @@ def download_sdk_wheel(platform: str, version: str, expected_sha256: str, out: P
         bundled = [name for name in bundle.namelist() if "/_bundled/" in name and not name.endswith((".gitignore", "/"))]
         if sorted(bundled) != sorted(expected_members):
             raise SystemExit(f"{wheel.name}: expected {expected_members}, got {bundled}")
-        if version_metadata is not None and bundle.read(version_path).splitlines() != [version_metadata]:
-            raise SystemExit(f"{wheel.name}: unexpected bundled Claude CLI version metadata")
+        cli_version = None
+        if version_metadata is not None:
+            if bundle.read(version_path).splitlines() != [version_metadata]:
+                raise SystemExit(f"{wheel.name}: unexpected bundled Claude CLI version metadata")
+            cli_version = version_metadata.decode("ascii").split(" ", 1)[0]
         if bundle.getinfo(expected_cli).file_size < 1_000_000:
             raise SystemExit(f"{wheel.name}: bundled Claude CLI is unexpectedly small")
         licenses = [name for name in bundle.namelist() if ".dist-info/licenses/" in name and not name.endswith("/")]
@@ -162,7 +172,7 @@ def download_sdk_wheel(platform: str, version: str, expected_sha256: str, out: P
             raise SystemExit(f"{wheel.name}: the SDK wheel has no packaged license")
     target = out / wheel.name
     shutil.copyfile(wheel, target)
-    return target
+    return cli_version
 
 
 def validate_wheel_closure(platform: str, wheels: Path, pinned: dict[str, tuple[str, str]]) -> None:
@@ -260,9 +270,18 @@ def main(argv: list[str] | None = None) -> int:
                 if not (wheels / wheel.name).exists():
                     shutil.copyfile(wheel, wheels / wheel.name)
         if args.bundle_claude_cli:
-            download_sdk_wheel(args.platform, sdk_version, sdk_hash, wheels, work)
+            cli_version = download_sdk_wheel(args.platform, sdk_version, sdk_hash, wheels, work)
+            release = json.loads((here / "component.json").read_text(encoding="utf-8"))["version"]
+            if not re.fullmatch(r"claude-r[0-9]+", release):
+                raise SystemExit(f"unexpected Claude component release {release!r}")
+            runtime_metadata = {"schema": "cutex/claude-cli-runtime/v1", "sdk": sdk_version, "bundled": True}
+            revision = release.removeprefix("claude-")
+            runtime_metadata["displayVersion"] = revision
+            if cli_version is not None:
+                runtime_metadata["cliVersion"] = cli_version
+                runtime_metadata["displayVersion"] = f"{cli_version}-{revision}"
             (args.out / "claude-cli-runtime.json").write_text(
-                json.dumps({"schema": "cutex/claude-cli-runtime/v1", "sdk": sdk_version, "bundled": True}, indent=2) + "\n",
+                json.dumps(runtime_metadata, indent=2) + "\n",
                 encoding="utf-8",
             )
         else:

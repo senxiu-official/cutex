@@ -47,13 +47,21 @@ fn child(root: &Path, role: &str) -> Child {
 }
 fn handlers() -> cutex::agent_bus::server::AgentBusRequestHandlers {
     cutex::agent_bus::server::AgentBusRequestHandlers {
-        reconcile_registration_agent: |_, _| {
+        personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
+        pa_read_accepts_images: |_,_,_| false,
+        personal_assistant_runtime_status: |_| Ok(None),
+        personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
+        plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
+        personal_assistant_standalone_archive: |_, _| anyhow::bail!("unused PA standalone archive"),
+        personal_assistant_project_helper: |_,_,_| anyhow::bail!("unused PA helper fixture"),
+        reconcile_registration_agent: |_, _, _| {
             panic!("Claude must not register through generic reconciliation")
         },
         reconcile_agent: |_| panic!("unexpected reconcile"),
         redrive_ordinary_messages: |_| Ok(0),
         send_payload_response: |_, _| panic!("no input dispatch"),
         agent_management: |_, _, _| panic!("no management mutation"),
+        member_settings: |_,_| panic!("unexpected member settings"),
         automatic_managed_online: |_, _| panic!("no autostart"),
         managed_archive: |_, _| panic!("no archive"),
         job_service_completion: |_, _, _| panic!("no jobs"),

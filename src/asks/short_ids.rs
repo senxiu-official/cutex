@@ -152,10 +152,37 @@ fn selected_name(ctx:&ToolContext<'_>, tool:&str, input:&str, scope:Option<&crat
             scope:scope.cloned().unwrap_or(crate::agent_names::NameScope::Unassigned),index_revision:0,rename_notes:Vec::new()});
     }
     let directory=ctx.world.directory()?;
-    let (_,resolution)=if matches!(tool,"agent_tell"|"alarm_set") {
-        directory.resolve_tell_scoped(ctx.caller,input,scope)?
-    } else { directory.resolve_scoped(Some(ctx.caller),input,scope)? };
-    Ok(resolution)
+    let contact = match tool {
+        "agent_tell"=>Some(crate::mention_grants::Contact::Message),
+        "agent_delegate"=>Some(crate::mention_grants::Contact::Delegate),
+        _=>None,
+    };
+    if let Some(right)=contact {
+        if let Some(agent)=directory.grant_contact(ctx.caller,input,right) {
+            let target_scope=crate::agent_names::NameScope::for_project(agent.project.as_deref());
+            if scope.is_none_or(|s|s==&target_scope) {
+                return Ok(crate::agent_names::NameResolution {cutex_session_id:agent.cutex_session_id.clone(),
+                    current_name:agent.label(),scope:target_scope,index_revision:0,rename_notes:Vec::new()});
+            }
+        }
+    }
+    let ordinary=if matches!(tool,"agent_tell"|"alarm_set") {
+        directory.resolve_tell_scoped(ctx.caller,input,scope)
+    } else { directory.resolve_scoped(Some(ctx.caller),input,scope) };
+    match ordinary {
+        Ok((_,resolution)) => Ok(resolution),
+        Err(e) if matches!(tool,"agent_tell"|"agent_delegate") && matches!(e.code,"id_not_found"|"recipient_outside_boundary") => {
+            let row=crate::personal_assistants::project_contacts::lookup(ctx.caller,input,scope)
+                .map_err(failure)?.ok_or(e)?;
+            if tool=="agent_delegate" {
+                return Err(AskError::new(crate::personal_assistants::boundaries::REQUEST_REQUIRED,
+                    "Use director_contact_assistant to send an asynchronous request."));
+            }
+            Ok(crate::agent_names::NameResolution {cutex_session_id:row.session_id,current_name:row.display_name,
+                scope:crate::agent_names::NameScope::for_project(Some(&row.project_id)),index_revision:0,rename_notes:Vec::new()})
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn local_pin_resolution(binding:crate::name_target_pins::Binding)->Result<crate::agent_names::NameResolution,AskError> {
@@ -366,7 +393,9 @@ fn normalize_inner(ctx: &ToolContext<'_>, tool: &str, mut args: Value, preflight
     if let Some(inputs) = args.get_mut("attachments").and_then(Value::as_array_mut) {
         for input in inputs {
             if let Some(value) = input.as_str() {
-                *input = json!(resolve(ctx, &state, value, &[Kind::Artifact], None)?);
+                if !value.starts_with("cutex:attachment/") {
+                    *input = json!(resolve(ctx, &state, value, &[Kind::Artifact], None)?);
+                }
             }
         }
     }

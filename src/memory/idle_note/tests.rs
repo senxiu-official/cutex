@@ -200,12 +200,13 @@ fn direct_file_writes_and_index_removal_are_detected_without_an_api_event() {
         project_id: ProjectId::new("direct").unwrap(),
         dir: path.clone(),
     };
-    let file = path.join("MEMORY.md");
-    std::fs::write(&file, "- [old](old.md) — original\n").unwrap();
+    let file = path.join("topic.md");
+    let topic = |description| format!("---\nname: topic\ndescription: {description}\nmetadata:\n  type: reference\n---\n");
+    std::fs::write(&file, topic("original")).unwrap();
     let old = Snapshot::read(&scope).unwrap();
     let store = NoteStore::open(&path).unwrap();
     store.launch("s", old.clone(), 0, false).unwrap();
-    std::fs::write(&file, "- [new](new.md) — 中文新增\n").unwrap();
+    std::fs::write(&file, topic("中文新增")).unwrap();
     let current = Snapshot::read(&scope).unwrap();
     assert_ne!(old.revision, current.revision);
     let note = store
@@ -223,8 +224,10 @@ fn direct_file_writes_and_index_removal_are_detected_without_an_api_event() {
     assert!(note
         .text
         .contains("Removed/replaced previous index lines: 1"));
-    std::fs::write(&file, vec![b'x'; super::super::MAX_MEMORY_INDEX_BYTES + 1]).unwrap();
-    assert!(Snapshot::read(&scope).is_err());
+    let index = path.join("MEMORY.md");
+    std::fs::write(&index, vec![b'x'; super::super::MAX_MEMORY_INDEX_BYTES + 1]).unwrap();
+    assert_eq!(Snapshot::read(&scope).unwrap().index, "");
+    assert_eq!(std::fs::read(&index).unwrap(), b"");
 }
 
 #[test]

@@ -396,7 +396,7 @@ pub(crate) fn fork_for_management(
     let _runtime_reference = cutex::runtime::reference_guard::acquire_shared().map_err(|e| failed("runtime reference fence", e, json!({})))?;
     let lane = cutex::management::v2::user_input::session_input_lock(cutex_session_id)
         .map_err(|error| failed("reserving fork source", error, json!({})))?;
-    let _operation = lane.reserve()
+    let operation = lane.reserve()
         .map_err(|error| failed("reserving fork source", error, json!({})))?;
     let store = cutex::session::store::load_cutex_session_store()
         .map_err(|e| failed("loading the session store", e, json!({})))?;
@@ -420,8 +420,10 @@ pub(crate) fn fork_for_management(
         cutex::agent_names::NameScope::for_project(name_project.as_ref().map(|project|project.as_str())),
     );
     if source.dsh_session.is_some() {
-        return super::dsh_structure::fork(principal, &source, request);
+        cutex::management::v2::session_fork::check_source_obligations(&source.cutex_session_id)?;
+        return super::dsh_structure::fork(principal, &source, request, operation);
     }
+    let _operation = operation;
     let target = request
         .profile
         .as_deref()

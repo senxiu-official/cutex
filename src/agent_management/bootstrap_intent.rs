@@ -2,6 +2,7 @@
 //! This is not a bearer credential and never grants a project role.
 use super::*;
 use crate::launch::stock::{StockBundle, StockConfiguration};
+use crate::profiles::native_models::{PreparedStockCatalog, StockCatalogRead};
 use crate::role_revision::{CutexSessionId, Sha256};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -43,7 +44,9 @@ impl BootstrapExecutionPermit<'_> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         use crate::session::service::*;
         use crate::session::store::*;
-        self.intent.validate_evidence()?;
+        let prepared = self.provider.prepare_bootstrap_catalog(self.intent.spec()?)?;
+        let catalog = StockCatalogRead::Locked(prepared.as_ref());
+        self.intent.validate_evidence(catalog)?;
         self.intent
             .validate_authority(&self.provider.store().snapshot()?)?;
         // The intent's Director is an authority witness, not necessarily the
@@ -89,7 +92,7 @@ impl BootstrapExecutionPermit<'_> {
                     .any(|s| s.codex_session_id.as_deref() == Some(native)),
                 "bootstrap native identity already mapped without same-action receipt"
             );
-            let adopted = adopt_cutex_session(
+            let adopted = adopt_cutex_session_from_with_catalog(
                 sessions,
                 native,
                 CutexSessionEnsureSeed {
@@ -106,6 +109,8 @@ impl BootstrapExecutionPermit<'_> {
                     model_defaults: Some(spec.model.clone()),
                     reasoning_defaults: Some(spec.reasoning.clone()),
                 },
+                None,
+                catalog,
             )?;
             let record = sessions
                 .sessions
@@ -133,10 +138,11 @@ impl BootstrapExecutionPermit<'_> {
                 cutex_session_id: id.clone(),
                 revision: record.revision,
             };
-            crate::launch::stock::validate_native(
+            crate::launch::stock::validate_native_with_catalog(
                 &sessions.sessions[id.as_str()],
                 sessions,
                 &contract,
+                catalog,
             )?;
             sessions
                 .explicit_launch_receipts
@@ -153,7 +159,9 @@ impl BootstrapExecutionPermit<'_> {
         runtime: &mut dyn StockRuntimeExecutor,
     ) -> anyhow::Result<StockRuntimeReceipt> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
-        self.intent.validate_evidence()?;
+        let prepared = self.provider.prepare_bootstrap_catalog(self.intent.spec()?)?;
+        let catalog = StockCatalogRead::Locked(prepared.as_ref());
+        self.intent.validate_evidence(catalog)?;
         self.intent
             .validate_authority(&self.provider.store().snapshot()?)?;
         let action = AgentActionId::new(format!(
@@ -310,7 +318,7 @@ impl BootstrapIntentReview {
         Ok(spec)
     }
 
-    pub(crate) fn validate_evidence(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate_evidence(&self, catalog: StockCatalogRead<'_>) -> anyhow::Result<()> {
         let spec = self.spec()?;
         anyhow::ensure!(
             self.runtime_groups
@@ -341,7 +349,7 @@ impl BootstrapIntentReview {
             "bootstrap requires a compatible local runtime bundle"
         );
         anyhow::ensure!(
-            crate::launch::stock::bootstrap_configuration(spec)? == self.configuration,
+            crate::launch::stock::bootstrap_configuration_with_catalog(spec, catalog)? == self.configuration,
             "bootstrap reviewed configuration changed"
         );
         Ok(())
@@ -367,15 +375,19 @@ impl BootstrapIntentReview {
 }
 
 impl AgentManagementProvider {
+    pub(crate) fn prepare_bootstrap_catalog(&self, spec: &ManagedAgentSpec) -> anyhow::Result<Option<PreparedStockCatalog>> {
+        self.prepare_stock_probes(
+            |catalog| crate::launch::stock::bootstrap_configuration_with_catalog(spec, catalog).map(drop),
+            || Ok(true),
+        )
+    }
+
     pub(crate) fn authorize_bootstrap_intent(
         &self,
         review: &BootstrapIntentReview,
     ) -> anyhow::Result<BootstrapIntentReview> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
-        let _execution = super::provider::provider_execution_lock()
-            .lock()
-            .map_err(|_| anyhow::anyhow!("bootstrap execution lock unavailable"))?;
-        let _mutation = self.store().lock_mutations()?;
+        let _locks = self.entry_locks(None, true, "bootstrap authorization")?.register(self.store());
         let state = self.store().snapshot()?;
         if let Some(prior) = state.bootstrap_intents.get(&review.request.action_id) {
             anyhow::ensure!(prior == review, "bootstrap intent action conflict");
@@ -383,7 +395,8 @@ impl AgentManagementProvider {
         }
         // A new intent gets the full request checks (r219: refuses `director_rotate`).
         review.request.validate()?;
-        review.validate_evidence()?;
+        let prepared = self.prepare_bootstrap_catalog(review.spec()?)?;
+        review.validate_evidence(StockCatalogRead::Locked(prepared.as_ref()))?;
         review.validate_authority(&state)?;
         anyhow::ensure!(
             review.expires_at_unix > chrono::Utc::now().timestamp(),

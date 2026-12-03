@@ -73,6 +73,12 @@ pub(super) fn run(command: StorageCommand) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&repository.migration_report()?)?);
             Ok(())
         }
+        StorageCommand::RewriteTemplatesImport { daemon_stopped } => {
+            anyhow::ensure!(daemon_stopped, "stop every cutex writer, then repeat with --daemon-stopped");
+            let migrated = cutex::management::v2::text_rewrite::import_r297_templates()?;
+            println!("{}", serde_json::json!({"migrated":migrated}));
+            Ok(())
+        }
         StorageCommand::RosterExport { daemon_stopped } => {
             anyhow::ensure!(daemon_stopped, "stop every cutex writer, then repeat with --daemon-stopped");
             let store = cutex::agent_management::AgentManagementStore::open(roster_root()?)?;
@@ -127,8 +133,9 @@ fn rollback_export_at(home: &Path, target: &str, daemon_stopped: bool) -> anyhow
     );
     // Refuse known blockers before creating the rollback tree or backup.
     // The stopped-writer prepare/export path repeats this read-only pass.
-    cutex::upgrade::older_stores::preflight(home, target)?;
+    let preflight = || cutex::upgrade::older_stores::preflight(home, target);
     if matches!(target, "r262" | "r263" | "r264") {
+        preflight()?;
         // These predecessors read the hot/cold contracts. Do not
         // export legacy JSON, restore cold asks, or create a downgrade tree.
         // This format-only result does not waive kit archive/pending/retry
@@ -141,10 +148,13 @@ fn rollback_export_at(home: &Path, target: &str, daemon_stopped: bool) -> anyhow
         .join(uuid::Uuid::new_v4().to_string());
     let displaced = rollback_dir.join("displaced");
     let backup = (target != "r256").then(|| rollback_dir.join("backup"));
-    if let Some(backup) = &backup {
-        cutex::upgrade::backup::backup(home, backup)
-            .with_context(|| format!("create pre-rollback backup at {}", backup.display()))?;
-    }
+    let recovered_sqlite_journals = if let Some(backup) = &backup {
+        cutex::upgrade::backup::backup_for_stopped_rollback_export(home, backup, preflight)?
+            .recovered_sqlite_journals
+    } else {
+        preflight()?;
+        Vec::new()
+    };
     let notes = if target == "r256" {
         cutex::upgrade::older_stores::export_hot_stores(home, target, true)?
     } else {
@@ -162,6 +172,7 @@ fn rollback_export_at(home: &Path, target: &str, daemon_stopped: bool) -> anyhow
         "exports": notes,
         "displaced": displaced,
         "backup": backup,
+        "recoveredSqliteJournals": recovered_sqlite_journals,
     }))
 }
 
@@ -169,6 +180,34 @@ fn rollback_export_at(home: &Path, target: &str, daemon_stopped: bool) -> anyhow
 mod tests {
     use serde_json::json;
     include!("rollback_r263_tests.rs");
+
+    #[test]
+    fn r299_rollback_export_preserves_authoritative_sqlite_roster() {
+        let fixture = R263Fixture::new();
+        let roster = fixture.0.join("runtime/agent-management/v1");
+        let store = cutex::agent_management::AgentManagementStore::open(&roster).unwrap();
+        store.import_now().unwrap();
+        drop(store);
+        let status = || cutex::agent_management::roster_status(&roster).unwrap();
+        assert_eq!(status()["authority"], "sqlite");
+        let database = roster.join("roster.sqlite3");
+        let original = std::fs::read(&database).unwrap();
+
+        let older = super::rollback_export_at(&fixture.0, "r263", true).unwrap_err();
+        assert!(older.to_string().contains("R1 roster export"));
+        assert!(!fixture.0.join("rollback-export").exists());
+
+        let exported = super::rollback_export_at(&fixture.0, "r299", true).unwrap();
+        assert_eq!(exported["target"], "r299");
+        assert_eq!(exported["daemonStopped"], true);
+        assert_eq!(exported["exports"], json!([]));
+        assert_eq!(status()["authority"], "sqlite");
+        assert_eq!(std::fs::read(database).unwrap(), original);
+
+        let backup = std::path::PathBuf::from(exported["backup"].as_str().unwrap());
+        let copied_roster = backup.join("home/runtime/agent-management/v1");
+        assert_eq!(cutex::agent_management::roster_status(&copied_roster).unwrap()["authority"], "sqlite");
+    }
 
     #[test]
     fn r264_cli_preserves_empty_and_real_archive_contract_without_conversion() {
@@ -362,6 +401,67 @@ mod tests {
     fn rollback_export_requires_an_explicit_offline_confirmation() {
         let error = super::rollback_export("r256", false).unwrap_err();
         assert!(error.to_string().contains("--daemon-stopped"));
+    }
+
+    #[test]
+    fn rollback_export_recovers_hot_pending_stops_journal() {
+        const CHILD_HOME: &str = "CUTEX_TEST_ROLLBACK_HOT_JOURNAL_HOME";
+        const DATABASE: &str = "runtime/management-v2/pending-stops.sqlite";
+        const MARKER: &str = ".hot-journal-test-home";
+        const FIXTURE: &str = "rollback-export hot pending stops journal";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            let home = std::path::PathBuf::from(home);
+            assert_eq!(std::fs::read_to_string(home.join(MARKER)).unwrap(), FIXTURE);
+            let writer = rusqlite::Connection::open(home.join(DATABASE)).unwrap();
+            // Match the interrupted shutdown: a stopped process has left a
+            // rollback journal with pages already written to the database.
+            writer.execute_batch("PRAGMA cache_size=4; PRAGMA cache_spill=ON;
+                BEGIN IMMEDIATE; UPDATE pending_stop SET message='uncommitted' WHERE id=1;
+                WITH RECURSIVE rows(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM rows WHERE n<64)
+                INSERT INTO pending_stop SELECT n, 'session', CAST(n AS TEXT), '', '', zeroblob(4096), 0, 0 FROM rows;").unwrap();
+            std::process::exit(0);
+        }
+
+        let fixture = R263Fixture::new();
+        let home = &fixture.0;
+        std::fs::write(home.join(MARKER), FIXTURE).unwrap();
+        let database = home.join(DATABASE);
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        {
+            let writer = rusqlite::Connection::open(&database).unwrap();
+            writer.execute_batch("PRAGMA page_size=512; PRAGMA journal_mode=DELETE;
+                PRAGMA synchronous=FULL;").unwrap();
+            writer.execute_batch(PENDING_SCHEMA).unwrap();
+            writer.execute_batch("INSERT INTO pending_stop VALUES (1, 'session', '1', '', '', 'committed', 0, 0);").unwrap();
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli_app::storage_cli::tests::rollback_export_recovers_hot_pending_stops_journal"])
+            .env(CHILD_HOME, home)
+            .output().unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        {
+            let reader = rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let error = reader.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)).unwrap_err();
+            assert!(matches!(&error, rusqlite::Error::SqliteFailure(error, _)
+                if error.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK), "{error}");
+        }
+
+        let tree = fixture.tree();
+        assert!(super::rollback_export_at(home, "r298", false).is_err());
+        assert_eq!(fixture.tree(), tree);
+        let result = super::rollback_export_at(home, "r298", true).unwrap();
+        assert_eq!(result["recoveredSqliteJournals"], json!([DATABASE]));
+        let backup = std::path::Path::new(result["backup"].as_str().unwrap());
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(backup.join("home-manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["recoveredSqliteJournals"], json!([DATABASE]));
+        let snapshot = rusqlite::Connection::open_with_flags(backup.join("home").join(DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let row = snapshot.query_row("SELECT count(*), max(message) FROM pending_stop", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).unwrap();
+        assert_eq!(row, (1, "committed".into()));
+        snapshot.close().unwrap();
+        let second = super::rollback_export_at(home, "r298", true).unwrap();
+        assert_eq!(second["recoveredSqliteJournals"], json!([]));
     }
 
     #[test]

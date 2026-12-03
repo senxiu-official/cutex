@@ -10,7 +10,7 @@ use crate::launch::{selected_profile::{Projection, Route}, stock::{StockBundle, 
 use super::{catalog_api::{self, CatalogState, ModelPatch}, model::{CliKind, StoredAccount}};
 
 /// Probe result for one verified executable. The key is the expected digest,
-/// the probe arguments and the file's (path, size, modification time) when it
+/// the probe arguments and the file's verified identity and timestamps when it
 /// was verified: while those are unchanged the ~260 MB server is neither
 /// re-hashed nor re-run; any change re-verifies the digest and re-probes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,8 +18,7 @@ struct ProbeKey {
     sha256: String,
     args: String,
     path: std::path::PathBuf,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
+    stamp: crate::agent_management::LaunchFileStamp,
 }
 
 /// One entry per (path, probe arguments): the selected runtime and explicitly
@@ -34,13 +33,11 @@ fn remember_support(key: ProbeKey, supported: bool) -> anyhow::Result<()> {
 }
 
 fn probe_key(cli: &VerifiedFile, args: &[&str]) -> Option<ProbeKey> {
-    let metadata = std::fs::metadata(&cli.path).ok().filter(|metadata| metadata.is_file())?;
     Some(ProbeKey {
         sha256: cli.sha256.as_str().to_string(),
         args: args.join(" "),
         path: cli.path.clone(),
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
+        stamp: cli.launch_stamp().ok()?,
     })
 }
 
@@ -63,15 +60,21 @@ fn supported(cli: &VerifiedFile, native_home: &Path, args: &[&str]) -> anyhow::R
 }
 
 // r290 P13: cache each feature independently; old runtime variants stay false.
-fn supported_feature(cli: &VerifiedFile, native_home: &Path, args: &[&str], feature: &str) -> anyhow::Result<bool> {
+fn feature_key(cli: &VerifiedFile, args: &[&str], feature: &str) -> anyhow::Result<ProbeKey> {
     let mut key = probe_key(cli, args).context("native executable is missing")?;
     if feature != "modelVariants" { key.args.push_str(&format!("#{feature}")); }
+    Ok(key)
+}
+
+fn supported_feature(cli: &VerifiedFile, native_home: &Path, args: &[&str], feature: &str) -> anyhow::Result<bool> {
+    let key = feature_key(cli, args, feature)?;
     if let Some(supported) = cached_support(&key)? {
         return Ok(supported);
     }
     // A new or changed file: verify its digest before trusting the probe, so
     // swapping the file fails closed.
     cli.validate()?;
+    cli.require_launch_stamp(&key.stamp)?;
     let supported = super::native_models::run_cli(cli, args, native_home,
         std::time::Duration::from_secs(10)).map(|out| {
             if feature == "modelVariants" { parse_support(&out) } else {
@@ -80,13 +83,8 @@ fn supported_feature(cli: &VerifiedFile, native_home: &Path, args: &[&str], feat
             }
         }).unwrap_or(false);
     // Remember it only if the file did not change while it was verified.
-    let mut after = probe_key(cli, args);
-    if feature != "modelVariants" {
-        if let Some(after) = after.as_mut() { after.args.push_str(&format!("#{feature}")); }
-    }
-    if after.as_ref() == Some(&key) {
-        remember_support(key, supported)?;
-    }
+    cli.require_launch_stamp(&key.stamp)?;
+    remember_support(key, supported)?;
     Ok(supported)
 }
 
@@ -102,9 +100,16 @@ pub fn bundle_supported(bundle: &StockBundle, native_home: &Path) -> anyhow::Res
 
 // r290 P13: probe the selected/pinned server, never infer from version strings.
 pub fn bundle_context_supported(bundle: &StockBundle, native_home: &Path) -> anyhow::Result<bool> {
-    let args: &[&str] = if bundle.common_ingress() { &["--model-variants-capability"] }
-        else { &["debug", "models", "--capabilities"] };
-    supported_feature(&bundle.executable, native_home, args, "modelContextSettingsV2")
+    supported_feature(&bundle.executable, native_home, context_args(bundle), "modelContextSettingsV2")
+}
+
+pub(crate) fn cached_bundle_context_support(bundle: &StockBundle) -> anyhow::Result<Option<bool>> {
+    cached_support(&feature_key(&bundle.executable, context_args(bundle), "modelContextSettingsV2")?)
+}
+
+fn context_args(bundle: &StockBundle) -> &'static [&'static str] {
+    if bundle.common_ingress() { &["--model-variants-capability"] }
+    else { &["debug", "models", "--capabilities"] }
 }
 
 pub fn context_supported(account: &StoredAccount) -> bool {
@@ -221,6 +226,7 @@ pub fn patch_row(rows: &mut Vec<Value>, id: &str, patch: &ModelPatch, official: 
                 row["display_name"] = json!(id);
                 row["request_model"] = json!(target);
                 row["visibility"] = json!("list");
+                row.as_object_mut().unwrap().remove("visibility_owner_set");
                 row
             }
             None => {
@@ -239,6 +245,7 @@ pub fn reset_row(current: &Value, mut fresh: Value) -> Value {
     if current["request_model"].is_string() {
         for key in ["slug", "request_model", "display_name"] { fresh[key] = current[key].clone(); }
         fresh["visibility"] = json!("list");
+        fresh.as_object_mut().unwrap().remove("visibility_owner_set");
     }
     fresh
 }
@@ -338,7 +345,7 @@ mod tests {
         assert_eq!(reset["context_window"], 1_000_000);
     }
     #[test]
-    fn probe_is_cached_by_path_size_and_mtime_and_rehashed_only_when_they_change() {
+    fn probe_cache_rejects_a_replaced_file_with_the_same_size_and_mtime() {
         let dir = std::env::temp_dir().join(format!("cutex-probe-cache-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fixture-server");
@@ -348,14 +355,11 @@ mod tests {
         // The fixture cannot run: the probe reports no support, verified once.
         assert!(!supported(&file, &dir, &args).unwrap());
         let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
-        // Same size and modification time: the cached answer is used and the
-        // file is not hashed again (its new bytes would fail verification).
-        std::fs::write(&path, b"replaced-bytes").unwrap();
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
         assert!(!supported(&file, &dir, &args).unwrap());
-        // A new modification time re-verifies the digest: fails closed.
-        std::fs::File::options().write(true).open(&path).unwrap()
-            .set_modified(stamp + std::time::Duration::from_secs(5)).unwrap();
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, b"replaced-bytes").unwrap();
+        std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(stamp).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
         assert!(supported(&file, &dir, &args).is_err());
         std::fs::write(&path, b"original-bytes").unwrap();
         assert!(!supported(&file, &dir, &args).unwrap(), "restored bytes verify again");

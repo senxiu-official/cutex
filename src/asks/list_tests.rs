@@ -133,7 +133,7 @@ fn agent_list_fixture_66_agents_output() {
     assert_eq!(default["agents_offline"],21);
     assert_eq!(default["agents"].as_array().unwrap().len(),45);
     assert_eq!(all["agents"].as_array().unwrap().len(),66);
-    assert!(default["offline_hint"].as_str().unwrap().contains("include_offline:true"));
+    assert!(default.get("offline_hint").is_none());
     assert_eq!(default["other_projects"],json!([]));
     assert_eq!(default["projects"],json!([
         {"project":"cutex-e","agents_total":25,"agents_offline":5},
@@ -147,12 +147,27 @@ fn agent_list_fixture_66_agents_output() {
     }
     let query = |args|agent_list_with_reviews(&ctx,args,reviews).unwrap();
     let detail = query(json!({"name":"worker-24"}));
+    assert_eq!(detail.as_object().unwrap().len(), 2, "{detail}");
+    assert!(detail.get("pending_notices").is_none() && detail.get("my_delegations").is_none());
     assert_eq!(detail["agents"].as_array().unwrap().len(),1);
     assert_eq!(detail["agents"][0]["status"],"offline");
     assert_eq!(detail["agents"][0]["profile"],"deepseek");
     assert!(detail["agents"][0].get("provider_runtime").is_some());
     assert!(detail["agents"][0].get("activityStatus").is_some());
     assert_eq!(query(json!({"name":ids[24]}))["agents"],detail["agents"]);
+    let notices = agent_list_with_reads(&ctx, json!({"sections":["notices"]}),
+        || panic!("omitted review section must not load reviews"),
+        |_| panic!("omitted delegation section must not load receipts")).unwrap();
+    assert_eq!(notices["pending_notices"]["total"], 0, "{notices}");
+    assert_eq!(notices["open_questions"], json!([]));
+    assert!(notices.get("agents").is_none() && notices.get("director_reviews").is_none());
+    let directory = query(json!({"sections":["directory"],"limit":7,"include_offline":true}));
+    assert_eq!(directory["next_cursor"], 7);
+    assert!(directory.get("pending_notices").is_none());
+    for invalid in [json!({"sections":[]}),json!({"sections":["directory","directory"]}),
+        json!({"name":"worker-24","sections":["notices"]}),json!({"sections":["notices"],"cursor":7})] {
+        assert_eq!(agent_list_with_reviews(&ctx,invalid,reviews).unwrap_err().code, "invalid_arguments");
+    }
     let foreign = query(json!({"project":"cutex-desktop-side","include_offline":true,"limit":200}));
     assert_eq!(foreign["agents"].as_array().unwrap().len(),41);
     assert!(foreign["agents"].as_array().unwrap().iter().all(|row|row["project"] == "cutex-desktop-side"));

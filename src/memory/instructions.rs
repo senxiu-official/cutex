@@ -210,21 +210,22 @@ pub struct LaunchAugmentation {
 /// Build the augmentation for one session (memory lookup is best effort).
 pub fn launch_augmentation_for_session(
     record: &crate::session::model::CutexSessionRecord,
-) -> LaunchAugmentation {
+) -> anyhow::Result<LaunchAugmentation> {
     let facts = super::harness::harness_facts(record);
-    LaunchAugmentation {
-        harness: super::harness::launch_harness(record),
+    Ok(LaunchAugmentation {
+        harness: super::harness::checked_launch_harness(record)?,
         memory: launch_memory_context_or_warn(&record.cutex_session_id),
         native_subagent: Some(super::NativeSubagentContext { parent_name:facts.name, project:facts.project }),
-    }
+    })
 }
 
 /// Mark a native `thread/start` for launch augmentation.
 pub fn attach_launch_augmentation_to_thread_start(
     params: &mut crate::app_server::commands::ThreadStartParams,
     record: &crate::session::model::CutexSessionRecord,
-) {
-    params.launch_augmentation = Some(launch_augmentation_for_session(record));
+) -> anyhow::Result<()> {
+    params.launch_augmentation = Some(launch_augmentation_for_session(record)?);
+    Ok(())
 }
 
 /// Mark a native `thread/resume` for launch augmentation. A resumed thread
@@ -233,8 +234,9 @@ pub fn attach_launch_augmentation_to_thread_start(
 pub fn attach_launch_augmentation_to_thread_resume(
     params: &mut crate::app_server::commands::ThreadResumeParams,
     record: &crate::session::model::CutexSessionRecord,
-) {
-    params.launch_augmentation = Some(launch_augmentation_for_session(record));
+) -> anyhow::Result<()> {
+    params.launch_augmentation = Some(launch_augmentation_for_session(record)?);
+    Ok(())
 }
 
 /// Result of resolving an augmentation against the effective config.
@@ -418,16 +420,14 @@ Types:
 - `project`: goals, decisions, constraints, deadlines and who does what, when not derivable from the code or git history.
 - `reference`: pointers to external resources (dashboards, documents, tickets, hosts, channels).
 
-Then add or update exactly one line for it in the index `{index_path}`. Prepend new entries at the top so the newest memories survive truncation; update an existing entry in place:
+Write only your topic files. Cutex generates the index from each file's description. Optional `metadata.areas` accepts up to three project slugs, for example `areas: [browser, testing]`. Check `_areas.json` in this directory for the project's vocabulary when present. Optional `metadata.review` is a review date in YYYY-MM-DD format.
 
-`- [Title](file-name.md) — one-line hook`
-
-The index holds no memory content of its own. It is loaded into every agent's context at launch and truncated after {MEMORY_INDEX_MAX_LINES} lines, so keep each line short.
+The index is loaded into every agent's context at launch and truncated after {MEMORY_INDEX_MAX_LINES} lines or 25 KiB. Keep descriptions concise.
 
 ## Rules
 
-- Save when the user asks you to remember something, or when you learn something non-obvious that a future agent in this project would need. If the user asks you to forget something, delete the file and its index line.
-- Check the index first and update an existing memory instead of creating a duplicate. Fix or delete memories that turn out to be wrong or outdated, and keep the index in sync.
+- Save when the user asks you to remember something, or when you learn something non-obvious that a future agent in this project would need. If the user asks you to forget something, delete the topic file.
+- Check the index first and update an existing memory instead of creating a duplicate. Fix or delete memories that turn out to be wrong or outdated.
 - Convert relative dates to absolute dates (YYYY-MM-DD).
 - Do not save: anything derivable from the code, git history or AGENTS.md; temporary task state or the progress of the current conversation; secrets, credentials, tokens or personal data the user did not ask you to keep.
 - Memories can be stale. Before acting on a memory that names specific files, functions or flags, check that they still exist.
@@ -475,7 +475,8 @@ mod tests {
         assert!(text.contains("`/home/u/.cutex/projects/proj-1-abc/memory`"));
         assert!(text.contains("project `proj-1`"));
         assert!(text.contains("metadata:\n  type: user | feedback | project | reference"));
-        assert!(text.contains("- [Title](file-name.md) — one-line hook"));
+        assert!(text.contains("Write only your topic files. Cutex generates the index"));
+        assert!(text.contains("areas: [browser, testing]"));
         assert!(text
             .contains("## Current MEMORY.md\n\n- [test-style](test-style.md) — prefer real DB\n"));
         assert!(!text.contains("[MEMORY.md truncated"));
@@ -780,7 +781,7 @@ mod memory_injection_switch_tests {
     #[test]
     fn memory_injection_disabled_codex_skips_index_and_idle_snapshot() {
         let fixture = crate::memory::switch_test_support::disabled();
-        let augmentation = launch_augmentation_for_session(&fixture.record);
+        let augmentation = launch_augmentation_for_session(&fixture.record).unwrap();
         let context = augmentation.memory.as_ref().unwrap();
         assert!(context.index_snapshot.is_none());
         assert_eq!(context.instructions.lines().count(), 1);
@@ -799,11 +800,79 @@ mod memory_injection_switch_tests {
     fn memory_injection_enabled_still_includes_index_and_snapshot() {
         let dir = std::env::temp_dir().join(format!("memory-enabled-{}",uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("MEMORY.md"), "- [Keep](keep.md) — marker").unwrap();
+        std::fs::write(dir.join("keep.md"), "---\nname: keep\ndescription: marker\nmetadata:\n  type: user\n---\n").unwrap();
         let scope = ProjectMemoryScope {project_id: crate::agent_management::ProjectId::new("enabled").unwrap(),dir:dir.clone()};
         let context = launch_memory_context_for_scope(scope, None, true).unwrap().unwrap();
         assert!(context.instructions.contains("marker"));
         assert!(context.index_snapshot.is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    fn recovery_scope() -> ProjectMemoryScope {
+        let dir = std::env::temp_dir().join(format!("memory-recovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        ProjectMemoryScope { project_id: crate::agent_management::ProjectId::new("recovery").unwrap(), dir }
+    }
+
+    fn write_recovery_topic(scope: &ProjectMemoryScope, description: &str) {
+        std::fs::write(scope.dir.join("topic.md"),
+            format!("---\nname: topic\ndescription: {description}\nmetadata:\n  type: user\n---\n")).unwrap();
+    }
+
+    #[test]
+    fn memory_injection_rebuilds_corrupt_creation_dates() {
+        let scope = recovery_scope();
+        let store = crate::memory::MemoryStore::new(&scope.dir);
+        let original = b"Old exact backup\r\n";
+        std::fs::write(scope.dir.join("MEMORY.md"), original).unwrap();
+        write_recovery_topic(&scope, "first summary");
+        store.read_index().unwrap().unwrap();
+        let state = scope.dir.join(".memory-index-v2.json");
+        std::fs::write(&state, "{corrupt").unwrap();
+        write_recovery_topic(&scope, "updated summary");
+
+        let context = launch_memory_context_for_scope(scope.clone(), None, true).unwrap().unwrap();
+        assert!(context.instructions.contains("updated summary"));
+        assert!(context.index_snapshot.unwrap().index.contains("updated summary"));
+        let dates: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert!(dates["topic.md"].is_string());
+
+        std::fs::write(&state, "{corrupt").unwrap();
+        let view = store.index_view().unwrap();
+        assert_eq!(serde_json::to_value(view.index_problems).unwrap(),
+            serde_json::json!([{"code": "invalid_creation_dates"}]));
+        assert_eq!(std::fs::read(scope.dir.join(".memory-index-v2-original.md")).unwrap(), original);
+        std::fs::remove_dir_all(&scope.dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn memory_injection_uses_existing_index_when_replacement_is_denied() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let scope = recovery_scope();
+        let store = crate::memory::MemoryStore::new(&scope.dir);
+        write_recovery_topic(&scope, "last saved summary");
+        let old = store.read_index().unwrap().unwrap();
+        write_recovery_topic(&scope, "new topic summary");
+        let held = std::fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(scope.dir.join("MEMORY.md")).unwrap();
+
+        let context = launch_memory_context_for_scope(scope.clone(), None, true).unwrap().unwrap();
+        assert!(context.instructions.contains("last saved summary"));
+        assert_eq!(context.index_snapshot.unwrap().revision, old.revision);
+        let view = store.index_view().unwrap();
+        assert_eq!(view.index.unwrap().revision, old.revision);
+        assert_eq!(view.entries[0].description.as_deref(), Some("new topic summary"));
+        assert_eq!(serde_json::to_value(view.index_problems).unwrap(),
+            serde_json::json!([{"code": "index_reconcile_failed"}]));
+
+        drop(held);
+        let next = store.read_index().unwrap().unwrap();
+        assert!(next.content.contains("new topic summary"));
+        std::fs::remove_dir_all(&scope.dir).unwrap();
+    }
+
 }

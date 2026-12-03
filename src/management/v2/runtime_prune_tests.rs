@@ -135,9 +135,21 @@ fn selected_manifest_and_retired_pins_are_both_authoritative() {
     store
         .sessions
         .insert(record.cutex_session_id.clone(), record);
-    assert!(f.versions(&store, vec![])[0]
+    let archived = &f.versions(&store, vec![])[0];
+    assert!(!archived.can_prune);
+    assert!(archived.blocked_reasons.contains(&"pinned".into()));
+    assert!(archived
         .blocked_reasons
-        .contains(&"pinned".into()));
+        .contains(&"pinned_archived_only".into()));
+    let mut live = f.pin(manifest.clone());
+    live.cutex_session_id = "cutex.live".into();
+    store.sessions.insert(live.cutex_session_id.clone(), live);
+    let mixed = &f.versions(&store, vec![])[0];
+    assert!(!mixed.can_prune);
+    assert!(mixed.blocked_reasons.contains(&"pinned".into()));
+    assert!(!mixed
+        .blocked_reasons
+        .contains(&"pinned_archived_only".into()));
     write(
         &f.home.join("light/deployment.json"),
         json!({"bundle_manifest":manifest}),
@@ -173,6 +185,7 @@ fn unresolved_claude_plan_has_bounded_explanation_without_changing_other_runtime
     let versions = f.versions(&CutexSessionStore::default(), vec![unresolved; 56]);
     let value = serde_json::to_value(&versions).unwrap();
     let claude = value.as_array().unwrap().iter().find(|item| item["kind"] == "claude").unwrap();
+    assert_eq!(claude["displayVersion"], "r50");
     assert_eq!(claude["canPrune"], false);
     assert!(claude["blockedReasons"].as_array().unwrap().contains(&json!("claude_process_unresolved")));
     assert_eq!(claude["claudeProcessInspection"]["unresolvedProcessCount"], 56);
@@ -180,6 +193,7 @@ fn unresolved_claude_plan_has_bounded_explanation_without_changing_other_runtime
     assert!(claude["claudeProcessInspection"]["message"].as_str().unwrap().contains("cleanup waits"));
     for item in value.as_array().unwrap().iter().filter(|item| item["kind"] != "claude") {
         assert!(item.get("claudeProcessInspection").is_none());
+        assert!(item.get("displayVersion").is_none());
     }
     assert!(f.versions(&CutexSessionStore::default(), vec![]).iter()
         .all(|item| item.claude_process_inspection.is_none()));
@@ -654,7 +668,7 @@ fn runtime_prune_reference_projection_preserves_pins_and_ignores_activity_churn(
     let projected = crate::session::store::runtime_references_at(&path).unwrap();
     assert_eq!(projected, crate::session::store::runtime_references_from_store(&store));
     let expected = inventory::inspect_with_processes(&f.home, Some(&f.layout), &store, Some(Ok(vec![]))).unwrap();
-    let actual = inventory::inspect_reference_snapshot(&f.home, Some(&f.layout), &projected, Some(Ok(vec![]))).unwrap();
+    let actual = inventory::inspect_reference_snapshot(&f.home, Some(&f.layout), &projected, Some(Ok(vec![])), false).unwrap();
     assert_eq!(serde_json::to_value(actual.versions).unwrap(), serde_json::to_value(expected.versions).unwrap());
     inspect_snapshot(&path, |_| {
         crate::session::store::update_session_row(&path, &id, |row| {
@@ -686,5 +700,57 @@ fn post_stage_incomplete_process_inventory_restores_the_target() {
     assert_eq!(result["status"], "refused", "{result}");
     assert_eq!(result["reason"], "inspection_failed", "{result}");
     assert_eq!(result["freedBytes"], 0);
+    assert!(f.target.exists());
+}
+
+#[test]
+fn post_timeout_restores_staged_target_without_unlinking() {
+    let f = Fixture::new();
+    let version = &f.versions(&CutexSessionStore::default(), vec![])[0];
+    assert!(version.can_prune);
+    let staged = prepare(version);
+    assert!(staged.is_ok());
+    assert!(!f.target.exists());
+
+    let _budget = inventory::budget::Scope::enter(Duration::ZERO, Default::default());
+    let result = process_recheck(vec![staged], &[])
+        .pop()
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(result["reason"], RECHECK_TIMEOUT);
+    assert_eq!(result["status"], "refused");
+    assert_eq!(result["freedBytes"], 0);
+    assert_eq!(std::fs::read(&f.target).unwrap(), b"runtime payload");
+}
+
+#[test]
+fn session_writer_contention_during_post_has_a_bounded_recheck() {
+    let f = Fixture::new();
+    let path = f.home.join("sessions.json");
+    let worker_path = path.clone();
+    let (acquired, ready) = std::sync::mpsc::channel();
+    let (released, release) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        crate::session::store::with_session_store_lock(&worker_path, || {
+            acquired.send(()).unwrap();
+            release.recv().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let start = std::time::Instant::now();
+    let _budget = inventory::budget::Scope::enter(Duration::from_millis(60), Default::default());
+    let result: anyhow::Result<()> = inspect_snapshot(&path, |_| {
+        panic!("must not inspect without the writer fence")
+    });
+    released.send(()).unwrap();
+    worker.join().unwrap();
+
+    assert!(result
+        .unwrap_err()
+        .is::<inventory::budget::DeadlineExceeded>());
+    assert!(start.elapsed() < Duration::from_secs(1));
     assert!(f.target.exists());
 }

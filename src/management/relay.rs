@@ -132,7 +132,7 @@ pub(super) fn set_grace(grace: bool) {
 /// OWNER_WIDENING_ACTIONS). Anything else stays owner-local only.
 #[derive(Debug, PartialEq, Eq)]
 enum OwnerRelayAction {
-    /// GET of status / invites / certificates / enrollments / switch.
+    /// GET of status / invites / certificates / switch.
     Read,
     TurnOff(&'static str),
     Widen(&'static str),
@@ -143,7 +143,7 @@ fn owner_relay_action(method: &str, path: &str, body: &[u8]) -> OwnerRelayAction
     use OwnerRelayAction::*;
     let invite = path.strip_prefix("/v2/pairing/invites/").map(|rest| rest.split('/').collect::<Vec<_>>());
     match (method, path) {
-        ("GET", "/v2/relay/status" | "/v2/relay/pairing" | "/v2/relay/certificates" | "/v2/relay/enrollments" | "/v2/pairing/invites") => Read,
+        ("GET", "/v2/relay/status" | "/v2/relay/pairing" | "/v2/relay/certificates" | "/v2/pairing/invites") => Read,
         ("POST", "/v2/relay/pairing") => {
             match serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|b| b["enabled"].as_bool()) {
                 Some(false) => TurnOff("publicPairingOff"),
@@ -152,7 +152,6 @@ fn owner_relay_action(method: &str, path: &str, body: &[u8]) -> OwnerRelayAction
             }
         }
         ("DELETE", _) if path.starts_with("/v2/relay/certificates/") => TurnOff("relayCertificateRevoke"),
-        ("POST", "/v2/relay/certificates") => Widen("relayCertificateApprove"),
         ("POST", "/v2/pairing/invites") => Widen("pairingInvite"),
         _ => match invite.as_deref() {
             Some([_]) if method == "DELETE" => TurnOff("pairingInviteCancel"),
@@ -165,8 +164,7 @@ fn owner_relay_action(method: &str, path: &str, body: &[u8]) -> OwnerRelayAction
 /// Owner-device routes open on the relay listener (`request_gate`); the
 /// enrollment approval and host configuration stay off the relay.
 fn owner_device_relay_route(method: &str, path: &str) -> bool {
-    !matches!((method, path), ("POST", "/v2/relay/certificates"))
-        && !matches!(owner_relay_action(method, path, b""), OwnerRelayAction::LocalOnly)
+    !matches!(owner_relay_action(method, path, b""), OwnerRelayAction::LocalOnly)
 }
 // r290 P10 (B6) end
 
@@ -1027,6 +1025,22 @@ pub(crate) fn start_optional(
     }
 }
 
+fn owner_relay_gate(
+    request: &crate::http::server::SimpleHttpRequest,
+    path: &str,
+) -> Result<(), super::users::UserError> {
+    let enrollment_admin = matches!((request.method.as_str(), path),
+        ("GET", "/v2/relay/enrollments") | ("POST", "/v2/relay/certificates"));
+    match owner_relay_action(&request.method, path, &request.body) {
+        _ if enrollment_admin && !super::users::request_has_owner_local_secret_access() =>
+            Err(super::users::owner_local_only("relayCertificates")),
+        OwnerRelayAction::Read | OwnerRelayAction::TurnOff(_) if super::users::owner_may_turn_off() => Ok(()),
+        OwnerRelayAction::Widen(action) => super::users::owner_widening_gate(action, request),
+        _ if super::users::request_is_owner_local() => Ok(()),
+        _ => Err(super::users::owner_local_only("relayCertificates")),
+    }
+}
+
 pub fn handle(
     stream: &mut TcpStream,
     request: &crate::http::server::SimpleHttpRequest,
@@ -1037,13 +1051,7 @@ pub fn handle(
     // r290 P10 (B6): reads and turning off are open to a full-scope owner
     // device on any listener; widening needs its fresh confirm; host relay
     // configuration stays owner-local only.
-    let gate = match owner_relay_action(&request.method, path, &request.body) {
-        OwnerRelayAction::Read | OwnerRelayAction::TurnOff(_) if super::users::owner_may_turn_off() => Ok(()),
-        OwnerRelayAction::Widen(action) => super::users::owner_widening_gate(action, request),
-        _ if super::users::request_is_owner_local() => Ok(()),
-        _ => Err(super::users::owner_local_only("relayCertificates")),
-    };
-    if let Err(e) = gate {
+    if let Err(e) = owner_relay_gate(request, path) {
         return write_v2_error(
             stream,
             e.status,

@@ -196,9 +196,7 @@ pub fn grant(
                 .ok_or(RelayError::new("approval_denied"))?;
             crate::management::v2::approvals::publish_changed(&record, "consumed");
         }
-        GrantSource::AgentOpen { request_id } => {
-            open_proof(relay, binding, request_id, &agent.session, None)?;
-        }
+        GrantSource::AgentOpen { .. } | GrantSource::AgentClaim { .. } => {}
         // The opener lease is checked atomically in grant_checked.
         GrantSource::Popup { opener_lease_id } => {
             if !identifier(opener_lease_id) {
@@ -206,13 +204,17 @@ pub fn grant(
             }
         }
     }
-    let open_id = match &request.source {
-        GrantSource::AgentOpen { request_id } => Some(request_id.clone()),
+    let proof = match &request.source {
+        GrantSource::AgentOpen { request_id } => Some((request_id.clone(), "tabs.open")),
+        GrantSource::AgentClaim { request_id } => Some((request_id.clone(), "tabs.claim")),
         _ => None,
     };
+    if let Some((id, kind)) = &proof {
+        grant_proof(relay, binding, id, &agent.session, kind, None)?;
+    }
     let lease = relay.grant_checked(binding, request, agent.name)?;
-    if let Some(id) = open_id {
-        if let Err(error) = open_proof(relay, binding, &id, &agent.session, Some(&lease.lease_id)) {
+    if let Some((id, kind)) = proof {
+        if let Err(error) = grant_proof(relay, binding, &id, &agent.session, kind, Some(&lease.lease_id)) {
             let _ = relay.owner_revoke(binding, &lease.lease_id);
             return Err(error);
         }
@@ -228,11 +230,12 @@ pub fn grant(
     }
     Ok(lease)
 }
-pub(crate) fn open_proof(
+pub(crate) fn grant_proof(
     relay: &Arc<Relay>,
     binding: &Binding<'_>,
     request_id: &str,
     session: &str,
+    kind: &str,
     lease: Option<&str>,
 ) -> Result<()> {
     if !identifier(request_id) {
@@ -243,7 +246,10 @@ pub(crate) fn open_proof(
             .state
             .lock()
             .map_err(|_| RelayError::new("browser_unavailable"))?;
-        state::validate_binding(&state, binding)?;
+        let device = state::validate_binding(&state, binding)?;
+        if kind == "tabs.claim" && !device.registration.identities_v1() {
+            return Err(RelayError::new("unsupported_operation"));
+        }
         let request = state
             .requests
             .values()
@@ -252,7 +258,7 @@ pub(crate) fn open_proof(
                     && r.target.device_id == binding.device_id
                     && r.generation == binding.generation
                     && r.authority.agent.session == session
-                    && r.operation_kind == "tabs.open"
+                    && r.operation_kind == kind
                     && r.status.sent()
                     && r.open_lease.is_none()
                     && std::time::Instant::now() < r.deadline
@@ -277,7 +283,7 @@ pub(crate) fn open_proof(
                 && r.target.device_id == binding.device_id
                 && r.generation == binding.generation
                 && r.authority.agent.session == session
-                && r.operation_kind == "tabs.open"
+                && r.operation_kind == kind
                 && r.status.sent()
                 && r.open_lease.is_none()
                 && std::time::Instant::now() < r.deadline
@@ -383,6 +389,7 @@ mod tests {
             host_id: host.into(),
             provider_id: "browser".into(),
             executor: "inApp".into(),
+            capabilities: Vec::new(),
         };
         let local = relay
             .register(

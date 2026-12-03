@@ -6,6 +6,7 @@
     "cutex/session/retire",
     "cutex/session/restore",
     "cutex/session/defaults/update",
+    "cutex/session/memberSettings/revert",
     "cutex/session/profile/set",
     "cutex/session/profile/clear",
     "cutex/session/metadata/update",

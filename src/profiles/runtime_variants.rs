@@ -48,6 +48,8 @@ pub struct VariantState {
     /// r266 Kimi-kind profiles: the primary variant's defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kimi_defaults: Option<VariantDefaults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_defaults: Option<VariantDefaults>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +89,7 @@ pub enum Source {
     ClaudeAccount,
     /// r266 Kimi-kind profiles (a Kimi subscription account).
     KimiAccount,
+    AntigravitySubscription,
     None,
 }
 
@@ -98,6 +101,7 @@ impl Source {
             Self::ChatgptLogin => "chatgptLogin",
             Self::ClaudeAccount => "claudeAccount",
             Self::KimiAccount => "kimiAccount",
+            Self::AntigravitySubscription => "antigravitySubscription",
             Self::None => "none",
         }
     }
@@ -126,11 +130,12 @@ pub fn runtime_name(kind: &CliKind) -> &'static str {
         CliKind::Claude => "claude",
         CliKind::Dsh => "dsh",
         CliKind::Kimi => "kimi",
+        CliKind::Antigravity => "antigravity",
     }
 }
 
 /// Every runtime, in `runtimeCompatibility` order.
-pub const RUNTIMES: [CliKind; 4] = [CliKind::Codex, CliKind::Claude, CliKind::Dsh, CliKind::Kimi];
+pub const RUNTIMES: [CliKind; 5] = [CliKind::Codex, CliKind::Claude, CliKind::Dsh, CliKind::Kimi, CliKind::Antigravity];
 
 fn parse_runtime(value: &str) -> Option<CliKind> {
     match value {
@@ -138,6 +143,7 @@ fn parse_runtime(value: &str) -> Option<CliKind> {
         "claude" => Some(CliKind::Claude),
         "dsh" => Some(CliKind::Dsh),
         "kimi" => Some(CliKind::Kimi),
+        "antigravity" => Some(CliKind::Antigravity),
         _ => None,
     }
 }
@@ -196,6 +202,7 @@ pub fn credential_source(account: &StoredAccount) -> Source {
         CliKind::Claude => Source::ClaudeAccount,
         CliKind::Kimi if account.variants.kimi_account.is_some() => Source::KimiAccount,
         CliKind::Kimi => Source::None,
+        CliKind::Antigravity => Source::AntigravitySubscription,
         CliKind::Codex if is_api_key_profile(account) => Source::Stored,
         CliKind::Codex => Source::ChatgptLogin,
     }
@@ -263,6 +270,10 @@ fn credential_view_inner(account: &StoredAccount) -> Value {
                 .is_some_and(|state| state.usable());
             json!({ "source": "kimiAccount", "present": present, "envName": null, "claudeAccountId": null, "version": null, "writable": false })
         }
+        (Source::AntigravitySubscription, _) => json!({
+            "source":"antigravitySubscription", "present":crate::runtime::antigravity::cached_status()["status"] == "ready",
+            "envName":null, "claudeAccountId":null, "version":null, "writable":false,
+        }),
         (Source::ChatgptLogin, _) => json!({
             "source": "chatgptLogin", "present": super::inspect::account_uses_chatgpt_auth(account),
             "envName": null, "claudeAccountId": null, "version": null, "writable": false,
@@ -301,11 +312,15 @@ pub fn compatibility(account: &StoredAccount, runtime: &CliKind) -> (Status, Opt
     use CliKind::*;
     let unsupported = |reason| (Status::Unsupported, Some(reason));
     match (&account.cli_kind, runtime) {
+        (Antigravity, Antigravity) => crate::runtime::antigravity::component_status(),
+        (Antigravity, _) => unsupported("antigravitySubscriptionOnly"),
+        (_, Antigravity) => unsupported("antigravitySubscriptionRequired"),
         (Codex, Codex) | (Claude, Claude) | (Dsh, Dsh) | (Kimi, Kimi) => match runtime {
             Dsh => dsh_installed(),
             Claude => claude_installed(),
             Codex => (Status::Supported, None),
             Kimi => super::kimi::component_status(),
+            Antigravity => unreachable!("covered above"),
         },
         (Kimi, _) => unsupported("kimiAccountKimiOnly"),
         (Codex, _) if !is_api_key_profile(account) => unsupported("chatgptLoginCodexOnly"),
@@ -344,6 +359,7 @@ pub fn preset_compatibility_view(provider_id: &str, base_url: Option<&str>) -> V
                     CliKind::Dsh => unsupported("providerNotDeepseekNative"),
                     CliKind::Kimi if kimi => super::kimi::component_status(),
                     CliKind::Kimi => unsupported("providerNotKimiNative"),
+                    CliKind::Antigravity => unsupported("antigravitySubscriptionRequired"),
                 };
                 json!({ "runtime": runtime_name(runtime), "status": status.as_str(), "reason": reason, "variantPresent": false })
             })
@@ -482,6 +498,7 @@ pub fn augment_item(item: &mut Value, account: &StoredAccount, usage: &Usage) {
                 // their list is the profile's models resource.
                 "models": match variant.runtime {
                     CliKind::Dsh => super::dsh::catalog_wire(),
+                    CliKind::Antigravity => crate::runtime::antigravity::cached_status()["models"].clone(),
                     // r266: a Kimi account's provisioned catalog; API-key Kimi variants: null.
                     CliKind::Kimi if account.cli_kind == CliKind::Kimi => super::kimi::profile_catalog(account).wire(),
                     _ => Value::Null,
@@ -549,6 +566,7 @@ pub fn validate_defaults(runtime: &CliKind, defaults: &VariantDefaults) -> anyho
             .validate()
         }
         CliKind::Kimi => super::kimi::validate_defaults(defaults, None),
+        CliKind::Antigravity => crate::runtime::antigravity::validate_defaults(defaults),
         _ => anyhow::bail!("only DSH and Kimi secondary variants exist"),
     }
 }
@@ -917,7 +935,7 @@ pub fn plan(account: &StoredAccount, variant_id: Option<&str>) -> Result<LaunchP
     let (status, reason) = compatibility(account, &variant.runtime);
     // r266: Kimi (primary of a Kimi-kind profile too) needs the component the
     // kimi-runtime registers; without it nothing Kimi is created (fail closed).
-    if (!variant.primary || variant.runtime == CliKind::Kimi) && status != Status::Supported {
+    if (!variant.primary || matches!(variant.runtime, CliKind::Kimi | CliKind::Antigravity)) && status != Status::Supported {
         return Err(Refusal::new(409, "variant_runtime_unavailable", format!("runtime {} is not available for this profile on this host", runtime_name(&variant.runtime)),
             json!({ "profile": account.id, "variantId": variant.id, "runtime": runtime_name(&variant.runtime), "status": status.as_str(), "reason": reason })));
     }

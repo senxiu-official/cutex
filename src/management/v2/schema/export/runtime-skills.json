@@ -1,0 +1,358 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:runtime-skills",
+  "title": "Runtime Skills",
+  "description": "Full owner routes. GET /v2/runtime-skills?runtime=… returns list. POST /v2/runtime-skills/copy/preview takes selection and returns preview. POST /v2/runtime-skills/copy takes apply and returns result. DSH and Kimi are read-only.",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/list"
+    },
+    {
+      "$ref": "#/$defs/selection"
+    },
+    {
+      "$ref": "#/$defs/preview"
+    },
+    {
+      "$ref": "#/$defs/apply"
+    },
+    {
+      "$ref": "#/$defs/result"
+    }
+  ],
+  "$defs": {
+    "skill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "description",
+        "path",
+        "origin",
+        "source",
+        "state",
+        "copyable",
+        "compatibility"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "origin": {
+          "enum": [
+            "personal",
+            "plugin",
+            "builtin",
+            "admin",
+            "other"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "enabled",
+            "disabled",
+            "default",
+            "unknown"
+          ]
+        },
+        "copyable": {
+          "type": "boolean"
+        },
+        "compatibility": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "fields"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "portable",
+                "review",
+                "unknown"
+              ]
+            },
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "list": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "runtime",
+        "skills",
+        "coverage",
+        "limits",
+        "truncated"
+      ],
+      "properties": {
+        "runtime": {
+          "enum": [
+            "codex",
+            "claude",
+            "dsh",
+            "kimi"
+          ]
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/skill"
+          }
+        },
+        "coverage": {
+          "enum": [
+            "partial",
+            "complete"
+          ]
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceRuntime",
+        "targetRuntime",
+        "skillId"
+      ],
+      "properties": {
+        "sourceRuntime": {
+          "enum": [
+            "codex",
+            "claude"
+          ]
+        },
+        "targetRuntime": {
+          "enum": [
+            "codex",
+            "claude"
+          ]
+        },
+        "skillId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "overwrite": {
+          "type": "boolean"
+        }
+      }
+    },
+    "preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "destination",
+        "destinationExists",
+        "disposition",
+        "files",
+        "frontmatter",
+        "warnings",
+        "sourceDigest",
+        "previewToken",
+        "confirmPhrase"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "destination": {
+          "type": "string"
+        },
+        "destinationExists": {
+          "type": "boolean"
+        },
+        "disposition": {
+          "enum": [
+            "copy",
+            "skip",
+            "overwrite",
+            "blocked"
+          ]
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "bytes",
+              "script"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "script": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "frontmatter": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "key",
+              "change"
+            ],
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "change": {
+                "enum": [
+                  "preserve",
+                  "remove",
+                  "review"
+                ]
+              }
+            }
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sourceDigest": {
+          "type": "string"
+        },
+        "previewToken": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confirmPhrase": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "apply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceRuntime",
+        "targetRuntime",
+        "skillId",
+        "actionId",
+        "previewToken"
+      ],
+      "properties": {
+        "sourceRuntime": {
+          "enum": [
+            "codex",
+            "claude"
+          ]
+        },
+        "targetRuntime": {
+          "enum": [
+            "codex",
+            "claude"
+          ]
+        },
+        "skillId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "overwrite": {
+          "type": "boolean"
+        },
+        "actionId": {
+          "type": "string"
+        },
+        "previewToken": {
+          "type": "string"
+        },
+        "confirmation": {
+          "type": "string"
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actionId",
+        "outcome",
+        "name",
+        "destination",
+        "replayed",
+        "backupPath"
+      ],
+      "properties": {
+        "actionId": {
+          "type": "string"
+        },
+        "outcome": {
+          "enum": [
+            "copied",
+            "overwritten",
+            "skipped"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "destination": {
+          "type": "string"
+        },
+        "backupPath": { "type": ["string", "null"], "description": "Latest backup for this destination skill, when retained on overwrite." },
+        "replayed": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

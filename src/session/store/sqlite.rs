@@ -33,6 +33,7 @@ use fs2::FileExt;
 use rusqlite::params;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
+use rusqlite::OptionalExtension;
 use rusqlite::TransactionBehavior;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -151,6 +152,12 @@ receipt_map!(
     crate::session::model::FormalAgentNameReceipt
 );
 receipt_map!(
+    PaSelfEffect,
+    "pa_self_effect",
+    pa_self_effect_receipts,
+    crate::session::pa_self_effects::PaSelfEffectReceipt
+);
+receipt_map!(
     LaunchTombstone,
     "explicit_launch_tombstone",
     explicit_launch_tombstones,
@@ -166,8 +173,28 @@ macro_rules! each_receipt_map {
         $call::<HumanAdoption>($($arg),*)?;
         $call::<AgentArchive>($($arg),*)?;
         $call::<FormalName>($($arg),*)?;
+        $call::<PaSelfEffect>($($arg),*)?;
         $call::<LaunchTombstone>($($arg),*)?;
     }};
+}
+
+pub(crate) fn pa_self_effect_receipt_at(
+    path: &Path,
+    key: &str,
+) -> anyhow::Result<Option<crate::session::pa_self_effects::PaSelfEffectReceipt>> {
+    let Some(db) = ensure_ready(path, false, false)? else {
+        return Ok(None);
+    };
+    with_connection(&db, |connection| {
+        let json: Option<String> = connection
+            .query_row(
+                "SELECT json FROM receipts WHERE map=?1 AND key=?2",
+                params![PaSelfEffect::NAME, key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.map(|value| serde_json::from_str::<crate::session::pa_self_effects::PaSelfEffectReceipt>(&value).map_err(Into::into)).transpose()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +226,7 @@ fn open_existing(db: &Path) -> anyhow::Result<Connection> {
         );
     }
     indexed::install(&mut connection)?;
+    indexed::install_stock_evidence_indexes(&mut connection)?;
     name_ledger::install(&mut connection)?;
     Ok(connection)
 }
@@ -573,6 +601,7 @@ fn session_columns(record: &CutexSessionRecord) -> anyhow::Result<String> {
 
 fn write_sessions(
     connection: &Connection,
+    home: Option<&Path>,
     before: &CutexSessionStore,
     after: &CutexSessionStore,
     rev: i64,
@@ -592,6 +621,9 @@ fn write_sessions(
     for (key, record) in &after.sessions {
         if before.sessions.get(key) == Some(record) {
             continue;
+        }
+        if let Some(home) = home {
+            crate::management::v2::session_avatars::validate_new_reference(home, before.sessions.get(key), record)?;
         }
         let json = serde_json::to_string(record)
             .with_context(|| format!("failed to serialize cutex session {key}"))?;
@@ -776,7 +808,7 @@ pub(super) fn commit_locked(
         // exactly what is on disk: diff against it in memory.
         let snapshot = refresh(&transaction, take_cached(&db))?;
         let mut changes = Changes::default();
-        write_sessions(&transaction, &snapshot.store, store, rev, &mut changes)?;
+        write_sessions(&transaction, json_path.parent(), &snapshot.store, store, rev, &mut changes)?;
         each_receipt_map!(write_map(
             &transaction,
             &snapshot.store,
@@ -822,6 +854,7 @@ impl TouchedRows {
 
 fn write_touched_sessions(
     connection: &Connection,
+    home: Option<&Path>,
     base: &CutexSessionStore,
     touched: &TouchedRows,
     rev: i64,
@@ -846,6 +879,9 @@ fn write_touched_sessions(
         }
         match new {
             Some(record) => {
+                if let Some(home) = home {
+                    crate::management::v2::session_avatars::validate_new_reference(home, base.sessions.get(key), record)?;
+                }
                 let json = if touched.preserve_json.contains(key) {
                     let original: String = connection.query_row("SELECT record_json FROM sessions WHERE key=?1", [key], |row| row.get(0))?;
                     let mut raw: serde_json::Value = serde_json::from_str(&original)?;
@@ -994,7 +1030,7 @@ pub(super) fn commit_rows_locked(
             .context("cutex session store revision overflow")?;
         let rev = i64::try_from(next).context("cutex session store revision overflow")?;
         let mut changes = Changes::default();
-        write_touched_sessions(&transaction, snapshot, touched, rev, &mut changes)?;
+        write_touched_sessions(&transaction, json_path.parent(), snapshot, touched, rev, &mut changes)?;
         each_receipt_map!(write_touched_map(
             &transaction,
             snapshot,
@@ -1508,7 +1544,7 @@ fn create_empty(db: &Path) -> anyhow::Result<()> {
 fn insert_all(connection: &Connection, store: &CutexSessionStore, rev: i64) -> anyhow::Result<()> {
     let mut changes = Changes::default();
     let empty = CutexSessionStore::default();
-    write_sessions(connection, &empty, store, rev, &mut changes)?;
+    write_sessions(connection, None, &empty, store, rev, &mut changes)?;
     each_receipt_map!(write_map(connection, &empty, store, rev, &mut changes));
     Ok(())
 }
@@ -1551,6 +1587,7 @@ fn import(json_path: &Path, db: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         + store.human_adoption_receipts.len()
         + store.agent_archive_receipts.len()
         + store.formal_name_receipts.len()
+        + store.pa_self_effect_receipts.len()
         + store.explicit_launch_tombstones.len();
     let meta = [
         ("imported_at", chrono::Utc::now().to_rfc3339()),

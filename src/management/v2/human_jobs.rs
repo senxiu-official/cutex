@@ -183,6 +183,69 @@ fn is_running_job(job: &Value) -> bool {
         || job.get("launchPending").and_then(Value::as_bool) == Some(true)
 }
 
+/// One bounded, active-only page. Project activity must never certify zero
+/// from the owner's recent-history listing or an incomplete page.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ProjectActivityJobs {
+    pub by_session: std::collections::BTreeMap<String, usize>,
+    pub partial: bool,
+}
+
+pub(super) fn project_activity_jobs() -> Result<ProjectActivityJobs, crate::personal_assistants::project_activity::Gap> {
+    use crate::personal_assistants::project_activity::Gap;
+    #[cfg(not(target_os = "linux"))]
+    return Err(Gap::NotApplicable);
+    #[cfg(target_os = "linux")]
+    {
+        let reply = socket_round_trip_with_timeout("humanList", json!({"activeOnly":true,"limit":50}),
+            Some(std::time::Duration::from_millis(300)))
+            .map_err(|_| Gap::Unavailable).and_then(|raw| interpret_reply(raw).map_err(|error| {
+                if map_call_error(&error).0.status == 501 { Gap::Unsupported } else { Gap::Unavailable }
+            }))?;
+        project_activity_job_page(&reply)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn project_activity_job_page(page: &Value) -> Result<ProjectActivityJobs, crate::personal_assistants::project_activity::Gap> {
+    use crate::personal_assistants::project_activity::Gap;
+    let mut jobs = ProjectActivityJobs::default();
+    if page["schema"] != "cutex/job-list/v1" { return Err(Gap::Unsupported); }
+    let rows = page["data"].as_array().ok_or(Gap::Partial)?;
+    let running = page["activeCounts"]["running"].as_u64().ok_or(Gap::Partial)?;
+    let queued = page["activeCounts"]["queued"].as_u64().ok_or(Gap::Partial)?;
+    jobs.partial = page.get("nextCursor") != Some(&Value::Null) || running.checked_add(queued) != Some(rows.len() as u64);
+    for job in rows {
+        let verified = job["stale"] == false && is_running_job(job);
+        match job["sessionId"].as_str().filter(|id| verified && !id.is_empty()) {
+            Some(session) => *jobs.by_session.entry(session.to_owned()).or_default() += 1,
+            None => jobs.partial = true,
+        }
+    }
+    Ok(jobs)
+}
+
+#[cfg(test)]
+#[test]
+fn project_activity_job_page_refuses_truncated_and_stale_inventory() {
+    use crate::personal_assistants::project_activity::Gap;
+    let mut page = json!({"schema":"cutex/job-list/v1","data":[],"nextCursor":null,"activeCounts":{"running":0,"queued":0}});
+    assert_eq!(project_activity_job_page(&page).unwrap(), ProjectActivityJobs::default());
+    page["nextCursor"] = json!("later");
+    assert!(project_activity_job_page(&page).unwrap().partial);
+    page["nextCursor"] = Value::Null;
+    page["activeCounts"]["running"] = json!(1);
+    assert!(project_activity_job_page(&page).unwrap().partial);
+    page["data"] = json!([{"state":"running","sessionId":"member","stale":true}]);
+    assert!(project_activity_job_page(&page).unwrap().partial);
+    page["data"][0]["stale"] = json!(false);
+    assert_eq!(project_activity_job_page(&page).unwrap().by_session["member"],1);
+    page["nextCursor"] = json!("later");
+    let partial = project_activity_job_page(&page).unwrap();
+    assert!(partial.partial);
+    assert_eq!(partial.by_session["member"],1);
+}
+
 /// `GET /v2/job-service/capabilities`: the service's `capabilities` result verbatim.
 pub(super) fn handle_capabilities(stream: &mut TcpStream) -> anyhow::Result<()> {
     match call("capabilities", json!({})) {

@@ -4,49 +4,54 @@ use serde_json::Value;
 use std::{
     net::TcpStream,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-pub const DEADLINE: Duration = Duration::from_secs(3);
+pub const DEADLINE: Duration = Duration::from_secs(15);
 pub struct Job {
     pub trace: Arc<super::inventory::timing::Trace>,
-    pub cancel: Arc<AtomicBool>,
-    result: Mutex<Option<Result<Value, String>>>,
+    result: Mutex<Option<(Instant, Result<Value, String>)>>,
     started: Instant,
     key: PathBuf,
 }
 static JOB: OnceLock<Mutex<Option<Arc<Job>>>> = OnceLock::new();
 pub fn start(
     key: PathBuf,
-    compute: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<Value> + Send + 'static,
+    compute: impl FnOnce() -> anyhow::Result<Value> + Send + 'static,
 ) -> anyhow::Result<Arc<Job>> {
     start_in(JOB.get_or_init(|| Mutex::new(None)), key, compute)
 }
 fn start_in(
     slot: &Mutex<Option<Arc<Job>>>,
     key: PathBuf,
-    compute: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<Value> + Send + 'static,
+    compute: impl FnOnce() -> anyhow::Result<Value> + Send + 'static,
 ) -> anyhow::Result<Arc<Job>> {
     let mut current = slot
         .lock()
         .map_err(|_| anyhow::anyhow!("planner unavailable"))?;
     if let Some(job) = current.as_ref() {
-        let done = job
+        let result = job
             .result
             .lock()
-            .map_err(|_| anyhow::anyhow!("planner unavailable"))?
-            .is_some();
-        ensure!(done, "runtime inspection already in progress");
-        if job.key == key && job.started.elapsed() < Duration::from_secs(1) {
+            .map_err(|_| anyhow::anyhow!("planner unavailable"))?;
+        if let Some((completed, result)) = result.as_ref() {
+            if job.key == key
+                && result.is_ok()
+                && *completed <= job.started + DEADLINE
+                && completed.elapsed() < Duration::from_secs(1)
+            {
+                return Ok(job.clone());
+            }
+        } else {
+            ensure!(
+                job.key == key,
+                "another runtime installation is being inspected"
+            );
             return Ok(job.clone());
         }
     }
     let job = Arc::new(Job {
         trace: super::inventory::timing::current(),
-        cancel: Arc::new(AtomicBool::new(false)),
         result: Mutex::new(None),
         started: Instant::now(),
         key,
@@ -56,15 +61,15 @@ fn start_in(
         .name("runtime-prune-plan".into())
         .spawn(move || {
             let _timing = super::inventory::timing::Scope::enter(worker.trace.clone());
-            let result = compute(worker.cancel.clone())
-                .map_err(|_| "runtime inspection unavailable".to_owned());
-            let result = if worker.cancel.load(Ordering::Acquire) {
-                Err("runtime inspection cancelled".into())
-            } else {
-                result
-            };
+            let _budget = super::inventory::budget::Scope::until(
+                worker.started + DEADLINE,
+                Default::default(),
+            );
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(compute))
+                .map_err(|_| "runtime inspection unavailable".to_owned())
+                .and_then(|result| result.map_err(|_| "runtime inspection unavailable".to_owned()));
             if let Ok(mut slot) = worker.result.lock() {
-                *slot = Some(result);
+                *slot = Some((Instant::now(), result));
             }
         })?;
     *current = Some(job.clone());
@@ -81,19 +86,29 @@ fn peer_reset(stream: &TcpStream) -> bool {
     matches!(result,Err(error) if matches!(error.kind(),std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted|std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::NotConnected))
 }
 pub fn wait(stream: &TcpStream, job: &Arc<Job>, duration: Duration) -> anyhow::Result<Value> {
-    let deadline = Instant::now() + duration;
+    let deadline = job.started + duration;
+    let _timing = super::inventory::timing::Scope::enter(job.trace.clone());
     loop {
-        if peer_reset(stream) || Instant::now() >= deadline {
-            job.cancel.store(true, Ordering::Release);
-            anyhow::bail!("runtime inspection cancelled or deadline exceeded");
+        if peer_reset(stream) {
+            anyhow::bail!("runtime inspection client disconnected");
         }
-        if let Some(result) = job
+        if let Some((completed, result)) = job
             .result
             .lock()
             .map_err(|_| anyhow::anyhow!("planner unavailable"))?
             .clone()
         {
+            ensure!(
+                completed <= deadline,
+                "runtime inspection deadline exceeded"
+            );
             return result.map_err(anyhow::Error::msg);
+        }
+        if Instant::now() >= deadline {
+            if job.started.elapsed() >= DEADLINE {
+                super::inventory::timing::count("stalePlanner", 1);
+            }
+            anyhow::bail!("runtime inspection deadline exceeded");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -107,16 +122,17 @@ mod tests {
         let slot = Mutex::new(None);
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let job = start_in(&slot, "private-fixture".into(), move |_| {
+        let job = start_in(&slot, "private-fixture".into(), move || {
             release_rx.recv().unwrap();
             done_tx.send(()).unwrap();
             Ok(serde_json::json!({"versions":[]}))
         })
         .unwrap();
-        assert!(start_in(&slot, "private-fixture".into(), |_| panic!(
-            "must not start a second worker"
-        ))
-        .is_err());
+        let joined = start_in(&slot, "private-fixture".into(), || {
+            panic!("must not start a second worker")
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&job, &joined));
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
@@ -138,7 +154,6 @@ mod tests {
         drop(client); // FIN-only abandon: never wait on the filesystem worker.
         let elapsed = server.join().unwrap();
         assert!(elapsed < Duration::from_secs(1));
-        assert!(job.cancel.load(Ordering::Acquire));
         assert_eq!(
             crate::management::v2::control_capacity::snapshot()["heavyReadsActive"].as_u64(),
             Some(before)
@@ -149,13 +164,20 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        assert_eq!(
+            wait(&stream, &joined, Duration::from_secs(1)).unwrap(),
+            serde_json::json!({"versions":[]})
+        );
         println!("PRUNE_ABANDON_RELEASE seconds={:.6} active_before={} active_after={} worker_still_blocked=true",elapsed.as_secs_f64(),before,crate::management::v2::control_capacity::snapshot()["heavyReadsActive"]);
     }
     #[test]
     fn write_half_closed_client_still_gets_a_valid_json_response() {
         use std::io::Read;
         let slot = Mutex::new(None);
-        let job = start_in(&slot, "half-close".into(), |_| {
+        let job = start_in(&slot, "half-close".into(), || {
             Ok(serde_json::json!({"versions":[]}))
         })
         .unwrap();

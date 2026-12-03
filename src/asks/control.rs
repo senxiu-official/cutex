@@ -667,6 +667,8 @@ mod tests {
             requested_by: None, requested_at: Some(now), mode: Mode::AfterTurn, scope: Scope::Members,
             membership_revision: 1, excluded_session_ids: Default::default(),
             members: [TARGET.to_string()].into(), interrupt_unknown: Default::default(),
+            note: None,
+            notice_claimed: Default::default(),
         });
         let agent_pause = serde_json::to_value(&state.presence[TARGET].agent_pause).unwrap();
         let project_pause = serde_json::to_value(&state.project_control).unwrap();

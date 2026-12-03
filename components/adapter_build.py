@@ -74,8 +74,8 @@ def inputs(root: Path, name: str, platform: str, version: str) -> tuple[str, dic
         parts = PurePosixPath(path).parts
         if path.startswith("/") or any(p in ("", ".", "..") for p in parts) or any(c in path for c in "\\:\r\n\0"):
             raise BuildError(f"unsafe archive path: {path}")
-        if path.startswith("src/") and not path.endswith(".mjs"):
-            raise BuildError(f"only owned JavaScript belongs in src/: {path}")
+        if path.startswith("src/") and not path.endswith(".mjs") and (name, path) != ("dsh-runtime", "src/acp-images.yml"):
+            raise BuildError(f"unexpected adapter source file: {path}")
         data = git(root, "cat-file", "blob", oid.decode())
         if b"\r" in data:
             raise BuildError(f"adapter source must use LF: {path}")

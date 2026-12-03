@@ -217,6 +217,33 @@ fn native_requests_and_asks_map_to_need_kinds() {
     assert_eq!(ask_need_kind(&json!({"execution":"pendingReview","closed":true})), None);
 }
 
+#[test]
+fn continuation_pause_appears_as_an_actionable_owner_need() {
+    let sources = NeedSources {
+        asks: vec![json!({
+            "askId": "ask-paused", "target": "handler", "projectId": "alpha",
+            "title": "Run the checks", "execution": "running",
+            "createdAt": "2026-11-20T00:00:00Z",
+            "_continuationDecision": {
+                "id": "continuation-approval:ask-paused:2",
+                "requestedAt": "2026-11-22T01:00:00Z", "reason": "stall"
+            },
+            "activityLink": {"next": "openDelegation", "blocker": "paused"}
+        })],
+        ..Default::default()
+    };
+    let needs = needs_by_agent(&sources);
+    let need = &needs["handler"][0];
+    assert_eq!(need["kind"], "continuationPaused");
+    assert_eq!(need["level"], "needsYou");
+    assert_eq!(need["id"], "ask-paused");
+    assert_eq!(need["title"], "Run the checks");
+    assert_eq!(need["pauseReason"], "stall");
+    assert_eq!(need["projectId"], "alpha");
+    assert_eq!(need["_attentionOccurrence"], "continuation-approval:ask-paused:2");
+    assert_eq!(need["activityLink"]["next"], "openDelegation");
+}
+
 fn session(id: &str, online: bool, active: Option<&str>) -> Value {
     json!({
         "cutexSessionId": id,
@@ -423,8 +450,11 @@ fn journal_cursor_resolution_and_expiry() {
     assert_eq!(journal.load_projections().unwrap()["cutex.a"].unread_turns, 4);
     assert_eq!(journal.load_rows().unwrap(), rows);
     assert_eq!(journal.meta("asksCount").unwrap().as_deref(), Some("1"));
-    // Sequence numbers never go back after pruning.
-    assert_eq!(journal.assigned_seq().unwrap(), 3);
+    // The new row appends one attention invalidation and advances the sequence.
+    let after = journal.page_after(3, 10).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].name, attention::CHANGED);
+    assert_eq!(journal.assigned_seq().unwrap(), 4);
 }
 
 #[test]
@@ -565,6 +595,11 @@ fn bench_context() -> ManagementRequestContext {
         adopt_saved_native: |_, _| panic!("unexpected native adoption"),
         review_agent_archive: |_, _| panic!("unexpected archive review"),
         owner_archive_action: |_, _| panic!("unexpected permanent archive"),
+        settle_project_helper_archive: |_, _| panic!("unexpected helper settlement"),
+        prepare_pa_project_director: |_, _| panic!("unexpected PA project Director preparation"),
+        plan_pa_project_director: |_, _, _, _| panic!("unexpected PA project Director planner"),
+        execute_pa_self_effect: |_| panic!("unexpected PA self effect"),
+        settle_pa_self_action: |_,_,_,_,_| panic!("unexpected PA self settlement"),
         execute_agent_archive: |_, _| panic!("unexpected archive"),
         durable_agent_candidates: |_| panic!("unexpected agent candidates"),
         import_durable_agent: |_, _| panic!("unexpected agent import"),
@@ -596,6 +631,7 @@ fn bench_context() -> ManagementRequestContext {
         read_management_project: |_, _| panic!("unexpected project read"),
         update_management_project_presentation: |_, _| panic!("unexpected project update"),
         execute_management_operator_action: |_, _| panic!("unexpected operator action"),
+        execute_personal_assistant_project_lifecycle: |_, _| panic!("unexpected PA lifecycle effect"),
         execute_management_project_mutation: |_, _| panic!("unexpected project mutation"),
         create_human_agent: |_, _| panic!("unexpected agent create"),
         create_human_session: |_, _| panic!("unexpected session create"),
@@ -810,4 +846,300 @@ fn board_plan_projection_is_compact_generation_fenced_and_invalidated_on_revert(
     reduce(&mut projections,&event);assert_eq!(projections["cutex.plan"].board_plan.as_ref().unwrap().progress["done"],1);
     let reverted=envelope("cutex.plan",None,Some((crate::management::v2::history_revert::EVENT,json!({}))));
     reduce(&mut projections,&reverted);assert!(projections["cutex.plan"].board_plan.is_none());
+}
+
+#[test]
+fn attention_read_is_monotonic_personal_and_revert_fences_older_clients() {
+    let dir = TempDir::new("attention-read");
+    let mut journal = Journal::open(&dir.0.join("summary.sqlite3")).unwrap();
+    let agent = "cutex.a";
+    let rows = BTreeMap::from([(agent.to_owned(), json!({"needs": []}))]);
+    let end = |id: &str| {
+        let mut terminal = envelope(agent, Some(json!({
+            "method":"turn/completed","params":{"turn":{"id":id,"status":"completed"}}
+        })), None);
+        terminal.correlation.thread_id = Some("thread-a".into());
+        attention::source_change(&terminal).unwrap()
+    };
+    let snapshot = |journal: &Journal, person: &str| journal.attention_snapshot(person).unwrap()["agents"][0].clone();
+    let read = |through: &Value| attention::Mutation::parse(
+        attention::READ_PATH, &serde_json::to_vec(&json!({"reads":[{"agentId": agent, "through": through}]})).unwrap()
+    ).unwrap();
+    journal.commit(
+        &HashMap::new(), Some(RowsUpdate { previous: &BTreeMap::new(), next: &rows }),
+        &[(attention::FENCE, "[\"source\",10]".into())], &[],
+    ).unwrap();
+    assert_eq!(snapshot(&journal, "owner")["unreadTurns"], 0);
+    let apply = |journal: &mut Journal, changes: &[attention::SourceChange]| {
+        journal.commit_tick(&HashMap::new(), None, &[], &[], AttentionTick {
+            changes, ..AttentionTick::default()
+        }).unwrap()
+    };
+    apply(&mut journal, &[end("first")]);
+    let first = snapshot(&journal, "owner")["latest"]["through"].clone();
+    apply(&mut journal, &[end("second"), end("second")]);
+    let second = snapshot(&journal, "owner")["latest"]["through"].clone();
+    let mixed = attention::Mutation::parse(attention::READ_PATH, &serde_json::to_vec(&json!({
+        "reads": [{"agentId": agent, "through": first}, {"agentId": "cutex.other", "through": second}]
+    })).unwrap()).unwrap();
+    assert!(matches!(journal.attention_mutation("owner", &mixed), Err(attention::MutationError::Stale)));
+    assert_eq!(snapshot(&journal, "owner")["unreadTurns"], 2);
+    let (changed, events) = journal.attention_mutation("owner", &read(&first)).unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(snapshot(&journal, "owner")["unreadTurns"], 1);
+    assert_eq!(snapshot(&journal, "owner~other")["unreadTurns"], 2);
+    assert!(attention::visible(&events[0].data, Some("owner")));
+    assert!(!attention::visible(&events[0].data, Some("owner~other")));
+    assert!(!attention::visible(&events[0].data, None));
+    let mut wire = Vec::new();
+    write_summary_event(&mut wire, &events[0]).unwrap();
+    assert!(!String::from_utf8(wire).unwrap().contains("_attentionAudience"));
+    assert_eq!(journal.attention_mutation("owner", &read(&first)).unwrap().0, 0);
+
+    let revert = envelope(agent, None, Some((super::super::history_revert::EVENT, json!({
+        "threadId": "thread-a", "removedTurnIds": ["second"]
+    }))));
+    apply(&mut journal, &[attention::source_change(&revert).unwrap()]);
+    assert_eq!(snapshot(&journal, "owner")["unreadTurns"], 0);
+    assert_eq!(snapshot(&journal, "owner")["latest"]["turnId"], "first");
+    assert_ne!(snapshot(&journal, "owner")["latest"]["through"], first);
+    assert!(matches!(journal.attention_mutation("owner", &read(&second)), Err(attention::MutationError::Stale)));
+    drop(journal);
+    let journal = Journal::open(&dir.0.join("summary.sqlite3")).unwrap();
+    assert_eq!(snapshot(&journal, "owner~other")["unreadTurns"], 1);
+}
+
+#[test]
+fn personal_assistant_confirmation_changes_summary_and_attention_without_duplicate_approvals() {
+    use crate::personal_assistants::owner_views::PendingOwnerRequest;
+
+    let dir = TempDir::new("attention-pa-request");
+    let mut journal = Journal::open(&dir.0.join("summary.sqlite3")).unwrap();
+    let agent = "cutex.pa";
+    let session = json!({"cutexSessionId": agent, "runtime": {"status": "offline"}});
+    let empty = BTreeMap::new();
+    let mut sources = NeedSources {
+        approvals: vec![json!({
+            "approvalId": "assistant-grant", "requesterCutexSessionId": agent,
+            "summary": "Change assistant permissions", "createdAt": "2026-11-29T00:00:00Z"
+        })],
+        personal_assistant_requests: vec![PendingOwnerRequest {
+            session_id: agent.into(),
+            assistant_id: "pa-test".into(),
+            request_id: "req-confirm".into(),
+            updated_at: "2026-11-29T01:00:00Z".into(),
+            revision: 1,
+        }],
+        ..Default::default()
+    };
+    let project = BTreeMap::new();
+    let meta = HashMap::new();
+    let projections = HashMap::new();
+    let synthesis = synthesize(&[session.clone()], &meta, &project, &sources, &projections);
+    assert_eq!(synthesis.approvals_count, 1);
+    assert_eq!(synthesis.needs_you_count, 1);
+    let (events, before) = diff_rows(&empty, &synthesis.agents, &|_| true);
+    let changes = journal.commit(
+        &projections, Some(RowsUpdate { previous: &empty, next: &before }), &[], &events,
+    ).unwrap();
+    assert!(changes.iter().any(|event| event.name == attention::CHANGED));
+    assert_eq!(changes[0].name, "cutex/summary/agentChanged");
+
+    let attention = journal.attention_snapshot("owner").unwrap();
+    let needs = attention["agents"][0]["needs"].as_array().unwrap();
+    assert_eq!(needs.len(), 2);
+    assert_eq!(needs[0]["kind"], "ownerApproval");
+    assert_eq!(needs[1]["kind"], "personalAssistantRequest");
+    assert_eq!(needs[1]["assistantId"], "pa-test");
+    assert_eq!(needs[1]["id"], "req-confirm");
+
+    sources.personal_assistant_requests.clear();
+    let synthesis = synthesize(&[session], &meta, &project, &sources, &projections);
+    let (events, after) = diff_rows(&before, &synthesis.agents, &|_| true);
+    let changes = journal.commit(
+        &projections, Some(RowsUpdate { previous: &before, next: &after }), &[], &events,
+    ).unwrap();
+    assert!(changes.iter().any(|event| event.name == attention::CHANGED));
+    assert_eq!(journal.attention_snapshot("owner").unwrap()["agents"][0]["needs"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn attention_dismissal_preserves_need_status_and_applies_only_to_the_exact_occurrence() {
+    let dir = TempDir::new("attention-dismiss");
+    let mut journal = Journal::open(&dir.0.join("summary.sqlite3")).unwrap();
+    let agent = "cutex.a";
+    let needs = [json!({"kind":"approval","id":"native:1","at":"now","_attentionOccurrence":"precise-time"})];
+    let rows = |generation| BTreeMap::from([(agent.to_owned(), json!({
+        "id": agent, "status": "needsInput", "needs": attention::stamp_needs(agent, &needs, Some(generation))
+    }))]);
+    let previous = rows(1);
+    let newest = rows(2);
+    journal.commit(
+        &HashMap::new(), Some(RowsUpdate { previous: &BTreeMap::new(), next: &previous }), &[], &[]
+    ).unwrap();
+    let dismiss = attention::Mutation::parse(attention::DISMISS_PATH, &serde_json::to_vec(&json!({
+        "items":[{"agentId":agent,"itemKey":previous[agent]["needs"][0]["itemKey"]}]
+    })).unwrap()).unwrap();
+    assert_eq!(journal.attention_mutation("owner", &dismiss).unwrap().0, 1);
+    assert_eq!(journal.attention_mutation("owner", &dismiss).unwrap().0, 0);
+    assert_eq!(journal.attention_snapshot("owner").unwrap()["needsYouCount"], 0);
+    assert_eq!(journal.attention_snapshot("owner~other").unwrap()["needsYouCount"], 1);
+    assert_eq!(journal.load_rows().unwrap()[agent]["status"], "needsInput");
+    journal.commit(&HashMap::new(), Some(RowsUpdate { previous: &previous, next: &newest }), &[], &[]).unwrap();
+    assert_eq!(journal.attention_mutation("owner", &dismiss).unwrap().0, 0);
+    assert_eq!(journal.attention_snapshot("owner").unwrap()["needsYouCount"], 1);
+}
+
+
+
+#[test]
+fn attention_activation_skips_terminal_history_and_resumes_the_same_fence_after_restart() {
+    use super::super::model::{AppServerSchema, AppServerSchemaChannel, PendingEvent};
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    let agent = "cutex.agent-000";
+    let mut store = bench_store(1, 0);
+    let record = store.sessions.get_mut(agent).unwrap();
+    record.runtime_generation = 1;
+    let thread = record.app_server_thread_id().unwrap().to_owned();
+    crate::session::store::save_cutex_session_store(&store).unwrap();
+    let repo = super::super::repository::management_v2_repository().unwrap();
+    let append = |id: &str, status: &str| {
+        let e = envelope(agent, Some(json!({
+            "method": "turn/completed", "params": {"turn": {"id": id, "status": status}}
+        })), None);
+        repo.append(PendingEvent {
+            cutex_session_id: e.cutex_session_id,
+            host_id: crate::platform::host::current_host_name(),
+            source: e.source,
+            schema: Some(AppServerSchema {
+                protocol: "codex-app-server".into(),
+                major_version: 2,
+                version: "test".into(),
+                sha256: "0".repeat(64),
+                channel: AppServerSchemaChannel::Experimental,
+                capabilities: json!({}),
+                extensions: Vec::new(),
+            }),
+            correlation: EventCorrelation {
+                runtime_generation: Some(1),
+                thread_id: Some(thread.clone()),
+                ..EventCorrelation::default()
+            },
+            native: e.native,
+            cutex: None,
+        }).unwrap();
+    };
+
+    append("before", "completed");
+    let dir = TempDir::new("attention-migration");
+    let path = dir.0.join("summary.sqlite3");
+    let hub = Hub::new(Journal::open(&path).unwrap());
+    assert!(!hub.lock().attention_ready().unwrap());
+    tick(&hub, bench_context(), &mut TickState::default()).unwrap();
+    let snapshot = |hub: &Hub| hub.lock().attention_snapshot("owner").unwrap()["agents"][0].clone();
+    assert_eq!(snapshot(&hub)["agentId"], agent);
+    assert_eq!(snapshot(&hub)["unreadTurns"], 0);
+    assert!(snapshot(&hub)["latest"].is_null());
+    drop(hub);
+
+    append("after", "failed");
+    append("interrupted", "interrupted");
+    let hub = Hub::new(Journal::open(&path).unwrap());
+    let mut state = TickState::default();
+    tick(&hub, bench_context(), &mut state).unwrap();
+    let after = snapshot(&hub);
+    assert_eq!(after["unreadTurns"], 1);
+    assert_eq!(after["latest"]["turnId"], "after");
+    tick(&hub, bench_context(), &mut state).unwrap();
+    assert_eq!(snapshot(&hub), after);
+}
+
+
+#[test]
+fn attention_projects_runtime_failure_without_changing_legacy_status_or_needs() {
+    let dir = TempDir::new("attention-runtime-error");
+    let mut journal = Journal::open(&dir.0.join("summary.sqlite3")).unwrap();
+    let agent = "cutex.a";
+    let mut session = json!({"cutexSessionId": agent, "runtime": {
+        "status": "error", "runtimeGeneration": 1, "lastEventAt": "2026-11-26T02:00:00Z",
+        "lastError": "runtime disconnected"
+    }});
+    let row = agent_row(&session, None, &[], None).unwrap();
+    assert_eq!(row["status"], "offline");
+    assert_eq!(row["needs"], json!([]));
+    let rows = BTreeMap::from([(agent.into(), row)]);
+    journal.commit(&HashMap::new(), Some(RowsUpdate { previous: &BTreeMap::new(), next: &rows }), &[], &[]).unwrap();
+    let snapshot = journal.attention_snapshot("owner").unwrap();
+    let error = &snapshot["agents"][0]["needs"][0];
+    assert_eq!(error["kind"], "runtimeError");
+    let dismiss = attention::Mutation::parse(attention::DISMISS_PATH, &serde_json::to_vec(&json!({
+        "items":[{"agentId": agent, "itemKey": error["itemKey"]}]
+    })).unwrap()).unwrap();
+    assert_eq!(journal.attention_mutation("owner", &dismiss).unwrap().0, 1);
+    assert_eq!(journal.attention_snapshot("owner").unwrap()["needsYouCount"], 0);
+    assert_eq!(journal.load_rows().unwrap()[agent]["status"], "offline");
+    assert!(!snapshot.to_string().contains("runtime disconnected"));
+
+    session["runtime"]["lastEventAt"] = json!("2026-11-26T02:00:01Z");
+    let updated = agent_row(&session, None, &[], None).unwrap();
+    assert_eq!(updated["attentionRuntimeError"]["itemKey"], error["itemKey"]);
+    assert_ne!(updated["attentionRuntimeError"]["at"], error["at"]);
+    let updated_rows = BTreeMap::from([(agent.into(), updated)]);
+    journal.commit(
+        &HashMap::new(),
+        Some(RowsUpdate { previous: &rows, next: &updated_rows }),
+        &[], &[],
+    ).unwrap();
+    assert_eq!(journal.attention_snapshot("owner").unwrap()["needsYouCount"], 0);
+
+    session["runtime"]["lastError"] = json!("runtime failed to restart");
+    let new_error = agent_row(&session, None, &[], None).unwrap();
+    assert_ne!(new_error["attentionRuntimeError"]["itemKey"], error["itemKey"]);
+    session["runtime"]["lastError"] = json!("runtime disconnected");
+    session["runtime"]["runtimeGeneration"] = json!(2);
+    let new_generation = agent_row(&session, None, &[], None).unwrap();
+    assert_ne!(new_generation["attentionRuntimeError"]["itemKey"], error["itemKey"]);
+}
+
+#[test]
+fn attention_running_turn_invalidates_snapshot_and_clears_on_finish() {
+    let dir = TempDir::new("attention-running");
+    let mut journal = Journal::open(&dir.0.join("summary.sqlite3")).unwrap();
+    let mut session = json!({"cutexSessionId": "cutex.a", "runtime": {"status": "online"}});
+    let rows = |session: &Value| BTreeMap::from([("cutex.a".into(), agent_row(session, None, &[], None).unwrap())]);
+    let idle = rows(&session);
+    journal.commit(&HashMap::new(), Some(RowsUpdate { previous: &BTreeMap::new(), next: &idle }), &[], &[]).unwrap();
+    session["runtime"]["activeTurnId"] = json!("new-turn");
+    session["runtime"]["activeTurnObservedAt"] = json!("2026-11-26T02:00:01Z");
+    session["activity"] = json!({"lastTurnStartedAt": "2026-11-26T02:00:01Z"});
+    let running = rows(&session);
+    session["runtime"]["activeTurnId"] = Value::Null;
+    let finished = rows(&session);
+    let commit = |journal: &mut Journal, previous, next| {
+        let events = journal.commit(&HashMap::new(), Some(RowsUpdate { previous, next }), &[], &[]).unwrap();
+        assert!(events.iter().any(|event| event.name == attention::CHANGED && event.data["agentIds"] == json!(["cutex.a"])));
+        journal.attention_snapshot("owner").unwrap()["agents"][0].clone()
+    };
+    let started = commit(&mut journal, &idle, &running);
+    assert_eq!(started["running"], json!({"turnId":"new-turn","observedAt":"2026-11-26T02:00:01.000Z"}));
+    let finished = commit(&mut journal, &running, &finished);
+    assert_eq!(finished["running"], Value::Null);
+    assert_eq!(finished["lastTurnStartedAt"], "2026-11-26T02:00:01.000Z");
+}
+
+#[test]
+fn relay_enrollment_admin_publishes_only_owner_local_invalidation_once_per_revision() {
+    let root = TempDir::new("relay-enrollment");
+    let hub = Hub::new(Journal::open(&root.0.join("summary.sqlite3")).unwrap());
+    let mut last_revision = 0;
+    publish_relay_enrollments(&hub, &mut last_revision, 0).unwrap();
+    publish_relay_enrollments(&hub, &mut last_revision, 2).unwrap();
+    publish_relay_enrollments(&hub, &mut last_revision, 2).unwrap();
+    let events = hub.lock().page_after(0, 10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, RELAY_ENROLLMENTS_CHANGED);
+    assert_eq!(events[0].data, json!({"changed": true}));
+    assert!(relay_enrollments_event_visible(&events[0].name, true));
+    assert!(!relay_enrollments_event_visible(&events[0].name, false));
+    assert!(relay_enrollments_event_visible("cutex/summary/agentChanged", false));
 }

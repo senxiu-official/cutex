@@ -2,6 +2,8 @@ use super::{Run, Store, SYSTEM_OWNER};
 use anyhow::{ensure, Context};
 use chrono::{DateTime, Local, Utc};
 
+pub(crate) const REGISTRATION_BUSY_CAUSE: &str = "runtimeOnline:registration_busy";
+
 #[derive(Debug)]
 pub struct Paused;
 impl std::fmt::Display for Paused {
@@ -27,6 +29,54 @@ impl std::fmt::Display for Unavailable {
 }
 impl std::error::Error for Unavailable {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeOnlineFailure {
+    RegistrationBusy,
+    ConnectionTimeout,
+    StartFailed,
+}
+
+impl RuntimeOnlineFailure {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RegistrationBusy => "registration_busy",
+            Self::ConnectionTimeout => "runtime_connection_timeout",
+            Self::StartFailed => "runtime_start_failed",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        [Self::RegistrationBusy, Self::ConnectionTimeout, Self::StartFailed]
+            .into_iter().find(|reason| reason.code() == code)
+    }
+
+    pub fn from_error(error: &anyhow::Error) -> Option<Self> {
+        use crate::app_server::client::AppServerClientError;
+        use crate::http::client::HttpStatusError;
+        if let Some(reason) = error.downcast_ref::<Self>() {
+            return Some(*reason);
+        }
+        if error.downcast_ref::<HttpStatusError>()
+            .is_some_and(|status| status.status == 409 && status.code.as_deref() == Some(Self::RegistrationBusy.code()))
+        {
+            return Some(Self::RegistrationBusy);
+        }
+        if matches!(error.downcast_ref::<AppServerClientError>(), Some(AppServerClientError::Timeout { .. }))
+            || error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        {
+            return Some(Self::ConnectionTimeout);
+        }
+        None
+    }
+}
+
+impl std::fmt::Display for RuntimeOnlineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+impl std::error::Error for RuntimeOnlineFailure {}
+
 pub trait Runtime {
     fn submit_template(&mut self, _store: &Store, _run: &Run) -> anyhow::Result<String> {
         anyhow::bail!("assistant template dispatch unavailable")
@@ -39,6 +89,7 @@ pub trait Runtime {
     fn completed_at(&self) -> Option<DateTime<Utc>> {
         None
     }
+    fn bus_queued_observed_at(&self) -> Option<DateTime<Utc>> { None }
 }
 
 pub fn tick<T: chrono::TimeZone>(
@@ -50,22 +101,32 @@ pub fn tick<T: chrono::TimeZone>(
     let runs = store.claim(now, zone, 8)?;
     let count = runs.len();
     for run in runs {
+        let pa_owned=store.pa_owned_run(&run)?;
+        let mut stage="targetCheck";
         let result = (|| {
+            if crate::personal_assistants::lifecycle::holds_session(&run.target_session_id)? {
+                return Err(Paused.into());
+            }
             if run.assistant_template.is_some() {
+                stage="templateAdmission";
                 return runtime.submit_template(store, &run);
             }
             runtime.check(&run)?;
+            stage="runtimeOnline";
             runtime.online(&run)?;
+            stage="targetCheck";
             runtime.check(&run)?;
+            stage="alarmPersist";
             runtime.handoff(&run)
         })();
         let completed = runtime.completed_at().unwrap_or(now);
         match result {
             Ok(message) => {
-                store.finish(&run, "handedOff", None, Some(message), completed)?;
+                store.finish_with_cause(&run, "handedOff", None, Some(message), completed,None,runtime.bus_queued_observed_at())?;
             }
             Err(error) => {
-                let outcome = if error.is::<Paused>() || error.is::<OwnerStopped>() {
+                let held=if pa_owned {crate::personal_assistants::recurring_health::held(&error)}else{error.is::<Paused>() || error.is::<OwnerStopped>()};
+                let outcome = if held {
                     "held"
                 } else if error.is::<CancelledTemplate>() {
                     "cancelled"
@@ -76,7 +137,8 @@ pub fn tick<T: chrono::TimeZone>(
                 } else {
                     "retrying"
                 };
-                store.finish(&run, outcome, Some(format!("{error:#}")), None, completed)?;
+                let cause=crate::personal_assistants::recurring_health::cause(stage,&error);
+                store.finish_with_cause(&run, outcome, Some(format!("{error:#}")), None, completed,Some(&cause),None)?;
             }
         }
     }
@@ -92,6 +154,9 @@ impl std::fmt::Display for CancelledTemplate {
 impl std::error::Error for CancelledTemplate {}
 
 pub fn validate_target(target: &str) -> anyhow::Result<()> {
+    if crate::personal_assistants::lifecycle::holds_session(target)? {
+        return Err(Paused.into());
+    }
     let record = crate::session::store::shared_session_row(target)?
         .ok_or_else(|| Unavailable("target agent is absent".into()))?;
     ensure!(
@@ -107,8 +172,26 @@ pub fn validate_target(target: &str) -> anyhow::Result<()> {
     );
     Ok(())
 }
+pub(crate) fn check_target(target: &str) -> anyhow::Result<()> {
+    validate_target(target)?;
+    let asks = crate::asks::store::AskStore::open_default()?;
+    if asks.inspect(|state| state.owner_offline.contains(target))? {
+        return Err(OwnerStopped.into());
+    }
+    if asks.inspect(|state| state.pauses.contains_key(target))? {
+        return Err(Paused.into());
+    }
+    match crate::asks::pause_admission::gate(&asks, target)? {
+        crate::asks::pause_admission::Gate::Open => Ok(()),
+        crate::asks::pause_admission::Gate::Paused => Err(Paused.into()),
+        crate::asks::pause_admission::Gate::Deferred => {
+            Err(crate::asks::pause_admission::Deferred.into())
+        }
+    }
+}
 struct HostRuntime<F> {
     online: F,
+    bus_queued: Option<DateTime<Utc>>,
 }
 impl<F: Fn(&str, &str) -> anyhow::Result<()>> Runtime for HostRuntime<F> {
     fn submit_template(&mut self, store: &Store, run: &Run) -> anyhow::Result<String> {
@@ -118,21 +201,8 @@ impl<F: Fn(&str, &str) -> anyhow::Result<()>> Runtime for HostRuntime<F> {
         Some(Utc::now())
     }
     fn check(&mut self, run: &Run) -> anyhow::Result<()> {
-        validate_target(&run.target_session_id)?;
-        let asks = crate::asks::store::AskStore::open_default()?;
-        if asks.inspect(|state| state.owner_offline.contains(&run.target_session_id))? {
-            return Err(OwnerStopped.into());
-        }
-        if asks.inspect(|state| state.pauses.contains_key(&run.target_session_id))? {
-            return Err(Paused.into());
-        }
-        match crate::asks::pause_admission::gate(&asks, &run.target_session_id)? {
-            crate::asks::pause_admission::Gate::Open => Ok(()),
-            crate::asks::pause_admission::Gate::Paused => Err(Paused.into()),
-            crate::asks::pause_admission::Gate::Deferred => {
-                Err(crate::asks::pause_admission::Deferred.into())
-            }
-        }
+        self.bus_queued=None;
+        check_target(&run.target_session_id)
     }
     fn online(&mut self, run: &Run) -> anyhow::Result<()> {
         (self.online)(&run.target_session_id, &run.id).map_err(|error| {
@@ -153,8 +223,10 @@ impl<F: Fn(&str, &str) -> anyhow::Result<()>> Runtime for HostRuntime<F> {
             &run.target_session_id,
             &delivery_message(run),
         )?;
+        self.bus_queued=(alarm.state=="queued").then(Utc::now);
         Ok(alarm.message_id)
     }
+    fn bus_queued_observed_at(&self) -> Option<DateTime<Utc>> { self.bus_queued }
 }
 // Include the slot even for on-time deliveries: retries must use identical
 // transport content, including after a handoff receipt was lost.
@@ -170,7 +242,26 @@ pub(crate) fn tick_host(
     now: DateTime<Utc>,
     online: impl Fn(&str, &str) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
-    let count = tick(store, now, &Local, &mut HostRuntime { online })?;
+    let count = tick(store, now, &Local, &mut HostRuntime { online: &online, bus_queued:None })?;
+    if let Err(error)=store.deliver_recurring_health_notices(now) {
+        eprintln!("Personal Assistant recurring health notification pending: {error:#}");
+    }
+    if crate::personal_assistants::Store::present()? {
+        let pa = crate::personal_assistants::Store::open_default()?;
+        if let Err(error) = crate::personal_assistants::communications::expire_director_grants(&pa, now) {
+            eprintln!("Personal Assistant communication expiration deferred: {error:#}");
+        }
+        if let Err(error)=crate::personal_assistants::project_scope::refresh(&pa) {
+            eprintln!("Personal Assistant scope refresh deferred: {error:#}");
+        }
+        if let Err(error) = crate::personal_assistants::phase1::tick(&pa, now, |target, key| {
+            check_target(target)?;
+            online(target, key)?;
+            check_target(target)
+        }) {
+            eprintln!("Personal Assistant brief scheduling deferred: {error:#}");
+        }
+    }
     if let Err(error) = store.deliver_template_reviews(|review, session| {
         use crate::owner_notify::store::{Level, NewNotification, OwnerNotifyStore};
         let notices = OwnerNotifyStore::open_default()?;
@@ -369,6 +460,7 @@ mod tests {
             )
             .unwrap();
         let mut runtime = HostRuntime {
+            bus_queued: None,
             online: |_: &str, _: &str| -> anyhow::Result<()> {
                 if late {
                     // The HostRuntime check passed before this owner stop.

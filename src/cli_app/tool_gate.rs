@@ -161,7 +161,11 @@ pub(crate) fn reconcile_with(
                         if new_occurrence {
                             cutex::asks::agent_pause::note_held(state, &session, Vec::new(), Utc::now());
                         }
-                        cutex::asks::agent_pause::note_gate(state, &session, outcome == Push::Set);
+                        // An open reply can arrive after the owner creates a pause.
+                        // Only a push requesting closure can acknowledge that pause.
+                        if want {
+                            cutex::asks::agent_pause::note_gate(state, &session, outcome == Push::Set);
+                        }
                     })?;
                 }
             }
@@ -262,6 +266,29 @@ mod tests {
         let mut pushed = pushed().lock().unwrap();
         pushed.confirmed.remove(S);
         pushed.retry_at.remove(S);
+    }
+
+    #[test]
+    fn opening_ack_does_not_confirm_a_pause_created_during_the_rpc() {
+        let _serial = serial();
+        reset();
+        let store = store("tool-gate-open-reply-race");
+        online(&store, 7, true);
+        reconcile_with(&store, &mut |session, held| {
+            assert_eq!(session, S);
+            assert!(!held);
+            pause(&store);
+            Ok(Push::Set)
+        }, Instant::now()).unwrap();
+        assert_eq!(agent_pause(&store).unwrap().tool_gate, None,
+            "the first open reply must not acknowledge the newly created pause");
+        reconcile_with(&store, &mut |session, held| {
+            assert_eq!(session, S);
+            assert!(held);
+            Ok(Push::Set)
+        }, Instant::now()).unwrap();
+        assert_eq!(agent_pause(&store).unwrap().tool_gate, Some(true));
+        reset();
     }
 
     // r290 P9: a second CLI observer closing the same generation cannot leave

@@ -84,6 +84,7 @@ fn runtime_backend(backend: CutexSessionRuntimeBackend) -> &'static str {
         CutexSessionRuntimeBackend::Future => "future",
         CutexSessionRuntimeBackend::Dsh => "dsh",
         CutexSessionRuntimeBackend::Kimi => "kimi",
+        CutexSessionRuntimeBackend::Antigravity => "antigravity",
     }
 }
 

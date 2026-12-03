@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs::OpenOptions, path::Path};
 
 mod agenda;
-pub(crate) use agenda::self_reminders_for_day;
+pub(crate) use agenda::{scheduled_alarm_counts, self_reminders_for_range, visit_self_reminders_for_range};
 
 pub const ALARM_SYSTEM_SENDER: &str = "Cutex Alarm";
 pub const ALARM_VIEW_SCHEMA: &str = "cutex.alarm.v1";
@@ -46,6 +46,8 @@ pub struct Alarm {
     pub last_error: Option<String>,
     #[serde(default)]
     pub last_attempt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_notice_data: Option<Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +66,16 @@ fn path() -> anyhow::Result<std::path::PathBuf> {
 pub fn store_path() -> anyhow::Result<std::path::PathBuf> {
     path()
 }
+
+/// Coordinate the PA lifecycle with the same lock used by due-alarm delivery.
+pub(crate) fn pause_personal_assistant(session: &str, paused: bool) -> anyhow::Result<()> {
+    locked(&path()?, |alarms| {
+        for alarm in alarms.values_mut() {
+            crate::personal_assistants::lifecycle::apply_alarms(std::slice::from_mut(alarm), session, paused);
+        }
+        Ok(())
+    })
+}
 /// Every alarm in the store at `path` (missing file = none), unsorted.
 pub fn read_all_at(path: &Path) -> anyhow::Result<Vec<Alarm>> {
     let data: BTreeMap<String, Alarm> = match std::fs::read(path) {
@@ -72,6 +84,20 @@ pub fn read_all_at(path: &Path) -> anyhow::Result<Vec<Alarm>> {
         Err(e) => return Err(e.into()),
     };
     Ok(data.into_values().collect())
+}
+
+pub(crate) fn export_pa_briefs_r298(home:&Path,displaced:&Path)->anyhow::Result<bool> {
+    let path=home.join("runtime/alarms/alarms.json");
+    if !path.try_exists()? {return Ok(false)}
+    locked(&path,|data| {
+        let originals:Vec<_>=data.values().filter(|a|a.owner==crate::personal_assistants::phase1::BRIEF_OWNER && a.state=="scheduled").cloned().collect();
+        if originals.is_empty(){return Ok(false)}
+        let snapshot=displaced.join("older-stores/r299-pa-brief-alarms.json");
+        if snapshot.try_exists()? {ensure!(serde_json::from_slice::<Value>(&std::fs::read(&snapshot)?)?==json!(originals),"brief alarm snapshot differs");}
+        else{crate::config::atomic::write_private_pretty_json_atomic(&snapshot,&originals,"r299 brief alarms snapshot")?;}
+        for a in data.values_mut().filter(|a|a.owner==crate::personal_assistants::phase1::BRIEF_OWNER && a.state=="scheduled"){a.state="cancelled".into();}
+        Ok(true)
+    })
 }
 
 /// Why the owner's cancel by message id was refused.
@@ -275,6 +301,7 @@ fn create(
         receipt: None,
         last_error: None,
         last_attempt: None,
+        system_notice_data: None,
     };
     data.insert(key, alarm.clone());
     Ok(alarm)
@@ -365,6 +392,12 @@ pub fn set_system_notice(owner: &str, notice_id: &str, to: &str, message: &str) 
     set_system_notice_at(&path()?, owner, notice_id, to, message, Utc::now())
 }
 
+pub(crate) fn set_system_notice_with_data(
+    owner: &str, notice_id: &str, to: &str, message: &str, data: Option<&Value>,
+) -> anyhow::Result<Alarm> {
+    persist_system_notice(&path()?, owner, notice_id, to, message, data, Utc::now())
+}
+
 /// Owner of the owner-approval decision notices (cutex `approval-decision-notice`).
 pub const APPROVAL_NOTICE_OWNER: &str = "cutex.approvals";
 
@@ -390,6 +423,13 @@ fn set_system_notice_at(
     message: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Alarm> {
+    persist_system_notice(path, owner, notice_id, to, message, None, now)
+}
+
+fn persist_system_notice(
+    path: &Path, owner: &str, notice_id: &str, to: &str, message: &str,
+    notice_data: Option<&Value>, now: DateTime<Utc>,
+) -> anyhow::Result<Alarm> {
     ensure!(!owner.trim().is_empty() && !crate::agent_bus::routing::is_full_durable_cutex_session_id(owner), "system notice owner must be a reserved name");
     let at = (now + chrono::Duration::seconds(1)).to_rfc3339();
     let mut last = None;
@@ -402,9 +442,18 @@ fn set_system_notice_at(
             let key = serde_json::to_string(&(owner, notice_id))?;
             if let Some(old) = data.get(&key) {
                 ensure!(old.to == to && old.message == message, "system notice id reused with different contents");
+                if let Some(notice_data) = notice_data {
+                    ensure!(old.system_notice_data.as_ref().is_none_or(|old| old == notice_data),
+                        "system notice id reused with different data");
+                }
                 return Ok(old.clone());
             }
-            create(data, owner, args, now)
+            let mut alarm = create(data, owner, args, now)?;
+            if let Some(notice_data) = notice_data {
+                alarm.system_notice_data = Some(notice_data.clone());
+                data.insert(key, alarm.clone());
+            }
+            Ok(alarm)
         }) {
             Ok(alarm) => return Ok(alarm),
             Err(error) if format!("{error:#}").contains("Alarm store busy") => last = Some(error),
@@ -518,7 +567,22 @@ fn tick(
             .collect();
         due.sort_by_cached_key(|a| (timestamp(&a.at).map(|t| t.timestamp_nanos_opt().unwrap_or(i64::MAX)).unwrap_or(i64::MAX), a.message_id.clone()));
         for a in due {
+            use crate::personal_assistants::lifecycle::{alarm_disposition, AlarmDisposition};
+            let disposition = match alarm_disposition(a) {
+                Ok(Some(AlarmDisposition::Hold)) => continue,
+                Ok(Some(AlarmDisposition::Obsolete)) => { a.state = "cancelled".into(); continue; }
+                Ok(other) => other,
+                Err(error) => {
+                    a.next_attempt = now.saturating_add(30);
+                    a.last_error = Some(format!("assistant lifecycle check failed: {error:#}").chars().take(2048).collect());
+                    continue;
+                }
+            };
             let obsolete = super::runtime_gate_notice::obsolete(a).and_then(|expired| {
+                if disposition == Some(AlarmDisposition::Allow) { return Ok(expired); }
+                if a.owner == crate::personal_assistants::phase1::BRIEF_OWNER {
+                    return crate::personal_assistants::phase1::alarm_enabled(a).map(|enabled|!enabled);
+                }
                 if expired || a.owner != a.to { return Ok(expired); }
                 crate::personal_assistants::host::self_reminders_disabled(&a.owner)
             });
@@ -734,6 +798,13 @@ mod tests {
         assert_eq!(again.message_id, first.message_id, "idempotent");
         assert_eq!(read_all_at(&path).unwrap().len(), 1);
         assert!(set_system_notice_at(&path, to, "x", to, "m", now).is_err(), "a session id is not a system owner");
+        let content = json!({"outcome":{"start":0,"end":9}});
+        let structured = persist_system_notice(&path, "personal-assistants", "pa-r1", to, "same text", Some(&content), now).unwrap();
+        assert_eq!(structured.message, "same text");
+        let repeated = persist_system_notice(&path, "personal-assistants", "pa-r1", to, "same text", Some(&content), now).unwrap();
+        assert_eq!(repeated.message_id, structured.message_id);
+        let stored = read_all_at(&path).unwrap().into_iter().find(|alarm| alarm.message_id == structured.message_id).unwrap();
+        assert_eq!(stored.system_notice_data, Some(content));
         std::fs::remove_dir_all(dir).ok();
     }
 

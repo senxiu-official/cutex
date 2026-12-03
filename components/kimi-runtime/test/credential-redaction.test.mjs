@@ -108,7 +108,8 @@ test('canary: Read and a shell command print the linked account credentials; not
   kimi.onClose(() => client.close());
   await client.request('thread/start', {});
   const file = join(linked, 'kimi-code.json');
-  const cat = process.platform === 'win32' ? `type "${file}"` : `cat '${file}'`;
+  const shellPath = (process.platform === 'win32' ? file.replaceAll('\\', '/') : file).replaceAll("'", "'\"'\"'");
+  const cat = `cat -- '${shellPath}'`;
   const canaryTurn = async () => {
     const steps = [{ name: 'Read', args: { path: file } }, { name: 'Bash', args: { command: cat } }];
     const turnId = (await client.request('turn/start', { threadId, input: [{ type: 'text', text: `STEPS ${JSON.stringify(steps)}` }] })).turn.id;

@@ -1,6 +1,6 @@
 [package]
 name = "cutex"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/senxiu-official/cutex"
@@ -27,14 +27,19 @@ ureq = { version = "3.4.2", default-features = false, features = ["rustls", "jso
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+serde_path_to_error = "0.1.20"
 dirs = "6"
 anyhow = "1"
+semver = "1"
 fs2 = "0.4"
 libc = "0.2"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 iana-time-zone = "0.1"
+chrono-tz = "0.10"
+ical = { version = "0.11", default-features = false, features = ["ical"] }
+rrule = "0.14"
 toml = "0.8"
 url = "2"
 shlex = "1"
@@ -46,7 +51,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm_0
 tui-input = { version = "0.15", default-features = false }
 unicode-width = "0.2"
 unicode-segmentation = "1.13"
-rusqlite = { version = "0.41.0", features = ["bundled", "hooks", "limits", "backup"] }
+rusqlite = { version = "0.41.0", features = ["bundled", "hooks", "limits", "backup", "functions"] }
 portable-pty = "0.9"
 ring = { version = "0.17", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

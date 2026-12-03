@@ -648,6 +648,7 @@ pub fn edge_allowed(kind: InputKind, from: Option<InputState>, to: &Next) -> boo
         (Sending, Waiting) => true,
         (Sending, Failed) => owner,
         (Accepted, InContext | Uncertain) => true,
+        (Accepted, Waiting) if owner && stopped_unread(to) => true,
         // `cutex/input/interruptSend`: the owner takes a steered input out of
         // the running turn and sends it as the next turn's first input.
         (Accepted, Sending) => owner && to.reason.as_deref() == Some("interruptSend"),
@@ -670,6 +671,11 @@ pub fn edge_allowed(kind: InputKind, from: Option<InputState>, to: &Next) -> boo
         (Uncertain | Failed, Waiting) => to.reason.as_deref() == Some("ownerRetry"),
         _ => false,
     }
+}
+
+fn stopped_unread(next: &Next) -> bool {
+    next.state == InputState::Waiting && next.reason.as_deref() == Some("stopHold")
+        && next.details.as_ref().is_some_and(|details| details["stopUnreadProven"] == true)
 }
 
 /// §2.5 surface of a new record (or of an owner retry). `held{paused|stopHold}`
@@ -969,7 +975,7 @@ pub fn actions_for(kind: InputKind, state: InputState, reason: Option<&str>) -> 
         InputState::Waiting if kind==InputKind::DelegationResult && reason==Some("nativeHeld") => vec![Action::Retry,Action::Dismiss],
         InputState::Failed => vec![Action::Retry, Action::Dismiss],
         InputState::Uncertain => vec![Action::Retry, Action::Dismiss],
-        InputState::Waiting if kind == InputKind::Owner && reason == Some("explicitQueue") => {
+        InputState::Waiting if kind == InputKind::Owner && matches!(reason, Some("explicitQueue" | "stopHold")) => {
             vec![Action::Cancel, Action::SendNow, Action::Edit, Action::Dismiss]
         }
         InputState::Waiting | InputState::Held | InputState::Accepted => {
@@ -1074,6 +1080,10 @@ fn apply(
     };
     let from = current.map(|record| record.state);
     if !edge_allowed(kind, from, next) {
+        return Err(LedgerError::ForbiddenEdge { from, to: next.state });
+    }
+    let stop_return = from == Some(InputState::Accepted) && stopped_unread(next);
+    if stop_return && current.is_some_and(shown_to_agent) {
         return Err(LedgerError::ForbiddenEdge { from, to: next.state });
     }
     validate_reason(next.state, next.reason.as_deref())?;
@@ -1187,7 +1197,12 @@ fn apply(
         let target = next
             .surface
             .unwrap_or_else(|| moved_surface(kind, record.surface, next, record.turn_id.as_deref(), stage));
-        if !surface_move_allowed(record.surface, target) {
+        let parked_by_stop = kind == InputKind::Owner
+            && record.surface == Surface::Timeline && target == Surface::NextUp
+            && (matches!(from, Some(InputState::Received | InputState::Held | InputState::Waiting)) || stop_return)
+            && next.state == InputState::Waiting && next.reason.as_deref() == Some("stopHold")
+            && record.timeline_item_id.is_none();
+        if !surface_move_allowed(record.surface, target) && !parked_by_stop {
             return Err(LedgerError::SurfaceRegression { from: record.surface, to: target });
         }
         target
@@ -1206,6 +1221,11 @@ fn apply(
         record.since = now_text.clone();
     }
     if retry {
+        record.attempt += 1;
+        record.turn_id = None;
+        record.timeline_item_id = None;
+    }
+    if stop_return {
         record.attempt += 1;
         record.turn_id = None;
         record.timeline_item_id = None;
@@ -1993,6 +2013,22 @@ impl InputLedger {
         Ok((out, change))
     }
 
+    /// Check the live binding after releasing the ledger read transaction.
+    /// The stored diagnostic can outlive its runtime until batch recovery.
+    fn project_read_now_bindings(session: &str, records: &mut [InputRecord]) {
+        let mut diagnostics = records.iter_mut()
+            .filter_map(|record| record.details.get_mut("deliveryDiagnostics"))
+            .filter(|diagnostic| diagnostic["readNowRequiresBinding"] == true)
+            .peekable();
+        if diagnostics.peek().is_some() {
+            super::agent_bus_state::with_read_now_binding(session, |binding| {
+                for diagnostic in diagnostics {
+                    super::agent_bus_state::project_read_now_binding(diagnostic, binding);
+                }
+            });
+        }
+    }
+
     /// Records by id (≤ 100), in request order; unknown ids in `missing`.
     pub fn get(&self, session: &str, input_ids: &[String]) -> Result<GetResult, LedgerError> {
         if input_ids.len() > MAX_GET_IDS {
@@ -2011,6 +2047,8 @@ impl InputLedger {
             }
         }
         drop(tx);
+        drop(guard);
+        Self::project_read_now_bindings(session, &mut records);
         Ok(GetResult { ledger_epoch: epoch, state_revision: revision, records, missing })
     }
 
@@ -2021,7 +2059,8 @@ impl InputLedger {
     /// `stateRevision`.
     pub fn list(&self, session: &str, query: ListQuery) -> Result<ListResult, LedgerError> {
         if let Some(revision) = query.since_revision {
-            let since = self.since(session, revision, MAX_SINCE_RECORDS)?;
+            let mut since = self.since(session, revision, MAX_SINCE_RECORDS)?;
+            Self::project_read_now_bindings(session, &mut since.records);
             return Ok(ListResult {
                 ledger_epoch: since.ledger_epoch,
                 state_revision: since.state_revision,
@@ -2050,6 +2089,8 @@ impl InputLedger {
             }
         }
         drop(tx);
+        drop(guard);
+        Self::project_read_now_bindings(session, &mut records);
         records.sort_by_key(|record| record.state_revision);
         Ok(ListResult { ledger_epoch: epoch, state_revision: revision, records, complete: true, resync_required: false, delivery })
     }

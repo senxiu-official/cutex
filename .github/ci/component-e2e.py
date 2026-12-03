@@ -49,7 +49,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 WINDOWS = os.name == "nt"
-PLATFORM = "windows-x64" if WINDOWS else "linux-x64"
+PLATFORM = {"win32": "windows-x64", "darwin": "darwin-arm64", "linux": "linux-x64"}[sys.platform]
 RELEASE = "e2e-0.0.0"
 MARKER = ".cutex-test-private-home"
 # Variables that change what the adapter / Claude CLI / cutex would do; never inherited.
@@ -143,7 +143,7 @@ def write_release(work: Path, archives: Path, key: TestKey) -> dict[str, str]:
     (release_dir / "manifest.json.minisig").write_text(key.sign(data, "manifest.json"), encoding="utf-8")
     install = {
         "schema": "cutex/install/v1",
-        "os": "windows" if WINDOWS else "linux",
+        "os": {"win32": "windows", "darwin": "macos", "linux": "linux"}[sys.platform],
         "serviceManager": "cutex-supervisor" if WINDOWS else "systemd",
         "channel": "release",
         "createdAt": "2025-01-01T00:00:00Z",

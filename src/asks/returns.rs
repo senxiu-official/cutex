@@ -185,6 +185,7 @@ pub fn return_item(store: &AskStore, state: &AskState, delivery: &DeliveryRecord
             }
         }
         DeliveryKind::State => ReturnItem::State {
+            decided_by: delivery.decided_by.clone(),
             notice: super::terminal_notices::for_delivery(ask,delivery),
             ask_id: ask.ask_id.clone(),
             title: ask.title.clone(),
@@ -231,11 +232,12 @@ pub fn item_json(item: &ReturnItem) -> Value {
             "question_id": question_id,
             "questions": questions,
         }),
-        ReturnItem::State { ask_id, title, target, state, failure,notice } => {
+        ReturnItem::State { ask_id, title, target, state, failure,notice,decided_by } => {
             let mut value = json!({"kind":"state","ask_id":ask_id,"title":title,"target":target,"state":state});
             // r290 P7
             if let Some(failure) = failure { value["handlerFailure"] = json!(failure); }
             if let Some(notice)=notice {value["notice"]=json!(notice);}
+            if let Some(actor)=decided_by {value["decided_by"]=json!(actor);}
             if let Some(detail) = state.strip_prefix("held: ") {
                 value["state"] = json!("held");
                 value["detail"] = json!(detail);
@@ -1521,7 +1523,7 @@ mod tests {
                     "project" => {
                         use crate::asks::{project_control as p,routing_policy::{RoutingContext,RoutingActor}};
                         let ctx=RoutingContext{project_id:"paused-result-project".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
-                        p::pause(s,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members},
+                        p::pause(s,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members, note: None },
                             &p::Membership{revision:0,members:[REQUESTER.into()].into(),excluded:Default::default()},"test-host",now).unwrap();
                     },
                     "asks" => {super::super::control::owner_pause(s,REQUESTER,now);},

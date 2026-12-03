@@ -10,7 +10,7 @@ fn envelope() -> Envelope {
         owner_id: "target".into(),
         thread_id: "thread".into(),
         runtime_generation: 9,
-        message: Message {
+        message: Message { images: vec![],
             id: "tell".into(),
             source: Source {
                 kind: SourceKind::Agent,

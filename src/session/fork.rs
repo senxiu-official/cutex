@@ -65,6 +65,9 @@ pub fn boundary_note(id: &str) -> Option<String> {
 /// is for creation before persistence/publication, not an unfenced live edit.
 pub fn inherit_fork_avatar(source: &crate::session::model::CutexSessionRecord, target: &mut crate::session::model::CutexSessionRecord) {
     target.avatar_mode = source.avatar_mode;
+    target.avatar_picture_sha256 = source.avatar_picture_sha256.as_ref().filter(|_| {
+        source.avatar_mode != Some(crate::session::model::CutexSessionAvatarMode::Inherit)
+    }).cloned();
     target.avatar = if source.avatar_mode == Some(crate::session::model::CutexSessionAvatarMode::Inherit) {
         None
     } else {

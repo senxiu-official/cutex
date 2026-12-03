@@ -38,6 +38,15 @@ fn bad(message: impl Into<String>) -> PinError {
 fn execute(request: &SimpleHttpRequest) -> Result<Value, PinError> {
     let path = request.path.split('?').next().unwrap_or(&request.path);
     if path == PATH {
+        if request.method=="POST" {
+            #[derive(Deserialize)] #[serde(rename_all="camelCase",deny_unknown_fields)]
+            struct Create {action_id:String,kind:String,title:String,detail:Option<String>,agent_id:Option<String>}
+            if request.body.len()>16*1024 {return Err(bad("request body is too large"))}
+            let a:Create=serde_json::from_slice(&request.body).map_err(|_|bad("invalid request"))?;
+            if a.kind!="note" {return Err(bad("owner creation supports kind note"))}
+            let pin=OwnerPinsStore::open_default()?.owner_create_note(&a.action_id,&a.title,a.detail.as_deref(),a.agent_id.as_deref(),chrono::Utc::now())?;
+            publish_pin(&pin);return Ok(json!(pin));
+        }
         let q = |key| crate::http::query::query_value(&request.path, key).filter(|v| !v.is_empty());
         let all = match q("state").as_deref() {
             None | Some("open") => false,
@@ -80,7 +89,7 @@ fn execute(request: &SimpleHttpRequest) -> Result<Value, PinError> {
 
 pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Result<()> {
     let path = request.path.split('?').next().unwrap_or(&request.path);
-    let allowed = if path == PATH { request.method == "GET" } else { request.method == "PATCH" || request.method == "DELETE" };
+    let allowed = if path == PATH { request.method == "GET" || request.method=="POST" } else { request.method == "PATCH" || request.method == "DELETE" };
     if !allowed {
         return super::server::write_v2_error(stream, 405, "Method Not Allowed", "method_not_allowed",
             "use GET for /v2/owner-pins and PATCH or DELETE for /v2/owner-pins/{id}", false, json!({}));

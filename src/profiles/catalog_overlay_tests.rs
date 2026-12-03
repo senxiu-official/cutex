@@ -312,6 +312,64 @@ fn api_key_profiles_keep_their_own_catalog() {
     assert_eq!(catalog_api::models_resource(&account).unwrap()["followsUpstream"], false);
 }
 
+#[test]
+fn owner_visibility_survives_persisted_relay_discovery() {
+    use crate::profiles::lifecycle::{create_profile, NewProfile, NewProfileKind};
+    use crate::profiles::catalog_api::ModelVisibility;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let account = create_profile(&NewProfile {
+        name: "Visibility relay".into(),
+        kind: NewProfileKind::ApiKey,
+        preset: None,
+        base_url: Some(format!("http://{}/v1", relay.local_addr().unwrap())),
+        model: Some("relay-chat".into()),
+        api_key: Some(crate::profiles::settings_api::ApiKey("sk-model-fixture".into())),
+    }).unwrap();
+    let provider = std::thread::spawn(move || {
+        let body = json!({"data":[
+            {"id":"relay-chat","displayName":"Relay Chat","description":"General chat",
+             "context_length":96000,"output_modalities":["text"]},
+            {"id":"relay-embedding","type":"embedding"}
+        ]}).to_string();
+        for _ in 0..2 {
+            let (mut stream, _) = relay.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /v1/models "));
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    catalog_api::discover(&account, true).unwrap();
+    let initial = catalog_api::models_resource(&account).unwrap();
+    assert_eq!(initial["models"][0]["displayName"], "Relay Chat");
+    assert_eq!(initial["models"][0]["description"], "General chat");
+    assert_eq!(initial["models"][0]["contextWindow"], 96000);
+    assert_eq!(initial["models"][0]["visibility"], "list");
+    assert_eq!(initial["models"][1]["visibility"], "hide");
+    for (id, visibility) in [("relay-chat", ModelVisibility::Hide), ("relay-embedding", ModelVisibility::List)] {
+        assert!(!catalog_api::update_model(&account, id, &ModelPatch {
+            visibility: Some(visibility), ..Default::default()
+        }).unwrap());
+    }
+    catalog_api::discover(&account, true).unwrap();
+    provider.join().unwrap();
+    let refreshed = catalog_api::models_resource(&account).unwrap();
+    assert_eq!(refreshed["models"][0]["visibility"], "hide");
+    assert_eq!(refreshed["models"][1]["visibility"], "list");
+    assert!(refreshed["models"].as_array().unwrap().iter().all(|row| row["visibilityOwnerSet"] == true));
+}
+
 // --- GPT review 2026-10-11, R5-R9 ---------------------------------------
 
 fn sol() -> Value {
@@ -440,7 +498,9 @@ fn configurations_on_a_hidden_base_stay_launchable() {
     write_upstream(&native, vec![hidden, sol()]);
     let view = catalog_api::models_resource(&account).unwrap();
     assert_eq!(view["unavailableModels"], json!([]));
-    assert_eq!(listed(&account), ["gpt-5.6-sol", "Fast"], "hidden base is not shown");
+    assert_eq!(listed(&account), ["gpt-6-astra", "gpt-5.6-sol", "Fast"]);
+    assert_eq!(view["models"][0]["visibility"], "hide");
+    assert_eq!(view["models"][0]["visibilityOwnerSet"], false);
     assert!(launches(&account, "Fast"));
     // Really removed upstream: unavailable, launch fails closed.
     write_upstream(&native, vec![sol()]);

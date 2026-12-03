@@ -35,6 +35,9 @@ use serde::{Deserialize, Serialize};
 pub const CAPABILITY: &str = "artifacts";
 pub const EVENT_PUBLISHED: &str = "cutex/artifact/published";
 pub const EVENT_UPDATED: &str = "cutex/artifact/updated";
+pub const AUDIENCES: &[&str] = &["owner", "team"];
+pub const PURPOSES: &[&str] = &["report", "deliverable", "preview", "evidence"];
+pub const FILE_KINDS: &[&str] = &["page", "slides", "image", "document", "data", "archive", "other"];
 pub const KINDS: &[&str] = &["report", "figure", "table", "data", "plan", "handoff", "other"];
 /// Longest artifact name and note.
 pub const MAX_NAME_CHARS: usize = 300;
@@ -202,6 +205,9 @@ pub struct ArtifactSummary {
     pub scope: Scope,
     pub name: String,
     pub kind: String,
+    pub audience: String,
+    pub purpose: Option<String>,
+    pub file_kind: String,
     pub latest_version: u64,
     pub revision: u64,
     pub starred: bool,

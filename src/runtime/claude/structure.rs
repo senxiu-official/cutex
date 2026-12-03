@@ -217,9 +217,7 @@ pub fn request(id: &str, method: &str, mut params: Value) -> anyhow::Result<Valu
             let current = super::record(id)?;
             client.handle().request(
                 "claude/externalInput/bind",
-                json!({
-                    "ownerId": id, "runtimeGeneration": current.runtime_generation
-                }),
+                super::external_bind_params(id,&current)?,
             )?;
             refresh_mcp_binding(id)?;
         }

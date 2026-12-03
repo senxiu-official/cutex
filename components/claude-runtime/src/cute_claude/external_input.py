@@ -13,12 +13,14 @@ import re
 import time
 import uuid
 from collections import OrderedDict
+from pathlib import Path
 
 from . import asks
 from .errors import RpcError, require, text
+from .external_images import AttachmentUnavailable, load_images, snapshot_binding, validate_descriptors
 from .store import dump
 
-METHODS = frozenset('thread/externalInput/' + action for action in ('submit', 'submitBatch', 'batchCapacity', 'status', 'retry', 'resume', 'interrupt', 'returnCarries'))
+METHODS = frozenset('thread/externalInput/' + action for action in ('submit', 'submitBatch', 'batchCapacity', 'status', 'retry', 'resume', 'interrupt', 'returnCarries', 'turnNotice'))
 BINDING_FIELDS = {'version', 'ownerId', 'threadId', 'runtimeGeneration'}
 MAX_BATCH_MEMBERS = 100
 MAX_BATCH_BYTES = 1024 * 1024
@@ -38,9 +40,20 @@ def semantic_digest(envelope: dict) -> str:
     message = envelope['message']
     fields = [envelope['ownerId'], envelope['threadId'], message['id'], message['source']['kind'],
               message['source']['id'], message['type'], message['delivery'], message['text']]
-    if envelope['version'] == 2:
+    if envelope['version'] >= 2:
         fields.append(json.dumps(envelope.get('view'), ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False))
-    return _hash(f"codex:external-input:v{envelope['version']}\0".encode('ascii'), fields).hexdigest()
+    digest = _hash(f"codex:external-input:v{envelope['version']}\0".encode('ascii'), fields)
+    if envelope['version'] == 3:
+        images = message['images']
+        digest.update(len(images).to_bytes(8, 'big'))
+        for image in images:
+            origin = image['origin']
+            for field in (image['attachmentRef'], image['mime'], str(image['size']), image['sha256'],
+                          origin['kind'], origin['sessionId'], origin['messageId']):
+                raw = field.encode('utf-8')
+                digest.update(len(raw).to_bytes(8, 'big'))
+                digest.update(raw)
+    return digest.hexdigest()
 
 
 def _digest(value) -> str:
@@ -96,6 +109,7 @@ class ExternalInputService:
     def __init__(self, server):
         self.server, self.store, self.settings = server, server.store, server.settings
         self.runtime_generation = self.settings.external_runtime_generation
+        self.rebound_image_sidecar = None
         self.store.db.executescript('''
           CREATE TABLE IF NOT EXISTS external_inputs(
             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -167,19 +181,24 @@ class ExternalInputService:
 
     def bind(self, params: dict) -> dict:
         """Authenticated controller updates an occurrence; never changes owner or inbox."""
-        require(set(params) == {'ownerId', 'runtimeGeneration'}, 'binding requires ownerId and runtimeGeneration')
+        required = {'ownerId', 'runtimeGeneration'}
+        require(set(params) in (required, required | {'imageSidecarPath'}), 'binding requires ownerId and runtimeGeneration')
         require(self.enabled and params['ownerId'] == self.settings.external_owner_id,
                 'external input owner binding mismatch', -32011)
         generation = params['runtimeGeneration']
         require(type(generation) is int and 0 <= generation < 2 ** 64, 'invalid runtimeGeneration')
         require(generation >= self.runtime_generation, 'external runtime generation cannot move backwards', -32011)
+        replacement = Path(text(params['imageSidecarPath'], 'imageSidecarPath', limit=32768)) if 'imageSidecarPath' in params else None
         with self.store.transaction():
             previous = self.store.db.execute("SELECT value FROM meta WHERE key='external_input_binding'").fetchone()
             if previous:
                 stored = json.loads(previous[0])
                 require(stored['ownerId'] == params['ownerId'] and generation >= stored['runtimeGeneration'],
                         'external input binding conflicts with durable owner/generation', -32011)
-            self.store.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('external_input_binding',?)", (dump(params),))
+            stored = {key: params[key] for key in required}
+            self.store.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('external_input_binding',?)", (dump(stored),))
+        if replacement is not None:
+            self.rebound_image_sidecar = (generation, replacement)
         self.runtime_generation = generation
         return {'ownerId': self.settings.external_owner_id, 'runtimeGeneration': generation}
 
@@ -189,13 +208,45 @@ class ExternalInputService:
         return {'externalInputVersion': 1, 'externalInputVersions': [1, 2],
                 'externalInputDeliveries': ['after_turn', 'passive'] + (['soon'] if self.settings.backend == 'subscription' else []),
                 'externalInputControlVersion': 1,
+                **self._image_capability(),
                 **({'ownerInputCarries': 1, 'ownerCarryReturn': 1, 'ownerInputBatch': 1,
-                    'externalInputOrderedBatch': 1} if self.settings.backend == 'subscription' else {})}
+                    'externalInputOrderedBatch': 1, 'externalInputTurnNotice': 1} if self.settings.backend == 'subscription' else {})}
+
+    def _image_binding(self):
+        if self.enabled and self.settings.backend == 'subscription':
+            generation = self.runtime_generation
+            rebound = self.rebound_image_sidecar
+            sidecar = rebound[1] if rebound and rebound[0] == generation else self.settings.external_input_images_sidecar
+            return snapshot_binding(sidecar, owner=self.settings.external_owner_id, generation=generation)
+        return None
+
+    def _image_capability(self) -> dict:
+        binding = self._image_binding()
+        if binding and self.store.db.execute('SELECT 1 FROM threads WHERE id=? AND archived=0', (binding[0],)).fetchone():
+            return {'externalInputImagesV1': True}
+        return {}
+
+    def image_parts(self, tid: str, images: list[dict], *, encode: bool) -> list[dict]:
+        binding = self._image_binding()
+        return load_images(binding[1] if binding and binding[0] == tid else None, images, encode=encode)
+
+    def _validate_snapshots(self, tid: str, envelope: dict) -> None:
+        if envelope['version'] == 3:
+            self.image_parts(tid, envelope['message']['images'], encode=False)
+
+    def attachment_failed(self, tid: str, mid: str, *, passive: bool) -> None:
+        with self.store.transaction():
+            table = 'notes' if passive else 'inputs'
+            self.store.db.execute(f"""UPDATE {table}
+                SET payload=json_set(payload,'$.metadata.externalAttachmentUnavailable',1)
+                WHERE thread_id=? AND message_id=?""", (tid, mid))
+            if passive:
+                self.store.db.execute("UPDATE notes SET state='failed' WHERE thread_id=? AND message_id=?", (tid, mid))
 
     def _binding(self, params: dict, *, submit=False) -> str:
         require(self.enabled, 'native external input requires a trusted host owner/runtime binding', -32011)
         version = params.get('version')
-        require(type(version) is int and version in ({1, 2} if submit else {1}), 'unsupported external input version')
+        require(type(version) is int and version in ({1, 2, 3} if submit else {1}), 'unsupported external input version')
         owner = text(params.get('ownerId'), 'ownerId', limit=256)
         tid = text(params.get('threadId'), 'threadId', limit=256)
         generation = params.get('runtimeGeneration')
@@ -252,6 +303,10 @@ class ExternalInputService:
             return result
         inbox = self._inbox(tid, mid)
         if inbox is None:
+            return result
+        if not row['receipt'] and json.loads(inbox['payload']).get('metadata', {}).get('externalAttachmentUnavailable'):
+            result['deliveryState'] = 'pending'
+            result['processing'] = {'state': 'held', 'attemptId': row['attempt_id'], 'reason': 'attachmentUnavailable'}
             return result
         if inbox['state'] in {'reverted', 'inherited'}:
             # A historical receipt remains an audit fact after rewind, but no longer
@@ -375,6 +430,10 @@ class ExternalInputService:
                     continue
                 payload = json.loads(inbox['payload'])
                 envelope = json.loads(row['envelope'])
+                # The existing transcript parser proves a text frame only.
+                # Images require the SDK terminal acknowledgement for this request.
+                if envelope.get('version') == 3:
+                    continue
                 if (envelope.get('threadId') != tid or envelope.get('ownerId') != self.settings.external_owner_id
                         or envelope.get('message', {}).get('id') != mid
                         or semantic_digest(envelope) != envelope.get('semanticSha256')):
@@ -443,6 +502,9 @@ class ExternalInputService:
         if status != row['last_status']:
             self.store.db.execute('UPDATE external_inputs SET last_status=? WHERE thread_id=? AND message_id=?', (status, tid, mid))
             await self.server.engine.emit(tid, 'thread/externalInput/statusChanged', {'threadId': tid, 'messageId': mid})
+
+    async def notify_change(self, tid: str, mid: str) -> None:
+        await self._changed(tid, mid)
 
     def _persisted(self, tid: str, mid: str, turn_id: str, *, native_proof: bool = False) -> dict | None:
         row = self._row(tid, mid)
@@ -557,11 +619,20 @@ class ExternalInputService:
         extra = {'submit': {'message', 'view', 'semanticSha256', 'admission'}, 'submitBatch': {'messages', 'triggerId', 'notesAtStart'},
                  'status': {'messages'}, 'returnCarries': {'messages'}, 'batchCapacity': set(),
                  'retry': {'messageId', 'semanticSha256', 'expectedAttemptId', 'retryId'},
-                 'resume': set(), 'interrupt': {'turnId'}}[action]
+                 'resume': set(), 'interrupt': {'turnId'},
+                 'turnNotice': {'turnId', 'noticeId', 'text'}}[action]
         require(not set(params) - BINDING_FIELDS - extra, 'unsupported external input fields')
+        require(action == 'submit' or params.get('version') != 3, 'unsupported external input version')
         tid = self._binding(params, submit=action in {'submit', 'submitBatch'})
         if action not in {'status', 'batchCapacity'}:
             require(tid not in self.store.history_mutations, 'session history mutation is in progress', -32009)
+        if action == 'turnNotice':
+            require(self.settings.backend == 'subscription', 'turn notices require bound subscription runtime', -32011)
+            turn = text(params.get('turnId'), 'turnId', limit=256)
+            key = text(params.get('noticeId'), 'noticeId', limit=256)
+            notice = text(params.get('text'), 'text', limit=1024)
+            accepted = self.server.busy_delivery.register_turn_notice(tid, turn, key, notice)
+            return {**self._response(tid), 'turnId': turn, 'accepted': accepted}, None
         if action == 'submit':
             return await self._submit(peer, tid, params)
         if action == 'submitBatch':
@@ -604,7 +675,10 @@ class ExternalInputService:
                 'invalid canonical external envelope')
         require(self._binding(params, submit=True) == tid, 'carried thread binding mismatch', -32011)
         message = params.get('message')
-        require(isinstance(message, dict) and set(message) == {'id', 'source', 'type', 'delivery', 'text'}, 'invalid external input message')
+        images = params['version'] == 3
+        fields = {'id', 'source', 'type', 'delivery', 'text'}
+        require(isinstance(message, dict) and set(message) == (fields | {'images'} if images else fields),
+                'invalid external input message')
         mid = text(message['id'], 'message.id', limit=256)
         text(message['type'], 'message.type', limit=256)
         text(message['text'], 'message.text')
@@ -615,9 +689,13 @@ class ExternalInputService:
         supported = {'after_turn', 'passive'} | ({'soon'} if self.settings.backend == 'subscription' else set())
         require(isinstance(message['delivery'], str) and message['delivery'] in supported,
                 'unsupported external delivery for this backend')
+        if images:
+            require(self.settings.backend == 'subscription' and source['kind'] == 'agent'
+                    and message['delivery'] in {'after_turn', 'passive'}, 'unsupported external image delivery')
+            validate_descriptors(message['images'])
         view = params.get('view')
         _view(view)
-        require(params['version'] == 2 or view is None, 'v1 external input cannot carry a view')
+        require(params['version'] >= 2 or view is None, 'v1 external input cannot carry a view')
         digest = _digest(params.get('semanticSha256'))
         envelope = {key: params[key] for key in BINDING_FIELDS | {'message', 'semanticSha256'}}
         if view is not None:
@@ -636,6 +714,10 @@ class ExternalInputService:
         if message['delivery'] in {'passive', 'soon'}:
             metadata['deliveryMode'] = message['delivery']
         payload = {'source': message['source'], 'eventType': message['type'], 'text': message['text'], 'metadata': metadata}
+        if envelope['version'] == 3:
+            payload['externalImages'] = message['images']
+            if message['delivery'] == 'passive':
+                metadata['automaticNoteStartOnly'] = True
         if view is not None:
             payload['view'] = view
         return payload
@@ -680,6 +762,7 @@ class ExternalInputService:
                         and json.loads(note[0]).get('metadata', {}).get('ownerCarrier') == carrier,
                         'carried identity already belongs to another submission', -32010)
                 continue  # Retrying never rearms a claimed/terminal carrier.
+            self._validate_snapshots(tid, envelope)
             payload = self.payload(envelope)
             payload['metadata']['ownerCarrier'] = carrier
             if automatic:
@@ -705,6 +788,8 @@ class ExternalInputService:
         companions = [e for e in envelopes if e is not trigger]
         require(all(e['message']['delivery'] == 'passive' for e in companions),
                 'batch companions require passive envelopes')
+        require(trigger['message']['delivery'] != 'soon' or all(e['version'] != 3 for e in companions),
+                'external images require a turn boundary')
         members = [e['message']['id'] for e in envelopes]
         payload = self.payload(trigger)
         payload['metadata']['automaticInputOrder'] = members
@@ -719,6 +804,7 @@ class ExternalInputService:
                 if self.server.approvals.planning(tid) or self.server.engine.closing:
                     raise asks.refuse_busy('plan_mode' if self.server.approvals.planning(tid) else 'server_draining')
                 self._check_batch_capacity(tid, companions)
+                self._validate_snapshots(tid, trigger)
                 receipt = self.store.enqueue(tid, trigger_id, payload, self.settings.max_pending)
                 self.reserve_owner_carries(tid, trigger_id, companions, automatic=True)
                 self.store.db.execute('INSERT INTO external_inputs(thread_id,message_id,envelope) VALUES(?,?,?)',
@@ -727,7 +813,7 @@ class ExternalInputService:
                     self.server.busy_delivery.register(tid, trigger_id, receipt)
             else:
                 inbox = self._inbox(tid, trigger_id)
-                require(inbox is not None and json.loads(inbox['payload']) == payload,
+                require(inbox is not None and json.loads(inbox['payload']).get('metadata', {}).get('automaticInputOrder') == members,
                         'batch order or trigger content changed', -32010)
                 for envelope in envelopes:
                     mid = envelope['message']['id']
@@ -761,6 +847,7 @@ class ExternalInputService:
             else:
                 self._check_batch_capacity(tid, envelopes)
                 for envelope, (mid, _) in zip(envelopes, keys):
+                    self._validate_snapshots(tid, envelope)
                     payload = self.payload(envelope)
                     payload['metadata']['automaticNoteBatch'] = batch
                     if notes_at_start:
@@ -797,6 +884,7 @@ class ExternalInputService:
             reason = asks.busy_reason(self.server, tid)
             if reason:
                 raise asks.refuse_busy(reason)
+        self._validate_snapshots(tid, envelope)
         payload = self.payload(envelope)
         with self.store.transaction():
             enqueue = self.store.enqueue_note if message['delivery'] == 'passive' else self.store.enqueue

@@ -317,6 +317,13 @@ stores![
         "sqlite"
     ),
     (
+        "member-settings-index",
+        "management",
+        "runtime/management-v2/member-settings-index.sqlite3",
+        "internal",
+        "sqlite"
+    ),
+    (
         "request-idempotency",
         "management",
         "runtime/management-v2/request-idempotency.sqlite3",

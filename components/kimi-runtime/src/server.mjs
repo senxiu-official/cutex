@@ -5,7 +5,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, unlinkSync, lstatSync, chmodSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { KimiRuntime, capabilities } from './runtime.mjs';
+import { KimiRuntime, capabilities, antigravityCapabilities } from './runtime.mjs';
 import { HistoryReader } from './history-reader.mjs';
 import { secretRedactor, redactionSource, redactionPaths } from './redaction.mjs';
 
@@ -15,7 +15,7 @@ let websocket;
 try { websocket = localRequire('ws'); }
 catch {
   // Kimi Code's own npm tree ships ws too (a checkout run without the component's copy).
-  const installRoot = process.env.KIMI_INSTALL_ROOT;
+  const installRoot = process.env.CUTEX_ACP_NODE_ROOT ?? process.env.KIMI_INSTALL_ROOT;
   const anchor = installRoot ? resolve(installRoot, 'package.json') : new URL('../runtime/package.json', import.meta.url);
   websocket = createRequire(anchor)('ws');
 }
@@ -84,6 +84,9 @@ function readImage(item) {
 
 /** One native Kimi Code session per independent server; peer lifetime never owns runtime lifetime. */
 export async function startServer(config) {
+  const antigravity = config.provider === 'antigravity';
+  const runtimeCapabilities = antigravity ? antigravityCapabilities : capabilities;
+  const modelProvider = antigravity ? 'antigravity' : 'kimi';
   if (config.socketPath !== undefined) validateSocketPath(config.socketPath);
   else check(typeof config.token === 'string' && config.token.length >= 24 && !/[\s\x00-\x1f\x7f]/.test(config.token), 'explicit bearer token (at least 24 characters) required');
   check(!config.readyFile || isAbsolute(config.readyFile), 'readyFile must be absolute');
@@ -149,10 +152,14 @@ export async function startServer(config) {
     });
   }
   const reader = config.readOnly ? new HistoryReader(config) : null;
-  const advertised = reader ? { ...capabilities, resume: false, interrupt: false, readOnly: true, tokenUsage: false, threadSettingsUpdate: false } : { ...capabilities, tokenUsage: true, interAgentMessages: true, inputAdmissions: ['exclusive_turn'] };
+  const advertised = reader ? { ...runtimeCapabilities, resume: false, interrupt: false, readOnly: true, tokenUsage: false, threadSettingsUpdate: false } : { ...runtimeCapabilities, tokenUsage: !antigravity, interAgentMessages: true, inputAdmissions: ['exclusive_turn'] };
   runtime = reader ? { sessionId: config.threadId, cwd: config.cwd, replay: () => reader.events(), close: async () => reader.close(), rpc: {} }
     : new KimiRuntime({ ...config, secrets, kimiHome: config.kimiHome ?? config.env?.KIMI_CODE_HOME, approve, emit: event => {
     // Adapter facts (`kimi/*`) stay internal except the selection record.
+    if (antigravity && event.method === 'kimi/contextUsage/updated') {
+      broadcast('antigravity/contextUsage/updated', event.params);
+      return;
+    }
     if (event.method.startsWith('kimi/') && event.method !== 'kimi/launchSelection') return;
     broadcast(event.method, event.params);
     if (event.method === 'turn/started' || event.method === 'turn/completed') {
@@ -216,10 +223,10 @@ export async function startServer(config) {
     const occupancy = runtime.store?.latest('kimi/contextUsage/updated')?.params;
     const listed = includeTurns ? turns({ bounded }) : { turns: [], truncated: false };
     return { id: wireThreadId(), cwd: runtime.cwd, status: status(), turns: listed.turns, ...(listed.truncated ? { turnsTruncated: true } : {}),
-      ephemeral: false, modelProvider: 'kimi', preview: '', createdAt: 0, updatedAt: 0, path: null,
-      source: 'appServer', cliVersion: `kimi-code-${runtime.agentVersion ?? 'unknown'}`, name: null,
+      ephemeral: false, modelProvider, preview: '', createdAt: 0, updatedAt: 0, path: null,
+      source: 'appServer', cliVersion: `${antigravity ? 'antigravity' : 'kimi-code'}-${runtime.agentVersion ?? 'unknown'}`, name: null,
       model: currentModel(), reasoningEffort: currentEffort(), capabilities: advertised,
-      kimiContext: occupancy ? { used: occupancy.used, size: occupancy.size, observedAt: occupancy.observedAt ?? null, source: 'acp' } : null };
+      [antigravity ? 'antigravityContext' : 'kimiContext']: occupancy ? { used: occupancy.used, size: occupancy.size, observedAt: occupancy.observedAt ?? null, source: 'acp' } : null };
   }
   function subscribe(peer) {
     peer.subscribed = true;
@@ -241,7 +248,7 @@ export async function startServer(config) {
       peer.initialized = true;
       peer.interactive = caps.dshInteractiveApprovals === true || caps.kimiInteractiveApprovals === true;
       peer.optOut = new Set(caps.optOutNotificationMethods ?? []);
-      return { userAgent: 'cutex-kimi-app-server/experimental', capabilities: advertised, runtimeId };
+      return { userAgent: antigravity ? 'cutex-antigravity-app-server' : 'cutex-kimi-app-server/experimental', capabilities: advertised, runtimeId };
     }
     check(peer.initialized, 'initialize required', -32002);
     if (method === 'initialized') { peer.ready = true; return {}; }
@@ -259,13 +266,13 @@ export async function startServer(config) {
     if (method === 'thread/start') {
       check(params.cwd === undefined || resolve(params.cwd) === runtime.cwd, 'cwd differs from native session');
       subscribe(peer);
-      return { thread: thread(), model: currentModel(), reasoningEffort: currentEffort(), modelProvider: 'kimi', cwd: runtime.cwd, instructionSources };
+      return { thread: thread(), model: currentModel(), reasoningEffort: currentEffort(), modelProvider, cwd: runtime.cwd, instructionSources };
     }
     check(params.threadId === wireThreadId(), 'unknown native Kimi thread');
     if (method === 'thread/resume') {
       check(params.cwd === undefined || resolve(params.cwd) === runtime.cwd, 'cwd differs from native session');
       subscribe(peer);
-      return { thread: thread(params.excludeTurns !== true, { bounded: true }), model: currentModel(), reasoningEffort: currentEffort(), modelProvider: 'kimi', cwd: runtime.cwd, instructionSources };
+      return { thread: thread(params.excludeTurns !== true, { bounded: true }), model: currentModel(), reasoningEffort: currentEffort(), modelProvider, cwd: runtime.cwd, instructionSources };
     }
     if (method === 'thread/read') return { thread: thread(params.includeTurns === true) };
     if (method === 'thread/turns/list' || method === 'thread/items/list') return history().handle(method, params);
@@ -449,10 +456,17 @@ export function configFromEnv(env = process.env) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  let failureCode = 'kimi_start_config_failed';
   try {
-    const server = await startServer(configFromEnv());
+    const config = configFromEnv();
+    failureCode = 'kimi_start_server_failed';
+    const server = await startServer(config);
     const stop = () => { void server.close().catch(() => { process.exitCode = 1; }); };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
-  } catch (error) { console.error(`Kimi app-server startup failed (${String(error?.message ?? error).slice(0, 300)}); check explicit config and private runtime paths.`); process.exitCode = 1; }
+  } catch {
+    // Startup failures can include diagnostics emitted before redaction exists.
+    console.error(`Kimi app-server startup failed (${failureCode}); check explicit config and private runtime paths.`);
+    process.exitCode = 1;
+  }
 }

@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
+import { framedMessageIds } from './delivery.mjs';
 import { isAbsolute } from 'node:path';
 import { isOwnerInput, nativeTurnId, nativeTurnNumber, projectNativeEvent } from './nativeProjection.mjs';
 
@@ -27,6 +28,7 @@ const TIMELINE_INDEX_VERSION = '1';
  * the index lags.
  */
 const INDEXED_SEQ = 'timelineIndexedSeq';
+const RECOVERY_INDEXED_SEQ = 'runtimeRecoveryIndexedSeq';
 /**
  * The owner's original image inputs of one turn, recorded by the adapter
  * before `session/prompt` (`{threadId, turnId, images: [{type: 'localImage',
@@ -82,8 +84,10 @@ export class TimelineStore {
       CREATE TABLE IF NOT EXISTS timeline_event_turns (seq INTEGER PRIMARY KEY, turn_id TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS timeline_event_turn ON timeline_event_turns(turn_id, seq);
       CREATE TABLE IF NOT EXISTS timeline_latest (method TEXT PRIMARY KEY, seq INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS turn_inputs (turn_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS turn_inputs (turn_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS runtime_recovery (seq INTEGER PRIMARY KEY);`);
     this.#backfillTimelineIndex();
+    this.#backfillRuntimeRecovery();
   }
   #prepare(sql) {
     let statement = this.#statements.get(sql);
@@ -119,6 +123,30 @@ export class TimelineStore {
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
+  #backfillRuntimeRecovery() {
+    const maxSeq = this.#prepare('SELECT MAX(seq) AS seq FROM events');
+    const savedMark = this.#prepare('SELECT value FROM store_meta WHERE key=?');
+    const readMax = () => maxSeq.get().seq ?? 0;
+    const readMark = () => Number(savedMark.get(RECOVERY_INDEXED_SEQ)?.value);
+    if (readMark() === readMax()) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const max = readMax();
+      const mark = readMark();
+      if (mark !== max) {
+        const validMark = Number.isSafeInteger(mark) && mark >= 0 && mark < max;
+        if (!validMark) this.db.exec('DELETE FROM runtime_recovery');
+        // Legacy external frame markers survive JSON.stringify. Replay still
+        // validates each matching event in DeliveryQueue.
+        this.#prepare(`INSERT OR IGNORE INTO runtime_recovery
+          SELECT seq FROM events WHERE seq > ? AND (
+            instr(body, '"dsh/tokenUsage"') > 0 OR instr(body, 'EXTERNAL_INPUT_JSON') > 0
+            OR instr(body, '"external_event"') > 0)`).run(validMark ? mark : 0);
+        this.#prepare('INSERT OR REPLACE INTO store_meta VALUES (?, ?)').run(RECOVERY_INDEXED_SEQ, String(max));
+      }
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   #indexEvent(seq, event) {
     const turnId = timelineTurnId(event);
     if (turnId) {
@@ -142,16 +170,30 @@ export class TimelineStore {
     try {
       const seq = Number(this.#prepare('INSERT INTO events(body) VALUES (?)').run(JSON.stringify(event)).lastInsertRowid);
       this.#indexEvent(seq, event);
-      this.#prepare('INSERT OR REPLACE INTO store_meta VALUES (?, ?)').run(INDEXED_SEQ, String(seq));
+      if (event.method === 'dsh/tokenUsage' || (event.method === 'item/completed' && framedMessageIds(event.params?.item).length)) {
+        this.#prepare('INSERT INTO runtime_recovery VALUES (?)').run(seq);
+      }
+      if (this.#batch) this.#batch.indexedSeq = seq;
+      else this.#saveIndexedSeq(seq);
       if (own) this.db.exec('COMMIT');
       return seq;
     } catch (error) { if (own) this.db.exec('ROLLBACK'); throw error; }
+  }
+  #saveIndexedSeq(seq) {
+    const mark = String(seq);
+    this.#prepare('INSERT OR REPLACE INTO store_meta VALUES (?, ?), (?, ?)').run(INDEXED_SEQ, mark, RECOVERY_INDEXED_SEQ, mark);
   }
   /** Legacy full replay. Long-lived callers should prefer the indexed helpers below. */
   replay(after = 0) { return this.db.prepare('SELECT seq, body FROM events WHERE seq>? ORDER BY seq').all(after).map(row => ({ seq: row.seq, ...JSON.parse(row.body) })); }
   /** Streaming replay with bounded memory. */
   *iterate(after = 0) {
     for (const row of this.db.prepare('SELECT seq, body FROM events WHERE seq>? ORDER BY seq').iterate(after)) yield { seq: row.seq, ...JSON.parse(row.body) };
+  }
+  /** Recovery needs token usage and candidate delivery receipts, not regular history items. */
+  *runtimeRecoveryEvents() {
+    const rows = this.#prepare(`SELECT events.seq, events.body FROM runtime_recovery
+      JOIN events ON runtime_recovery.seq=events.seq ORDER BY runtime_recovery.seq`).iterate();
+    for (const row of rows) yield { seq: row.seq, ...JSON.parse(row.body) };
   }
   /**
    * Whether derived timeline indexes exist and cover every event (false for a
@@ -212,6 +254,8 @@ export class TimelineStore {
     });
   }
   nativeCursor(sessionId) {
+    const pending = this.#batch?.sessions.get(sessionId);
+    if (pending) return pending.cursor;
     const row = this.#prepare('SELECT body FROM native_cursors WHERE session_id=?').get(sessionId);
     return row ? JSON.parse(row.body) : null;
   }
@@ -242,7 +286,7 @@ export class TimelineStore {
     this.assertWritable();
     if (this.#batch) {
       const committed = this.#commitOne(record);
-      this.#batch.push(...committed);
+      this.#batch.committed.push(...committed);
       return committed;
     }
     this.db.exec('BEGIN IMMEDIATE');
@@ -267,7 +311,7 @@ export class TimelineStore {
     if (!Array.isArray(records)) throw new Error('Invalid native commit batch');
     if (!records.length) return [];
     this.db.exec('BEGIN IMMEDIATE');
-    this.#batch = [];
+    this.#batch = { committed: [], sessions: new Map(), indexedSeq: null };
     let committed, stop = -1, pending;
     const waits = [];
     try {
@@ -279,8 +323,11 @@ export class TimelineStore {
           stop = index; pending = result; break;
         }
       }
+      // Publish the high-water marks once, within the same durable transaction as their rows.
+      for (const [sessionId, { cursor }] of this.#batch.sessions) this.#saveNativeCursor(sessionId, cursor);
+      if (this.#batch.indexedSeq !== null) this.#saveIndexedSeq(this.#batch.indexedSeq);
       this.db.exec('COMMIT');
-      committed = this.#batch;
+      committed = this.#batch.committed;
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     finally { this.#batch = undefined; }
     if (committed.length) this.onNativeCommitted?.(committed);
@@ -301,11 +348,12 @@ export class TimelineStore {
       || cursor?.version !== 1 || cursor.sessionId !== sessionId || cursor.nativeSeq !== nativeSeq
       || !/^[a-f0-9]{64}$/.test(cursor.hash) || !Array.isArray(updates)) throw new Error('Invalid native commit envelope');
     const committed = [];
-    const saved = this.nativeCursor(sessionId);
+    const pending = this.#batch?.sessions.get(sessionId);
+    const saved = pending ? pending.cursor : this.nativeCursor(sessionId);
     if (!sameCursor(saved, previousCursor)) throw new Error('Stale native cursor CAS');
     if (nativeSeq !== (saved?.nativeSeq ?? -1) + 1) throw new Error('Native commit sequence gap');
-    const lastStart = this.#prepare("SELECT native_turn FROM native_events WHERE session_id=? AND event_type='turn/start' ORDER BY native_seq DESC LIMIT 1").get(sessionId);
-    const turn = nativeTurnNumber(event, lastStart?.native_turn ?? null);
+    const previousTurn = pending ? pending.lastStart : this.#prepare("SELECT native_turn FROM native_events WHERE session_id=? AND event_type='turn/start' ORDER BY native_seq DESC LIMIT 1").get(sessionId)?.native_turn ?? null;
+    const turn = nativeTurnNumber(event, previousTurn);
     const callId = event.type === 'tool/call' ? event.data?.callId : event.type === 'tool/result' ? event.data?.message?.toolCallId : null;
     const call = event.type === 'tool/result' && typeof callId === 'string'
       ? this.#prepare("SELECT body FROM native_events WHERE session_id=? AND event_type='tool/call' AND call_id=? ORDER BY native_seq DESC LIMIT 1").get(sessionId, callId) : undefined;
@@ -325,8 +373,13 @@ export class TimelineStore {
       // notify once per batch), invisible to JSON and deep comparisons.
       committed.push(Object.defineProperty({ seq, ...projectedEvent }, NATIVE_SEQ, { value: nativeSeq }));
     }
-    this.#prepare('INSERT INTO native_cursors VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET body=excluded.body').run(sessionId, JSON.stringify(cursor));
+    if (this.#batch) {
+      this.#batch.sessions.set(sessionId, { cursor, lastStart: event.type === 'turn/start' ? turn : previousTurn });
+    } else this.#saveNativeCursor(sessionId, cursor);
     return committed;
+  }
+  #saveNativeCursor(sessionId, cursor) {
+    this.#prepare('INSERT INTO native_cursors VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET body=excluded.body').run(sessionId, JSON.stringify(cursor));
   }
   /** The newest committed native `tool/call` event of `callId` (redacted as stored), or undefined. */
   nativeToolCall(sessionId, callId) {

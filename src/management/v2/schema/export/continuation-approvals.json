@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:cutex:management-v2:continuation-approvals",
-  "description": "Project continuation approvals share the routing approvals list and invalidation event.",
+  "description": "Continuation resume/stop items for stalled or quota-paused delegations share the routing approvals list and invalidation event.",
   "$defs": {
     "decision": {
       "type": "object",
@@ -120,7 +120,9 @@
         "reason": {
           "enum": [
             "elapsed",
-            "rounds"
+            "rounds",
+            "stall",
+            "quota"
           ]
         },
         "requestedAt": {
@@ -236,6 +238,7 @@
         "id": { "$ref": "#/$defs/approval/properties/id" },
         "revision": { "$ref": "#/$defs/approval/properties/revision" },
         "digest": { "$ref": "#/$defs/approval/properties/digest" },
+        "reason": { "$ref": "#/$defs/approval/properties/reason" },
         "authorityEpoch": { "$ref": "#/$defs/approval/properties/authorityEpoch" },
         "allowedActions": { "$ref": "#/$defs/approval/properties/allowedActions" }
       }
@@ -256,6 +259,24 @@
     "treeContinuation": {
       "type": "object",
       "properties": {
+        "state": {
+          "enum": ["declared", "waiting", "ready", "resuming", "limited", "paused", "cancelled"]
+        },
+        "limitReason": {
+          "enum": [null, "elapsed", "rounds", "stall", "quota"]
+        },
+        "emptyWakes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stallThreshold": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "legacyLimitMigratedAt": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
         "approval": {
           "description": "A view with decision authority can receive a pending approval while resumeContinuation is false.",
           "anyOf": [

@@ -142,6 +142,7 @@ fn local(record: &CutexSessionRecord) -> bool {
             | CutexSessionRuntimeBackend::ClaudeSubscription
             | CutexSessionRuntimeBackend::Dsh
             | CutexSessionRuntimeBackend::Kimi
+            | CutexSessionRuntimeBackend::Antigravity
     )
 }
 fn has_launch_claim(record: &CutexSessionRecord) -> bool {

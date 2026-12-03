@@ -42,6 +42,8 @@ pub fn ask_view(ask: &AskRecord, attempt: u32, gated: bool) -> Value {
         "title": truncate_chars(&ask.title, 120),
         "gated": gated,
     });
+    let images: Vec<_> = ask.body.attachments.iter().filter(|s|s.starts_with("cutex:attachment/")).collect();
+    if !images.is_empty(){ data["ownerImageRefs"]=json!(images); }
     if let Some(previous) = &ask.follow_up_of {
         data["followUpOf"] = json!(previous);
     }
@@ -129,10 +131,11 @@ pub fn results_view_with_stop_answer<'a>(
                     "target": {"id": id, "name": name}, "questionId": question_id, "preview": first})
             }
             // r290 P7
-            ReturnItem::State { ask_id, title, state, failure,notice, .. } => {
+            ReturnItem::State { ask_id, title, state, failure,notice,decided_by, .. } => {
                 let mut row=json!({"kind": "state", "askId": ask_id, "title": title,
                     "target": {"id": id, "name": name}, "state": state, "handlerFailure":failure});
                 if let Some(notice)=notice {row["notice"]=json!(notice);}
+                if let Some(actor)=decided_by {row["decidedBy"]=json!(actor);}
                 row
             }
         };
@@ -195,7 +198,7 @@ mod tests {
                 review: true, flags: vec![], error: None },
             ReturnItem::Question { ask_id: "ask-1".into(), title: "T".into(), target: "Helper".into(),
                 question_id: "q-1".into(), questions: json!([{"question": "Which file?"}]) },
-            ReturnItem::State { ask_id: "ask-2".into(), title: "U".into(), target: "Helper".into(), state: "busy".into(), failure: None,notice:None },
+            ReturnItem::State { ask_id: "ask-2".into(), title: "U".into(), target: "Helper".into(), state: "busy".into(), failure: None,notice:None,decided_by:None },
         ];
         let view = results_view(&items, &|_| None, &|_| Some("done".into()));
         let rows = view["data"]["items"].as_array().unwrap();
@@ -207,7 +210,7 @@ mod tests {
         assert!(view["data"].get("omitted").is_none());
         // Too many items: the tail is omitted and counted.
         let many: Vec<ReturnItem> = (0..200)
-            .map(|n| ReturnItem::State { ask_id: format!("ask-{n}"), title: "x".repeat(100), target: "H".into(), state: "held".into(), failure: None,notice:None })
+            .map(|n| ReturnItem::State { ask_id: format!("ask-{n}"), title: "x".repeat(100), target: "H".into(), state: "held".into(), failure: None,notice:None,decided_by:None })
             .collect();
         let view = results_view(&many, &|_| None, &|_| None);
         assert!(view["data"]["omitted"].as_u64().unwrap() > 0);

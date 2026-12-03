@@ -2349,6 +2349,11 @@ pub enum StorageCommand {
         #[arg(long = "daemon-stopped")]
         daemon_stopped: bool,
     },
+    /// Keep the r297 built-in rewrite templates as owner templates during an upgrade from r297.
+    RewriteTemplatesImport {
+        #[arg(long = "daemon-stopped")]
+        daemon_stopped: bool,
+    },
     /// R1: write the SQLite roster back as the exact previous build's
     /// agent-management-v1.json and hand authority back to it
     RosterExport {

@@ -36,6 +36,11 @@ pub(crate) fn management_request_context() -> ManagementRequestContext {
         promote_quick_chat,
         review_agent_archive,
         execute_agent_archive,
+        settle_project_helper_archive,
+        plan_pa_project_director,
+        prepare_pa_project_director: super::agent_management::prepare_pa_project_director,
+        execute_pa_self_effect: super::pa_self::execute,
+        settle_pa_self_action: super::pa_self::settle,
         owner_archive_action: super::management_archive::api::owner,
         durable_agent_candidates,
         import_durable_agent,
@@ -68,6 +73,7 @@ pub(crate) fn management_request_context() -> ManagementRequestContext {
         update_management_project_presentation,
         execute_management_operator_action,
         execute_management_project_mutation,
+        execute_personal_assistant_project_lifecycle,
         create_human_agent,
         create_human_session,
     }
@@ -568,6 +574,8 @@ pub(super) fn execute_managed_agent_archive(
     invocation: &cutex::agent_management::AgentManagementInvocation,
     request: &cutex::agent_management::ManagedAgentArchiveRequest,
 ) -> Result<cutex::agent_management::AgentArchiveReceipt, cutex::agent_management::AgentManagementError> {
+    cutex::personal_assistants::boundaries::individual_session(request.cutex_session_id.as_str())
+        .map_err(|_|cutex::agent_management::AgentManagementError::Conflict("personal_assistant_lifecycle_managed"))?;
     let path = cutex::session::store::cutex_sessions_path()
         .map_err(|_| cutex::agent_management::AgentManagementError::PersistenceUnavailable)?;
     let provider = management_agent_provider()?;
@@ -575,6 +583,18 @@ pub(super) fn execute_managed_agent_archive(
     cutex::agent_management::with_archive_fence_first(None, || provider.execute_managed_archive(
         invocation, request, &path, &mut super::management_archive::StoppingArchiveRuntime,
     ))
+}
+
+fn settle_project_helper_archive(
+    principal: &cutex::management::control_plane::HumanManagementPrincipal,
+    action: &cutex::agent_management::AgentActionId,
+) -> Result<cutex::agent_management::AgentArchiveReceipt, cutex::agent_management::AgentManagementError> {
+    management_agent_provider()?.settle_project_helper_archive_as_owner(
+        principal, action, &mut super::management_archive::StoppingArchiveRuntime,
+    ).map_err(|error| match error.downcast::<cutex::agent_management::AgentManagementError>() {
+        Ok(error) => error,
+        Err(error) => cutex::agent_management::AgentManagementError::External(format!("{error:#}")),
+    })
 }
 
 fn execute_agent_archive(
@@ -749,6 +769,64 @@ fn claude_launch_defaults(
     Ok(defaults)
 }
 
+/// Resolve a reviewed Director's saved launch defaults before writing the
+/// workspace or an agent row. Uses the owner create paths for both runtimes.
+pub(super) fn plan_pa_project_director(
+    profile: &str,
+    options: &cutex::personal_assistants::project_admin::ProjectDirectorOptions,
+    formal_name: &str,
+    workspace: &std::path::Path,
+) -> anyhow::Result<cutex::agent_management::ManagedAgentSpec> {
+    use cutex::agent_management::ManagedAgentSpec;
+    use cutex::config::new_thread::{LaunchOverrides, ThreadKind};
+    use cutex::profiles::model::CliKind;
+
+    let profile = cutex::config::new_session::resolve_profile_name(profile)?;
+    let account = cutex::profiles::store::account_by_key(&profile)?
+        .ok_or_else(|| anyhow::anyhow!("project Director profile is unavailable"))?;
+    let launch = LaunchOverrides {
+        model: options.model.clone(),
+        reasoning_effort: options.reasoning.clone(),
+        ..Default::default()
+    };
+    let (runtime, model, reasoning, sandbox, approval) = match account.cli_kind {
+        CliKind::Codex => {
+            let plan = super::light_new::human_configuration(Some(&profile), ThreadKind::Agent, Some(&launch))?;
+            ("host", plan.model, plan.reasoning.unwrap_or_default(), plan.sandbox, plan.approval)
+        }
+        CliKind::Claude => {
+            let config = cutex::config::store::load_codez_config_checked()?;
+            let defaults = claude_launch_defaults(&account, &config, Some(&launch))
+                .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+            let effort = defaults.effort.as_ref().map(|effort| effort.as_str());
+            cutex::profiles::claude_models::validate_creation_selection(&account, &defaults.model, effort)?;
+            ("claude_subscription", defaults.model, effort.unwrap_or("default").to_owned(),
+                "danger-full-access".into(), "never".into())
+        }
+        _ => anyhow::bail!("project Director profile must use Native or Claude"),
+    };
+    let cwd = workspace.to_str().ok_or_else(|| anyhow::anyhow!("invalid project workspace path"))?;
+    let cwd = cutex::session::metadata::normalize_session_cwd(cwd);
+    let default_group = cutex::agent_bus::identity::default_agent_group_for(None, &cwd);
+    let spec = ManagedAgentSpec {
+        memory_injection: true,
+        name: formal_name.into(),
+        cwd,
+        profile: Some(profile),
+        runtime_backend: runtime.into(),
+        model,
+        reasoning,
+        permissions: sandbox.clone(),
+        approval_policy: approval,
+        sandbox_mode: sandbox,
+        groups: vec![default_group],
+        expose_to_im: false,
+        pin: false,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
 /// Resolve DSH before either legacy creator or launch configuration runs.
 /// r265: resolve the profile's runtime variant (`variantId`, else its
 /// default) for an owner-created agent / quick chat. `Some(plan)` for every
@@ -773,6 +851,15 @@ fn variant_plan_for_launch(
         error.details = refusal.details;
         error
     })?;
+    if plan.runtime() == &cutex::profiles::model::CliKind::Antigravity {
+        if cutex::management::users::current_principal().is_some_and(|principal| !principal.is_owner()) {
+            return Err(human_agent_validation("antigravity_owner_only", "Antigravity uses the host owner’s personal subscription"));
+        }
+        if launch.is_some_and(|launch| launch.has_permission_overrides() || launch.claude_permission_mode.is_some()) {
+            return Err(human_agent_validation("unsupported_launch_option", "Antigravity uses its own approval policy"));
+        }
+        return Ok(Some(plan));
+    }
     if plan.runtime() == &cutex::profiles::model::CliKind::Kimi {
         // r266: Kimi Code maps the cutex sandbox / approval levels onto its
         // own modes and rules (no OS sandbox); nothing else applies.
@@ -806,7 +893,7 @@ fn variant_plan_for_launch(
 /// DSH (r265) and Kimi Code (r266) variants: ACP-adapter agents whose record
 /// is created before any process starts.
 fn is_acp_plan(plan: &cutex::profiles::runtime_variants::LaunchPlan) -> bool {
-    matches!(plan.runtime(), cutex::profiles::model::CliKind::Dsh | cutex::profiles::model::CliKind::Kimi)
+    matches!(plan.runtime(), cutex::profiles::model::CliKind::Dsh | cutex::profiles::model::CliKind::Kimi | cutex::profiles::model::CliKind::Antigravity)
 }
 
 fn create_acp_profile_variant(
@@ -818,6 +905,12 @@ fn create_acp_profile_variant(
     creator: Option<cutex::session::model::SessionCreatedBy>,
     launch: Option<&cutex::config::new_thread::LaunchOverrides>,
 ) -> anyhow::Result<cutex::session::model::CutexSessionRecord> {
+    if plan.runtime() == &cutex::profiles::model::CliKind::Antigravity {
+        let defaults = account.variants.antigravity_defaults.clone().unwrap_or_default();
+        let model = launch.and_then(|launch| launch.model.clone()).or(defaults.model);
+        let effort = cutex::runtime::antigravity::launch_effort(launch.and_then(|launch| launch.reasoning_effort.clone()), defaults.reasoning_effort);
+        return cutex::runtime::antigravity::create_profile_agent(name, cwd, plan, model, effort, managed, creator);
+    }
     if plan.runtime() == &cutex::profiles::model::CliKind::Kimi {
         let overrides = cutex::runtime::dsh::DshCreateOverrides {
             model: launch.and_then(|launch| launch.model.clone()),
@@ -1177,6 +1270,16 @@ fn create_human_agent_bound(
         .ok_or_else(|| "agent disappeared".to_string())
     };
 
+    if let Some(mode) = request.avatar_mode {
+        let snapshot = current(&id).map_err(|error| incomplete("avatar mode", error))?;
+        mutate_management_v2_session(
+            &id,
+            "cutex/session/metadata/update",
+            serde_json::json!({ "expectedRevision": snapshot.revision, "avatarMode": mode }),
+        )
+        .map_err(|error| incomplete("avatar mode", error.message))?;
+    }
+
     // 3. Visible to every client.
     let snapshot = current(&id).map_err(|error| incomplete("visibility", error))?;
     if !snapshot.exposed {
@@ -1517,6 +1620,18 @@ pub(super) fn execute_management_project_mutation(
     cutex::management::control_plane::HumanManagementProjectMutationReceipt,
     cutex::agent_management::AgentManagementError,
 > {
+    cutex::personal_assistants::boundaries::project_mutation(request).map_err(|e| {
+        if e.is::<cutex::personal_assistants::Fault>() {
+            cutex::agent_management::AgentManagementError::Conflict("personal_assistant_lifecycle_managed")
+        } else {cutex::agent_management::AgentManagementError::PersistenceUnavailable}
+    })?;
+    execute_personal_assistant_project_lifecycle(principal,request)
+}
+
+fn execute_personal_assistant_project_lifecycle(
+    principal:&cutex::management::control_plane::HumanManagementPrincipal,
+    request:&cutex::management::control_plane::HumanManagementProjectMutationRequest,
+)->Result<cutex::management::control_plane::HumanManagementProjectMutationReceipt,cutex::agent_management::AgentManagementError> {
     management_agent_provider()?.execute_project_mutation_for_management(principal, request)
 }
 
@@ -1668,7 +1783,7 @@ pub(super) fn mutate_management_v2_session(
 
 /// [`mutate_management_v2_session`] with the store commit injected (tests
 /// put a concurrent writer between the read and the commit).
-fn mutate_management_v2_session_using(
+pub(super) fn mutate_management_v2_session_using(
     cutex_session_id: &str,
     method: &str,
     params: serde_json::Value,
@@ -1813,6 +1928,19 @@ fn guard_dsh_session_mutation(
         }
         _ => Ok(()),
     }
+}
+
+fn session_metadata_result(record: &CutexSessionRecord) -> serde_json::Value {
+    serde_json::json!({
+        "cutexSessionId": record.cutex_session_id,
+        "displayName": cutex::session::metadata::cutex_session_presented_name(record),
+        "displayNameOverride": record.display_name_override,
+        "note": record.note,
+        "avatar": record.avatar,
+        "avatarPicture": cutex::session::model::session_avatar_picture(record),
+        "avatarMode": record.avatar_mode,
+        "badge": record.badge,
+    })
 }
 
 fn apply_management_v2_session_mutation(
@@ -2110,26 +2238,48 @@ fn apply_management_v2_session_mutation(
             }
             serde_json::json!({ "groups": record.agent_groups })
         }
+        cutex::management::v2::session_avatars::INTERNAL_METHOD => {
+            let sha = params["version"].as_str()
+                .filter(|tag| cutex::session::model::is_session_avatar_picture_tag(tag))
+                .ok_or_else(|| session_mutation_invalid("invalid picture version"))?;
+            metadata_before = Some(record.clone());
+            record.avatar_picture_sha256 = Some(sha.to_owned());
+            record.avatar_mode = Some(cutex::session::model::CutexSessionAvatarMode::Fixed);
+            session_metadata_result(record)
+        }
         "cutex/session/metadata/update" => {
-            // Fenced per field: refused only when a field it writes changed
-            // after the client's revision (r252).
-            if let Some(expected) = optional_expected_revision(params)? {
-                if !cutex::session::metadata::metadata_patch_fence_holds(record, expected, params) {
+            let mut effective = std::borrow::Cow::Borrowed(params);
+            let echo = params.get("avatar").is_some_and(cutex::session::model::is_session_avatar_picture);
+            let echo_fallback = record.avatar_picture_sha256.is_some()
+                && params.get("avatar").is_some_and(|avatar| *avatar == serde_json::json!(record.avatar))
+                && ["displayName", "note", "badge"].iter().any(|key| params.get(key).is_some());
+            if echo || echo_fallback {
+                let patch = effective.to_mut().as_object_mut().expect("validated metadata object");
+                patch.remove("avatar");
+                if patch.get("avatarMode").is_some_and(|mode| {
+                    *mode == serde_json::json!(record.avatar_mode)
+                        || (echo && (mode.is_null() || mode == "fixed"))
+                }) {
+                    patch.remove("avatarMode");
+                }
+                if patch.keys().all(|key| key == "expectedRevision") {
+                    let mut result = session_metadata_result(record);
+                    result["revision"] = serde_json::json!(record.durable_revision());
+                    result["metadataUnchanged"] = serde_json::json!(true);
+                    return Ok(SessionMutationAttempt::Committed(result));
+                }
+            }
+
+            // Fenced per field. Echoed read data cannot modify the picture.
+            if let Some(expected) = optional_expected_revision(&effective)? {
+                if !cutex::session::metadata::metadata_patch_fence_holds(record, expected, &effective) {
                     return Err(session_revision_conflict(expected, record.durable_revision()));
                 }
             }
             metadata_before = Some(record.clone());
-            cutex::session::metadata::apply_session_metadata_patch(record, params)
+            cutex::session::metadata::apply_session_metadata_patch(record, &effective)
                 .map_err(session_mutation_invalid_error)?;
-            serde_json::json!({
-                "cutexSessionId": record.cutex_session_id,
-                "displayName": cutex::session::metadata::cutex_session_presented_name(record),
-                "displayNameOverride": record.display_name_override,
-                "note": record.note,
-                "avatar": record.avatar,
-                "avatarMode": record.avatar_mode,
-        "badge": record.badge,
-            })
+            session_metadata_result(record)
         }
         "cutex/session/visibility/show" => {
             record.exposed_to_backend = true;
@@ -2225,6 +2375,14 @@ fn archive_management_v2_session(
         Ok((key, record))
     };
     let (key, record) = load()?;
+    if cutex::personal_assistants::lifecycle::protects_session(&key,Some(&record))
+        .map_err(session_mutation_persistence_error)? {
+        return Err(UserInputExecutionError {
+            stage:"route".into(),code:"personal_assistant_lifecycle_managed".into(),
+            message:"Archive or restore the whole Personal Assistant from its settings.".into(),
+            retryable:false,details:serde_json::json!({"cutexSessionId":key}),outcome_unknown:false,
+        });
+    }
     if let Some(expected) = optional_expected_revision(params)? {
         if expected != record.durable_revision() {
             return Err(session_revision_conflict(expected, record.durable_revision()));
@@ -2561,6 +2719,7 @@ pub(crate) fn automatic_online_management_v2_session(
 // r290 P5: the owner authorized this schedule; use the existing automatic
 // pause-fenced start or exact owner-reviewed relaunch, never a new profile/review.
 pub(crate) fn scheduled_online_management_v2_session(id: &str, run_id: &str) -> anyhow::Result<()> {
+    use cutex::schedules::runtime::RuntimeOnlineFailure;
     // The scheduler's check may predate an owner stop. Recheck at this entry;
     // both actual start adapters also recheck under their provider start fence.
     if cutex::asks::store::AskStore::open_default()?.inspect(|state| state.owner_offline.contains(id))? {
@@ -2569,16 +2728,24 @@ pub(crate) fn scheduled_online_management_v2_session(id: &str, run_id: &str) -> 
     let record = cutex::session::store::shared_session_row(id)?.ok_or_else(|| cutex::schedules::runtime::Unavailable("target agent disappeared".into()))?;
     anyhow::ensure!(!cutex::agent_management::agent_execution_blocked(&record), cutex::schedules::runtime::Unavailable("target agent is archived".into()));
     let result = if record.explicit_launch.is_some() {
-        relaunch_reviewed_management_v2_session(id, &format!("owner-schedule:{run_id}"))
+        relaunch_reviewed_management_v2_session_using(id, &format!("owner-schedule:{run_id}"), true)
     } else {
         automatic_online_management_v2_session(id)
     };
     match result {
         Ok(value) if value["status"] == "online" => Ok(()),
-        Ok(_) => anyhow::bail!("scheduled target did not become online"),
+        Ok(_) => Err(anyhow::Error::new(RuntimeOnlineFailure::StartFailed)
+            .context("scheduled target did not become online")),
         Err(error) if error.code == "owner_stopped" || error.message.starts_with("ownerStopped:") => Err(cutex::schedules::runtime::OwnerStopped.into()),
         Err(error) if error.code == "agent_paused" || error.message.contains("agent_paused:") => Err(cutex::schedules::runtime::Paused.into()),
-        Err(error) => anyhow::bail!("{}: {}", error.code, error.message),
+        Err(error) => {
+            if let Some(reason) = RuntimeOnlineFailure::from_code(&error.code) {
+                Err(anyhow::Error::new(reason).context(error.message))
+            } else {
+                Err(anyhow::Error::new(RuntimeOnlineFailure::StartFailed)
+                    .context(format!("{}: {}", error.code, error.message)))
+            }
+        }
     }
 }
 
@@ -2655,7 +2822,7 @@ fn online_management_v2_session_inner(
         // explicit-launch agent, but reconnect to its live exact binding.
         return reconnect_live_explicit_runtime(&key);
     };
-    start_explicit_runtime(&key, &params, |key| {
+    start_explicit_runtime(&key, &params, false, |key| {
         let review: StockRuntimeReview = serde_json::from_value(explicit_launch_operation(
             owner,
             &ExplicitLaunchRequest::ReviewRuntime {
@@ -2690,6 +2857,14 @@ pub(crate) fn relaunch_reviewed_management_v2_session(
     id: &str,
     requester: &str,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
+    relaunch_reviewed_management_v2_session_using(id, requester, false)
+}
+
+fn relaunch_reviewed_management_v2_session_using(
+    id: &str,
+    requester: &str,
+    defer_busy: bool,
+) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
     let result = (|| {
         let store = load_cutex_session_store().map_err(session_mutation_persistence_error)?;
         let key = cutex::session::service::cutex_session_key_for_user_id(&store, id)
@@ -2701,7 +2876,7 @@ pub(crate) fn relaunch_reviewed_management_v2_session(
         cutex::session::store::repair_cutex_session_permission_alias(&key)
             .map_err(session_mutation_persistence_error)?;
         let mut reviewed_action = None;
-        let mut result = start_explicit_runtime(&key, &serde_json::json!({"openVisibleTerminal": false}), |key| {
+        let mut result = start_explicit_runtime(&key, &serde_json::json!({"openVisibleTerminal": false}), defer_busy, |key| {
             use cutex::agent_management::REVIEWED_RELAUNCH_ACTION_PREFIX as PREFIX;
             let action_id = cutex::agent_management::AgentActionId::new(format!(
                 "{PREFIX}{requester}:{}",
@@ -2719,6 +2894,11 @@ pub(crate) fn relaunch_reviewed_management_v2_session(
                 &action_id,
                 &mut runtime,
             )?;
+            if receipt.stage == cutex::agent_management::StockRuntimeStage::Abandoned {
+                if let (Some(reason), Some(detail)) = (runtime.readiness_failure, receipt.error.as_ref()) {
+                    return Err(anyhow::Error::new(reason).context(detail.clone()));
+                }
+            }
             reviewed_action = Some(reviewed);
             Ok(receipt)
         })?;
@@ -2740,6 +2920,7 @@ pub(crate) fn relaunch_reviewed_management_v2_session(
 fn start_explicit_runtime(
     key: &str,
     params: &serde_json::Value,
+    defer_busy: bool,
     launch: impl FnOnce(&str) -> anyhow::Result<cutex::agent_management::StockRuntimeReceipt>,
 ) -> Result<serde_json::Value, cutex::management::v2::user_input::UserInputExecutionError> {
     use cutex::agent_management::{StockRuntimeReceipt, StockRuntimeStage};
@@ -2747,10 +2928,22 @@ fn start_explicit_runtime(
     let lane = cutex::management::v2::user_input::session_input_lock(&key)
         .map_err(session_mutation_invalid_error)?;
     let mutation_lane: &'static OperationLane = MANAGEMENT_V2_SESSION_MUTATION_LOCK.get_or_init(OperationLane::new);
-    let operation_reservation = lane.reserve().map_err(|error| session_mutation_invalid_error(error.into()))?;
-    let mutation_guard = mutation_lane
-        .lock()
-        .map_err(|_| session_mutation_invalid("management v2 session mutation lock poisoned"))?;
+    fn reserve(lane: &OperationLane, defer_busy: bool) -> Result<
+        cutex::management::v2::session_coordination::OperationReservation<'_>,
+        cutex::management::v2::user_input::UserInputExecutionError,
+    > {
+        use cutex::management::v2::session_coordination::ReservationError;
+        use cutex::schedules::runtime::RuntimeOnlineFailure;
+        let result = if defer_busy { lane.try_lock() } else { lane.reserve() };
+        result.map_err(|error| match error {
+            ReservationError::WouldBlock => runtime_mutation_error(
+                anyhow::Error::new(RuntimeOnlineFailure::RegistrationBusy).context(error),
+            ),
+            _ => session_mutation_invalid_error(error.into()),
+        })
+    }
+    let operation_reservation = reserve(&lane, defer_busy)?;
+    let mutation_guard = reserve(mutation_lane, defer_busy)?;
     let current = load_cutex_session_store().map_err(session_mutation_persistence_error)?;
     let generation = current
         .sessions
@@ -3501,6 +3694,16 @@ fn pinned_selection_error(error: &anyhow::Error) -> Option<cutex::management::v2
 fn runtime_mutation_error(
     error: anyhow::Error,
 ) -> cutex::management::v2::user_input::UserInputExecutionError {
+    if let Some(reason) = cutex::schedules::runtime::RuntimeOnlineFailure::from_error(&error) {
+        return cutex::management::v2::user_input::UserInputExecutionError {
+            stage: "runtime".into(),
+            code: reason.code().into(),
+            message: format!("{error:#}"),
+            retryable: true,
+            outcome_unknown: false,
+            details: serde_json::json!({}),
+        };
+    }
     if let Some(refusal) = error.downcast_ref::<cutex::management::v2::feature_profiles::AgentRefusal>() {
         return refusal.user_input_error();
     }
@@ -3991,7 +4194,13 @@ fn forward_management_native_request(
         return super::app_server_runtime::verify_native_child_principal(&principal)
             .map(serde_json::Value::Bool).map_err(|error|ManagementNativeForwardError::BeforeForward(error.to_string()));
     }
+    let mut message = message;
+    let expected_generation = message.as_object_mut()
+        .and_then(|object| object.remove("_cutexMemberSettingsGeneration"))
+        .and_then(|value| value.as_u64());
     with_native_mutation_reservation(cutex_session_id, message, |message| {
+        let annotate_model_list = message["method"] == "model/list";
+
         if message["method"]=="turn/interrupt" {
             if let Some(thread)=message["params"]["threadId"].as_str() {
                 super::asks_runtime::revoke_internal_interrupt(cutex_session_id,thread)
@@ -4029,14 +4238,20 @@ fn forward_management_native_request(
         }
         let manager = selected_native_manager(cutex_session_id)
             .map_err(|error| ManagementNativeForwardError::BeforeForward(format!("{error:#}")))?;
-        let handle = match &effort_selection {
-            Some(selection) => manager.handle_for_generation(cutex_session_id, selection.generation)
+        let generation = expected_generation.or_else(|| effort_selection.as_ref().map(|value| value.generation));
+        let handle = match generation {
+            Some(generation) => manager.handle_for_generation(cutex_session_id, generation)
                 .map_err(|error| format!("{error:#}")),
             None => manager.handle(cutex_session_id).map_err(|error| format!("{error:#}")),
         }.map_err(ManagementNativeForwardError::BeforeForward)?;
-        let mut response = handle
-            .request_raw_message(message)
-            .map_err(|error| match error {
+        let response = if expected_generation.is_some() {
+            // The Director mutation can hold the roster authority fence while
+            // Native applies its settings. Bound that wait on a silent runtime.
+            handle.request_raw_message_with_timeout(message, std::time::Duration::from_secs(3))
+        } else {
+            handle.request_raw_message(message)
+        };
+        let mut response = response.map_err(|error| match error {
                 AppServerClientError::RequestIdInUse(message) => {
                     ManagementNativeForwardError::NativeRequestIdInUse(message)
                 }
@@ -4078,6 +4293,33 @@ fn forward_management_native_request(
             save.map_err(|error| ManagementNativeForwardError::OutcomeUnknown(format!(
                 "Native accepted effort selection but its session defaults could not be saved: {error:#}"
             )))?;
+        }
+        if annotate_model_list {
+            let status = manager.status(cutex_session_id).ok().flatten();
+            let exists = response.pointer("/result/data").and_then(serde_json::Value::as_array)
+                .is_some_and(|rows| rows.iter().any(|row|
+                    row["serviceTiers"].as_array().is_some_and(|tiers| !tiers.is_empty())
+                    || row["additionalSpeedTiers"].as_array().is_some_and(|tiers| !tiers.is_empty())
+                ));
+            if exists {
+                let thread = status.as_ref().map(|status| status.thread_id.as_str());
+                let policy_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let read = |method: &str, params: serde_json::Value| {
+                    handle.request_raw_message_until(serde_json::json!({
+                        "id": uuid::Uuid::new_v4().to_string(), "method": method, "params": params
+                    }), policy_deadline).ok().and_then(|mut raw| raw.as_object_mut().and_then(|o| o.remove("result")))
+                };
+                let requirements = read("configRequirements/read", serde_json::json!({}));
+                let features = read("experimentalFeature/list", serde_json::json!({"threadId":thread,"limit":200}));
+                cutex::management::v2::member_settings::annotate_available_tiers(
+                    &mut response, requirements.as_ref(), features.as_ref(),
+                    status.as_ref().is_some_and(|status| status.claude_diagnostics.is_some()),
+                );
+            } else {
+                cutex::management::v2::member_settings::annotate_available_tiers(
+                    &mut response, None, None, false,
+                );
+            }
         }
         if !passive_notes.is_empty() {
             response["passiveNotes"] = serde_json::json!(passive_notes);
@@ -4608,7 +4850,7 @@ mod tests {
             let result=provider.with_automatic_runtime_start(&session,||{
                 asks.with_state(|s|{
                     let ctx=RoutingContext{project_id:"automatic-project".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
-                    p::pause(s,&ctx,&p::PauseRequest{action_id:"late-pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members},
+                    p::pause(s,&ctx,&p::PauseRequest{action_id:"late-pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members, note: None },
                         &p::Membership{revision:0,members:[id.into()].into(),excluded:Default::default()},"test-host",chrono::Utc::now()).unwrap();
                 })?;Ok(())
             });
@@ -4657,7 +4899,7 @@ mod tests {
         let project=format!("review-{}",uuid::Uuid::new_v4());
         store.with_state(|s|{
             let ctx=RoutingContext{project_id:project.clone(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
-            p::pause(s,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members},
+            p::pause(s,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members, note: None },
                 &p::Membership{revision:0,members:[session.clone()].into(),excluded:Default::default()},"test-host",chrono::Utc::now()).unwrap();
         }).unwrap();
         let review=serde_json::json!({"method":"review/start","params":{"threadId":"thread","target":{"type":"uncommittedChanges"}}});
@@ -6087,6 +6329,91 @@ while True:
         assert_eq!(fixed["avatar"]["value"], "F");
     }
 
+    #[test]
+    fn session_avatar_picture_put_persists_and_emits_metadata() {
+        use base64::Engine;
+        use std::io::Cursor;
+        use cutex::management::v2::contract_validation::validate_cutex_event_message;
+        use cutex::management::v2::repository::{management_v2_repository, ReplayQuery};
+
+        let _home = IsolatedTestHome::new("picture-avatar-http").unwrap();
+        let id = "cutex.00000000-0000-0000-0000-0000000000b7";
+        save_cas_fixture(id, "cutex.picture-bystander");
+        let legacy = mutate_management_v2_session(id, "cutex/session/metadata/update",
+            json!({"avatar":{"kind":"emoji","value":"F"}})).unwrap();
+        let initial = legacy["revision"].as_u64().unwrap();
+        assert!(cutex::management::v2::contract_validation::validate_cutex_request(&json!({
+            "requestId":"internal","method":cutex::management::v2::session_avatars::INTERNAL_METHOD,
+            "params":{"expectedRevision":initial,"version":"0".repeat(64)},
+        })).is_err());
+        let image = |color: [u8; 4]| {
+            let rgba = image::RgbaImage::from_pixel(32, 32, image::Rgba(color));
+            let mut buffer = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(rgba).write_to(&mut buffer, image::ImageFormat::Png).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(buffer.into_inner())
+        };
+        let request = |revision, data| {
+            let raw = serve_v2_body_once("PUT", &format!("/v2/sessions/{id}/avatar"),
+                Some("root-test"), serde_json::to_vec(&json!({
+                    "expectedRevision":revision,"contentType":"image/png","data":data,
+                })).unwrap());
+            let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+            (headers.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap(),
+                serde_json::from_str::<serde_json::Value>(body).unwrap())
+        };
+        let first_image = image([32, 100, 120, 255]);
+        let (status, first) = request(initial, &first_image);
+        assert_eq!(status, 200, "{first}");
+        cutex::management::v2::schema_export::validator("sessions", "sessionAvatarPictureResult")
+            .unwrap().validate(&first).unwrap();
+        assert_eq!(first["avatarMode"], "fixed");
+        assert_eq!(first["avatar"]["kind"], "picture");
+        assert_eq!(first["avatar"]["version"], first["avatar"]["value"]);
+        assert_eq!(first["revision"], initial + 1);
+        assert_eq!(request(initial + 1, &first_image), (200, first.clone()));
+        let second_image = image([16, 62, 113, 255]);
+        let (status, conflict) = request(initial, &second_image);
+        assert_eq!(status, 409);
+        assert_eq!(conflict["error"]["code"], "revision_conflict");
+        assert_eq!(conflict["error"]["details"], json!({
+            "revision": initial + 1, "expectedRevision": initial,
+            "currentRevision": initial + 1, "resyncRequired": true,
+        }));
+        cutex::management::v2::schema_export::validator("sessions", "sessionAvatarPictureConflictDetails")
+            .unwrap().validate(&conflict["error"]["details"]).unwrap();
+        let (status, second) = request(initial + 1, &second_image);
+        assert_eq!(status, 200, "{second}");
+        assert_ne!(second["avatar"]["version"], first["avatar"]["version"]);
+        let record = load_cutex_session_store().unwrap().sessions[id].clone();
+        assert_eq!(record.avatar.as_ref().unwrap().value, "F");
+        assert_eq!(cutex::session::model::session_avatar_picture(&record).as_ref(), Some(&second["avatar"]));
+        let directory = cutex::asks::directory::Directory::load().unwrap();
+        assert_eq!(directory.agents[id].avatar_picture.as_ref(), Some(&second["avatar"]));
+        let ignored = mutate_management_v2_session(id, "cutex/session/metadata/update", json!({
+            "expectedRevision":initial,"avatar":first["avatar"],"avatarMode":"fixed",
+        })).unwrap();
+        assert_eq!(ignored["revision"], initial + 2);
+        assert_eq!(ignored["metadataUnchanged"], true);
+        assert_eq!(ignored["avatar"], json!({"kind":"emoji","value":"F"}));
+        assert_eq!(ignored["avatarPicture"], second["avatar"]);
+        let replay = management_v2_repository().unwrap().page(ReplayQuery {
+            cutex_session_id: Some(id.into()), ..Default::default()
+        }).unwrap();
+        assert_eq!(replay.events.len(), 2);
+        for event in replay.events {
+            let message = event.cutex.unwrap();
+            assert_eq!(message.params["avatar"], json!({"kind":"emoji","value":"F"}));
+            assert_eq!(message.params["avatarPicture"]["kind"], "picture");
+            validate_cutex_event_message(&json!({
+                "method":message.method, "params":message.params,
+            })).unwrap();
+        }
+        let cleared = mutate_management_v2_session(id, "cutex/session/metadata/update",
+            json!({"expectedRevision":initial+2,"avatarMode":"inherit"})).unwrap();
+        assert!(cleared["avatar"].is_null());
+        assert!(load_cutex_session_store().unwrap().sessions[id].avatar_picture_sha256.is_none());
+    }
+
     /// Public HTTP handler -> production context/mutation -> private SQLite
     /// store -> HTTP result and replayed durable event. No mutation test double.
     #[test]
@@ -6137,7 +6464,7 @@ while True:
             let status = headers.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
             (status, serde_json::from_str::<serde_json::Value>(body).unwrap())
         };
-        let badge = json!({"text": "A", "tint": "blue"});
+        let badge = json!({"text": "A", "tint": "#12abef"});
         let mut revision = initial;
         for (index, (request_id, patch, expected_badge, expected_note)) in [
             ("badge-set", json!({"badge": badge}), badge.clone(), serde_json::Value::Null),

@@ -45,19 +45,59 @@ const fn rule(tool: &'static str, audience: Audience) -> ToolRule {
 
 /// The role → tool table for the `cutex` MCP server.
 pub const CUTEX_TOOL_RULES: &[ToolRule] = &[
+    rule(crate::launch::scoped_mcp::registered::AGENT_TOOL, Audience::ProjectDirectors),
+    rule("pa_file_write_check", Audience::PersonalAssistant),
     rule("pa_self", Audience::PersonalAssistant),
+    rule("pa_brief_read", Audience::PersonalAssistant),
+    rule("pa_brief_write", Audience::PersonalAssistant),
+    rule("pa_owner_notes_read", Audience::PersonalAssistant),
+    rule("pa_project_list", Audience::PersonalAssistant),
     rule("pa_project_read", Audience::PersonalAssistant),
+    rule(crate::personal_assistants::project_activity::NAME, Audience::PersonalAssistant),
+    rule("pa_project_manage", Audience::PersonalAssistant),
+    rule("pa_project_roles", Audience::PersonalAssistant),
+    rule(crate::personal_assistants::director_runtime::NAME, Audience::PersonalAssistant),
+    rule("pa_project_action_status", Audience::PersonalAssistant),
+    rule(crate::personal_assistants::standalone::SEARCH, Audience::PersonalAssistant),
+    rule(crate::personal_assistants::standalone::PREVIEW, Audience::PersonalAssistant),
+    rule(crate::personal_assistants::standalone::ARCHIVE, Audience::PersonalAssistant),
+    rule(crate::personal_assistants::standalone::BATCH, Audience::PersonalAssistant),
+    rule(crate::personal_assistants::profile_access::READ, Audience::PersonalAssistant),
+    rule(crate::personal_assistants::profile_access::SUGGEST, Audience::PersonalAssistant),
+    rule(crate::personal_assistants::profile_access::CREDITS, Audience::PersonalAssistant),
+    rule(crate::personal_assistants::profile_access::RESET, Audience::PersonalAssistant),
+    rule("pa_owner_instruction_read", Audience::PersonalAssistant),
+    rule("pa_schedule_manage", Audience::PersonalAssistant),
+    rule("pa_schedule_list", Audience::PersonalAssistant),
+    rule("pa_schedule_read", Audience::PersonalAssistant),
+    rule("pa_schedule_history", Audience::PersonalAssistant),
+    rule("pa_brief_schedule_set", Audience::PersonalAssistant),
+    rule("pa_self_action", Audience::PersonalAssistant),
+    rule("pa_self_action_read", Audience::PersonalAssistant),
     rule("pa_request_prepare", Audience::PersonalAssistant),
+    rule("pa_contact_inbox", Audience::PersonalAssistant),
+    rule("pa_contact_reply", Audience::PersonalAssistant),
+    rule("pa_communication_send", Audience::PersonalAssistant),
+    rule("pa_communication_inbox", Audience::PersonalAssistant),
+    rule("pa_communication_read", Audience::PersonalAssistant),
+    rule("pa_communication_respond", Audience::PersonalAssistant),
+    rule("director_contact_assistant", Audience::ProjectDirectors),
+    rule("director_contact_receipt", Audience::ProjectDirectors),
     rule("pa_request_revise", Audience::PersonalAssistant),
     rule("pa_request_list", Audience::PersonalAssistant),
     rule("pa_request_read", Audience::PersonalAssistant),
+    rule("pa_request_verify", Audience::PersonalAssistant),
+    rule("pa_request_followup_set", Audience::PersonalAssistant),
+    rule("pa_request_cancel", Audience::PersonalAssistant),
     rule("pa_memory_search", Audience::PersonalAssistant),
     rule("pa_memory_write", Audience::PersonalAssistant),
     rule("pa_agenda_read", Audience::PersonalAssistant),
     rule("pa_reminder_set", Audience::PersonalAssistant),
     rule("pa_reminder_cancel", Audience::PersonalAssistant),
     rule("director_request_list", Audience::ProjectDirectors),
+    rule("director_request_image_read", Audience::ProjectDirectors),
     rule("director_request_respond", Audience::ProjectDirectors),
+    rule("director_request_stop_ack", Audience::ProjectDirectors),
     rule("browser_list", Audience::Everyone),
     rule("browser_read", Audience::Everyone),
     rule("browser_find", Audience::Everyone),
@@ -66,6 +106,7 @@ pub const CUTEX_TOOL_RULES: &[ToolRule] = &[
     rule("browser_screenshot", Audience::Everyone),
     rule("browser_release", Audience::Everyone),
     rule("browser_open", Audience::Everyone),
+    rule("browser_identities", Audience::Everyone),
     rule("browser_claim", Audience::Everyone),
     rule("browser_visit", Audience::Everyone),
     rule("browser", Audience::Everyone),
@@ -102,6 +143,8 @@ pub const CUTEX_TOOL_RULES: &[ToolRule] = &[
     rule("artifact_publish", Audience::Everyone),
     rule("artifact_list", Audience::Everyone),
     rule("artifact_read", Audience::Everyone),
+    rule("mention_grant_list", Audience::Everyone),
+    rule("mention_grant_reshare", Audience::Everyone),
     rule("profile_list", Audience::ProjectManagers), // r290 P12.
     // Workflows (W1): an approved script fans out to one-shot step agents.
     // Step sessions are refused server-side (one level only).
@@ -128,6 +171,7 @@ pub const CUTEX_TOOL_RULES: &[ToolRule] = &[
     rule("agent_archive", Audience::ProjectManagers),
     rule("agent_restore", Audience::ProjectManagers),
     rule("member_runtime", Audience::ProjectManagers),
+    rule("member_settings", Audience::ProjectDirectors),
     rule("member_replace", Audience::ProjectManagers),
     // Agent → owner messages (docs/research/owner-notify.md).
     rule("owner_notify", Audience::OwnerFacing),
@@ -236,6 +280,18 @@ pub fn search_tool_enabled(cutex_session_id: &str) -> bool {
     session_record(cutex_session_id).is_some_and(|record| crate::agent_bus::web_search::enabled_for_record(&record))
 }
 
+fn registered_mcp_visible(roles: Option<AgentRoles>, assistant: bool) -> bool {
+    assistant || roles.is_some_and(|roles| roles.director)
+}
+
+fn project_registered_mcp(list: &mut Value, roles: Option<AgentRoles>, assistant: bool) {
+    use crate::launch::scoped_mcp::registered::{AGENT_TOOL, tool_definition};
+    let Some(tools) = list["tools"].as_array_mut() else { return };
+    tools.retain(|tool| tool["name"] != AGENT_TOOL);
+    if registered_mcp_visible(roles, assistant) {
+        tools.push(tool_definition());
+    }
+}
 /// The cutex MCP `tools/list` result for one agent: filtered by its roles, or
 /// every tool when the roles cannot be read (fail open for visibility only;
 /// every call is still authorised server-side).
@@ -246,7 +302,8 @@ pub fn tools_list_for_session(cutex_session_id: &str) -> Value {
     let runtime = if claude { crate::asks::tools::ToolRuntime::Claude } else { crate::asks::tools::ToolRuntime::Codex };
     let wait = delegation_wait_enabled(cutex_session_id);
     let mut list = crate::agent_bus::mcp::tools_for(runtime, wait);
-    if let Some(names) = assistant_tools(cutex_session_id) {
+    let assistant = assistant_tools(cutex_session_id);
+    if let AssistantTools::Restricted(names) = assistant {
         retain_tools(&mut list, &names);
         return list;
     }
@@ -262,7 +319,8 @@ pub fn tools_list_for_session(cutex_session_id: &str) -> Value {
         retain_tools(&mut list, &allowed);
         return list;
     }
-    if let Ok(roles) = roles_for_session(cutex_session_id) {
+    let roles = roles_for_session(cutex_session_id).ok();
+    if let Some(roles) = roles {
         let audience = crate::config::owner_notify::current().tool_audience;
         let allowed: Vec<String> = tool_names_for_audience(roles, &audience)
             .into_iter()
@@ -276,6 +334,11 @@ pub fn tools_list_for_session(cutex_session_id: &str) -> Value {
     if !search {
         retain_tools_except(&mut list, &[crate::agent_bus::web_search::TOOL]);
     }
+    if matches!(assistant, AssistantTools::NormalAgent) {
+        list["tools"].as_array_mut().expect("tool list").extend(crate::personal_assistants::tools::definitions()
+            .into_iter().filter(|tool|crate::personal_assistants::tools::ASSISTANT.contains(&tool["name"].as_str().unwrap_or(""))));
+    }
+    project_registered_mcp(&mut list, roles, matches!(assistant, AssistantTools::NormalAgent));
     list
 }
 
@@ -400,11 +463,15 @@ fn owned_session(cutex_session_id: &str) -> bool {
 fn session_record(cutex_session_id: &str) -> Option<crate::session::model::CutexSessionRecord> { crate::session::store::shared_session_row(cutex_session_id).ok()?.map(|record| (*record).clone())
 }
 
-/// Whether `cutex_session_id` is offered `delegation_wait`: its profile's
-/// `delegationWait`, else on for Codex and off for Claude runtimes. When the
-/// stores cannot be read: on (visibility only; waiting is never required).
+/// Personal Assistants always receive delegation results asynchronously.
+/// Other agents use their profile's `delegationWait` setting, with the
+/// existing runtime defaults.
 pub fn delegation_wait_enabled(cutex_session_id: &str) -> bool {
-    let Some(record) = session_record(cutex_session_id) else {
+    let record = session_record(cutex_session_id);
+    if crate::personal_assistants::host::assistant_session(cutex_session_id, record.as_ref()) {
+        return false;
+    }
+    let Some(record) = record else {
         return true;
     };
     let claude = record.runtime_backend == crate::session::model::CutexSessionRuntimeBackend::ClaudeSubscription;
@@ -450,7 +517,7 @@ pub fn roles_from(
 /// Load the stores and compute the roles of one durable session.
 pub fn roles_for_session(cutex_session_id: &str) -> anyhow::Result<AgentRoles> {
     let snapshot = crate::agent_management::AgentManagementStore::open_default()?
-        .snapshot()
+        .snapshot_shared()
         .map_err(anyhow::Error::new)?;
     Ok(roles_from(Some(&snapshot), cutex_session_id))
 }
@@ -463,7 +530,8 @@ pub const LEGACY_ALLOWED: &[&str] = &[crate::asks::tools::DOCUMENT_READ];
 
 /// `POST /api/mcp/v1/toolset` response body for a resolved caller.
 pub fn toolset_response(cutex_session_id: &str, roles: AgentRoles) -> Value {
-    if let Some(names) = assistant_tools(cutex_session_id) {
+    let assistant = assistant_tools(cutex_session_id);
+    if let AssistantTools::Restricted(names) = assistant {
         return serde_json::json!({"ok":true,"cutex_session_id":cutex_session_id,"tools":names,"roles":roles});
     }
     let wait = delegation_wait_enabled(cutex_session_id);
@@ -481,13 +549,20 @@ pub fn toolset_response(cutex_session_id: &str, roles: AgentRoles) -> Value {
         });
     }
     let audience = crate::config::owner_notify::current().tool_audience;
-    let tools: Vec<&str> = tool_names_for_audience(roles, &audience)
+    let mut tools: Vec<&str> = tool_names_for_audience(roles, &audience)
         .into_iter()
         .filter(|tool| wait || *tool != crate::asks::tools::DELEGATION_WAIT)
         .filter(|tool| !crate::agent_bus::mcp_browser::is_tool(tool) || browser.is_some_and(|surface| surface.tools().contains(tool)))
         .filter(|tool| search || !crate::agent_bus::web_search::is_tool(tool))
         .chain(LEGACY_ALLOWED.iter().copied())
         .collect();
+    let normal_pa = matches!(assistant, AssistantTools::NormalAgent);
+    if normal_pa {
+        tools.extend(crate::personal_assistants::tools::ASSISTANT.iter().copied());
+    }
+    if registered_mcp_visible(Some(roles), normal_pa) && !tools.contains(&crate::launch::scoped_mcp::registered::AGENT_TOOL) {
+        tools.push(crate::launch::scoped_mcp::registered::AGENT_TOOL);
+    }
     serde_json::json!({
         "ok": true,
         "cutex_session_id": cutex_session_id,
@@ -496,30 +571,67 @@ pub fn toolset_response(cutex_session_id: &str, roles: AgentRoles) -> Value {
     })
 }
 
-fn assistant_tools(session: &str) -> Option<Vec<String>> {
+// Classification is scoped to one listing. In particular, validating a
+// normal PA's pinned runtime is needed only once to assemble that list.
+enum AssistantTools {
+    Ordinary,
+    NormalAgent,
+    Restricted(Vec<String>),
+}
+
+fn assistant_tools(session: &str) -> AssistantTools {
     let record = match crate::session::store::shared_session_row(session) {
         Ok(record) => record,
-        Err(_) => return Some(Vec::new()),
+        Err(_) => return AssistantTools::Restricted(Vec::new()),
     };
     match crate::personal_assistants::host::assistant_identity(session, record.as_deref()) {
-        Some(false) => return None,
-        None => return Some(Vec::new()),
+        Some(false) => return AssistantTools::Ordinary,
+        None => return AssistantTools::Restricted(Vec::new()),
         Some(true) => {}
     }
-    let enabled = crate::personal_assistants::Store::open_default()
-        .and_then(|s| s.for_session(session))
-        .and_then(|r| r.require_active())
-        .is_ok();
-    if !enabled {
-        return Some(Vec::new());
+    let row = match crate::personal_assistants::Store::bound_session_for_listing(session) {
+        Ok(row) if row.require_active().is_ok() => row,
+        _ => return AssistantTools::Restricted(Vec::new()),
+    };
+    if row.runtime_policy.is_some() {
+        return if record.as_deref().is_some_and(|record| {
+            row.session_id.as_deref() == Some(record.cutex_session_id.as_str())
+                && crate::personal_assistants::runtime_policy::validate_record(&row, record).is_ok()
+        }) {
+            AssistantTools::NormalAgent
+        } else {
+            AssistantTools::Restricted(Vec::new())
+        };
     }
-    Some(crate::personal_assistants::tools::ASSISTANT.iter().map(|name| (*name).to_owned()).collect())
+    AssistantTools::Restricted(restricted_pa_tool_names())
+}
+
+fn restricted_pa_tool_names() -> Vec<String> {
+    crate::personal_assistants::tools::ASSISTANT.iter().copied()
+        .chain(std::iter::once(crate::launch::scoped_mcp::registered::AGENT_TOOL))
+        .map(str::to_owned).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn registered_mcp_is_discoverable_by_directors_and_personal_assistants() {
+        let name = crate::launch::scoped_mcp::registered::AGENT_TOOL;
+        let director = AgentRoles { director: true, ..AgentRoles::default() };
+        let mut restricted = crate::agent_bus::mcp::tools();
+        retain_tools(&mut restricted, &restricted_pa_tool_names());
+        assert_eq!(restricted["tools"].as_array().unwrap().iter().filter(|tool| tool["name"] == name).count(), 1);
+        retain_tools(&mut restricted, &[]);
+        assert!(restricted["tools"].as_array().unwrap().is_empty());
+        for (roles, pa, count) in [(Some(director), false, 1), (Some(AgentRoles::default()), false, 0),
+                                   (None, false, 0), (None, true, 1), (Some(director), true, 1)] {
+            let mut list = crate::agent_bus::mcp::tools();
+            project_registered_mcp(&mut list, roles, pa);
+            assert_eq!(list["tools"].as_array().unwrap().iter().filter(|tool| tool["name"] == name).count(), count);
+        }
+    }
     #[test]
     fn browser_tools_missing_profile_fail_closed_for_both_runtimes() {
         assert!(!browser_tools_enabled("cutex.browser-missing"));

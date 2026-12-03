@@ -264,6 +264,7 @@ impl KeyedStore for SessionRepository {
                 let id=value.map(|r|r.cutex_session_id.clone()).or_else(||old.as_ref().map(|r|r.1.clone())).unwrap_or_default();
                 if let (Some(value),Some(json))=(value,json) {
                     let before=old.as_ref().map(|row|serde_json::from_str::<CutexSessionRecord>(&row.2)).transpose()?;
+                    crate::management::v2::session_avatars::validate_new_reference(parent, before.as_ref(), value)?;
                     super::super::name_ledger::validate_session_change(tx.sql(),before.as_ref(),value)?;
                     tx.sql().execute("INSERT INTO sessions VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(key) DO UPDATE SET cutex_session_id=excluded.cutex_session_id,codex_session_id=excluded.codex_session_id,formal_agent_name=excluded.formal_agent_name,archive_state=excluded.archive_state,rev=excluded.rev,record_json=excluded.record_json",params![key,value.cutex_session_id,value.codex_session_id,value.formal_agent_name,if value.is_retired(){"retired"}else{"active"},i64::try_from(next)?,json])?;
                     written+=json.len() as u64;

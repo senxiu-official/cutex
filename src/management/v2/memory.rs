@@ -139,6 +139,7 @@ fn memory_error(error_value: MemoryError) -> MemoryRouteError {
     match error_value {
         MemoryError::InvalidFileName => error(400, "invalid_memory_file", error_value.to_string()),
         MemoryError::InvalidContent(message) => error(400, "invalid_memory_content", message),
+        MemoryError::IndexReadOnly => error(409, "memory_index_read_only", error_value.to_string()),
         MemoryError::NotFound => error(404, "memory_not_found", "memory file not found"),
         MemoryError::RevisionConflict { current } => MemoryRouteError {
             status: 409,
@@ -237,15 +238,18 @@ pub fn execute_memory_route(
         }
         ("GET", MemoryRoute::Collection(project)) => {
             let (project_id, store) = require_project(source, &project)?;
-            let entries = store.list().map_err(memory_error)?;
-            let index = store.read_index().map_err(memory_error)?;
+            let view = store.index_view().map_err(memory_error)?;
+            let index = view.index;
             Ok(ok(json!({
                 "contractVersion": 2,
                 "projectId": project_id.as_str(),
                 "dir": dir_string(&store),
                 "index": index.as_ref().map(|document| document.content.clone()),
                 "indexRevision": index.as_ref().map(|document| document.revision.clone()),
-                "entries": entries,
+                "entries": view.entries,
+                "areaVocabulary": view.area_vocabulary,
+                "areaLabels": view.area_labels,
+                "indexProblems": view.index_problems,
             })))
         }
         ("GET", MemoryRoute::File(project, file)) => {
@@ -544,7 +548,7 @@ mod tests {
             &request(
                 "PUT",
                 &format!("{base}/user-role.md"),
-                json!({"content": CONTENT, "expectedRevision": null}),
+                json!({"content": CONTENT, "expectedRevision": null, "updateIndex": false}),
             ),
             &source,
         )
@@ -599,7 +603,14 @@ mod tests {
         assert_eq!(traversal.code, "invalid_memory_file");
 
         let list = execute_memory_route(&request("GET", base, Value::Null), &source).unwrap();
+        assert_eq!(list.body["areaVocabulary"], json!([]));
+        assert_eq!(list.body["areaLabels"], json!({}));
+        assert_eq!(list.body["indexProblems"], json!([]));
         let entry = &list.body["entries"][0];
+        assert_eq!(entry["areas"], json!([]));
+        assert!(entry["review"].is_null());
+        assert!(entry["createdAt"].is_string());
+        assert_eq!(entry["problems"], json!([]));
         assert_eq!(entry["file"], "user-role.md");
         assert_eq!(entry["name"], "user-role");
         assert_eq!(entry["description"], "The user is the repo owner");
@@ -625,6 +636,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(index.body["frontmatter"], Value::Null);
+        for method in ["PUT", "DELETE"] {
+            let refused = execute_memory_route(
+                &request(method, &format!("{base}/MEMORY.md"), json!({"content": "manual"})),
+                &source,
+            ).unwrap_err();
+            assert_eq!((refused.status, refused.code), (409, "memory_index_read_only"));
+        }
+
 
         let stale = execute_memory_route(
             &request(

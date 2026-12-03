@@ -711,6 +711,18 @@ fn idle_host_busy_auto_and_interrupt_stay_on_timeline_with_or_without_allow_held
 }
 
 #[test]
+fn stop_moves_an_unsent_idle_host_busy_input_to_the_paused_queue() {
+    let f = Fixture::new();
+    let held = f.first_observed("a", Step::Held, Auto, true);
+    assert_eq!(held[0].record.surface, Surface::Timeline);
+    let parked = f.step("a", Step::Waiting("stopHold"), Auto);
+    assert_eq!(parked[0].record.surface, Surface::NextUp);
+    assert!(parked[0].record.actions.contains(&ledger::Action::SendNow));
+    assert_eq!(parked[0].record.reason.as_deref(), Some("stopHold"));
+    assert_eq!(parked[0].record.attempt, held[0].record.attempt);
+}
+
+#[test]
 fn idle_host_busy_failure_retry_and_dismiss_keep_the_bubble_in_place() {
     let f = Fixture::new();
     f.first_observed("a", Step::Held, Auto, true);

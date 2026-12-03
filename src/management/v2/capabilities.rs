@@ -3,6 +3,8 @@
 use serde_json::json;
 use serde_json::Value;
 
+pub(super) const PROJECT_COLOR_HEX: (&str, &str) = ("project-color-hex", "projectColorHex");
+
 /// Additive Management features beyond the frozen v2 baseline. Clients
 /// feature-detect on these strings (and the boolean `features` map).
 pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
@@ -18,12 +20,29 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // r290 P5 schedules.
     (crate::schedules::CAPABILITY, "recurringSchedulesV1"),
     (crate::personal_assistants::CAPABILITY, "personalAssistantsLocalV1"),
+    (crate::personal_assistants::calendar_subscription::FEATURE, "paCalendarSubscription"),
+    (crate::personal_assistants::readiness::FEATURE, "personalAssistantsReadinessV1"),
+    (crate::personal_assistants::runtime_policy::FEATURE, "personalAssistantsAgentV1"),
+    (crate::personal_assistants::phase1::SCOPE_FEATURE, "personalAssistantsScopeRulesV1"),
+    (crate::personal_assistants::project_scope::FEATURE, "personalAssistantsProjectScopeV1"),
+    (crate::personal_assistants::project_rules::FEATURE, "personalAssistantsProjectRulesV1"),
+    (crate::personal_assistants::project_admin::FEATURE, "personalAssistantsProjectAdminV1"),
+    (crate::personal_assistants::project_admin::CREATION_FEATURE, "personalAssistantsProjectCreationV1"),
+    (crate::personal_assistants::standalone::FEATURE, "personalAssistantsStandaloneV1"),
+    (crate::personal_assistants::profile_access::FEATURE, "personalAssistantsProfileAccessV1"),
+    (crate::personal_assistants::owner_settings::FEATURE, "personalAssistantsOwnerSettingsV1"),
+    (crate::personal_assistants::phase1::BRIEF_FEATURE, "personalAssistantsBriefV1"),
+    (crate::personal_assistants::phase1::REMINDER_FEATURE, "personalAssistantsRemindersWriteV1"),
+    ("owner-pins-create-v1", "ownerPinsCreateV1"),
     ("personal-assistants-recurring-v1", "personalAssistantsRecurringV1"),
     ("personal-assistants-qualified-project-refs-v1", "personalAssistantsQualifiedProjectRefsV1"),
     ("personal-assistants-owner-views-v1", "personalAssistantsOwnerViewsV1"),
+    (crate::personal_assistants::overview::FEATURE, "personalAssistantsOverviewV1"),
+    (crate::personal_assistants::overview::ATTENTION_FEATURE, "personalAssistantsAttentionV1"),
     (super::agent_bus_state::history::CAPABILITY, "bootstrapBoundedBus"),
     (super::session_paths::CAPABILITY, "sessionPathReapproval"),
     ("agent-memory-injection", "agentMemoryInjection"),
+    ("human-agent-avatar-mode", "humanAgentAvatarMode"),
     // 2026-11-03: design 056 phase 1 (r275), opaque per-person layout sections.
     ("user-layout", "userLayout"),
     // 2026-11-04: session resources carry `activity.lastTurnError {turnId,
@@ -42,6 +61,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("project-run-control-v1", "projectRunControlV1"),
     ("delegation-continuation-v1", "delegationContinuationV1"),
     ("delegation-continuation-approval-v1", "delegationContinuationApprovalV1"),
+    ("delegation-continuation-stall-v1", "delegationContinuationStallV1"),
     ("agent-activity-v1", "agentActivityV1"),
     // r290 P10 (A1): GET /v2/project-actions/{actionId}?kind=&entity= and
     // POST .../settle: one owner receipt lookup for every project-panel
@@ -61,6 +81,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Dedicated home TLS entry and owner-local CSR registry.
     ("home-relay-mtls-v1", "homeRelayMtlsV1"),
     ("relay-pairing-v2", "relayPairingV2"),
+    ("relay-enrollment-admin-v1", "relayEnrollmentAdminV1"),
     ("relay-pairing-switch-v1", "relayPairingSwitchV1"),
     ("relay-service-channel-v1", "relayServiceChannelV1"),
     ("relay-workspace-files-v1", "relayWorkspaceFilesV1"),
@@ -113,6 +134,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("session-files-revert", "sessionFilesRevert"),
     // GET /v2/profiles/{p}/models, POST .../models/discover, PATCH|DELETE .../models/{id}, POST .../models/{id}/reset.
     ("profile-models", "profileModels"),
+    ("profile-model-visibility", "profileModelVisibility"),
     // requestModel bindings and official catalog edits, gated by each profile's
     // modelVariantsSupported (the selected verified native server capability).
     ("profile-model-variants", "profileModelVariants"),
@@ -130,6 +152,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("profile-catalog-overlay", "profileCatalogOverlay"),
     // /v2/projects/{id}/memory[...] (root) + launch `# Memory` / `# File references` injection.
     ("project-memory", "projectMemory"),
+    ("project-memory-index-v2", "projectMemoryIndexV2"),
     // GET /v2/usage, GET|PUT /v2/usage/prices, GET /v2/usage/quota-history.
     ("usage-ledger", "usageLedger"),
     // GET /v2/{projects,sessions}/{id}/fs/{dir,file,search,watch}.
@@ -152,6 +175,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("codex-config-overlay", "codexConfigOverlay"),
     // Scoped MCP: /v2/codex/managed-mcp, /v2/projects/{id}/mcp, /v2/sessions/{id}/mcp[/effective].
     ("scoped-mcp", "scopedMcp"),
+    ("registered-mcp", "registeredMcp"),
     // Read-only native thread/read, thread/turns/list, thread/items/list and
     // thread/backgroundTerminals/list on verified Codex sub-agent threads of the
     // bound thread; their live events share the parent session stream.
@@ -467,6 +491,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // POST /v2/sessions/{id}/attachments (raw image body) → host-local
     // `localImage` path; settings `attachments {maxBytes, retentionDays}`.
     ("session-attachments", "sessionAttachments"),
+    ("owner-attachment-forward-v1", "ownerAttachmentForwardV1"),
+    ("owner-attachment-history-read-v1", "ownerAttachmentHistoryReadV1"),
     // GET /v2/fs/dirs?path= : host directory browsing (directories only).
     ("fs-dir-browse", "fsDirBrowse"),
     // GET /v2/fs/file?path=<absolute>&maxBytes= : host file read (owner
@@ -531,7 +557,10 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("asks-pause-v2", "asksPauseV2"),
     ("agent-pause", "agentPause"),
     ("feature-profiles", "featureProfiles"),
+    ("feature-profile-test-v1", "featureProfileTestV1"),
     ("text-rewrite-v1", "textRewriteV1"),
+    ("text-rewrite-v2", "textRewriteV2"),
+    ("text-rewrite-global-route", "textRewriteGlobalRoute"),
     // Mobile API phase A (cutex-desktop docs/research/cutex-mobile-api.md):
     // config `management_listen` / repeated `--bind` incl. `tailscale`;
     // non-loopback listeners accept only client / device tokens (401
@@ -569,6 +598,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("project-events", "projectEvents"),
     // Shared presentation icon; omission keeps it, explicit null clears it.
     ("project-icon", "projectIcon"),
+    PROJECT_COLOR_HEX,
     // ?compact=1 on bootstrap / history: tool item strings > 2 KB cut, item
     // gets truncated: true (full text = same request without compact).
     ("compact-history", "compactHistory"),
@@ -599,6 +629,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // POST /v2/summary/read {agentId}: clears the agent's unreadTurns and
     // acknowledges its notification reminder (no reminderId needed).
     ("summary-read", "summaryRead"),
+    ("attention-state-v1", "attentionStateV1"),
     // Root-only runtime package upgrade of explicit-launch agents:
     // GET /v2/runtime-packages (selected bundle + outdated agents + active /
     // last run), POST /v2/runtime-packages/runs {agentIds | all} (202, one
@@ -730,6 +761,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // pinned to each, plus the cutex release (schema export runtimes).
     ("runtimes-view", "runtimesView"),
     ("runtime-prune-v1", "runtimePruneV1"),
+    ("runtime-prune-archived-pins-v1", "runtimePruneArchivedPinsV1"),
     // GET /v2/runtimes/idle + POST /v2/runtimes/stop-idle (root): which online
     // agents are idle (stoppable / caution / blocked with reasons) and a batch
     // stop, wakeable by default or as the owner's stop (design 031).
@@ -792,6 +824,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("artifacts", "artifacts"),
     // Whole-library source/latest-publisher filters and stable sorted pages.
     ("artifact-library", "artifactLibrary"),
+    ("artifact-audience", "artifactAudience"),
     ("artifact-raw-download", "artifactRawDownload"),
     // MCP artifact_publish {show: true}: after the publish, host event
     // cutex/artifact/showRequested {artifactId, version, ref, scope, name,
@@ -836,6 +869,10 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // skill_name_taken); idempotent by requestId; schema export
     // `skills-archive`.
     ("skills-archive", "skillsArchive"),
+    ("runtime-skills", "runtimeSkills"),
+    ("runtime-skill-copy", "runtimeSkillCopy"),
+    ("runtime-skills-dsh", "runtimeSkillsDsh"),
+    ("runtime-skills-kimi", "runtimeSkillsKimi"),
     // Workflows W1 (desktop docs/research/workflows-20261013.md): agent tools
     // workflow_start / workflow_read / workflow_list / workflow_stop (an
     // agent-started run waits for the owner's approval, kind workflow_run);
@@ -876,6 +913,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Codex ChatGPT logins and Claude subscription accounts; GLM / Z.ai is
     // `unsupportedReason: zcodeOnly`.
     ("profile-reset-credits", "profileResetCredits"),
+    ("profile-reset-credit-schedule", "profileResetCreditSchedule"),
     // agent_create / replace replies carry `effort_fallback {model,
     // requested, used, reason, note}` when the profile default effort was
     // not offered by the model and another level was used (design 028 (b)).
@@ -898,6 +936,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("peers-v2", "peersV2"),
     ("cross-host-asks", "crossHostAsks"),
     (crate::peers::receipt::MANAGEMENT_FEATURE, "peerDeliveryReceiptsV1"),
+    (crate::browser_identities::MANAGEMENT_FEATURE, "browserIdentitySyncV1"),
+    (crate::browser_identities::LOOK_MANAGEMENT_FEATURE, "browserIdentityLookV1"),
     // agent_tell to name@host: an FYI note to an agent a paired host exports
     // (POST /peer/v1/tells, optional hello feature tells.v1; notes only, no
     // wake / attachments / revisions; receipts runtime/peers/tell-receipts.json).
@@ -1010,6 +1050,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("im-exposure-retired", "imExposureRetired"),
     // Owner-granted browser leases, cxa1-only tools and targeted device SSE.
     ("browser-relay-v1", "browserRelayV1"),
+    (crate::browser_relay::model::IDENTITIES_V1, "browserIdentitiesV1"),
     // Root + loopback owner recovery for stuck browser idempotency rows.
     ("browser-idempotency-clear", "browserIdempotencyClear"),
     // Design 059: profile `browserToolSurface` (auto | command | legacy) in
@@ -1094,6 +1135,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // for emoji / icon avatars: an emoji AND a circle colour together.
     ("agent-avatar-color", "agentAvatarColor"),
     ("session-badge", "sessionBadge"),
+    ("agent-badge-tint-hex", "agentBadgeTintHex"),
     ("session-fork-profile", "sessionForkProfile"),
     ("session-fork-preview", "sessionForkPreview"),
     ("project-badge-wide", "projectBadgeWide"),
@@ -1170,6 +1212,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Clients toggle a running thread with native thread/settings/update
     // {serviceTier} on a model whose model/list serviceTiers offer it.
     ("session-fast-mode", "sessionFastMode"),
+    ("project-member-settings-v1", "projectMemberSettingsV1"),
+    ("session-member-settings-history-v1", "sessionMemberSettingsHistoryV1"),
     // 2026-10-15: new agents default to the composer's auto mode
     // (workspace-write + on-request + network on) when the agent new-thread
     // defaults are not stored (/v2/settings newThreadDefaultsBuiltin.agent).
@@ -1453,6 +1497,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // service_update no longer asks again when the effective command, cwd,
     // env and runtime are unchanged.
     ("services-agent-restart", "servicesAgentRestart"),
+    ("services-registrant-change-notices", "servicesRegistrantChangeNotices"),
     // 2026-10-18: session resource activity.lastConversationAt (sessionActivity
     // version 3, also activity.lastTurnStartedAt): the last real conversation
     // activity (turn started, output, tool call, file change, a turn ended
@@ -1487,6 +1532,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // selected release changed (`cutex human claude install`), so a client
     // that reloads the list on that event stays current.
     ("session-claude-runtime", "sessionClaudeRuntime"),
+    ("claude-runtime-display-version", "claudeRuntimeDisplayVersion"),
     // 2026-10-18: Profile looks on the host, the same on every device
     // (crate::profiles::avatar). GET|PUT|DELETE /v2/profiles/{p}/avatar
     // (PUT {contentType, data}: square PNG / JPEG / WebP <= 48 KiB, 16..=512
@@ -1507,6 +1553,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("profile-avatar-style-import-if-unset", "profileAvatarStyleImportIfUnset"),
     // Explicit fixed/inherit session intent; mode and avatar share a CAS field.
     ("session-avatar-mode", "sessionAvatarMode"),
+    ("session-avatar-pictures", "sessionAvatarPictures"),
+    (super::peer_avatars::FEATURE, "peerAgentAvatarPictures"),
     // Read-only immutable creation provenance; historical unknown stays null.
     ("session-created-by", "sessionCreatedBy"),
     // Owner's per-user/per-host answered-through desktop guide version.
@@ -1664,6 +1712,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // credential.kimiAccountId. Advertised whether or not the kimi-runtime
     // component is installed (rows say componentNotInstalled).
     ("kimi-runtime-profiles", "kimiRuntimeProfiles"),
+    ("antigravity-runtime-profiles", "antigravityRuntimeProfiles"),
     // r266: /v2/kimi/accounts (Kimi subscription logins, device code driven
     // by Management; never a token on the wire).
     ("kimi-accounts", "kimiAccounts"),
@@ -1702,6 +1751,10 @@ fn capabilities_with_jobs(jobs: super::human_jobs::JobCapabilities) -> Value {
     if crate::components::kimi_runtime::advertised() {
         add_kimi_runtime_feature(&mut value);
     }
+    if crate::runtime::antigravity::component_status().0 == crate::profiles::runtime_variants::Status::Supported {
+        if let Some(features) = value["features"].as_object_mut() { features.insert("antigravityRuntime".into(), true.into()); }
+        if let Some(list) = value["featureList"].as_array_mut() { list.push("antigravity-runtime".into()); }
+    }
     add_input_ledger_feature(&mut value, super::input_ledger::enabled());
     value
 }
@@ -1714,6 +1767,7 @@ fn add_input_ledger_feature(value: &mut Value, enabled: bool) {
         return;
     }
     if let Some(features) = value.get_mut("features").and_then(Value::as_object_mut) {
+        features.insert("mentionGrantsV1".into(), Value::Bool(true));
         features.insert("inputDisposalV1".into(),Value::Bool(true));
         features.insert("requestAdmissionOccurrencesV1".into(),Value::Bool(true));
         features.insert("inputLedgerV1".into(), Value::Bool(true));
@@ -1723,6 +1777,7 @@ fn add_input_ledger_feature(value: &mut Value, enabled: bool) {
         features.insert("interruptSendManyV1".into(), Value::Bool(true));
     }
     if let Some(list) = value.get_mut("featureList").and_then(Value::as_array_mut) {
+        list.push(Value::String("mention-grants-v1".into()));
         list.push(Value::String("input-disposal-v1".into()));
         list.push(Value::String(super::input_ledger::CAPABILITY.into()));
         list.push(Value::String(super::input_ledger::OWNER_INPUT_NEXTUP_CAPABILITY.into()));
@@ -1749,6 +1804,9 @@ fn capabilities_with_optional_dsh(jobs: super::human_jobs::JobCapabilities, dsh_
         features.insert((*key).to_string(), Value::Bool(true));
     }
     let mut feature_list = MANAGEMENT_FEATURES.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+    let pa_agent_ready=crate::personal_assistants::runtime_policy::verified_current_facade().is_ok();
+    features.insert("personalAssistantsAgentV1".into(),Value::Bool(pa_agent_ready));
+    if !pa_agent_ready {feature_list.retain(|name|*name!=crate::personal_assistants::runtime_policy::FEATURE);}
     let cross_host_scope = crate::personal_assistants::CROSS_HOST_SCOPE_AVAILABLE;
     features.insert(
         "personalAssistantsCrossHostScopeV1".into(),
@@ -1757,6 +1815,8 @@ fn capabilities_with_optional_dsh(jobs: super::human_jobs::JobCapabilities, dsh_
     if cross_host_scope {
         feature_list.push(crate::personal_assistants::CROSS_HOST_SCOPE_FEATURE);
     }
+    features.insert("personalAssistantsCommunicationsV1".into(), Value::Bool(true));
+    feature_list.push(crate::personal_assistants::communications::FEATURE);
     // An optional runtime is offered only after installation. Its component
     // status separately explains a missing/broken Node without hiding repair.
     if dsh_installed {
@@ -1873,22 +1933,22 @@ mod tests {
     }
 
     #[test]
-    fn personal_assistants_cross_host_scope_feature_is_reserved() {
+    fn personal_assistants_cross_host_scope_feature_is_advertised() {
         let name = "personal-assistants-cross-host-scope-v1";
         assert_eq!(crate::personal_assistants::CROSS_HOST_SCOPE_FEATURE, name);
         let capabilities = capabilities_with_optional_dsh(Default::default(), false);
-        assert!(!capabilities["featureList"]
+        assert!(capabilities["featureList"]
             .as_array()
             .unwrap()
             .iter()
             .any(|flag| flag == name));
         assert_eq!(
             capabilities["features"]["personalAssistantsCrossHostScopeV1"],
-            false
+            true
         );
         assert_eq!(
             crate::personal_assistants::capabilities()["crossHostProjectScope"],
-            false
+            true
         );
     }
 
@@ -1914,7 +1974,8 @@ mod tests {
             ("delegation-tree-stop-v1", "delegationTreeStopV1"),
             ("project-run-control-v1", "projectRunControlV1"),
             ("delegation-continuation-v1", "delegationContinuationV1"),
-    ("delegation-continuation-approval-v1", "delegationContinuationApprovalV1"),
+            ("delegation-continuation-approval-v1", "delegationContinuationApprovalV1"),
+            ("delegation-continuation-stall-v1", "delegationContinuationStallV1"),
             ("agent-activity-v1", "agentActivityV1"),
             ("agent-bus-message-settlement-v1", "agentBusMessageSettlementV1"),
             (
@@ -1949,6 +2010,7 @@ mod tests {
             "includeHidden",
             "sessionMetadata",
             "agentAvatarColor",
+            "sessionAvatarPictures",
             "personIdentity",
             "usersSelfProfile",
             "projectWorkspaceRoot",
@@ -1968,7 +2030,9 @@ mod tests {
             "sessionHistoryRevert",
             "sessionFilesRevert",
             "profileModels",
+            "profileModelVisibility",
             "projectMemory",
+            "projectMemoryIndexV2",
             "usageLedger",
             "workspaceFs",
             "workspaceGit",
@@ -2060,6 +2124,7 @@ mod tests {
             "profilePlanLabelOverride",
             "artifacts",
             "artifactLibrary",
+            "artifactAudience",
             "artifactShow",
             "claudeQuotaStaleCredentials",
             "quotaAttribution",

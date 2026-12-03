@@ -15,9 +15,9 @@ pub mod runtime;
 #[path = "continuation/approval.rs"]
 pub mod approval;
 
-pub const MAX_ROUNDS: u32 = 32;
-pub const MAX_ELAPSED_SECONDS: i64 = 86_400;
+pub const STALL_WAKES: u32 = 8;
 pub const MIN_WAKE_SECONDS: u32 = 60;
+pub const MAX_WAKE_SECONDS: u32 = 86_400;
 pub const MAX_CHILDREN: usize = 64;
 pub const MAX_NOTE_CHARS: usize = 16_000;
 
@@ -183,7 +183,9 @@ pub enum Phase {
     Waiting,
     Ready,
     Resuming,
+    #[serde(alias = "expired")]
     Limited,
+    Paused,
     Cancelled,
 }
 
@@ -192,6 +194,8 @@ pub enum Phase {
 pub enum LimitReason {
     Rounds,
     Elapsed,
+    Stall,
+    Quota,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,7 +277,11 @@ pub struct ContinuationRecord {
     pub budget_epoch: u64,
     pub round_number: u32,
     pub started_at: DateTime<Utc>,
+    /// Compatibility with the old reader. The scheduler does not consult it.
+    #[serde(default)]
     pub deadline_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub empty_wakes: u32,
     pub declaration: Declaration,
     pub running_attempt: Option<AttemptIdentity>,
     pub next_wake_at: Option<DateTime<Utc>>,
@@ -286,6 +294,10 @@ pub struct ContinuationRecord {
     pub reconciling: bool,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StageNote {
@@ -296,6 +308,18 @@ pub struct StageNote {
     /// Existing AskStore artifact, kept whole by the observer before transition.
     pub final_message_artifact: Option<String>,
     pub ended_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) background_notice: Option<BackgroundNotice>,
+}
+
+/// A task notice claimed for this yielded attempt. The shared resume note
+/// contains no task text. Keep this with the stage for exact replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BackgroundNotice {
+    message_id: String,
+    wake_id: String,
+    text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +384,8 @@ pub struct ContinuationData {
     pub budget_resets: Vec<BudgetResetAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<approval::Approval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_limit_migrated_at: Option<DateTime<Utc>>,
     actions: Vec<ActionEntry>,
 }
 
@@ -434,6 +460,7 @@ impl Guards {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndKind {
     Normal,
+    Quota,
     Interrupted,
     Failed,
     Unknown,
@@ -488,7 +515,7 @@ impl ContinuationData {
         wake.submission = Submission::Unclaimed;
         record.blocked_reason = None;
         record.reconciling = false;
-        if !matches!(record.state, Phase::Cancelled | Phase::Limited) {
+        if !matches!(record.state, Phase::Cancelled | Phase::Limited | Phase::Paused) {
             record.state = Phase::Ready;
         }
         record.revision += 1;
@@ -656,12 +683,13 @@ impl ContinuationData {
             return Err(Error::Conflict);
         }
         self.validate_condition(context, request.wake.as_ref(), support)?;
-        let (revision, epoch, round, started, deadline) = match &self.current {
+        let (revision, epoch, round, started, deadline, empty_wakes) = match &self.current {
             None => {
                 if request.expected_revision.is_some() {
                     return Err(Error::RevisionConflict);
                 }
-                (1, 1, 1, now, now + Duration::seconds(MAX_ELAPSED_SECONDS))
+                let epoch = self.stages.last().map_or(1, |stage| stage.budget_epoch.saturating_add(1));
+                (1, epoch, 1, now, now + Duration::days(1), 0)
             }
             Some(old) => {
                 if old.state == Phase::Cancelled {
@@ -685,23 +713,23 @@ impl ContinuationData {
                     old.budget_epoch,
                     old.round_number,
                     old.started_at,
-                    old.deadline_at,
+                    if old.deadline_at == DateTime::<Utc>::default() {
+                        old.started_at + Duration::days(1)
+                    } else {
+                        old.deadline_at
+                    },
+                    old.empty_wakes,
                 )
             }
         };
-        let notice = self.current.as_ref().and_then(|r| r.limit_notice.clone());
-        let limit_reason = self.current.as_ref().and_then(|r| r.limit_reason);
         self.current = Some(ContinuationRecord {
-            state: if limit_reason.is_some() {
-                Phase::Limited
-            } else {
-                Phase::Declared
-            },
+            state: Phase::Declared,
             revision,
             budget_epoch: epoch,
             round_number: round,
             started_at: started,
             deadline_at: deadline,
+            empty_wakes,
             declaration: Declaration {
                 source: context.clone(),
                 note: request.note.clone(),
@@ -713,8 +741,8 @@ impl ContinuationData {
             next_wake_at: None,
             blocked_reason: None,
             wake: None,
-            limit_reason,
-            limit_notice: notice,
+            limit_reason: None,
+            limit_notice: None,
             cancel_reason: None,
             reconciling: false,
         });
@@ -730,7 +758,7 @@ impl ContinuationData {
         match condition {
             None => Ok(()),
             Some(WakeCondition::After { delay_seconds })
-                if (MIN_WAKE_SECONDS..=MAX_ELAPSED_SECONDS as u32).contains(delay_seconds) =>
+                if (MIN_WAKE_SECONDS..=MAX_WAKE_SECONDS).contains(delay_seconds) =>
             {
                 Ok(())
             }
@@ -769,7 +797,7 @@ impl ContinuationData {
         final_message_artifact: Option<String>,
         guards: Guards,
         now: DateTime<Utc>,
-        current_director: Option<&str>,
+        _current_director: Option<&str>,
     ) -> EndDisposition {
         if self.stages.iter().any(|note| note.source == *context) {
             return EndDisposition::AlreadyStaged;
@@ -797,6 +825,7 @@ impl ContinuationData {
             declaration_note: record.declaration.note.clone(),
             final_message_artifact,
             ended_at: now,
+            background_notice: None,
         });
         record.declaration.yielded_at = Some(now);
         record.running_attempt = None;
@@ -816,42 +845,42 @@ impl ContinuationData {
             increments_round: true,
             submission: Submission::Unclaimed,
         });
-        if record.state != Phase::Limited {
-            record.state = Phase::Waiting;
-        }
-        self.enforce_limits(now, current_director);
+        record.state = Phase::Waiting;
         EndDisposition::StageNote
     }
 
-    /// Enforce wall time even while paused/running. This never emits an
-    /// interrupt command or changes the actual current runtime turn.
-    pub fn enforce_limits(&mut self, now: DateTime<Utc>, current_director: Option<&str>) -> bool {
+    pub fn record_wake_progress(&mut self, progressed: bool, director: Option<&str>) {
+        let Some(record) = self.current.as_mut() else { return };
+        record.empty_wakes = if progressed { 0 } else { record.empty_wakes.saturating_add(1) };
+        if record.empty_wakes >= STALL_WAKES {
+            self.pause(LimitReason::Stall, director);
+        }
+    }
+
+    /// Only a settled attempt with an unclaimed next wake can be paused.
+    pub fn pause(&mut self, reason: LimitReason, director: Option<&str>) -> bool {
         let Some(record) = self.current.as_mut() else {
             return false;
         };
-        if matches!(record.state, Phase::Cancelled | Phase::Limited) {
+        if !matches!(record.state, Phase::Waiting | Phase::Ready)
+            || record.running_attempt.is_some()
+            || record.reconciling
+            || !record.wake.as_ref().is_some_and(|w| matches!(w.submission, Submission::Unclaimed))
+        {
             return false;
         }
-        let reason = if now >= record.deadline_at {
-            Some(LimitReason::Elapsed)
-        } else if record.round_number >= MAX_ROUNDS {
-            Some(LimitReason::Rounds)
-        } else {
-            None
-        };
-        let Some(reason) = reason else { return false };
-        record.state = Phase::Limited;
+        record.state = Phase::Paused;
         record.limit_reason = Some(reason);
         record.revision += 1;
         record.limit_notice = Some(LimitNotice {
             id: format!(
-                "continuation-limit:{}:{}",
+                "continuation-pause:{}:{}",
                 record.declaration.source.delegation_id, record.budget_epoch
             ),
             budget_epoch: record.budget_epoch,
             reason,
             owner: true,
-            director_session_id: current_director.map(str::to_owned),
+            director_session_id: director.map(str::to_owned),
             enqueued: false,
         });
         true
@@ -866,6 +895,62 @@ impl ContinuationData {
         }
         notice.enqueued = true;
         Some(notice.clone())
+    }
+
+    pub fn migrate_legacy_limit(&mut self, now: DateTime<Utc>, settled: bool, waiting_for_jobs: bool) -> bool {
+        let Some(record) = self.current.as_mut().filter(|r| r.state == Phase::Limited) else {
+            return false;
+        };
+        record.limit_reason = None;
+        record.limit_notice = None;
+        record.empty_wakes = 0;
+        record.revision += 1;
+        self.legacy_limit_migrated_at = Some(now);
+        if self.approval.as_ref().is_some_and(|approval| approval.decision.is_none()) {
+            self.approval = None;
+        }
+        if waiting_for_jobs {
+            // This turn already handed off to the independent job wait lane.
+            self.current = None;
+            return true;
+        }
+        let unsettled_submission = record.wake.as_ref().is_some_and(|wake|
+            matches!(wake.submission, Submission::Reserved { .. } | Submission::Unknown { .. }));
+        if settled && !record.reconciling && !unsettled_submission {
+            record.running_attempt = None;
+            record.state = Phase::Waiting;
+            if !record.wake.as_ref().is_some_and(|wake| matches!(wake.submission, Submission::Unclaimed)) {
+                record.next_wake_at = Some(now + Duration::seconds(i64::from(MIN_WAKE_SECONDS)));
+                record.wake = Some(Wake {
+                    id: format!("continuation:{}:{}:upgrade", record.declaration.source.delegation_id, record.revision),
+                    increments_round: true,
+                    submission: Submission::Unclaimed,
+                });
+            }
+        } else {
+            // A legacy cap could fire during submission or during a turn.
+            // Preserve the occurrence fence and let its existing observer settle it.
+            record.state = if record.declaration.yielded_at.is_none() {
+                Phase::Declared
+            } else {
+                Phase::Resuming
+            };
+        }
+        true
+    }
+
+    /// Keep the last yielded plan when a resumed turn hit quota before it
+    /// declared its next wake. The failed occurrence is already fenced.
+    pub fn pause_failed_wake(&mut self, context: &AttemptIdentity, director: Option<&str>) -> bool {
+        let Some(record) = self.current.as_mut().filter(|r|
+            r.running_attempt.as_ref() == Some(context) && r.declaration.yielded_at.is_some()
+        ) else { return false };
+        let Some(wake) = record.wake.as_mut() else { return false };
+        record.running_attempt = None;
+        record.reconciling = false;
+        record.state = Phase::Waiting;
+        wake.submission = Submission::Unclaimed;
+        self.pause(LimitReason::Quota, director)
     }
 
     pub fn cancel(&mut self, reason: &str) -> bool {
@@ -888,19 +973,18 @@ impl ContinuationData {
         &mut self,
         guards: Guards,
         now: DateTime<Utc>,
-        current_director: Option<&str>,
+        _current_director: Option<&str>,
     ) -> Eligibility {
         if guards.cancelled() {
             self.cancel("stop_or_archive");
         }
-        self.enforce_limits(now, current_director);
         let Some(record) = self.current.as_ref() else {
             return Eligibility::None;
         };
         if record.state == Phase::Cancelled {
             return Eligibility::Cancelled;
         }
-        if record.state == Phase::Limited {
+        if matches!(record.state, Phase::Limited | Phase::Paused) {
             return Eligibility::Limited;
         }
         if record.reconciling || guards.submission_unknown || guards.restarting {
@@ -958,20 +1042,19 @@ impl ContinuationData {
         next_runtime_generation: u64,
         native_message_id: &str,
         guards: Guards,
-        now: DateTime<Utc>,
-        current_director: Option<&str>,
+        _now: DateTime<Utc>,
+        _current_director: Option<&str>,
     ) -> Result<bool, Error> {
         if next_attempt_id.trim().is_empty() || native_message_id.trim().is_empty() {
             return Err(Error::InvalidArguments);
         }
-        // Enforce gates/limits again immediately before reserving, including a
+        // Enforce guards again immediately before reserving, including a
         // pause or stop that arrived after evaluate made the wake ready.
         if guards.cancelled() {
             self.cancel("stop_or_archive");
         }
-        self.enforce_limits(now, current_director);
         let record = self.current.as_mut().ok_or(Error::StaleWake)?;
-        if matches!(record.state, Phase::Cancelled | Phase::Limited) || guards.blocked() {
+        if matches!(record.state, Phase::Cancelled | Phase::Limited | Phase::Paused) || guards.blocked() {
             return Err(Error::Guarded);
         }
         let wake = record.wake.as_mut().ok_or(Error::StaleWake)?;
@@ -1082,7 +1165,7 @@ impl ContinuationData {
             native_message_id: native_message_id.into(),
         };
         if wake.increments_round {
-            record.round_number += 1;
+            record.round_number = record.round_number.saturating_add(1);
         }
         record.running_attempt = Some(attempt.clone());
         record.reconciling = false;
@@ -1166,7 +1249,7 @@ impl ContinuationData {
         if record.revision != request.expected_revision {
             return Err(Error::RevisionConflict);
         }
-        if record.state != Phase::Limited {
+        if record.state != Phase::Paused {
             return Err(Error::NotLimited);
         }
         if record.running_attempt.is_some()
@@ -1193,9 +1276,8 @@ impl ContinuationData {
             previous_limit_notice: record.limit_notice.clone(),
         });
         record.budget_epoch += 1;
-        record.round_number = 1;
-        record.started_at = now;
-        record.deadline_at = now + Duration::seconds(MAX_ELAPSED_SECONDS);
+        record.deadline_at = now + Duration::days(1);
+        record.empty_wakes = 0;
         record.state = Phase::Waiting;
         record.limit_reason = None;
         record.limit_notice = None;
@@ -1206,7 +1288,7 @@ impl ContinuationData {
                 "continuation:{}:{}:reset",
                 record.declaration.source.delegation_id, record.budget_epoch
             ),
-            increments_round: false,
+            increments_round: true,
             submission: Submission::Unclaimed,
         });
         record.revision += 1;

@@ -12,12 +12,14 @@ pub enum PathError {
     Invalid(String),
     /// 403 `artifact_path_forbidden`.
     Forbidden(String),
+    /// A temporary source sharing/lock conflict; retry after its writer releases it.
+    Busy(String),
 }
 
 impl std::fmt::Display for PathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) | Self::Forbidden(message) => f.write_str(message),
+            Self::Invalid(message) | Self::Forbidden(message) | Self::Busy(message) => f.write_str(message),
         }
     }
 }
@@ -141,15 +143,58 @@ fn homes() -> Vec<PathBuf> {
 
 /// Why a canonical path may never be published or captured, if it may not.
 pub fn forbidden_reason(path: &Path) -> Option<String> {
+    forbidden_reason_with_workspace(path, None)
+}
+
+/// A server-verified PA workspace, never constructed from tool arguments.
+#[derive(Clone, Debug)]
+pub struct PrivateWorkspace {
+    session: String,
+    root: PathBuf,
+    historical: bool,
+}
+
+#[path = "workspace_file.rs"]
+mod workspace_file;
+
+impl PrivateWorkspace {
+    pub(crate) fn for_session(session: &str) -> Option<Self> {
+        Self::registered(session, false)
+    }
+    pub(crate) fn published(version: &super::ArtifactVersion) -> Option<Self> {
+        (version.producer.kind == "agent").then_some(())?;
+        Self::registered(version.producer.session_id.as_deref()?, true)
+    }
+    fn registered(session: &str, historical: bool) -> Option<Self> {
+        Some(Self { session: session.into(), root: crate::personal_assistants::resource_access::workspace(session, historical)?, historical })
+    }
+    fn covers(&self, path: &Path) -> bool {
+        within(path, &self.root) && crate::personal_assistants::resource_access::workspace(&self.session, self.historical)
+            .is_some_and(|root| key(&root) == key(&self.root))
+    }
+    pub(crate) fn permits_producer(&self, producer: &super::Producer) -> bool {
+        !self.historical && producer.kind == "agent" && producer.session_id.as_deref() == Some(self.session.as_str())
+    }
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+pub(crate) fn forbidden_reason_with_workspace(path: &Path, workspace: Option<&PrivateWorkspace>) -> Option<String> {
+    let allowed = workspace.is_some_and(|workspace| workspace.covers(path));
+    let mut home_components = 0;
     if let Ok(cutex_home) = crate::config::paths::config_dir() {
         let cutex_home = canonical(&cutex_home).unwrap_or(cutex_home);
         if within(path, &cutex_home) {
-            return Some("files under the cutex home cannot be published".into());
+            if !allowed { return Some("files under the cutex home cannot be published".into()); }
+            home_components = key(&cutex_home).len();
         }
     }
     let parts = key(path);
     let directories = &parts[..parts.len().saturating_sub(1)];
-    if let Some(name) = directories.iter().find(|part| FORBIDDEN_DIRS.iter().any(|dir| fold(dir) == **part)) {
+    if let Some((_, name)) = directories.iter().enumerate().find(|(index, part)|
+        FORBIDDEN_DIRS.iter().any(|dir| fold(dir) == **part
+            && !(*index < home_components && *dir == ".cutex"))) {
         return Some(format!("files under a {name} directory cannot be published"));
     }
     if let Some(file) = parts.last() {
@@ -528,6 +573,10 @@ fn resolve_owner(raw: &str, base: Option<&Path>, check: &OwnerPublishCheck) -> R
 /// Resolve a publish path: relative paths are joined to `base`; the result
 /// must be a regular file inside one of `roots` and not forbidden.
 pub fn resolve(path: &str, base: Option<&Path>, roots: &[PathBuf]) -> Result<Resolved, PathError> {
+    resolve_with_workspace(path, base, roots, None)
+}
+
+pub(crate) fn resolve_with_workspace(path: &str, base: Option<&Path>, roots: &[PathBuf], workspace: Option<&PrivateWorkspace>) -> Result<Resolved, PathError> {
     let raw = path.trim();
     if raw.is_empty() || raw.contains('\0') || raw.chars().count() > 4096 {
         return Err(PathError::Invalid("path: a file path is required".into()));
@@ -562,13 +611,13 @@ pub fn resolve(path: &str, base: Option<&Path>, roots: &[PathBuf]) -> Result<Res
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(PathError::Invalid(format!("no such file: {}", joined.display())))
         }
-        Err(error) => return Err(PathError::Invalid(format!("cannot read {}: {error}", joined.display()))),
+        Err(error) => return Err(workspace_io_error(error, &joined, workspace)),
     };
-    let metadata = std::fs::metadata(&path).map_err(|error| PathError::Invalid(format!("cannot read {}: {error}", path.display())))?;
+    let metadata = std::fs::metadata(&path).map_err(|error| workspace_io_error(error, &path, workspace))?;
     if !metadata.is_file() {
         return Err(PathError::Forbidden(format!("{} is not a regular file", path.display())));
     }
-    if let Some(reason) = forbidden_reason(&path) {
+    if let Some(reason) = forbidden_reason_with_workspace(&path, workspace) {
         return Err(PathError::Forbidden(reason));
     }
     let inside = roots.iter().filter_map(|root| canonical(root)).any(|root| within(&path, &root));
@@ -578,7 +627,18 @@ pub fn resolve(path: &str, base: Option<&Path>, roots: &[PathBuf]) -> Result<Res
             path.display()
         )));
     }
+    if let Some(workspace) = workspace.filter(|workspace| workspace.contains(&path)) {
+        workspace.open_for_publish(&path)?;
+    }
     Ok(Resolved { path, bytes: metadata.len(), mtime_ms: mtime_ms(&metadata) })
+}
+
+fn workspace_io_error(error: std::io::Error, path: &Path, workspace: Option<&PrivateWorkspace>) -> PathError {
+    if workspace.is_some_and(|workspace| workspace.contains(path)) && PrivateWorkspace::sharing_conflict(&error) {
+        PathError::Busy("the artifact source is busy; retry after its writer releases it".into())
+    } else {
+        PathError::Invalid(format!("cannot read {}: {error}", path.display()))
+    }
 }
 
 pub fn mtime_ms(metadata: &std::fs::Metadata) -> Option<i64> {
@@ -722,6 +782,33 @@ fn media_type_by_extension(extension: &str) -> Option<&'static str> {
     Some(known)
 }
 
+/// Format of the latest stored version, including older decks recorded as generic ZIP.
+pub fn file_kind(media_type: &str, source: &str) -> &'static str {
+    match media_type {
+        "text/html" | "application/xhtml+xml" => "page",
+        m if m.starts_with("image/") => "image",
+        m if m.contains("presentation") || m.contains("powerpoint") => "slides",
+        m if m.contains("spreadsheet") || m.contains("excel") => "data",
+        "text/csv" | "text/tab-separated-values" | "application/json" | "application/x-ndjson"
+        | "application/yaml" | "application/toml" | "application/xml" | "application/vnd.apache.parquet" => "data",
+        m if m.contains("wordprocessing") || m.contains("opendocument.text") => "document",
+        "application/pdf" | "application/msword" | "application/rtf" | "text/markdown" => "document",
+        "application/gzip" | "application/x-tar" | "application/x-7z-compressed" => "archive",
+        _ => match extension(source).as_str() {
+            "ppt" | "pptx" | "odp" => "slides",
+            "htm" | "html" => "page",
+            "png" | "jpg" | "jpeg" | "svg" | "gif" | "bmp" | "webp" | "tif" | "tiff" => "image",
+            "md" | "txt" | "doc" | "docx" | "pdf" | "odt" | "rtf" | "rst" | "tex" => "document",
+            "json" | "jsonl" | "ndjson" | "csv" | "tsv" | "xls" | "xlsx" | "ods" | "sqlite" | "sqlite3"
+            | "db" | "yaml" | "yml" | "parquet" | "npy" | "npz" | "arrow" => "data",
+            "zip" | "gz" | "tgz" | "tar" | "7z" | "bz2" | "xz" | "rar" | "zst" => "archive",
+            _ if media_type == "application/zip" => "archive",
+            _ if media_type == "text/plain" && extension(source).is_empty() => "document",
+            _ => "other",
+        },
+    }
+}
+
 /// UTF-8 (a sample may end inside a character) without NUL.
 pub fn looks_like_text(sample: &[u8]) -> bool {
     if sample.contains(&0) {
@@ -846,6 +933,22 @@ pub(crate) mod tests {
     #[cfg(unix)]
     pub(crate) fn make_dir_link(target: &Path, link: &Path) -> bool {
         std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn library_formats_follow_the_version_media_and_source() {
+        for (mime, path, expected) in [
+            ("text/html", "untitled", "page"),
+            ("application/zip", "talk.ODP", "slides"),
+            ("application/octet-stream", "talk.ppt", "slides"),
+            ("image/svg+xml", "drawing", "image"),
+            ("application/pdf", "deck.pptx", "document"),
+            ("application/zip", "workbook.xlsx", "data"),
+            ("application/zip", "bundle", "archive"),
+            ("text/javascript", "code.js", "other"),
+        ] {
+            assert_eq!(file_kind(mime, path), expected, "{path}");
+        }
     }
 
     #[test]

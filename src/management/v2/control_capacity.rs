@@ -43,13 +43,19 @@ struct HeavyReadHardware {
     physical_memory_bytes: Option<u64>,
 }
 
+impl HeavyReadHardware {
+    fn automatic_limit(&self) -> usize {
+        match (self.logical_cpus, self.physical_memory_bytes) {
+            (Some(cpus), Some(memory)) => hardware_heavy_read_limit(cpus, memory),
+            _ => HEAVY_READ_LIMIT,
+        }
+    }
+}
+
 static HEAVY_READ_HARDWARE: LazyLock<HeavyReadHardware> = LazyLock::new(detect_heavy_read_hardware);
 
 pub fn automatic_heavy_read_limit() -> usize {
-    match (HEAVY_READ_HARDWARE.logical_cpus, HEAVY_READ_HARDWARE.physical_memory_bytes) {
-        (Some(cpus), Some(memory)) => hardware_heavy_read_limit(cpus, memory),
-        _ => HEAVY_READ_LIMIT,
-    }
+    HEAVY_READ_HARDWARE.automatic_limit()
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -71,6 +77,40 @@ fn detect_heavy_read_hardware() -> HeavyReadHardware {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn detect_heavy_read_hardware() -> HeavyReadHardware {
+    HeavyReadHardware {
+        // On Linux, this estimates process-available parallelism from the
+        // calling thread's affinity and any discoverable cgroup CPU quota.
+        logical_cpus: std::thread::available_parallelism().ok().map(|count| count.get()),
+        physical_memory_bytes: physical_memory_bytes().filter(|&bytes| bytes != 0),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn physical_memory_bytes() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    crate::platform::memory_pressure::linux_meminfo_bytes(&info, "MemTotal:")
+}
+
+#[cfg(target_os = "macos")]
+fn physical_memory_bytes() -> Option<u64> {
+    let mut bytes = 0u64;
+    let expected_size = std::mem::size_of_val(&bytes);
+    let mut size = expected_size;
+    // SAFETY: hw.memsize is read-only; the buffer is writable for size bytes.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && size == expected_size).then_some(bytes)
+}
+
 fn hardware_heavy_read_limit(processors: usize, memory_bytes: u64) -> usize {
     // The EVA matrix supports four slots on a machine with 32 logical CPUs and
     // 93 GiB of physical memory. Keep the first automatic tier close to it.
@@ -81,7 +121,11 @@ fn hardware_heavy_read_limit(processors: usize, memory_bytes: u64) -> usize {
     }
 }
 
-#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[cfg(not(any(
+    all(windows, target_arch = "x86_64"),
+    target_os = "linux",
+    target_os = "macos"
+)))]
 fn detect_heavy_read_hardware() -> HeavyReadHardware {
     HeavyReadHardware::default()
 }
@@ -94,6 +138,37 @@ fn heavy_read_automatic_limit_requires_both_hardware_thresholds() {
     assert_eq!(hardware_heavy_read_limit(31, threshold), 2);
     assert_eq!(hardware_heavy_read_limit(32, threshold - 1), 2);
     assert_eq!(hardware_heavy_read_limit(0, 0), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn heavy_read_automatic_limit_falls_back_when_hardware_is_unavailable() {
+    let memory = Some(251 * (1 << 30));
+    assert_eq!(HeavyReadHardware::default().automatic_limit(), 2);
+    assert_eq!(
+        HeavyReadHardware {
+            logical_cpus: None,
+            physical_memory_bytes: memory,
+        }
+        .automatic_limit(),
+        2
+    );
+    assert_eq!(
+        HeavyReadHardware {
+            logical_cpus: Some(64),
+            physical_memory_bytes: None,
+        }
+        .automatic_limit(),
+        2
+    );
+    assert_eq!(
+        HeavyReadHardware {
+            logical_cpus: Some(64),
+            physical_memory_bytes: memory,
+        }
+        .automatic_limit(),
+        4
+    );
 }
 
 pub fn selected_heavy_read_limit(config: &crate::profiles::model::CodezConfig) -> usize {
@@ -616,12 +691,13 @@ pub fn admit_request(
     admit_with_bulk_priority(class, background, || slot.is_none_or(|slot| slot.restrict_to_bulk()))
 }
 
-/// Only native-reader routes share a session cap, using dispatch's parsers.
+/// Session history and native-reader routes share a cap, using dispatch's parsers.
 /// Stored media/blobs/files and host collections retain global scheduling.
 fn heavy_session(request: &SimpleHttpRequest) -> Option<String> {
     let path = request.path.split('?').next()?;
     if request.method == "GET" {
-        return super::server::history_session_id_from_path(path)
+        return super::member_settings_history::session_id_from_path(path)
+            .or_else(|| super::server::history_session_id_from_path(path))
             .or_else(|| super::server::bootstrap_session_id_from_path(path))
             .or_else(|| super::server::history_turn_path(path).map(|(session, _)| session));
     }

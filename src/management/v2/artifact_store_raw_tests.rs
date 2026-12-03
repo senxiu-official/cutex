@@ -64,6 +64,97 @@ fn exchange(host: &TestHost, path: &str, method: &str, headers: &str) -> (String
 }
 
 #[test]
+fn large_pa_workspace_raw_download_checks_producer_location_and_hardlinks() {
+    use crate::personal_assistants::resource_access::tests::{child, large_raw_fixture};
+    if child("management::v2::artifact_store::raw::tests::large_pa_workspace_raw_download_checks_producer_location_and_hardlinks") { return; }
+    let (_home, host, id, file, session) = large_raw_fixture();
+    let path = format!("{PATH}/{id}/versions/latest/raw");
+    let source = prepare(&host, &path).unwrap();
+    assert_eq!(source.length, 64 * 1024 * 1024 + 1);
+    #[cfg(windows)]
+    {
+        let writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        drop(writer);
+        let moved = file.with_extension("moved");
+        std::fs::rename(&file, &moved).unwrap();
+        std::fs::rename(moved, &file).unwrap();
+    }
+    drop(source);
+    let (headers, body) = exchange(&host, &path, "GET", "Range: bytes=67108864-67108864\r\n");
+    assert!(headers.starts_with("HTTP/1.1 206"), "{headers}");
+    assert!(headers.contains("Content-Range: bytes 67108864-67108864/67108865"));
+    assert_eq!(body, [0]);
+    let connection =
+        rusqlite::Connection::open(host.dir.join("store/artifacts-v1.sqlite3")).unwrap();
+    let original: String = connection
+        .query_row(
+            "SELECT producer FROM artifact_versions WHERE artifact_id=?1",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut producer: serde_json::Value = serde_json::from_str(&original).unwrap();
+    assert_eq!(producer["sessionId"], session);
+    producer["sessionId"] = json!("cutex.another-session");
+    connection
+        .execute(
+            "UPDATE artifact_versions SET producer=?1 WHERE artifact_id=?2",
+            rusqlite::params![producer.to_string(), id],
+        )
+        .unwrap();
+    assert_eq!(
+        prepare(&host, &path).err().unwrap().code,
+        "artifact_source_changed"
+    );
+    connection
+        .execute(
+            "UPDATE artifact_versions SET producer=?1 WHERE artifact_id=?2",
+            rusqlite::params![original, id],
+        )
+        .unwrap();
+    let outside = crate::config::paths::config_dir()
+        .unwrap()
+        .join("outside.bin");
+    std::fs::write(&outside, "outside the PA workspace").unwrap();
+    connection
+        .execute(
+            "UPDATE artifact_versions SET source_path=?1 WHERE artifact_id=?2",
+            rusqlite::params![outside.to_string_lossy(), id],
+        )
+        .unwrap();
+    assert_eq!(
+        prepare(&host, &path).err().unwrap().code,
+        "artifact_source_changed"
+    );
+    connection
+        .execute(
+            "UPDATE artifact_versions SET source_path=?1 WHERE artifact_id=?2",
+            rusqlite::params![file.to_string_lossy(), id],
+        )
+        .unwrap();
+    let alias = outside.with_extension("alias");
+    std::fs::hard_link(&file, &alias).unwrap();
+    assert_eq!(
+        prepare(&host, &path).err().unwrap().code,
+        "artifact_source_changed"
+    );
+    let (_, version) = host
+        .store()
+        .unwrap()
+        .version(&id, Which::Latest)
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::artifacts::read::locate(&host.store().unwrap(), &version)
+            .path
+            .is_none()
+    );
+    assert!(crate::artifacts::read::window_for_version(&file, 0, 1, &version).is_err());
+    std::fs::remove_file(alias).unwrap();
+    assert!(prepare(&host, &path).is_ok());
+}
+
+#[test]
 fn full_ranges_head_sha_and_if_range_over_real_http() {
     let (host, path, _) = fixture(b"0123456789", false);
     let (headers, body) = exchange(&host, &path, "GET", "");

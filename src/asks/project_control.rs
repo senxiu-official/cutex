@@ -19,6 +19,7 @@ pub struct PauseRequest {
     pub expected_epoch: u64,
     #[serde(default)] pub mode: Mode,
     #[serde(default)] pub scope: Scope,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub note: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="camelCase", deny_unknown_fields)]
@@ -33,17 +34,20 @@ pub struct RunControl {
     pub requested_at: Option<DateTime<Utc>>,
     pub mode: Mode,
     pub scope: Scope,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub note: Option<String>,
     pub membership_revision: u64,
     pub excluded_session_ids: BTreeSet<String>,
     /// Sticky reasons: moved-out members remain paused until this ID resumes.
     pub members: BTreeSet<String>,
     #[serde(default)] pub interrupt_unknown: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub notice_claimed: BTreeSet<String>,
 }
 impl RunControl {
     fn initial(project: &str) -> Self {
         Self { project_id:project.into(), epoch:0,pause_id:None,requested_by:None,
-            requested_at:None,mode:Mode::AfterTurn,scope:Scope::Members,
-            membership_revision:0,excluded_session_ids:BTreeSet::new(),members:BTreeSet::new(),interrupt_unknown:BTreeSet::new() }
+            requested_at:None,mode:Mode::AfterTurn,scope:Scope::Members,note:None,
+            membership_revision:0,excluded_session_ids:BTreeSet::new(),members:BTreeSet::new(),interrupt_unknown:BTreeSet::new(),notice_claimed:BTreeSet::new() }
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +94,16 @@ pub fn is_paused_in(projects:&ProjectControlState,session:&str)->bool {
 
 /// Fresh pure gate, without even copying RunControl on the runtime hot path.
 pub fn is_paused_with_roster(state:&AskState,session:&str,roster:&crate::agent_management::AgentManagementSnapshot)->bool {
-    state.project_control.projects.values().filter(|p|p.pause_id.is_some()).any(|p|{
+    current_reasons(state, session, roster).next().is_some()
+}
+
+pub(super) fn current_reasons<'a>(
+    state: &'a AskState,
+    session: &'a str,
+    roster: &'a crate::agent_management::AgentManagementSnapshot,
+) -> impl Iterator<Item = &'a RunControl> {
+    state.project_control.projects.values().filter(move |p| {
+        if p.pause_id.is_none() { return false; }
         let current=crate::management::v2::delegations::membership(roster,&p.project_id);
         (p.scope==Scope::All||!current.excluded.contains(session))
             && (p.members.contains(session)||current.members.contains(session))
@@ -148,6 +161,7 @@ fn view_control(state:&AskState,ctx:&RoutingContext,control:&RunControl)->Value 
     let phase=if control.pause_id.is_none(){"running"}else if unknown{"partial"}else if pending{"pausing"}else{"paused"};
     let mut value=serde_json::to_value(control).expect("run control serializes");
     value.as_object_mut().unwrap().remove("members");
+    value.as_object_mut().unwrap().remove("noticeClaimed");
     value["phase"]=json!(phase);
     value["allowedActions"]=json!({"pause":allowed(ctx,Scope::Members),"pauseAll":ctx.actor.is_owner(),"resume":allowed(ctx,control.scope)});
     value
@@ -157,14 +171,19 @@ fn view_control(state:&AskState,ctx:&RoutingContext,control:&RunControl)->Value 
 /// AskStore. No host detection, activity store read, or clock sampling here.
 pub fn pause(state:&mut AskState,ctx:&RoutingContext,input:&PauseRequest,membership:&Membership,host_id:&str,now:DateTime<Utc>)->Result<Value,AskError>{
     if !allowed(ctx,input.scope){return Err(AskError::new("forbidden","current Director or owner required; all scope is owner-only"));}
+    let note = input.note.as_deref().map(str::trim).filter(|note| !note.is_empty());
+    if note.is_some_and(|note| note.len() > 512 || note.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))) {
+        return Err(AskError::new("invalid_arguments", "Pause note must be one line of at most 512 UTF-8 bytes"));
+    }
     let mut control=state.project_control.projects.get(&ctx.project_id).cloned().unwrap_or_else(||RunControl::initial(&ctx.project_id));
     if control.epoch!=input.expected_epoch{return Err(AskError::new("epoch_conflict","refresh current run control"));}
     if control.pause_id.is_some(){return Err(AskError::new("already_paused","resume the current pause before replacing it"));}
     control.epoch=control.epoch.checked_add(1).ok_or_else(||AskError::new("epoch_exhausted","epoch exhausted"))?;
     control.pause_id=Some(super::new_id("pause"));
     control.requested_by=Some(ctx.actor.audit());control.requested_at=Some(now);
-    control.mode=input.mode;control.scope=input.scope;control.membership_revision=membership.revision;
+    control.mode=input.mode;control.scope=input.scope;control.note=note.map(str::to_owned);control.membership_revision=membership.revision;
     control.interrupt_unknown.clear();
+    control.notice_claimed.clear();
     control.excluded_session_ids=if input.scope==Scope::Members{membership.excluded.clone()}else{BTreeSet::new()};
     control.members=membership.members.difference(&control.excluded_session_ids).cloned().collect();
     let members=control.members.clone();
@@ -227,7 +246,7 @@ pub fn resume(state:&mut AskState,ctx:&RoutingContext,input:&ResumeRequest,host_
     let epoch=control.epoch.checked_add(1).ok_or_else(||AskError::new("epoch_exhausted","epoch exhausted"))?;
     let members=control.members.clone();
     let control=state.project_control.projects.get_mut(&ctx.project_id).unwrap();
-    control.epoch=epoch;control.pause_id=None;control.members.clear();
+    control.epoch=epoch;control.pause_id=None;control.note=None;control.members.clear();control.notice_claimed.clear();
     for id in &members {
         let paused=state.pauses.contains_key(id)||is_paused(state,id);
         if let Some(p)=state.presence.get_mut(id){p.paused=paused||p.agent_pause.is_some();}
@@ -279,7 +298,7 @@ fn member_busy(state:&AskState,session:&str)->bool {
         || state.leases.get(session).is_some_and(|l|l.turn_id.is_some())
 }
 
-fn occurrence(state:&AskState,session:&str)->Option<(u64,String)> {
+pub(super) fn occurrence(state:&AskState,session:&str)->Option<(u64,String)> {
     let seen=state.presence.get(session).filter(|p|p.busy).and_then(|p|
         Some((p.runtime_generation.or(p.lifecycle_generation)?,p.turn_id.clone()?)));
     // The command checks actual runtime activity again; a reserved/unbound
@@ -313,7 +332,7 @@ mod tests{
         let ctx=RoutingContext{project_id:"p".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
         let mut state=AskState::default();
         state.presence.insert("cutex.worker".into(),super::super::store::Presence{online:true,busy:true,..Default::default()});
-        let result=pause(&mut state,&ctx,&PauseRequest{action_id:"pause-all".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::All},&membership,"host",now).unwrap();
+        let result=pause(&mut state,&ctx,&PauseRequest{action_id:"pause-all".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::All, note: None },&membership,"host",now).unwrap();
         for id in ["cutex.director","cutex.operator","cutex.worker"] { assert!(is_paused(&state,id)); }
         assert!(state.presence["cutex.worker"].busy,"afterTurn leaves the current turn running");
         assert!(result["memberOutcomes"].as_array().unwrap().iter().any(|v|v["sessionId"]=="cutex.worker"&&v["phase"]=="pendingTurnEnd"));
@@ -347,7 +366,7 @@ mod tests{
         s.presence.insert("missing-proof".into(),super::super::store::Presence{online:true,busy:true,..Default::default()});
         s.presence.insert("idle".into(),super::super::store::Presence{online:true,..Default::default()});
         let membership=Membership{revision:1,members:["busy".into(),"missing-proof".into(),"idle".into()].into(),excluded:BTreeSet::new()};
-        let result=pause(&mut s,&ctx,&PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:Mode::Interrupt,scope:Scope::Members},&membership,"canonical-host",now).unwrap();
+        let result=pause(&mut s,&ctx,&PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:Mode::Interrupt,scope:Scope::Members, note: None },&membership,"canonical-host",now).unwrap();
         let outcomes=result["memberOutcomes"].as_array().unwrap();
         for value in outcomes {assert_outcome_contract(value,"canonical-host",now,true);}
         assert!(outcomes.iter().any(|v|v["sessionId"]=="busy"&&v["phase"]=="pendingInterrupt"));
@@ -368,9 +387,9 @@ mod tests{
         let ctx=RoutingContext{project_id:"p".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
         let mut s=AskState::default();
         let membership=Membership{revision:1,members:["project".into(),"individual".into(),"delegation".into(),"free".into()].into(),excluded:BTreeSet::new()};
-        let result=pause(&mut s,&ctx,&PauseRequest{action_id:"pause-p".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::Members},&membership,"canonical-host",now).unwrap();
+        let result=pause(&mut s,&ctx,&PauseRequest{action_id:"pause-p".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::Members, note: None },&membership,"canonical-host",now).unwrap();
         let other=RoutingContext{project_id:"q".into(),..ctx.clone()};
-        pause(&mut s,&other,&PauseRequest{action_id:"pause-q".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::Members},
+        pause(&mut s,&other,&PauseRequest{action_id:"pause-q".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::Members, note: None },
             &Membership{revision:1,members:["project".into()].into(),excluded:BTreeSet::new()},"canonical-host",now).unwrap();
         super::super::agent_pause::pause(&mut s,"individual","owner",None,now);
         super::super::control::owner_pause(&mut s,"delegation",now);
@@ -394,7 +413,7 @@ mod tests{
         let ctx=RoutingContext{project_id:"p".into(),authority_epoch:1,
             current_director:Some(RoutingRef::new("local","director-1").unwrap()),
             actor:RoutingActor::Owner,operator_may_route:false};
-        let result=pause(&mut s,&ctx,&PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::Members},
+        let result=pause(&mut s,&ctx,&PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::Members, note: None },
             &Membership{revision:1,members:["director-1".into(),"member".into()].into(),excluded:["director-1".into()].into()},"test-host",Utc::now()).unwrap();
         assert!(!is_paused(&s,"director-1"));
         let notice=s.notices.last().unwrap();
@@ -437,7 +456,7 @@ mod tests{
     fn read_projection_includes_fresh_join_current_exclusions_and_sticky_history_without_writes(){
         let mut s=AskState::default();
         let ctx=RoutingContext{project_id:"p".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
-        pause(&mut s,&ctx,&PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::Members},
+        pause(&mut s,&ctx,&PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:Mode::AfterTurn,scope:Scope::Members, note: None },
             &Membership{revision:1,members:["moved".into(),"promoted".into()].into(),excluded:BTreeSet::new()},"test-host",Utc::now()).unwrap();
         s.presence.get_mut("moved").unwrap().busy=true;
         let before=serde_json::to_vec(&s).unwrap();

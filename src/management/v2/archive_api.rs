@@ -22,6 +22,10 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, handler: Hand
         Err(_) => return super::super::server::write_v2_error(stream,400,"Bad Request","invalid_request",
             "strict owner archive request required",false,json!({})),
     };
+    let session=match &payload {OwnerRequest::Review(r)=>&r.cutex_session_id,OwnerRequest::Execute(r)=>&r.cutex_session_id};
+    if let Err(e)=crate::personal_assistants::boundaries::individual_session(session.as_str()) {
+        return super::super::server::write_v2_error(stream,409,"Conflict","personal_assistant_lifecycle_managed",&e.to_string(),false,json!({}));
+    }
     match handler(&HumanManagementPrincipal::authenticated(), payload) {
         Ok(result) => write_json_response(stream,200,"OK",&result),
         Err(error) => super::super::server::write_agent_management_control_error(stream,error),

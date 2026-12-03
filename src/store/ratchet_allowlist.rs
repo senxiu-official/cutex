@@ -23,6 +23,7 @@ pub(super) const NON_STORE_WRITERS: &[(&str, &str)] = &[
     ("src/launch/shared_config.rs", RUNTIME_HOME),
     ("src/launch/stock.rs", RUNTIME_HOME),
     ("src/management/v2/hot_store.rs", ENGINE),
+    ("src/management/v2/runtime_skills.rs", RUNTIME_HOME),
     ("src/r219_migration.rs", KIT),
     ("src/runtime/claude.rs", RUNTIME_HOME),
     ("src/runtime/claude/code_sources.rs", RUNTIME_HOME),
@@ -41,6 +42,7 @@ pub(super) const NON_STORE_WRITERS: &[(&str, &str)] = &[
     ("src/upgrade/launchd.rs", KIT),
     ("src/upgrade/layout.rs", KIT),
     ("src/upgrade/older_stores.rs", KIT),
+    ("src/upgrade/older_stores/continuations.rs", KIT),
     ("src/upgrade/service.rs", KIT),
     ("src/upgrade/state.rs", KIT),
     ("src/upgrade/supervisor.rs", KIT),
@@ -53,6 +55,11 @@ pub(super) const SQL_USERS: &[(&str, &str)] = &[];
 /// Whole-state sites per (file, pattern) at S0, labelled with the owning store
 /// ("caller" = calls another store's whole-state API). Only shrinks.
 pub(super) const ALLOWED: &[(&str, &str, usize, &str)] = &[
+    ("src/agent_management/provider/project_helper.rs", "with_state", 2, "allow: manifest-reviewed PA helper journal admission and terminal receipt, one/two roster_extra keys through persistent-map row diffs; no history scan"),
+    ("src/agent_management/provider/project_helper.rs", "load_all", 2, "allow: exact owner settlement and stopped rollback preflight take a coherent shared session snapshot to prove no correlated artifact; never an online list/GET path"),
+    ("src/personal_assistants/project_scope.rs", "unbounded_select", 1, "allow: reconcile the owner PA registry against the current directory; no request or audit history scan"),
+    ("src/personal_assistants/lifecycle.rs", "unbounded_select", 4, "allow: multiline SQL has WHERE/LIMIT on following lines for held requests, pending recovery and bounded receipt retention"),
+    ("src/personal_assistants/rollback.rs", "unbounded_select", 6, "allow: stopped r300 rollback retains the complete additive PA tables before narrowing unsupported dynamic selection"),
     ("src/cli_app/claude_ordered_input.rs", "load_all", 1, "allow: load_cutex_session_store_shared returns the shared Arc session cache for the start boundary; no owned whole-store copy"),
     // r290 integration: register existing probes and explicit test-only copy validators.
     ("src/agent_bus/claude_occurrence.rs", "load_all", 1, "allow: shared Arc session cache for occurrence reconciliation; no owned whole-store copy"),
@@ -61,7 +68,6 @@ pub(super) const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("src/pan/repository.rs", "unbounded_select", 2, "allow: cfg(test) ignored validator scans only an explicitly marked stopped release business copy"),
     ("src/management/relay.rs", "full_file_parse", 2, "allow: existing relay identity port projection and capped 1000-certificate trust registry; registration adds no production read sites"),
     ("src/cli_app/tool_gate.rs", "with_state", 2, "allow: pause/presence metadata only, on runtime generation change or held-call notification; cached read-only idle ticks"),
-    ("src/management/v2/runtime_prune.rs", "load_all", 1, "allow: explicit owner-triggered runtime deletion inventory must inspect every session reference"),
     ("src/management/v2/server.rs", "load_all", 1, "allow: owner-triggered stop requester runtime-ID/name resolution, no idle/background reads"),
     ("src/management/v2/session_row_store.rs", "unbounded_select", 1, "allow:S7 one-off stopped-writer import of deletion fence keys"),
     ("src/agent_bus/action_receipts.rs", "with_state", 1, "caller"),
@@ -102,7 +108,7 @@ pub(super) const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("src/app_server/participants.rs", "load_all", 2, "caller"),
     ("src/approvals.rs", "load_all", 1, "allow: cfg(test) whole-set oracle only"),
     ("src/artifacts/host.rs", "with_state", 1, "caller"),
-    ("src/artifacts/store.rs", "unbounded_select", 8, "allow: seven existing multi-line SQL predicates plus the cfg(test) marked release-copy metadata validator"),
+    ("src/artifacts/store.rs", "unbounded_select", 9, "allow: seven existing multi-line SQL predicates, cfg(test) release-copy validator, and one-time transactional audience migration streaming existing artifact versions"),
     ("src/asks/agent_pause.rs", "with_state", 2, "caller"),
     ("src/asks/archive.rs", "unbounded_select", 5, "allow: archive verification and identity rebuild (migration path); multi-line WHERE"),
     ("src/asks/awaits.rs", "with_state", 2, "caller"),
@@ -192,7 +198,7 @@ pub(super) const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("src/management/user_profiles.rs", "owned_snapshot", 1, "user-profiles"),
     ("src/management/users.rs", "owned_snapshot", 1, "users"),
     ("src/management/v2/agent_bus_settlement_state.rs", "verified_rows", 4, "debt:C1 evidence rows loaded whole via hot_store::verified_rows (mgmt-incident file)"),
-    ("src/management/v2/agent_bus_state.rs", "load_all", 5, "debt:C1 explicit history/legacy/export reads; keyed writes never hydrate history"),
+    ("src/management/v2/agent_bus_state.rs", "load_all", 6, "debt:C1 explicit history/legacy/export reads plus read-now binding projection using shared Arc session cache; keyed writes never hydrate history"),
     ("src/management/v2/agent_bus_state.rs", "verified_rows", 4, "debt:C1 explicit diagnostics/export reads; keyed writes use change cursors"),
     ("src/management/v2/agent_bus_stuck.rs", "unbounded_select", 1, "debt:C1 full stuck-message diagnostic"),
     ("src/management/v2/alarms_api.rs", "load_all", 4, "caller"),
@@ -244,7 +250,8 @@ pub(super) const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("src/management/v2/storage_cleanup.rs", "load_all", 3, "caller: session-store whole load (S3)"),
     ("src/management/v2/storage_cleanup_homes.rs", "full_file_parse", 2, "allow: owner-triggered cleanup scan of runtime homes"),
     ("src/management/v2/storage_cleanup_homes.rs", "load_all", 2, "caller: session-store whole load (S3)"),
-    ("src/management/v2/summary.rs", "load_all", 2, "caller: session-store whole load (S3)"),
+    ("src/management/v2/summary.rs", "load_all", 3, "caller: session-store whole load (S3) and periodic attention session-retention reconciliation"),
+    ("src/management/v2/attention.rs", "unbounded_select", 4, "allow: host attention snapshot, periodic session retention and dismissal reconciliation against summary projections"),
     ("src/management/v2/text_rewrite.rs", "load_all", 1, "caller: profile config enumeration for duplicate-ID rejection and unique Claude account routing; profiles remains JSON"),
     ("src/management/v2/usage/index.rs", "unbounded_select", 3, "allow: multi-line SQL, WHERE on the next line (warnings, entries); the duplicates side table holds only cross-file repeats of an entry id"),
     // r290 P8 manifest decision: account grouping reads only existing SmallConfig.
@@ -305,6 +312,8 @@ pub(super) const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("src/upgrade/older_stores.rs", "verified_rows", 2, "caller"),
     ("src/workflows/facts.rs", "load_all", 1, "caller"),
     ("src/workflows/store.rs", "unbounded_select", 1, "allow: multi-line SQL, WHERE on a following line"),
+    ("src/personal_assistants/readiness.rs", "load_all", 1, "allow: owner create-options lists all configured profiles and their eligibility"),
+    ("src/approvals_sql.rs", "full_file_parse", 1, "allow: stopped r298 rollback verifies the original PA approval snapshot before conversion"),
     ("src/approvals_sql.rs", "unbounded_select", 4, "allow: offline R1 export and bounded owner rule projection; multi-line SQL has WHERE/LIMIT"),
     ("src/owner_notify/sql.rs", "unbounded_select", 2, "allow: offline R1 action export; multi-line archive page has WHERE/LIMIT"),
 ];

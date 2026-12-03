@@ -115,15 +115,18 @@ fn personal_assistants_bus_requires_current_session_and_fences_generic_routes() 
     )
     .starts_with(b"HTTP/1.1 403"));
     let listed = crate::agent_bus::tool_policy::toolset_response(&caller, Default::default());
-    assert!(listed["tools"]
+    let mut actual: Vec<&str> = listed["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|t| pa::tools::ASSISTANT.contains(&t.as_str().unwrap())));
-    assert!(listed["tools"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("pa_self")));
+        .map(|tool| tool.as_str().unwrap())
+        .collect();
+    let mut expected = pa::tools::ASSISTANT.to_vec();
+    expected.push(crate::launch::scoped_mcp::registered::AGENT_TOOL);
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+    assert!(actual.contains(&"pa_self"));
     store
         .configure(
             "owner",

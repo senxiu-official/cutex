@@ -40,6 +40,26 @@ list. The response is an unpaginated snapshot, not an assignment reservation:
 the existing PATCH validation still runs if a session is archived or removed
 between listing and reassignment. No service, session or runtime is changed.
 
+## Remote gateway access (capability `services-remote-access-v1`)
+
+Every service view has `remoteAccess: bool` (older hosts: missing means false).
+The owner enables it with `PATCH /v2/services/{slug}`; agents cannot set it through
+registration or update. Registration of a new record defaults closed. An upsert
+of the same slug/registrant preserves the owner choice; a new registrant,
+registrant removal or delete/recreate resets it to false. This grant controls
+the separate client-certificate gateway, not a public port binding.
+If anyone other than the original registrant changes the content source during
+an upsert or update (command/arguments, cwd, environment, static root, runtime,
+target port, entry path or proxy Host policy), it also resets to false. The
+registrant's own content edits and other callers' label-only edits preserve it.
+
+The existing `cutex/services/changed` updated event carries the new view. The
+service process is not restarted. For optional registration preconditions,
+rollback behavior and the desktop contract, see
+[Management API reference](management/service-remote-access.md). The gateway
+reads only this field; one-time legacy-file migration is documented in
+`tools/ipad-services/README.md` and never combines two grant sources.
+
 ## Project ownership (capability `services-project-scope`)
 
 `ownerScope` is `session` or `project`; missing fields in older records mean
@@ -479,7 +499,7 @@ Rollback: stop the daemon, restore `registry.json.pre-services-proxy` as
 `registry.json`, then switch to the old binary. Registrations made after the
 backup will be absent. Do not run old and new daemons against one home.
 
-An older target build can refuse rollback in its preflight while the registry contains
+The r258 previous-build preflight refuses rollback while the registry contains
 new retention intent (`ephemeralIdleMinutes: 0`, per-service TTL/pin) or any
 persistent purpose / owner organisation state. The normal upgrade backup also
 includes the complete `services/` directory; the preflight never strips fields.
@@ -498,10 +518,88 @@ binary, and optional Management/Bus ports (defaults 26170/26160). The lifecycle
 entry point runs the same combined smoke. The owner-approved daemon environment uses `HOME` pointing to marked
 `~/.cutex-gpt-svcproxy-dev`, `CUTEX_HOME` pointing to its `.cutex` directory,
 and `CUTEX_TEST_FORBID_REAL_HOME=1`. Only daemon/instance child processes omit
-`CUTEX_TEST_PRIVATE_HOME`: the debug test-home guard forbids combining it with `CUTEX_HOME`, while
+`CUTEX_TEST_PRIVATE_HOME`: r223 forbids combining it with `CUTEX_HOME`, while
 its default instance rejects the allocated 26170/26160 ports. Rust tests retain
 both `HOME` and `CUTEX_TEST_PRIVATE_HOME` in the marked test home. The pool is 26180–26199, child processes are
 hidden, and only owned PIDs are stopped. The script refuses protected ports
 and existing dev state. Archive previous state inside this private home before
 another run. Generated credentials never appear in `result.json`. Visible
 Chromium acceptance requires the owner's approval.
+
+## Portless workers (capability `services-workers-v1`)
+
+`runtime: worker` runs an ordinary trusted background command without a web
+endpoint. It uses the same process-tree supervision, command approval, session /
+project ownership, stdout/stderr logs and start/stop/restart routes as managed.
+Register it with a command (argv is preferred), cwd/env as needed, and no port,
+path, root, tilePath, loginLinkCommand or reveal. Worker readiness means process
+liveness, not application readiness; no TCP/HTTP probe runs. PORT/HOST are not
+injected, and `{port}` is not substituted. Full user file/network trust applies.
+
+Worker views have null port/url/localUrl/proxyHost/link. Do not offer Open;
+view-ticket/open reject with 409 service_has_no_view. Static text tiles work,
+but worker-hosted images or dynamic tile paths do not. Existing logs and owner
+lease routes work. The Agent Bus accepts worker in service_register/update and
+uses the existing execution/lifetime approval gates; restart never overrides an
+owner's manual stop. An identical re-register preserves a stopped worker.
+
+Persistent workers default to idleStopPreset=forever. An explicit 1h/24h/7d
+uses existing start/lease activity clocks, not inferred business activity. Use
+forever for a continuously working collector/downloader; first-party download
+queues must not depend on a page being open. Explicit owner Start/Restart wakes
+an idle worker. HTTP visits cannot wake it. Finite idle sleep keeps registration
+and data. Old managed defaults are unchanged. Runtime changes between workers
+and web services are refused; unregister/re-register instead.
+
+Ownership handover is the existing atomic owner PATCH: set ownerScope/projectId
+and ownerCutexSessionId together. It emits the existing services/changed updated
+event and does not restart the process. Archiving an agent preserves today's
+persistent semantics. Disabling a future module must stop its background;
+quitting the desktop leaves persistent services running. Module installation
+binding, scoped background RPC, busy leases, resource budgets and cooperative
+shutdown are separate later work, not privileges granted by runtime=worker.
+
+Worker records are unreadable by predecessor daemons. Existing rollback-store
+preflight/export refuses them without changing the registry; deployment kits
+must also check for them before switching to any worker-unaware binary. Do not
+silently drop registrations or delete application data to make rollback pass.
+
+## Registrant change notices
+
+Changes committed by another actor are recorded with the service mutation.
+The recipient is the session registered immediately before the operation,
+including project-scope services. Agent Bus retains pending notices while
+that session is offline or archived. Regular delivery resumes when the
+session has an eligible runtime.
+
+Notices from one actor for the same registration are grouped for 30 seconds
+from the first change. Unregister makes the current group eligible immediately
+and requests after-turn delivery. Other notices are passive. Reclaim, health
+checks, automatic idle sleep and other routine supervisor actions do not
+generate registrant notices. Explicit owner Start, Wake or Open requests
+can generate a notice. View tickets and automatic proxy wakes do not carry
+a verified browser-partition identity. Browsing stays silent so an open
+tab cannot trigger a notice on each idle cycle.
+
+Management capability `servicesRegistrantChangeNotices` advertises the contract.
+Received Agent Bus history rows include the payload as `serviceChange` and report
+`sender.id: "cutex-services"` with `senderKind: "cutex"`.
+The Agent Bus message uses sender `cutex-services` and control type
+`cutex.services.changed.v1`. The payload uses `schemaVersion: 1`,
+`type: "SERVICE_CHANGED"`, `service: {slug, name}`,
+`actor: {kind, id?, name}` and `changes: [{action, at, before, after, withheldFields?, reason?}]`.
+Supported actor kinds are `owner`, `agent` and `personalAssistant`. Each
+change lists only affected fields. `envKeys` contains changed key names,
+including value-only changes. Environment values are excluded. Command and
+working directory values are included only while the recipient can manage
+the same registration and the environment did not change. Otherwise the
+affected field names appear in `withheldFields`.
+
+The registry buffers groups in `pending_service_notices` before they reach
+the durable Agent Bus inbox. Rolling back to a daemon that predates this
+field can drop those undelivered groups on its next registry write. Notices
+already committed to Agent Bus remain in its inbox.
+
+The MCP tools `service_update`, `service_restart`, and
+`service_unregister` accept an optional `reason` of up to 500 characters.
+Management accepts the same field in update, delete and service action bodies.

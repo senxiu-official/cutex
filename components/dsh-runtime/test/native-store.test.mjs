@@ -371,3 +371,69 @@ test('C-4: the projection maps recorded originals only for owner messages with m
   // Files are never mapped to images.
   assert.equal(project([{ type: 'file', attachment: { name: 'f.txt' } }], [{ type: 'localImage', path: '/a.jpg' }])[0].type, 'text');
 });
+
+test('native provider retries project only HTTP status and retry counters for the bound turn', () => {
+  const sessionId = 'retry-session';
+  const project = status => projectNativeEvent({
+    sessionId,
+    event: event(4, 'llm/retry', { retry: 2, maxRetries: 5, failure: { status, message: 'provider text' } }),
+    updates: [],
+  }, { turn: 1 });
+  for (const status of [429, 503]) {
+    assert.deepEqual(project(status), [{ method: 'cutex/acp/modelRetry', params: {
+      threadId: sessionId, turnId: 'retry-session:turn:1', attempt: 2, max: 5, status,
+    } }]);
+  }
+  assert.deepEqual(project(401), []);
+});
+
+test('recovery keeps legacy and projected delivery receipts, including after an old writer appends', async t => {
+  const { database } = await setup(t);
+  let store = new TimelineStore(database);
+  try {
+    const turnId = 'legacy-turn';
+    const legacy = { method: 'item/completed', params: { turnId, item: {
+      id: 'legacy-item', type: 'userMessage', content: [{ type: 'text', text: 'EXTERNAL_INPUT_JSON\n{"cutexMessageId":"legacy-message"}' }],
+    } } };
+    const projected = { method: 'item/completed', params: { turnId, item: {
+      id: 'projected-item', type: 'functionCallOutput', name: 'external_event', cutexMessageId: 'new-message',
+    } } };
+    const usage = { method: 'dsh/tokenUsage', params: { total: { totalTokens: 24 } } };
+    const context = { method: 'dsh/contextUsage/updated', params: { size: 1048576 } };
+    store.append({ method: 'item/completed', params: { turnId, item: { type: 'agentMessage', text: 'ordinary reply' } } });
+    const expected = [legacy, projected, usage].map(event => ({ seq: store.append(event), ...event }));
+    store.append(context);
+    assert.deepEqual([...store.runtimeRecoveryEvents()], expected);
+    assert.equal(store.latest(context.method).params.size, context.params.size);
+    const missed = { ...legacy, params: { ...legacy.params, turnId: 'fallback-turn' } };
+    // This writer predates both projection indexes.
+    const seq = Number(store.db.prepare('INSERT INTO events(body) VALUES (?)').run(JSON.stringify(missed)).lastInsertRowid);
+    store.close();
+    store = new TimelineStore(database);
+    assert.deepEqual([...store.runtimeRecoveryEvents()], [...expected, { seq, ...missed }]);
+    assert.ok(store.hasTimelineIndex());
+  } finally { store.close(); }
+});
+
+test('batch cursor follows synchronous writes through wrappers that return promises', async t => {
+  const options = await setup(t);
+  const store = new TimelineStore(options.database);
+  try {
+    const { events } = await readNativeLog(options);
+    const records = events.map((record, index) => ({
+      ...record, previousCursor: events[index - 1]?.cursor ?? null, updates: [],
+    }));
+    const commit = store.commitNative.bind(store);
+    const committedBatches = [];
+    store.onNativeCommitted = () => committedBatches.push(store.nativeCursor(sessionId).nativeSeq);
+    store.commitNative = async record => {
+      if (record.nativeSeq === 2) await Promise.resolve();
+      return commit(record);
+    };
+    await store.commitNativeBatch(records);
+    assert.deepEqual(committedBatches, [1, 2, 3, 4, 5]);
+    assert.deepEqual(store.nativeCursor(sessionId), records.at(-1).cursor);
+    assert.equal(counts(store).native_events, records.length);
+    assert.ok(store.hasTimelineIndex());
+  } finally { store.close(); }
+});

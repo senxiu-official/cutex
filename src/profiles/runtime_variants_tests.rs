@@ -560,3 +560,22 @@ fn rotated_keys_stay_known_for_redaction() {
     crate::profiles::lifecycle::delete_profile(&id).unwrap();
     assert!(crate::profiles::stored_keys::retired_values(&id).is_empty(), "the profile's key file goes with it");
 }
+
+#[test]
+fn antigravity_profile_has_only_the_owner_subscription_variant() {
+    let _home = TestHome::new();
+    let created = profiles_api::create_from_body(br#"{"name":"Gemini","kind":"antigravity","model":"gemini-4-hydrogen"}"#).unwrap();
+    let profile = account(created["profile"]["id"].as_str().unwrap());
+    let rows = variants(&profile);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].primary);
+    assert_eq!(rows[0].id, "antigravity");
+    assert_eq!(credential_source(&profile), Source::AntigravitySubscription);
+    assert_eq!(credential_view(&profile)["writable"], false);
+    assert_eq!(provider_interfaces(&profile)[0]["kind"], "antigravitySubscription");
+    assert_eq!(profile.variants.antigravity_defaults.as_ref().unwrap().model.as_deref(), Some("gemini-4-hydrogen"));
+    assert_eq!(compatibility(&profile, &CliKind::Codex), (Status::Unsupported, Some("antigravitySubscriptionOnly")));
+    let other = api_profile("Other key", "deepseek", Some(FAKE_DS_CODEX), None);
+    assert_eq!(compatibility(&other, &CliKind::Antigravity), (Status::Unsupported, Some("antigravitySubscriptionRequired")));
+    assert!(profiles_api::create_from_body(br#"{"name":"Invalid","kind":"antigravity","apiKey":"synthetic"}"#).is_err());
+}

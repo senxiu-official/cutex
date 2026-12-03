@@ -5,19 +5,22 @@
 #[cfg(target_os = "linux")]
 pub(crate) fn sample(already_low: bool) -> Option<bool> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib = |field: &str| -> Option<u64> {
-        info.lines()
-            .find_map(|line| line.strip_prefix(field))?
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
-    };
     Some(low_headroom(
-        kib("MemAvailable:")? * 1024,
-        kib("MemTotal:")? * 1024,
+        linux_meminfo_bytes(&info, "MemAvailable:")?,
+        linux_meminfo_bytes(&info, "MemTotal:")?,
         already_low,
     ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_meminfo_bytes(info: &str, field: &str) -> Option<u64> {
+    let value = info.lines().find_map(|line| line.strip_prefix(field))?;
+    let mut words = value.split_ascii_whitespace();
+    let kib = words.next()?.parse::<u64>().ok()?;
+    if words.next()? != "kB" || words.next().is_some() {
+        return None;
+    }
+    kib.checked_mul(1024)
 }
 
 #[cfg(windows)]
@@ -81,6 +84,24 @@ fn low_headroom(available: u64, total: u64, already_low: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_meminfo_converts_kibibytes_and_rejects_invalid_values() {
+        let info = "MemFree: 640 kB\nMemTotal:\t263247052 kB\nMemAvailable: 0 kB\n";
+        assert_eq!(linux_meminfo_bytes(info, "MemTotal:"), Some(269_564_981_248));
+        assert_eq!(linux_meminfo_bytes(info, "MemAvailable:"), Some(0));
+        for info in [
+            "OtherMemTotal: 640 kB",
+            "MemTotal: ",
+            "MemTotal: 640",
+            "MemTotal: -1 kB",
+            "MemTotal: 640 MB",
+            "MemTotal: 640 kB extra",
+            "MemTotal: 18446744073709551615 kB",
+        ] {
+            assert_eq!(linux_meminfo_bytes(info, "MemTotal:"), None, "{info}");
+        }
+    }
 
     #[test]
     fn headroom_has_hysteresis_and_is_bounded_on_large_hosts() {

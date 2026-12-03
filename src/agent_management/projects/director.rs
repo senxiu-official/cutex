@@ -204,6 +204,14 @@ impl AgentManagementProvider {
         &self,
         request: &HumanManagementProjectMutationRequest,
     ) -> Result<HumanManagementProjectMutationReceipt, AgentManagementError> {
+        self.execute_optional_director_mutation_as(request, None)
+    }
+
+    pub(super) fn execute_optional_director_mutation_as(
+        &self,
+        request: &HumanManagementProjectMutationRequest,
+        assistant: Option<&personal_assistant::CommitContext<'_>>,
+    ) -> Result<HumanManagementProjectMutationReceipt, AgentManagementError> {
         if request
             .expected_authority_epoch
             .is_some_and(|epoch| epoch > MAX_JSON_SAFE_INTEGER)
@@ -266,6 +274,9 @@ impl AgentManagementProvider {
             }
             reject_project_action_id_domain_collision(&state, &request.action_id)?;
             let before = state.projects.get(&request.project_id).cloned();
+            if let Some(assistant) = assistant {
+                assistant.admit_staged_director(&mut state, request)?;
+            }
             let receipt = match &request.operation {
                 HumanManagementProjectMutationKind::CreateProject {
                     presentation,
@@ -292,6 +303,9 @@ impl AgentManagementProvider {
                 } => rotate_director(&mut state, request, &digest, successor_cutex_session_id)?,
                 _ => return Err(AgentManagementError::InvalidStore),
             };
+            let receipt = if let Some(assistant) = assistant {
+                assistant.finish_mutation(&mut state, receipt)?
+            } else { receipt };
             // r254 (design 044 §6.1): an owner seat change goes through the
             // same Director-address hook as an authority bind: the prepared
             // sidecar intent is durable BEFORE this transaction persists (an
@@ -383,6 +397,7 @@ fn create_project(
         updated_at: committed_at.clone(),
         archived_at: None,
         workspace_root,
+        allow_director_ultrafast: false,
         last_director_epoch: None,
     };
     commit_receipt(

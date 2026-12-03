@@ -1,7 +1,7 @@
 //! Model text and display view of an agent message (agent messaging v2),
 //! shared by the Codex (ExternalInput) and Claude (adapter) recipients.
 
-use crate::agent_bus::delivery::strip_legacy_sender_prefix;
+use crate::agent_bus::delivery::{strip_legacy_sender_prefix, SenderRelationship};
 use crate::agent_bus::model::{AgentBusMessage, AgentSenderFacts};
 use crate::app_server::external_input::view::StructuredView;
 use crate::management::v2::agent_bus_state::AgentBusMessageMeta;
@@ -47,7 +47,15 @@ pub fn agent_message_projection(
     } else {
         message.content.clone()
     };
-    let text = crate::agent_bus::delivery::agent_message_display_text(&sender_id, name.as_deref(), &facts, &body);
+    // The role is current at the first runtime projection. An already
+    // frozen message keeps the same model text on replay.
+    let relationship = message.to_cutex_session_id.as_deref().and_then(|recipient| {
+        let roster = crate::agent_management::AgentManagementStore::try_default_directory_for_sender_header()?;
+        SenderRelationship::of(&roster, &sender_id, recipient)
+    });
+    let text = crate::agent_bus::delivery::agent_message_display_text_with_relationship(
+        &sender_id, name.as_deref(), &facts, relationship, &body,
+    );
     let view = agent_message_view(&sender_id, name.as_deref(), runtime.as_deref(), message, &facts, &body)?;
     Ok(AgentMessageProjection { sender_id, body, text, view })
 }

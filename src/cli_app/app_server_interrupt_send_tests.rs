@@ -239,6 +239,42 @@ pub(super) fn queued(f: &Fake, id: &str) -> InputRecord {
 }
 
 #[test]
+fn stop_requeues_only_a_steer_proven_unread_in_the_stopped_turn() {
+    let mut f = Fake::new();
+    f.claude = true;
+    for id in ["still-unknown", "already-read", "registered-unread"] {
+        steered(&f, id);
+        f.ledger.transition(SESSION, id, Expect::ANY, Next::accepted().stage(Stage::Registered)).unwrap();
+        let accepted = f.repository.delivery(SESSION, id).unwrap().unwrap();
+        let sending = InputDelivery::Sending { thread_id: THREAD.into(), since: Utc::now().to_rfc3339() };
+        assert!(f.repository.set_delivery(SESSION, id, Some(&accepted), Some(sending.clone())).unwrap());
+        assert!(f.repository.accept_steer(SESSION, &params(id, UserInputStrategy::Auto), &sending, accepted).unwrap());
+    }
+    let ordered = f.repository.stopped_turn_steers(SESSION, THREAD, "t1").unwrap();
+    assert_eq!(ordered.len(), 3);
+    *f.checks.borrow_mut() = ordered.iter().map(|item| match item.id.as_str() {
+        "already-read" => TurnCheck::Found,
+        "registered-unread" => TurnCheck::Absent,
+        _ => TurnCheck::Unavailable,
+    }).collect();
+    let stop_events = cutex::management::v2::repository::EventRepository::open(
+        f.root.join("stop-events"), current_host_name(),
+    ).unwrap();
+    park_stopped_steers_with(&f, &stop_events, Some(&f.ledger), SESSION, THREAD, "t1", 7).unwrap();
+    assert!(f.sent_inputs.borrow().is_empty());
+    let (_, items) = f.repository.list(SESSION).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].client_user_message_id, "registered-unread");
+    assert!(f.repository.next_flushable(SESSION, false).unwrap().is_none());
+    assert_eq!(f.repository.delivery(SESSION, "registered-unread").unwrap(), None);
+    assert_eq!(f.path("registered-unread"), (InputState::Waiting, Some("stopHold".into()), Surface::NextUp));
+    for id in ["still-unknown", "already-read"] {
+        assert!(matches!(f.repository.delivery(SESSION, id).unwrap(), Some(InputDelivery::Accepted { .. })));
+        assert_eq!(f.record(id).state, InputState::Accepted);
+    }
+}
+
+#[test]
 fn read_now_steer_can_interrupt_send_without_forwarding_private_selection() {
     let f = Fake::new();
     let record = steered(&f, "read-now-owner");

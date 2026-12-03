@@ -80,6 +80,7 @@ pub enum HumanManagementProjectMutationKind {
     SetWorkspaceRoot {
         workspace_root: Option<String>,
     },
+    SetDirectorUltrafast { allowed: bool },
     /// Create a Project whose Director is optional (`project-optional-director`),
     /// optionally with its workspace root.
     CreateProject {

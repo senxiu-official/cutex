@@ -58,7 +58,7 @@ pub fn profile_launch_envs(
         // This legacy CLI helper must not read auth files or add bus credentials.
         CliKind::Dsh => return Vec::new(),
         // r266: managed Kimi launches build their own environment (kimi-runtime).
-        CliKind::Kimi => return Vec::new(),
+        CliKind::Kimi | CliKind::Antigravity => return Vec::new(),
         CliKind::Claude => claude_launch_envs(account, context.global_config),
         CliKind::Codex => codex_specific_launch_envs(
             account,

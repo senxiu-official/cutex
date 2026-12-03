@@ -1080,11 +1080,12 @@ type Subscriber = (String, mpsc::SyncSender<(i64, ProjectEvent)>, Arc<AtomicBool
 pub struct Hub {
     journal: Mutex<Journal>,
     subscribers: Mutex<Vec<Subscriber>>,
+    activity_caught_up: Mutex<Option<(Instant, chrono::DateTime<chrono::Utc>)>>,
 }
 
 impl Hub {
     pub fn new(journal: Journal) -> Self {
-        Self { journal: Mutex::new(journal), subscribers: Mutex::new(Vec::new()) }
+        Self { journal: Mutex::new(journal), subscribers: Mutex::new(Vec::new()), activity_caught_up: Mutex::new(None) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Journal> {
@@ -1119,6 +1120,40 @@ impl Hub {
         self.publish(&written);
         Ok(written)
     }
+}
+
+pub(super) struct WorkActivity {
+    pub cursor: String,
+    pub last_work_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub history_epoch: String,
+}
+
+/// Only time/cursor evidence from indexed project event families. A stalled,
+/// catching-up, or restarting projector cannot certify a quiet observation.
+pub(super) fn work_activity(projects: impl Iterator<Item=String>) -> anyhow::Result<(chrono::DateTime<chrono::Utc>, BTreeMap<String, WorkActivity>)> {
+    let hub = HUB.get().ok_or_else(|| anyhow::anyhow!("project journal unavailable"))?;
+    let journal = hub.journal.try_lock().map_err(|_| anyhow::anyhow!("project journal busy"))?;
+    let mark = hub.activity_caught_up.try_lock().map_err(|_| anyhow::anyhow!("project journal watermark busy"))?;
+    let (_, observed) = mark.filter(|(stamp, _)| stamp.elapsed() <= Duration::from_secs(5))
+        .ok_or_else(|| anyhow::anyhow!("project journal is not caught up"))?;
+    let stream = journal.stream_id();
+    anyhow::ensure!(!stream.is_empty(), "missing project event stream");
+    let mut stmt = journal.db.prepare(&format!("SELECT seq,at FROM events WHERE project_id=?1 AND {FAMILY_SQL}=?2 ORDER BY seq DESC LIMIT 1"))?;
+    let mut activity = BTreeMap::new();
+    for project in projects {
+        let mut find = |family| stmt.query_row(rusqlite::params![project, family], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional();
+        let gap = find("journal")?.map_or(0, |(seq, _)|seq);
+        let mut latest = None;
+        for family in ["turn", "ask", "subagent", "artifact", "job", "workflow"] {
+            if let Some(mark) = find(family)? { latest = latest.max(Some(mark)); }
+        }
+        activity.insert(project.clone(), WorkActivity {
+            cursor: format_cursor(latest.map_or(0, |(seq, _)| seq)),
+            last_work_at: latest.and_then(|(_, at)|chrono::DateTime::from_timestamp(at, 0)),
+            history_epoch: format!("{}:{}:{}", stream, journal.floor(&project)?, gap),
+        });
+    }
+    Ok((observed, activity))
 }
 
 static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
@@ -1371,6 +1406,9 @@ fn tick(hub: &Hub, state: &mut TickState) -> anyhow::Result<()> {
     }
     state.persisted = Some(next);
     state.facts = Some((loaded_at, facts));
+    if let Ok(mut mark) = hub.activity_caught_up.lock() {
+        *mark = (pass.caught_up && !pass.gap).then(|| (Instant::now(), chrono::Utc::now()));
+    }
     announce(repository, state);
     Ok(())
 }

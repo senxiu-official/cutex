@@ -137,6 +137,7 @@ fn browser_idle_synthetic_before_after() {
                         host_id: "local".into(),
                         provider_id: "browser".into(),
                         executor: "inApp".into(),
+                        capabilities: Vec::new(),
                     },
                     10000,
                     30000,

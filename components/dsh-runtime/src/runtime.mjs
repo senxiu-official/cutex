@@ -56,6 +56,13 @@ const LEGACY_ALIASES = { 'deepseek-v4-flash': 'deepseek-flash' };
 
 const normalizeChoice = value => String(value).toLowerCase().replace(/[^a-z0-9]/g, '');
 const optionChoices = option => (option?.options ?? []).flatMap(entry => entry.options ?? [entry]);
+function modelId(choice) {
+  try {
+    const route = JSON.parse(choice.value);
+    if (Array.isArray(route) && typeof route[1] === 'string') return route[1];
+  } catch {}
+  return choice.name;
+}
 /** The one DSH choice for a cutex model id or effort name (opaque value, route id or display name). */
 function chooseOption(options, category, wanted) {
   const option = (options ?? []).find(option => option.category === category && option.type === 'select');
@@ -69,7 +76,7 @@ function chooseOption(options, category, wanted) {
 
 /** ACP controller; the experimental daemon backend selects authoritative native-log mode. */
 export class DshRuntime {
-  constructor({ command, args, cwd, env, database, sessionsRoot, installRoot, model, reasoningEffort, secrets = [], approve = async () => null, emit = () => {}, liveness = {} }) {
+  constructor({ command, args, cwd, env, database, sessionsRoot, installRoot, model, reasoningEffort, imageSwitching = false, secrets = [], approve = async () => null, emit = () => {}, liveness = {} }) {
     if (!isAbsolute(cwd) || !isAbsolute(database)) throw new Error('absolute cwd and database required');
     this.cwd = resolve(cwd);
     this.emit = emit;
@@ -82,6 +89,7 @@ export class DshRuntime {
     this.acpFilters = new Map();
     this.requestedModel = model;
     this.requestedEffort = reasoningEffort;
+    this.imageSwitching = imageSwitching;
     this.store = new TimelineStore(database);
     // Reconciliation retains the original native hash/cursor for prefix checks,
     // but secret-bearing raw bodies and their projections never enter SQLite.
@@ -109,6 +117,10 @@ export class DshRuntime {
     this.store.onNativeCommitted = events => {
       const seqs = new Set();
       for (const event of events) {
+        if (event.method === 'cutex/acp/modelRetry') {
+          if (this.turnId === event.params.turnId) this.emit(event);
+          continue;
+        }
         // Batched commits (C2's tail reader) notify once per batch: each event carries its own native seq.
         const nativeSeq = event[NATIVE_SEQ] ?? this.committingNativeSeq;
         seqs.add(nativeSeq);
@@ -125,12 +137,11 @@ export class DshRuntime {
     // Raw DSH name and arguments of each tool call (ACP path; approvals read them).
     this.calls = new Map();
     this.deliveries = new DeliveryQueue();
-    // Streamed (never one array of the whole timeline): long-lived agents keep large timelines.
-    for (const event of this.store.iterate()) {
+    for (const event of this.store.runtimeRecoveryEvents()) {
       this.deliveries.observe(event);
       if (event.method === 'dsh/tokenUsage') this.usageTotal = event.params.total;
-      if (event.method === 'dsh/contextUsage/updated') this.contextWindow = event.params.size;
     }
+    this.contextWindow = this.store.latest('dsh/contextUsage/updated')?.params.size;
     // Liveness, not a wall clock: a turn may run as long as DSH keeps
     // answering. While ACP is silent for `interval`, a cheap `session/list`
     // probe must answer within `probeTimeout`; `misses` failed probes in a
@@ -372,14 +383,25 @@ export class DshRuntime {
     const efforts = optionChoices(effortOption).filter(choice => choice.value !== '').map(choice => ({ reasoningEffort: String(choice.name ?? choice.value).toLowerCase(), description: choice.description ?? choice.name ?? '' }));
     const defaultEffort = efforts.some(effort => effort.reasoningEffort === 'high') ? 'high' : efforts[0]?.reasoningEffort ?? null;
     return optionChoices(modelOption).map(choice => {
-      let id = choice.name;
-      try { const route = JSON.parse(choice.value); if (Array.isArray(route) && typeof route[1] === 'string') id = route[1]; } catch {}
+      const id = modelId(choice);
       const current = choice.value === modelOption.currentValue;
       return { id, model: id, displayName: choice.name ?? id, description: choice.description ?? '', hidden: false,
-        // DSH reports image support for its configured model only; other models are listed as text.
-        inputModalities: current && this.imagePrompts ? ['text', 'image'] : ['text'],
+        inputModalities: this.modelAcceptsImages(id, current) ? ['text', 'image'] : ['text'],
         supportedReasoningEfforts: efforts, defaultReasoningEffort: defaultEffort, isDefault: choice.value === modelOption.currentValue };
     });
+  }
+
+  modelAcceptsImages(id, current) {
+    // The rc.3 ACP handshake enables image decoding for the connection.
+    // Managed DeepSeek sessions still need to check the selected model.
+    return this.imagePrompts && (this.imageSwitching ? id === DEFAULT_MODEL || LEGACY_ALIASES[id] === DEFAULT_MODEL : current);
+  }
+
+  get acceptsImages() {
+    if (!this.imageSwitching) return this.imagePrompts;
+    const option = this.configOptions?.find(option => option.category === 'model' && option.type === 'select');
+    const current = optionChoices(option).find(choice => choice.value === option.currentValue);
+    return current !== undefined && this.modelAcceptsImages(modelId(current), true);
   }
 
   /** Whether a new prompt may start now. */

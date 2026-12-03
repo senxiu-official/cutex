@@ -153,7 +153,7 @@ fn media_type(request: &SimpleHttpRequest) -> Option<String> {
     })
 }
 
-fn bytes_match(mime: &str, bytes: &[u8]) -> bool {
+pub(crate) fn bytes_match(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),

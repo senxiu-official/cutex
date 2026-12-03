@@ -292,6 +292,14 @@ pub fn check_len(field: &str, text: &str, max: usize) -> Result<(), AskError> {
 
 /// Manual resume of a delegation waiting for jobs (`delegation_resume`,
 /// `cutex/ask/resume`). `requester` is the calling agent (`None`: the owner).
+pub(crate) fn check_handler(store: &super::store::AskStore, id: &str, caller: Option<&str>) -> Result<(), AskError> {
+    let state=store.lookup_snapshot(&[id]).map_err(|_|AskError::new("persistence_unavailable","Cannot read delegation."))?;
+    let ask=state.asks.get(id).ok_or_else(||AskError::new("ask_not_found","No such delegation."))?;
+    if let Some(caller)=caller {ask.require_controller(caller,"ask_not_found","No such delegation of yours.")?;}
+    if ask.remote.is_none() {crate::personal_assistants::boundaries::delegation_handler(&ask.target_cutex_session_id)?;}
+    Ok(())
+}
+
 pub fn resume_now(state: &mut AskState, ask_id: &str, requester: Option<&str>, note: Option<&str>, now: DateTime<Utc>) -> Result<Value, AskError> {
     let ask = state.asks.get(ask_id).ok_or_else(|| AskError::new("ask_not_found", "no such delegation"))?;
     if ask.remote.is_some() { return Err(AskError::new("remote_unsupported","remote resume is unavailable in P0")); }
@@ -304,14 +312,19 @@ pub fn resume_now(state: &mut AskState, ask_id: &str, requester: Option<&str>, n
     if ask.resume_pending() || (ask.resume.is_some() && ask.execution == ExecutionState::Running) {
         return Ok(json!({"ok": true, "ask_id": ask_id, "resuming": true, "detail": "It is already resuming."}));
     }
+    let by = if requester.is_some() { ResumeBy::Requester } else { ResumeBy::Owner };
+    if super::continuation::runtime::request_after_resume(state, ask_id, by, note, now)? {
+        return Ok(json!({"ok": true, "ask_id": ask_id, "resuming": true,
+            "detail": "The handler continues when its existing continuation is admitted."}));
+    }
+    let ask = &state.asks[ask_id];
     // r290 P7: an explicit resume is also valid after a failed handler turn.
     if !ask.is_waiting() && !(matches!(ask.execution, ExecutionState::Failed | ExecutionState::Interrupted) && ask.current_attempt().is_some_and(|r|r.handler_failure.is_some())) {
         return Err(AskError::new(
             "ask_not_waiting",
-            "it is not waiting for jobs (only a delegation whose handler yielded with delegation_await can be resumed)",
+            "it is not waiting for jobs or an after continuation",
         ));
     }
-    let by = if requester.is_some() { ResumeBy::Requester } else { ResumeBy::Owner };
     let note = note_of(note)?;
     state.update_ask(ask_id, now, |ask| {
         // r290 P7: resume_pending requires the scheduler's Running state.
@@ -538,6 +551,9 @@ pub fn yield_attempt(store: &AskStore, session: &str, ask_id: &str, attempt: u32
                 }
             }
             ask.execution = ExecutionState::Running;
+            // This wait now owns admission. Keep previous stages, but allow
+            // the job's next turn to declare a fresh plan.
+            ask.bounded_continuation.current = None;
             if let Some(wait) = &ask.awaiting {
                 ask.hold = Some(Hold::WaitingForEvent {
                     jobs: wait.jobs.clone(),

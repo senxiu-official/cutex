@@ -50,10 +50,11 @@ pub enum InterfaceKind {
     ChatgptLogin,
     ClaudeSubscription,
     KimiAccount,
+    AntigravitySubscription,
 }
 
 impl InterfaceKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::OpenaiCompatible,
         Self::AnthropicCompatible,
         Self::DeepseekNative,
@@ -61,6 +62,7 @@ impl InterfaceKind {
         Self::ChatgptLogin,
         Self::ClaudeSubscription,
         Self::KimiAccount,
+        Self::AntigravitySubscription,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -72,6 +74,7 @@ impl InterfaceKind {
             Self::ChatgptLogin => "chatgptLogin",
             Self::ClaudeSubscription => "claudeSubscription",
             Self::KimiAccount => "kimiAccount",
+            Self::AntigravitySubscription => "antigravitySubscription",
         }
     }
 
@@ -81,7 +84,7 @@ impl InterfaceKind {
 
     /// Subscription logins have no address.
     pub fn has_address(self) -> bool {
-        !matches!(self, Self::ChatgptLogin | Self::ClaudeSubscription | Self::KimiAccount)
+        !matches!(self, Self::ChatgptLogin | Self::ClaudeSubscription | Self::KimiAccount | Self::AntigravitySubscription)
     }
 }
 
@@ -233,6 +236,7 @@ pub fn provider_id(account: &StoredAccount) -> Option<String> {
         CliKind::Claude => Some("anthropic".to_string()),
         // r266 Kimi-kind profiles: a Kimi Code membership login (no address).
         CliKind::Kimi => Some(super::providers::KIMI_CODE_PROVIDER_ID.to_string()),
+        CliKind::Antigravity => Some("google-antigravity".into()),
     }
 }
 
@@ -319,7 +323,7 @@ pub fn resolve(account: &StoredAccount, kind: InterfaceKind) -> Address {
             Some(url) => classify(provider, kind, url),
             None => Address::Missing,
         },
-        InterfaceKind::ChatgptLogin | InterfaceKind::ClaudeSubscription | InterfaceKind::KimiAccount => Address::None,
+        InterfaceKind::ChatgptLogin | InterfaceKind::ClaudeSubscription | InterfaceKind::KimiAccount | InterfaceKind::AntigravitySubscription => Address::None,
     }
 }
 
@@ -363,6 +367,7 @@ pub fn kinds_for(account: &StoredAccount) -> Vec<InterfaceKind> {
         CliKind::Codex => vec![InterfaceKind::ChatgptLogin],
         CliKind::Dsh => vec![InterfaceKind::DeepseekNative],
         CliKind::Kimi => vec![InterfaceKind::KimiAccount],
+        CliKind::Antigravity => vec![InterfaceKind::AntigravitySubscription],
         CliKind::Claude if claude_api_account(account).is_some() => vec![InterfaceKind::AnthropicCompatible],
         CliKind::Claude => vec![InterfaceKind::ClaudeSubscription],
     }

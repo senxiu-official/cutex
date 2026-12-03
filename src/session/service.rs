@@ -280,6 +280,39 @@ pub fn adopt_cutex_session(
     adopt_cutex_session_from(store, id, seed, options, None)
 }
 
+/// Lifecycle callers build their changes in a detached snapshot and
+/// compare-and-save the resulting row afterwards.
+pub fn adopt_cutex_session_for_lifecycle(
+    store: &mut CutexSessionStore,
+    id: &str,
+    seed: CutexSessionEnsureSeed,
+    options: CutexSessionAdoptOptions<'_>,
+) -> anyhow::Result<CutexSessionAdoptOutcome> {
+    if !crate::agent_management::host_fence_registered() {
+        return adopt_cutex_session(store, id, seed, options);
+    }
+    let mut draft = store.clone();
+    let (key, newly_managed) = set_adoption_defaults(&mut draft, id, seed.clone(), &options)?;
+    let candidate = &draft.sessions[&key];
+    let prepared = if needs_local_adoption(candidate, newly_managed)
+        && crate::launch::local_deployment::LocalDeployment::selected()?.is_some()
+    {
+        let provider = crate::agent_management::AgentManagementProvider::open_default()?;
+        let path = crate::session::store::cutex_sessions_path()?;
+        let prior = store.sessions.get(&key);
+        provider.prepare_stock_probes(
+            |catalog| crate::launch::stock::migration_configuration(candidate, catalog).map(drop),
+            || Ok(crate::session::store::session_record_at(&path, &key)?.as_ref() == prior),
+        )?
+    } else {
+        None
+    };
+    adopt_cutex_session_from_with_catalog(
+        store, id, seed, options, None,
+        crate::profiles::native_models::StockCatalogRead::Locked(prepared.as_ref()),
+    )
+}
+
 /// [`adopt_cutex_session`] with the native thread's history in
 /// `history_home` rather than the selected deployment's native home (see
 /// `LocalDeployment::adopt_from`). Without a selected deployment the session
@@ -291,6 +324,56 @@ pub fn adopt_cutex_session_from(
     options: CutexSessionAdoptOptions<'_>,
     history_home: Option<&std::path::Path>,
 ) -> anyhow::Result<CutexSessionAdoptOutcome> {
+    adopt_cutex_session_from_with_catalog(
+        store, id, seed, options, history_home, crate::profiles::native_models::StockCatalogRead::Direct,
+    )
+}
+
+pub(crate) fn adopt_cutex_session_from_with_catalog(
+    store: &mut CutexSessionStore,
+    id: &str,
+    seed: CutexSessionEnsureSeed,
+    options: CutexSessionAdoptOptions<'_>,
+    history_home: Option<&std::path::Path>,
+    catalog: crate::profiles::native_models::StockCatalogRead<'_>,
+) -> anyhow::Result<CutexSessionAdoptOutcome> {
+    let (key, newly_managed) = set_adoption_defaults(store, id, seed, &options)?;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if needs_local_adoption(&store.sessions[&key], newly_managed) {
+        if let Some(deployment) = crate::launch::local_deployment::LocalDeployment::selected()? {
+            let mut candidate = store.sessions[&key].clone();
+            deployment.adopt_from_with_catalog(&mut candidate, store, history_home, catalog)?;
+            *store.sessions.get_mut(&key).expect("existing adoption record") = candidate;
+        }
+    }
+    let record = store.sessions.get_mut(&key).expect("existing adoption record");
+    record.bump_durable_revision()?;
+    record.updated_at = chrono::Utc::now().to_rfc3339();
+    Ok(CutexSessionAdoptOutcome {
+        key,
+        session_id: session_id_for_user_output(record, id),
+        display_name: cutex_session_display_name(record),
+        runtime_backend: record.runtime_backend,
+        launch_cwd: cutex_session_launch_cwd(record).to_string(),
+        im_visible: record.exposed_to_backend,
+        groups: record.agent_groups.clone(),
+    })
+}
+
+fn needs_local_adoption(record: &CutexSessionRecord, newly_managed: bool) -> bool {
+    newly_managed
+        && record.explicit_launch.is_none()
+        && crate::runtime::lifecycle::cutex_session_host_is_local(
+            &record.host_id, &crate::platform::host::current_host_name(),
+        )
+}
+
+fn set_adoption_defaults(
+    store: &mut CutexSessionStore,
+    id: &str,
+    seed: CutexSessionEnsureSeed,
+    options: &CutexSessionAdoptOptions<'_>,
+) -> anyhow::Result<(String, bool)> {
     let key = ensure_cutex_session_record_for_user_id(store, id, seed)?;
     let record = store
         .sessions
@@ -309,44 +392,12 @@ pub fn adopt_cutex_session_from(
     apply_managed_session_defaults(
         record,
         options.display_name,
-        options.managed_cwd,
-        options.groups,
+        options.managed_cwd.clone(),
+        options.groups.clone(),
         options.expose_to_im,
         options.pin,
     );
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if newly_managed
-        && record.explicit_launch.is_none()
-        && crate::runtime::lifecycle::cutex_session_host_is_local(
-            &record.host_id,
-            &crate::platform::host::current_host_name(),
-        )
-    {
-        if let Some(deployment) = crate::launch::local_deployment::LocalDeployment::selected()? {
-            let mut candidate = record.clone();
-            deployment.adopt_from(&mut candidate, store, history_home)?;
-            *store
-                .sessions
-                .get_mut(&key)
-                .expect("existing adoption record") = candidate;
-        }
-    }
-    let record = store
-        .sessions
-        .get_mut(&key)
-        .expect("existing adoption record");
-
-    record.bump_durable_revision()?;
-    record.updated_at = chrono::Utc::now().to_rfc3339();
-    Ok(CutexSessionAdoptOutcome {
-        key,
-        session_id: session_id_for_user_output(record, id),
-        display_name: cutex_session_display_name(record),
-        runtime_backend: record.runtime_backend,
-        launch_cwd: cutex_session_launch_cwd(record).to_string(),
-        im_visible: record.exposed_to_backend,
-        groups: record.agent_groups.clone(),
-    })
+    Ok((key, newly_managed))
 }
 
 pub fn expose_cutex_session(

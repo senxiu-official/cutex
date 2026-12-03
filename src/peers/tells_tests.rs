@@ -100,6 +100,25 @@ fn recorder(delivered: &Delivered) -> impl Fn(&tells::Delivery<'_>) -> super::Re
 }
 
 #[test]
+fn project_contacts_peer_note_and_wake_do_not_schedule_a_personal_assistant() {
+    let _home_lock=crate::config::paths::test_home_env_lock();
+    let instance=Instance::new(true);
+    instance.agents(&[(LOCAL,"pa")]);
+    let assistants=crate::personal_assistants::Store::open_default().unwrap();
+    let pa=assistants.begin("owner","bind",crate::personal_assistants::Config {
+        name:"pa".into(),profile:"test".into(),home_instance_id:crate::management::instance::instance_id(),project_ids:Default::default(),
+    },|_|Ok(())).unwrap();
+    assistants.bind(&pa.id,LOCAL).unwrap();
+    let store=Store::open().unwrap();
+    let mut p=peer();
+    p.policy.inbound.exports=vec![policy::Export::Agent{agent:LOCAL.into()}];
+    for input in [request(&tell_id(1),LOCAL,"note"),wake_request(&tell_id(2),LOCAL,"wake")] {
+        let denied=tells::receive(&store,&p,input,&|_|panic!("must not deliver")).unwrap_err();
+        assert_eq!(denied.code,crate::personal_assistants::boundaries::REQUEST_REQUIRED);
+    }
+}
+
+#[test]
 fn receive_delivers_once_dedupes_and_applies_inbound_policy() {
     let _home_lock = crate::config::paths::test_home_env_lock();
     let instance = Instance::new(true);

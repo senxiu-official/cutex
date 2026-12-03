@@ -65,32 +65,33 @@ impl Provider {
                 )
             })?;
         let status = response.status().as_u16();
-        if status == 429 {
-            return Err(Error::new(
-                "pan_rate_limited",
-                "Baidu request quota exceeded",
-                true,
-            ));
-        }
-        if !response.status().is_success() {
-            return Err(Error::new(
-                "pan_provider_error",
-                "Baidu returned an HTTP error",
-                status >= 500,
-            ));
-        }
-        response
+        let body = response
             .body_mut()
             .with_config()
             .limit(4 * 1024 * 1024)
-            .read_json::<Value>()
-            .map_err(|_| {
+            .read_json::<Value>();
+        if !response.status().is_success() {
+            let error = if status == 429 {
+                Error::new("pan_rate_limited", "Baidu request quota exceeded", true)
+            } else {
                 Error::new(
                     "pan_provider_error",
-                    "Baidu returned invalid or oversized JSON",
-                    false,
+                    "Baidu returned an HTTP error",
+                    status >= 500,
                 )
-            })
+            };
+            return Err(match body {
+                Ok(reply) => error.with_provider_reply(&reply),
+                Err(_) => error,
+            });
+        }
+        body.map_err(|_| {
+            Error::new(
+                "pan_provider_error",
+                "Baidu returned invalid or oversized JSON",
+                false,
+            )
+        })
     }
     pub fn download_url(&self, raw: &str, token: Option<&str>) -> Result<url::Url> {
         let mut url = url::Url::parse(raw)
@@ -130,15 +131,11 @@ impl Provider {
     }
 }
 fn check(v: &Value) -> Result<()> {
-    let errno = v
-        .get("errno")
-        .or_else(|| v.get("error_code"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let errno = provider_errno(v).unwrap_or(0);
     if errno == 0 && v.get("error").is_none() {
         return Ok(());
     }
-    Err(match errno {
+    Err((match errno {
         -6 | 110 | 111 | 20016 | 20017 | 31045 => needs_auth(),
         20012 => Error::new("pan_rate_limited", "Baidu API quota exceeded", true),
         20013 | 31024 | 31066 => Error::new(
@@ -153,6 +150,7 @@ fn check(v: &Value) -> Result<()> {
             false,
         ),
     })
+    .with_provider_reply(v))
 }
 fn needs_auth() -> Error {
     Error::new("pan_needs_auth", "Connect the Baidu account again", false)
@@ -483,7 +481,7 @@ impl Service {
         let mut args = args.to_vec();
         args.push(("access_token", token.clone()));
         let mut v = self.provider.json(false, path, &args)?;
-        if matches!(v["errno"].as_i64(), Some(20016 | 111)) {
+        if matches!(provider_errno(&v), Some(20016 | 111)) {
             {
                 let _guard = self.lock("auth.lock")?;
                 let mut s = self.secrets()?;
@@ -494,7 +492,7 @@ impl Service {
                     }
                 }
             }
-            token = self.access_token()?;
+            token = self.access_token().map_err(|e| e.with_provider_reply(&v))?;
             args.last_mut().unwrap().1 = token.clone();
             v = self.provider.json(false, path, &args)?;
         }

@@ -221,6 +221,16 @@ pub(crate) fn submit_outcome(result: Result<Value, AppServerClientError>) -> Sub
     }
 }
 
+fn image_envelope(session:&str,thread:&str,generation:u64,submission:&Submission)
+    ->anyhow::Result<Option<(cutex::launch::stock::ExternalInputBinding,cutex::app_server::external_input::Envelope)>>{
+    if submission.view.as_ref().and_then(|v|v.pointer("/data/ownerImageRefs")).is_none(){return Ok(None)}
+    let binding=cutex::launch::stock::ExternalInputBinding {version:1,owner_id:session.into(),
+        thread_id:thread.into(),runtime_generation:generation,canonical_byte_limit:Default::default()};
+    // The subscription adapter advertises this only for its bound multimodal backend.
+    let supported=adapter_capabilities(session,generation).is_some_and(|c|c["externalInputImagesV1"]==true);
+    let envelope=submission.envelope_for_runtime(&binding,true,supported)?;
+    Ok(Some((binding,envelope)))
+}
 pub(crate) fn submit(session: &str, generation: u64, submission: &Submission) -> SubmitOutcome {
     let Some(record) = super::asks_runtime::record(session) else {
         return SubmitOutcome::Unsupported("no such session".into());
@@ -282,6 +292,27 @@ pub(crate) fn submit(session: &str, generation: u64, submission: &Submission) ->
     }
     if let Err(error)=cutex::management::v2::input_disposal::check_submission(session,submission) {
         return SubmitOutcome::Unsupported(format!("{error:#}"));
+    }
+    match image_envelope(session,&thread_id,generation,submission) {
+        Err(error)=>return SubmitOutcome::Refused(format!("{error:#}")),
+        Ok(Some((binding,e))) if e.version==3=>{
+            let mut wire=json!(e);
+            wire["admission"]=json!("exclusive_turn");
+            let result = handle.request("thread/externalInput/submit",wire);
+            if let Ok(raw) = &result {
+                let mut status_response = raw.clone();
+                if let Some(object) = status_response.as_object_mut() { object.remove("turnId"); }
+                let observed = (|| -> anyhow::Result<()> {
+                    let response: cutex::app_server::external_input::Response = serde_json::from_value(status_response)?;
+                    response.validate(&binding,&[e.key()])?;
+                    cutex::management::v2::owner_images::observe_image_status(&response.statuses[0])
+                })();
+                if let Err(error) = observed { return SubmitOutcome::Uncertain(error.to_string()); }
+            }
+            return submit_outcome(result);
+        }
+        Ok(Some((_,e)))=>params["text"]=json!(e.message.text),
+        Ok(None)=>{}
     }
     let result = handle.request("claude/input/submit", params);
     if next_step { next_step_submit_outcome(result, &thread_id, &submission.message_id, &digest) } else { submit_outcome(result) }
@@ -385,8 +416,35 @@ pub(crate) fn message_status(session: &str, generation: u64, submission: &Submis
         Ok(handle) => handle,
         Err(error) => return NativeMessageStatus::Unavailable(format!("{error:#}")),
     };
-    let result = handle.request(
-        "claude/input/status",
+    match cutex::management::v2::owner_images::ask_key(session,submission) {
+        Err(error)=>return NativeMessageStatus::Unavailable(format!("{error:#}")),
+        Ok(Some((3,key)))=>{
+            let binding=cutex::launch::stock::ExternalInputBinding {version:1,owner_id:session.into(),thread_id:thread_id.clone(),runtime_generation:generation,canonical_byte_limit:Default::default()};
+            use cutex::app_server::external_input::{Response,ProcessingState,DeliveryState};
+
+            let response=handle.request("thread/externalInput/status",json!({"version":1,"ownerId":session,"threadId":thread_id,
+                "runtimeGeneration":generation,"messages":[key]})).map_err(anyhow::Error::new)
+                .and_then(|value|Ok(serde_json::from_value::<Response>(value)?))
+                .and_then(|response|{response.validate(&binding,&[key])?;Ok(response)});
+            return match response {
+                Err(error)=>NativeMessageStatus::Unavailable(format!("{error:#}")),
+                Ok(response)=>{
+                    let status=response.statuses.into_iter().next().unwrap();
+                    if let Err(error) = cutex::management::v2::owner_images::observe_image_status(&status) {
+                        return NativeMessageStatus::Unavailable(error.to_string());
+                    }
+                    let turn=status.receipt.map(|r|r.turn_id);
+                    if status.processing.state==ProcessingState::Held {
+                        NativeMessageStatus::Held { reason:json!(status.processing.reason).as_str().unwrap_or("held").to_owned(),turn_id:turn }
+                    } else if let Some(turn_id)=turn {NativeMessageStatus::Persisted{turn_id}}
+                    else if status.delivery_state==DeliveryState::Unknown {NativeMessageStatus::Absent}
+                    else {NativeMessageStatus::Pending}
+                }
+            };
+        }
+        Ok(_)=>{}
+    }
+    let result = handle.request("claude/input/status",
         json!({"threadId": thread_id, "messageId": submission.message_id}),
     );
     if cutex::asks::returns::is_next_step_event(&submission.message_id) {
@@ -586,6 +644,35 @@ fn interrupt_exact_bound(session: &str, thread: &str, generation: u64, turn_id: 
     Ok(())
 }
 
+pub(crate) fn project_pause_notice(
+    session: &str, generation: u64, turn: &str, pause: &str, text: &str,
+) -> anyhow::Result<bool> {
+    let Some(caps) = adapter_capabilities(session, generation) else {
+        return Ok(false);
+    };
+    use cutex::app_server::external_input::{send_turn_notice, supports_turn_notice, TURN_NOTICE_METHOD};
+    if !supports_turn_notice(&caps) {
+        return Ok(false);
+    }
+    let Some(status) = claude_runtime::manager().status(session)?.filter(|status|
+        status.connected && status.runtime_generation == generation
+            && status.active_turn_id.as_deref() == Some(turn)
+    ) else {
+        return Ok(false);
+    };
+    let handle = handle(session, generation)?;
+    let binding = cutex::launch::stock::ExternalInputBinding {
+        version: 1,
+        owner_id: session.to_owned(),
+        thread_id: status.thread_id,
+        runtime_generation: generation,
+        canonical_byte_limit: Default::default(),
+    };
+    send_turn_notice(&binding, turn, pause, text, |params| {
+        Ok(handle.request_with_timeout(TURN_NOTICE_METHOD, params, std::time::Duration::from_secs(2))?)
+    })
+}
+
 /// r276 agent pause: set the adapter's tool gate (claude-r37). An adapter
 /// without the `toolGate` capability pauses at the end of the turn.
 pub(crate) fn set_tool_gate(session: &str, held: bool) -> anyhow::Result<super::tool_gate::Push> {
@@ -616,8 +703,12 @@ pub(crate) fn interrupt(session: &str, turn_id: &str) -> anyhow::Result<()> {
 
 /// Owner resume of admission: reopen the adapter's input queue. The
 /// interrupted input itself is never re-run (adapter rule).
-pub(crate) fn resume(session: &str) -> anyhow::Result<()> {
+pub(crate) fn resume(session: &str, expected_generation: Option<u64>) -> anyhow::Result<()> {
     let (thread_id, generation, handle) = thread_and_handle(session)?;
+    anyhow::ensure!(
+        expected_generation.is_none_or(|expected| generation == expected),
+        "Claude runtime generation changed"
+    );
     if adapter_capabilities(session, generation).is_some_and(|caps| super::claude_ingress::offers_controls(&caps)) {
         handle.request("thread/externalInput/resume", super::claude_ingress::binding_params(session, &thread_id, generation))?;
         return Ok(());

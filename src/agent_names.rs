@@ -10,6 +10,7 @@ pub mod mutation_scope;
 
 pub const FEATURE: &str = "agent-name-resolution-v1";
 pub const RENAME_FEATURE: &str = "formal-agent-name-rename-v1";
+pub const MAX_FORMAL_NAME_CHARS: usize = 128;
 
 pub fn scope_schema() -> serde_json::Value {
     serde_json::json!({"oneOf":[
@@ -205,7 +206,7 @@ pub fn normalized_name(name: &str) -> String {
 pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
         || name.trim() != name
-        || name.chars().count() > 128
+        || name.chars().count() > MAX_FORMAL_NAME_CHARS
         || name.chars().any(char::is_control)
     {
         return Err("name must be trimmed, non-empty, at most 128 characters and contain no control characters");

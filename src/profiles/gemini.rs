@@ -125,9 +125,8 @@ fn unset(row: &Value, key: &str) -> bool {
     }
 }
 
-/// Fill documented metadata into an unset field of a `gemini-*` row. An
-/// image-generation row is hidden from pickers once, when the overlay first
-/// sees it (no `input_modalities` yet); listing it again afterwards sticks.
+/// Fill documented metadata into unset fields of a Gemini model row.
+/// Discovery owns visibility defaults separately.
 pub fn apply_model_overlay(row: &mut Value) -> bool {
     let Some(slug) = row.get("slug").and_then(Value::as_str).map(str::to_string) else {
         return false;
@@ -148,7 +147,6 @@ pub fn apply_model_overlay(row: &mut Value) -> bool {
     if is_image_generation_model(&slug) {
         if row.get("input_modalities").is_none() {
             row["input_modalities"] = json!(["text", "image"]);
-            row["visibility"] = json!("hide");
             changed = true;
         }
         return changed;
@@ -256,10 +254,10 @@ mod tests {
     }
 
     #[test]
-    fn image_generation_rows_are_hidden_once() {
+    fn image_metadata_overlay_leaves_visibility_to_discovery() {
         let mut row = json!({"slug": "gemini-3-pro-image-preview", "visibility": "list"});
         assert!(apply_model_overlay(&mut row));
-        assert_eq!(row["visibility"], "hide");
+        assert_eq!(row["visibility"], "list");
         assert!(row.get("context_window").is_none());
         // The owner lists it again: the overlay does not re-hide it.
         row["visibility"] = json!("list");

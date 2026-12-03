@@ -356,6 +356,7 @@ pub fn support(account: &super::model::StoredAccount) -> Value {
         CliKind::Codex => Some("nativeModelContextSettingsV2Required"),
         CliKind::Dsh => Some("dshContextSettingsUnsupported"),
         CliKind::Kimi => Some("kimiContextSettingsUnsupported"),
+        CliKind::Antigravity => Some("antigravityContextSettingsUnsupported"),
     };
     serde_json::json!({"supported":reason.is_none(),"reason":reason})
 }

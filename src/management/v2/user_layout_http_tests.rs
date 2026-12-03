@@ -259,7 +259,7 @@ fn user_layout_events_only_own_document_and_noop_is_silent() {
         peer: "127.0.0.1:43210".parse().unwrap(),
     }));
     crate::http::server::set_keep_alive(crate::http::server::KeepAlive::Off);
-    handle_management_request(&mut server, None, Some(ROOT), p2_context()).unwrap();
+    handle_management_request(&mut server, Some(ROOT), Some(ROOT), p2_context()).unwrap();
     listeners::set_current_connection(None);
     listeners::set_current_client_token(None);
     crate::management::users::set_current_principal(None);

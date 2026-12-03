@@ -108,6 +108,10 @@ impl Drop for World {
 impl World {
     pub fn start(name: &str, spec: WorldSpec) -> Self {
         let home = PrivateHome::create(name);
+        Self::start_in(name,spec,home)
+    }
+
+    pub fn start_in(name: &str, spec: WorldSpec, home: PrivateHome) -> Self {
         let workspace = home.workspace.display().to_string();
         let mut fakes = Vec::new();
         let mut sleepers = Vec::new();
@@ -141,7 +145,7 @@ impl World {
             });
         }
         let seeds: Vec<_> = specs.iter().zip(&fakes).zip(&sleepers).map(|((s, f), p)| (s, f, p)).collect();
-        let sids = seed_sessions(&home, &seeds);
+        let sids = seed_sessions(&home, &seeds, spec.options.test_host_name.clone());
         drop(seeds);
         let mut daemon = Daemon::configure(home, spec.options);
         daemon.start();
@@ -330,6 +334,14 @@ impl World {
         let result = self.daemon.mcp_call(&agent.runtime_agent_id, 1, &agent.fake.thread, tool, arguments.clone());
         self.recorder.mark("mcpCall", json!({"from": agent.sid, "tool": tool, "arguments": arguments,
             "result": match &result { Ok(v) => v.clone(), Err(e) => json!({"error": e}) }}));
+        result
+    }
+
+    pub fn mcp_as_agent(&self, from:usize, tool:&str, arguments:Value) -> Result<Value,String> {
+        let agent=self.agent(from);
+        let result=self.daemon.mcp_call_as_agent(&agent.runtime_agent_id,&agent.sid,1,&agent.fake.thread,tool,arguments.clone());
+        self.recorder.mark("mcpCall",json!({"from":agent.sid,"tool":tool,"arguments":arguments,
+            "result":match &result {Ok(value)=>value.clone(),Err(error)=>json!({"error":error})}}));
         result
     }
 

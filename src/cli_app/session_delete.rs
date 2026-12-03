@@ -46,6 +46,11 @@ fn failed(step: &str, error_text: impl std::fmt::Display) -> UserInputExecutionE
 /// Management input queue holds nothing. DSH/Claude sessions, sessions without a
 /// bound thread and unreadable threads are never empty.
 pub(crate) fn not_empty_reason(record: &CutexSessionRecord) -> Option<&'static str> {
+    match cutex::personal_assistants::lifecycle::protects_session(&record.cutex_session_id, Some(record)) {
+        Ok(false) => {},
+        Ok(true) => return Some("personalAssistant"),
+        Err(_) => return Some("unknown"),
+    }
     if record.claude_session.is_some() || record.runtime_backend.is_acp() {
         return Some("unsupported");
     }
@@ -267,8 +272,10 @@ fn is_fork_reference(error: &CatalogError) -> bool {
     matches!(error, CatalogError::Rpc { error, .. } if error.message.contains("forked history still references"))
 }
 
-fn is_thread_not_found(error: &CatalogError) -> bool {
-    matches!(error, CatalogError::Rpc { error, .. } if error.message.contains("thread not found"))
+fn is_missing_native_history(error: &CatalogError, thread: &str) -> bool {
+    matches!(error, CatalogError::Rpc { error, .. }
+        if error.message.contains("thread not found")
+            || (error.code == -32600 && error.message == format!("no rollout found for thread id {thread}")))
 }
 
 /// A native that predates `thread/delete` (old explicit-launch bundles, e.g.
@@ -386,7 +393,7 @@ fn delete_fork_copies(
                 released += 1;
                 false
             }
-            Err(native) if is_thread_not_found(&native) => {
+            Err(native) if is_missing_native_history(&native, thread) => {
                 released += 1;
                 false
             }
@@ -439,7 +446,7 @@ fn delete_thread(
     let mut refusal = match endpoint.request("thread/delete", json!({ "threadId": thread })) {
         Ok(_) => return Ok(NativeOutcome::Deleted),
         Err(native) if is_fork_reference(&native) => native,
-        Err(native) if is_thread_not_found(&native) => return Ok(NativeOutcome::Nothing),
+        Err(native) if is_missing_native_history(&native, thread) => return Ok(NativeOutcome::Nothing),
         Err(native) if is_unsupported_method(&native) => return Ok(NativeOutcome::Unsupported),
         Err(native) => return Err(failed("deleting the native thread", native)),
     };
@@ -449,7 +456,7 @@ fn delete_thread(
     if !copies.is_empty() && delete_fork_copies(endpoint, &copies, Some(directory)) > 0 {
         match endpoint.request("thread/delete", json!({ "threadId": thread })) {
             Ok(_) => return Ok(NativeOutcome::Deleted),
-            Err(native) if is_thread_not_found(&native) => return Ok(NativeOutcome::Nothing),
+            Err(native) if is_missing_native_history(&native, thread) => return Ok(NativeOutcome::Nothing),
             Err(native) if is_fork_reference(&native) => refusal = native,
             Err(native) => return Err(failed("deleting the native thread", native)),
         }
@@ -636,6 +643,13 @@ pub(crate) fn delete_for_management(
     let _operation = lane.reserve().map_err(|error| failed("reserving session deletion", error))?;
     let _guard = super::management_context::lock_session_mutations()?;
     let (key, record) = load(cutex_session_id)?;
+    if cutex::personal_assistants::lifecycle::protects_session(&key,Some(&record))
+        .map_err(|e|failed("checking Personal Assistant binding",e))? {
+        if request.only_if_empty {
+            return Ok(json!({"cutexSessionId":key,"deleted":false,"notEmptyReason":"personalAssistant"}));
+        }
+        return Err(error("personal_assistant_lifecycle_managed","Archive the whole Personal Assistant from its settings.",false,json!({"cutexSessionId":key})));
+    }
     if let Some(expected) = request.expected_revision {
         if expected != record.durable_revision() {
             return Err(super::management_context::session_revision_conflict(
@@ -1354,6 +1368,44 @@ mod tests {
     }
 
     #[test]
+    fn delete_without_a_native_rollout_succeeds_on_both_attempts() {
+        struct ScriptedDelete(std::collections::VecDeque<(&'static str, Result<Value, CatalogError>)>);
+
+        impl CatalogEndpoint for ScriptedDelete {
+            fn request(&mut self, method: &str, params: Value) -> Result<Value, CatalogError> {
+                assert_eq!(method, "thread/delete");
+                let (thread, result) = self.0.pop_front().expect("unexpected native delete");
+                assert_eq!(params["threadId"], thread);
+                result
+            }
+
+            fn notify(&mut self, _: &str, _: Option<Value>) -> Result<(), CatalogError> {
+                panic!("delete does not notify the native endpoint")
+            }
+        }
+
+        let test = crate::cli_app::test_home::IsolatedTestHome::new("delete-no-rollout").unwrap();
+        let source = shared_home(&test);
+        let recovery = test.root().join("recovery");
+        let missing = || Err(rpc(&format!("no rollout found for thread id {ORIGINAL}")));
+        let mut initial = ScriptedDelete([(ORIGINAL, missing())].into());
+        assert!(matches!(delete_thread(&mut initial, &source, ORIGINAL, &recovery).unwrap(), NativeOutcome::Nothing));
+        assert!(initial.0.is_empty());
+
+        rollout(&source, ORIGINAL, None);
+        rollout(&source, FORK, Some(ORIGINAL));
+        adopted_fork(FORK, &source);
+        let mut retry = ScriptedDelete([
+            (ORIGINAL, Err(rpc("cannot delete original: forked history still references it"))),
+            (FORK, Ok(json!({}))),
+            (ORIGINAL, missing()),
+        ].into());
+        assert!(matches!(delete_thread(&mut retry, &source, ORIGINAL, &recovery).unwrap(), NativeOutcome::Nothing));
+        assert!(retry.0.is_empty());
+        assert_eq!(walk(&recovery.join("fork-copies")).len(), 1);
+    }
+
+    #[test]
     fn storage_move_never_breaks_a_fork_that_still_reads_the_history() {
         let test = crate::cli_app::test_home::IsolatedTestHome::new("delete-move-fork").unwrap();
         let source = shared_home(&test);
@@ -1389,9 +1441,12 @@ mod tests {
         assert!(is_fork_reference(&rpc(
             "cannot delete thread 019a: forked history still references it"
         )));
-        assert!(is_thread_not_found(&rpc("thread not found: 019a")));
+        assert!(is_missing_native_history(&rpc("thread not found: 019a"), "019a"));
+        assert!(is_missing_native_history(&rpc("no rollout found for thread id 019a"), "019a"));
+        assert!(!is_missing_native_history(&rpc("no rollout found for thread id 019b"), "019a"));
+        assert!(!is_missing_native_history(&rpc("no rollout found for thread id 019a: I/O failure"), "019a"));
         assert!(!is_fork_reference(&rpc("thread not found: 019a")));
-        assert!(!is_thread_not_found(&CatalogError::Transport("closed".into())));
+        assert!(!is_missing_native_history(&CatalogError::Transport("closed".into()), "019a"));
     }
 
     #[test]
@@ -1410,6 +1465,14 @@ mod tests {
         assert!(rollout_shows_turns(&used));
         assert!(!rollout_shows_turns(&dir.join("missing.jsonl")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn personal_assistant_empty_session_never_probes_or_deletes_its_thread() {
+        let mut row=CutexSessionRecord::new_at("cutex.pa-delete-test".into(),None,
+            cutex::platform::host::current_host_name(),"private-fixture".into(),None,"2026-11-28T00:00:00Z".into()).unwrap();
+        row.creation_action=Some("human-agent:personal-assistant-pa-00000000000000000000000000000001".into());
+        assert_eq!(not_empty_reason(&row),Some("personalAssistant"));
     }
 
     #[test]

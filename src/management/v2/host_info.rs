@@ -9,6 +9,7 @@
 //! - `platform` / `arch`: `std::env::consts::{OS, ARCH}`;
 //! - `osVersion`: short human OS version, null when unknown;
 //! - `cutexBuild`: same object as `/v2/capabilities` `cutexBuild`;
+//! - `features` / `featureList`: selected additive capabilities for host discovery;
 //! - `serviceManager` `{kind, unit, managedInstall}` (backend auto-update RFC
 //!   §9 P0): `kind` = `systemd` | `cutex-supervisor` | `runtime-host` |
 //!   `none`; `managedInstall` = the daemon runs from a `cutex service
@@ -24,6 +25,7 @@
 use serde_json::{json, Value};
 
 pub fn host_resource() -> Value {
+    let (project_color_feature, project_color_key) = super::capabilities::PROJECT_COLOR_HEX;
     json!({
         "schema": "cutex/host/v1",
         "hostId": crate::platform::host::current_host_name(),
@@ -32,6 +34,8 @@ pub fn host_resource() -> Value {
         "arch": std::env::consts::ARCH,
         "osVersion": crate::platform::host::os_version(),
         "cutexBuild": crate::build_info::build_json(),
+        "features": { (project_color_key): true },
+        "featureList": [project_color_feature],
         "executable": std::env::current_exe()
             .ok()
             .map(|path| path.to_string_lossy().into_owned()),
@@ -75,6 +79,10 @@ mod tests {
         assert_eq!(value["arch"], std::env::consts::ARCH);
         assert_eq!(value["cutexBuild"], crate::build_info::build_json());
         assert_eq!(value["cutexBuild"], crate::management::v2::capabilities::capabilities_resource()["cutexBuild"]);
+        assert_eq!(value["features"]["projectColorHex"], true);
+        let capabilities = crate::management::v2::capabilities::capabilities_resource();
+        assert_eq!(value["features"]["projectColorHex"], capabilities["features"]["projectColorHex"]);
+        assert!(value["featureList"].as_array().unwrap().contains(&json!("project-color-hex")));
         assert!(value["osVersion"].is_string() || value["osVersion"].is_null());
         assert!(value["hostId"].as_str().is_some_and(|id| !id.is_empty()));
         assert!(["systemd", "cutex-supervisor", "runtime-host", "none"]

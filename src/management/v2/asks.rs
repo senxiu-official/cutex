@@ -600,7 +600,7 @@ pub const STOP_METHOD: &str = "cutex/ask/stop";
 pub const CLOSE_METHOD: &str = "cutex/ask/close";
 pub const RETRY_METHOD: &str = "cutex/ask/retry";
 pub const RESPOND_METHOD: &str = "cutex/ask/respond";
-/// Wake a delegation that waits for jobs now (delegation await §2.5):
+/// Wake a delegation waiting for jobs (delegation await §2.5) or an after continuation:
 /// `{askId, note?}` → `{ask}`. Not `cutex/asks/resume` (admission pause).
 pub const ASK_RESUME_METHOD: &str = "cutex/ask/resume";
 /// Reopen an answered delegation (§4): `{askId, note}` → `{ask}`.
@@ -674,6 +674,7 @@ pub fn execute_command(
         CREATE_METHOD => {
             let directory = world.directory()?;
             let target = directory.resolve(None, cutex_session_id)?.clone();
+            crate::personal_assistants::boundaries::delegation_handler(&target.cutex_session_id)?;
             let text = str_param(params, "text")?;
             let attachments: Vec<String> = params
                 .get("attachments")
@@ -734,6 +735,7 @@ pub fn execute_command(
             let ask_id = str_param(params, "askId")?;
             let outcome = str_param(params, "outcome")?;
             if outcome == "changesRequested" {
+                crate::asks::awaits::check_handler(store,ask_id,None)?;
                 let note = params.get("note").and_then(Value::as_str);
                 store
                     .with_records(&[ask_id],|state| crate::asks::awaits::reopen(state, ask_id, None, note, now))
@@ -751,6 +753,7 @@ pub fn execute_command(
         }
         ASK_RESUME_METHOD => {
             let ask_id = str_param(params, "askId")?;
+            crate::asks::awaits::check_handler(store,ask_id,None)?;
             let note = params.get("note").and_then(Value::as_str);
             store
                 .with_records(&[ask_id],|state| crate::asks::awaits::resume_now(state, ask_id, None, note, now))
@@ -759,6 +762,7 @@ pub fn execute_command(
         }
         REOPEN_METHOD => {
             let ask_id = str_param(params, "askId")?;
+            crate::asks::awaits::check_handler(store,ask_id,None)?;
             let note = params.get("note").and_then(Value::as_str);
             store
                 .with_records(&[ask_id],|state| crate::asks::awaits::reopen(state, ask_id, None, note, now))
@@ -794,16 +798,24 @@ pub fn execute_command(
                 crate::asks::control::owner_resume_in_store(store, cutex_session_id, now).map_err(unavailable)
             }
         }
-        AGENT_PAUSE_METHOD | AGENT_RESUME_METHOD => {
-            if !params.as_object().is_some_and(|params| params.is_empty()) {
-                return Err(AskError::new("invalid_arguments", "params must be an empty object"));
-            }
+        AGENT_PAUSE_METHOD | AGENT_RESUME_METHOD if params.as_object().is_some_and(|p| p.is_empty()) => {
             if method == AGENT_PAUSE_METHOD {
                 crate::asks::agent_pause::pause_in_store(store, cutex_session_id, "owner", None, now)
             } else {
                 crate::asks::agent_pause::resume_in_store(store, cutex_session_id)
             }
         }
+        AGENT_RESUME_METHOD => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct ConditionalResume {
+                expected_pause: crate::asks::agent_pause::ExpectedPause,
+            }
+            let args: ConditionalResume = serde_json::from_value(params.clone())
+                .map_err(|error| AskError::new("invalid_arguments", error.to_string()))?;
+            crate::asks::agent_pause::resume_if_current(store, cutex_session_id, &args.expected_pause)
+        }
+        AGENT_PAUSE_METHOD => Err(AskError::new("invalid_arguments", "params must be an empty object")),
         other => Err(AskError::new("invalid_arguments", format!("unknown ask method {other}"))),
     }
 }
@@ -1163,7 +1175,8 @@ mod tests {
         assert_eq!(ids(&read("idPrefix=deadbe12")), [json!(cold)]);
         assert_eq!(ids(&read(&format!("idPrefix=%20%09{}%20", cold.to_uppercase()))), [json!(cold)]);
         assert_eq!(ids(&read("idPrefix=47c47e&project=alpha")), [json!(both), json!(hot), json!(cold)]);
-        assert!(ids(&read("idPrefix=47c47e&project=%61lpha")).is_empty());
+        assert_eq!(ids(&read("idPrefix=47c47e&project=%61lpha")), [json!(both), json!(hot), json!(cold)]);
+        assert!(ids(&read("idPrefix=47c47e&project=alp%ha")).is_empty());
         assert_eq!(ids(&read("idPrefix=47c47e&state=open")), [json!(both), json!(hot)]);
         assert_eq!(read("idPrefix=47c47e&limit=1")["hasMore"], true);
         assert!(ids(&read("idPrefix=ffffff")).is_empty());
@@ -1286,6 +1299,15 @@ mod tests {
         validate_cutex_request(&request(RETRY_METHOD, json!({"askId": "ask-1"}))).unwrap();
         validate_cutex_request(&request(CLOSE_METHOD, json!({"askId": "ask-1", "outcome": "accepted"}))).unwrap();
         validate_cutex_request(&request(RESPOND_METHOD, json!({"questionId": "q-1", "answers": {}}))).unwrap();
+        validate_cutex_request(&request(AGENT_RESUME_METHOD, json!({}))).unwrap();
+        validate_cutex_request(&request(AGENT_RESUME_METHOD, json!({"expectedPause": {
+            "requestedAt": "2026-11-28T23:00:00.000Z",
+            "pausedAt": "2026-11-28T23:00:00.015Z",
+            "by": "owner"
+        }}))).unwrap();
+        assert!(validate_cutex_request(&request(AGENT_RESUME_METHOD, json!({"expectedPause": {
+            "requestedAt": "2026-11-28T23:00:00.000Z"
+        }}))).is_err());
         assert!(validate_cutex_request(&request(CREATE_METHOD, json!({"text": "hi"}))).is_err());
         assert!(validate_cutex_request(&request(CLOSE_METHOD, json!({"askId": "a", "outcome": "stop"}))).is_err());
         validate_cutex_response(&json!({"contractVersion": 2, "requestId": "r-1", "cutexSessionId": "cutex.x",

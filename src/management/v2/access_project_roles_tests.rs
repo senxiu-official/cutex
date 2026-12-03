@@ -52,8 +52,11 @@ fn publish(work: &std::path::Path, scope: crate::artifacts::Scope, name: &str) -
     use crate::artifacts::publish::{publish, PublishRequest};
     let request = PublishRequest {
         scope, path: work.join("result.md").to_string_lossy().into_owned(), base: None,
-        roots: vec![work.to_path_buf()], name_bases: vec![work.to_path_buf()], name: Some(name.into()),
-        kind: None, note: None,
+        roots: vec![work.to_path_buf()], pa_workspace: None, name_bases: vec![work.to_path_buf()], name: Some(name.into()),
+        kind: None,
+        audience: None,
+        purpose: None,
+        note: None,
         producer: crate::artifacts::Producer { kind: "owner".into(), ..Default::default() },
     };
     publish(&crate::artifacts::host::ManagementHost, &request, chrono::Utc::now()).unwrap().artifact.artifact_id
@@ -70,6 +73,54 @@ fn ids(value: &Value) -> Vec<String> {
         .filter_map(|item| item["artifactId"].as_str().map(str::to_string)).collect()).unwrap_or_default();
     ids.sort();
     ids
+}
+
+#[test]
+fn owner_image_http_ingress_preserves_sends_and_scopes_forwarding() {
+    use crate::management::v2::{owner_images, user_input};
+    let _lock = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    let work = seed_projects(&instance);
+    let roster = crate::agent_management::AgentManagementStore::open_default().unwrap();
+    {
+        let _fence = roster.lock_mutations().unwrap();
+        roster.with_state(true, |mut state| {
+            let project = crate::agent_management::ProjectId::new(VIEW).unwrap();
+            state.projects.get_mut(&project).unwrap().authorized_director_session =
+                crate::role_revision::CutexSessionId::new(S_HIDDEN.to_owned()).unwrap();
+            Ok((state, (), true))
+        }).unwrap();
+    }
+    let file = work.join("image");
+    let send = |sid: &str, tag: &str| {
+        let mut body = submit_body(tag);
+        body["params"]["input"] = json!([{"type":"text","text":"look"},{"type":"localImage","path":file}]);
+        let (_, result) = p2_exchange("POST", &format!("/v2/sessions/{sid}/cutex/requests"), ROOT, &body);
+        assert_eq!(any_code(&result), "test_user_input_reached", "{result}");
+        let params = user_input::parse_user_input_submit_params(&body["params"]).unwrap();
+        owner_images::message_refs(sid, &params).unwrap()
+    };
+    std::fs::write(&file, b"BMbitmap").unwrap();
+    assert!(send(S_HIDDEN, "bmp").is_empty());
+    std::fs::File::create(&file).unwrap().set_len(8 * 1024 * 1024 + 1).unwrap();
+    assert!(send(S_HIDDEN, "large").is_empty());
+    std::fs::write(&file, b"GIF89aSnapshot").unwrap();
+    assert!(send(S_VIEW, "member").is_empty());
+    let images = send(S_HIDDEN, "director");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0]["inputIndex"], 1);
+    let refs = vec![images[0]["ref"].as_str().unwrap().to_owned()];
+    assert!(owner_images::authorized_images(S_HIDDEN, S_VIEW, &refs).is_err());
+    // Simulate the runtime acceptance after the private HTTP fixture's marker.
+    assert!(user_input::user_input_repository().unwrap().set_delivery(S_HIDDEN, "r290-director", None,
+        Some(user_input::InputDelivery::Accepted {thread_id:format!("thread-{S_HIDDEN}"),
+            turn_id:Some("fixture-turn".into()), accepted_at:chrono::Utc::now().to_rfc3339()})).unwrap());
+    std::fs::remove_file(&file).unwrap();
+    owner_images::authorized_images(S_HIDDEN, S_VIEW, &refs).unwrap();
+    assert_eq!(owner_images::authorized_images(S_HIDDEN, S_COLLAB, &refs).unwrap_err().to_string(),
+        "attachmentForwardDenied");
+    assert_eq!(owner_images::authorized_images(S_VIEW, S_COLLAB, &refs).unwrap_err().to_string(),
+        "attachmentForwardDenied");
 }
 
 #[test]
@@ -159,6 +210,17 @@ fn project_roles_grant_reads_sends_and_artifacts_per_role_and_revoke_at_once() {
         format!("/v2/artifact-store/{a_hidden}/versions/latest/raw"), format!("/v2/artifact-store/{a_hidden}/diff?from=1&to=1")] {
         let (status, value) = p2_exchange("GET", &path, &device.token, &json!({}));
         assert_eq!((status, code(&value)), (404, "artifact_not_found"), "{path}: {value}");
+    }
+    let (status, filtered) = p2_exchange("GET", "/v2/artifact-store?view=forOwner&fileKind=document", &device.token, &json!({}));
+    assert_eq!((status, ids(&filtered)), (200, expected), "{filtered}");
+    for (starred, revision) in [(true, 1), (false, 2)] {
+        let path = format!("/v2/artifact-store/{a_view}");
+        let patch = json!({"expectedRevision":revision,"starred":starred});
+        let (status, value) = p2_exchange("PATCH", &path, &device.token, &patch);
+        assert_eq!((status, code(&value)), (403, "owner_required"));
+        let (status, value) = p2_exchange("PATCH", &path, ROOT, &patch);
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["artifact"]["starred"], starred);
     }
     // Artifact writes and host-wide routes stay the owner's.
     for (method, path) in [("PATCH", format!("/v2/artifact-store/{a_view}")), ("DELETE", format!("/v2/artifact-store/{a_view}")),

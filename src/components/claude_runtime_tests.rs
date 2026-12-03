@@ -324,6 +324,43 @@ fn venv_lives_in_prepared() {
     }
 }
 
+#[test]
+fn display_version_reads_legacy_sidecar_and_prefers_package_metadata() {
+    let root = temp_root("display-version");
+    let release = "claude-r64-source-test";
+    let venv = prepared_dir(&root).join(VENV_DIR);
+    let bundled = venv.join("Lib/site-packages/claude_agent_sdk/_bundled");
+    std::fs::create_dir_all(&bundled).unwrap();
+    let receipt = json!({"sdk": "0.2.188", "bundledClaudeCli": bundled.join("claude.exe")});
+    std::fs::write(prepared_dir(&root).join(PREPARE_RECEIPT), receipt.to_string()).unwrap();
+
+    let legacy = display_version(&root, release);
+    assert_eq!(legacy.display_version, "r64");
+    assert_eq!(legacy.cli_version, None);
+    assert_eq!(legacy.sdk_version.as_deref(), Some("0.2.188"));
+
+    let status = json!({"bundled": {"version": "2.1.329"}, "system": {"version": "9.9.9"}});
+    std::fs::write(prepared_dir(&root).join(CLAUDE_CLI_STATUS_FILE), status.to_string()).unwrap();
+    assert_eq!(display_version(&root, release).display_version, "2.1.329-r64");
+
+    let sidecar = bundled.join("claude.version");
+    std::fs::write(&sidecar, "2.1.330 (Claude Code)\n").unwrap();
+    assert_eq!(display_version(&root, release).display_version, "2.1.330-r64");
+    std::fs::write(&sidecar, "2.1.330 (Claude Code)\nunexpected").unwrap();
+    assert_eq!(display_version(&root, release).display_version, "2.1.329-r64");
+
+    let metadata = json!({
+        "schema": "cutex/claude-cli-runtime/v1", "bundled": true, "sdk": "0.2.188",
+        "cliVersion": "2.1.331", "displayVersion": "2.1.331-r64",
+    });
+    std::fs::write(root.join(BUNDLED_CLAUDE_CLI_METADATA), metadata.to_string()).unwrap();
+    let display = display_version(&root, release);
+    assert_eq!(display.display_version, "2.1.331-r64");
+    assert_eq!(display.cli_version.as_deref(), Some("2.1.331"));
+    assert_eq!(display.sdk_version.as_deref(), Some("0.2.188"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn temp_root(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("cutex-claude-runtime-{tag}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]))
 }

@@ -298,7 +298,7 @@ mod tests {
             state.presence.insert(TARGET.into(),crate::asks::store::Presence{online:true,busy:true,
                 runtime_generation:Some(1),turn_id:Some("paused-turn".into()),..Default::default()});
             let ctx=RoutingContext{project_id:"pause-fixture".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
-            p::pause(state,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::Interrupt,scope:p::Scope::Members},
+            p::pause(state,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::Interrupt,scope:p::Scope::Members, note: None },
                 &p::Membership{revision:0,members:[TARGET.into()].into(),excluded:Default::default()},"test-host",Utc::now()).unwrap();
             RuntimeCommand::ProjectPauseInterrupt{project_id:"pause-fixture".into(),pause_id:state.project_control.projects["pause-fixture"].pause_id.clone().unwrap(),
                 cutex_session_id:TARGET.into(),runtime_generation:1,turn_id:"paused-turn".into()}
@@ -357,7 +357,7 @@ mod tests {
         let command=store.with_state(|state|{
             state.presence.insert(TARGET.into(),super::super::store::Presence{online:true,busy:true,runtime_generation:Some(1),turn_id:Some("paused-turn".into()),..Default::default()});
             let ctx=RoutingContext{project_id:"pause-fixture".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
-            p::pause(state,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::Interrupt,scope:p::Scope::Members},
+            p::pause(state,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::Interrupt,scope:p::Scope::Members, note: None },
                 &p::Membership{revision:0,members:[TARGET.into()].into(),excluded:Default::default()},"test-host",now).unwrap();
             RuntimeCommand::ProjectPauseInterrupt{project_id:"pause-fixture".into(),pause_id:state.project_control.projects["pause-fixture"].pause_id.clone().unwrap(),cutex_session_id:TARGET.into(),runtime_generation:1,turn_id:"paused-turn".into()}
         }).unwrap();

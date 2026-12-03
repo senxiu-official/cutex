@@ -384,12 +384,17 @@ pub fn plan_for(record: &CutexSessionRecord, features: &Value) -> anyhow::Result
         Some(home) => scoped_mcp::global_servers(&home)?,
         None => BTreeMap::new(),
     };
+    let project = project.as_ref().and_then(|project| store.projects.get(project));
+    anyhow::ensure!(
+        scoped_mcp::registered::launch_collisions(&store, &record.cutex_session_id, &global, project).is_empty(),
+        "registered_mcp_name_collision",
+    );
     Ok(plan_from(
         support,
         sources,
         connectors,
         &global,
-        project.as_ref().and_then(|project| store.projects.get(project)),
+        project,
         store.sessions.get(&record.cutex_session_id),
     ))
 }

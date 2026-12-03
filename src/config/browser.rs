@@ -1,6 +1,8 @@
 //! Browser relay settings. Transport budgets are ceilings, never model budgets.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+
+const LEGACY_LEASE_IDLE_SECS: u64 = 1800;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,7 +20,11 @@ pub struct BrowserSettings {
     pub agent_open_approval: AgentOpenApproval,
     pub heartbeat_ms: u64,
     pub offline_ms: u64,
+    /// Zero disables idle expiry for active leases.
     pub lease_idle_secs: u64,
+    /// Distinguishes a newly chosen 30 minutes from the serialized old default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) lease_idle_secs_explicit: bool,
     pub image_retain_secs: u64,
     pub image_retain_bytes: u64,
 }
@@ -28,12 +34,25 @@ impl Default for BrowserSettings {
             agent_open_approval: AgentOpenApproval::Off,
             heartbeat_ms: 10_000,
             offline_ms: 30_000,
-            lease_idle_secs: 1800,
+            lease_idle_secs: 0,
+            lease_idle_secs_explicit: false,
             image_retain_secs: 120,
             image_retain_bytes: 64 * 1024 * 1024,
         }
     }
 }
+/// Read the old unmarked default as unset. The next normal config save
+/// writes canonical settings; reading the config never needs a write lock.
+pub(crate) fn deserialize_persisted<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BrowserSettings, D::Error> {
+    let mut settings = BrowserSettings::deserialize(deserializer)?;
+    if settings.lease_idle_secs == LEGACY_LEASE_IDLE_SECS && !settings.lease_idle_secs_explicit {
+        settings.lease_idle_secs = 0;
+    }
+    Ok(settings)
+}
+
 impl BrowserSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -42,7 +61,7 @@ impl BrowserSettings {
         (1000..=60_000).contains(&self.heartbeat_ms)
             && (3000..=300_000).contains(&self.offline_ms)
             && self.offline_ms >= self.heartbeat_ms.saturating_mul(3)
-            && (60..=86_400).contains(&self.lease_idle_secs)
+            && (self.lease_idle_secs == 0 || (60..=86_400).contains(&self.lease_idle_secs))
             && (1..=120).contains(&self.image_retain_secs)
             && (1024 * 1024..=64 * 1024 * 1024).contains(&self.image_retain_bytes)
     }
@@ -87,6 +106,9 @@ impl BrowserSettings {
             *slot = value
                 .as_u64()
                 .ok_or_else(|| format!("browser.{key}: must be an integer"))?;
+        }
+        if object.contains_key("leaseIdleSecs") {
+            next.lease_idle_secs_explicit = next.lease_idle_secs == LEGACY_LEASE_IDLE_SECS;
         }
         if !next.valid() {
             return Err(
@@ -224,10 +246,48 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn browser_old_idle_default_is_unset_and_new_explicit_1800_survives_reload() {
+        use crate::profiles::model::CodezConfig;
+
+        let parse_browser = |config| {
+            serde_json::from_value::<CodezConfig>(json!({"browser":config}))
+                .unwrap()
+                .browser
+        };
+        let serialize_reload = |settings| {
+            let value = serde_json::to_value(CodezConfig {
+                browser: settings,
+                ..Default::default()
+            }).unwrap();
+            serde_json::from_value::<CodezConfig>(value).unwrap().browser
+        };
+
+        let old_default = parse_browser(json!({"lease_idle_secs":1800}));
+        assert_eq!(old_default.lease_idle_secs, 0);
+        assert_eq!(serialize_reload(old_default), old_default);
+
+        let old_explicit = parse_browser(json!({"lease_idle_secs":1200}));
+        assert_eq!(old_explicit.lease_idle_secs, 1200);
+        assert_eq!(serialize_reload(old_explicit), old_explicit);
+
+        let chosen = old_default.patched(&json!({"leaseIdleSecs":1800})).unwrap();
+        assert_eq!(chosen.view()["leaseIdleSecs"], 1800);
+        assert_eq!(serialize_reload(chosen), chosen);
+        let unrelated = chosen.patched(&json!({"agentOpenApproval":"ask"})).unwrap();
+        assert_eq!(serialize_reload(unrelated), unrelated);
+
+        let disabled = chosen.patched(&json!({"leaseIdleSecs":0})).unwrap();
+        assert_eq!(serialize_reload(disabled), BrowserSettings::default());
+    }
+
+    #[test]
     fn browser_defaults_and_strict_patch() {
         let d = BrowserSettings::default();
         assert!(d.valid() && d.is_default());
         assert_eq!(d.view()["agentOpenApproval"], "off");
+        assert_eq!(d.view()["leaseIdleSecs"], 0);
+        let omitted: BrowserSettings = serde_json::from_value(json!({"heartbeat_ms":12000,"offline_ms":36000})).unwrap();
+        assert_eq!(omitted.lease_idle_secs, 0);
         let ask = d.patched(&json!({"agentOpenApproval":"ask"})).unwrap();
         assert_eq!(ask.agent_open_approval, AgentOpenApproval::Ask);
         assert_eq!(

@@ -504,11 +504,21 @@ mod job_service_completion_lane_tests {
 
 pub(crate) fn request_handlers() -> AgentBusRequestHandlers {
     AgentBusRequestHandlers {
+        personal_assistant_project_activity: super::management_control_plane::read_pa_project_activity,
+        pa_read_accepts_images: super::asks_runtime::pa_read_accepts_images,
+        personal_assistant_runtime_status: super::management_context::load_app_server_runtime_status,
+        personal_assistant_director_runtime: super::agent_management::handle_pa_director_runtime,
+        plan_pa_project_director: super::management_context::plan_pa_project_director,
+        personal_assistant_standalone_archive: |caller, request| {
+            cutex::personal_assistants::standalone::archive(caller, request, &mut super::management_archive::StoppingArchiveRuntime)
+        },
+        personal_assistant_project_helper: super::agent_management::handle_personal_assistant_project_helper,
         reconcile_registration_agent: session_reconcile::reconcile_cutex_session_registration,
         reconcile_agent: session_reconcile::reconcile_cutex_session_from_agent,
         redrive_ordinary_messages,
         send_payload_response,
         agent_management: super::agent_management::handle_agent_management,
+        member_settings: super::management_control_plane::change_member_settings,
         automatic_managed_online: super::agent_management::handle_automatic_managed_online,
         managed_archive: super::management_context::execute_managed_agent_archive,
         job_service_completion: dispatch_job_service_completion,
@@ -972,6 +982,25 @@ fn redrive_ordinary_messages(state: &Arc<Mutex<AgentBusState>>) -> anyhow::Resul
     redrive_ordinary_messages_with(repository, state, &sessions)
 }
 
+fn spawn_service_change_notices(state: Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
+    std::thread::Builder::new().name("service-change-notices".into()).spawn(move || loop {
+        let result = (|| -> anyhow::Result<usize> {
+            let store = cutex::services::ServiceStore::open_default()?;
+            let repository = agent_bus_message_repository()?;
+            let count = cutex::services::change_notice::drain(&store, repository, Utc::now())?;
+            if count == 0 { return Ok(0); }
+            redrive_ordinary_messages(&state)
+        })();
+        match result {
+            Ok(count) if count > 0 => cutex::agent_bus::server::notify_agent_bus_message_available(),
+            Ok(_) => {}
+            Err(error) => eprintln!("service-change notices: {error:#}"),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    })?;
+    Ok(())
+}
+
 fn stale_startup_redrive_secs() -> u64 {
     std::env::var(STALE_STARTUP_REDRIVE_SECS_ENV)
         .ok()
@@ -1409,6 +1438,10 @@ fn send_payload_response_with_projection(
     if payload.control_type.as_deref()==Some(cutex::agent_bus::rename_notice::CONTROL_TYPE)
         ||payload.from.as_deref()==Some(cutex::agent_bus::rename_notice::SOURCE_ID) {
         anyhow::bail!("Formal-name notices require the in-process durable owner outbox");
+    }
+    if payload.control_type.as_deref() == Some(cutex::services::change_notice::CONTROL)
+        || payload.from.as_deref() == Some(cutex::services::change_notice::SOURCE) {
+        anyhow::bail!("Service change notices require the in-process durable service outbox");
     }
     let sender_kind = payload.sender_kind.clone().unwrap_or_default();
     if sender_kind.is_task_service_system() {
@@ -2048,6 +2081,29 @@ fn run_agent_bus_with_service_root(
     }
     let state = Arc::new(Mutex::new(initial_state));
     cutex::agent_bus::claude_occurrence::spawn(&state, handlers.redrive_ordinary_messages)?;
+    let project_state = Arc::downgrade(&state);
+    thread::Builder::new().name("cutex-pa-project-first-task".into()).spawn(move || {
+        while let Some(state) = project_state.upgrade() {
+            let result = cutex::personal_assistants::project_admin::advance_project_creation_delivery(
+                |authority| super::agent_management::handle_pa_director_runtime(&state, authority),
+                |target| {
+                    let Some(status) = super::management_context::load_app_server_runtime_status(target.as_str())? else {
+                        return Ok(false);
+                    };
+                    let current = cutex::session::store::shared_session_row(target.as_str())?;
+                    Ok(status.connected && current.is_some_and(|row|
+                        row.runtime_generation == status.runtime_generation
+                        && row.app_server_thread_id() == Some(status.thread_id.as_str())
+                        && row.current_runtime_agent_id.is_some()))
+                },
+            );
+            if let Err(error) = result {
+                eprintln!("Personal Assistant first-task delivery deferred: {error:#}");
+            }
+            drop(state);
+            thread::sleep(Duration::from_secs(5));
+        }
+    })?;
     if let Err(error) = redrive_ordinary_messages(&state) {
         eprintln!(
             "{YELLOW}warning:{RESET} durable ordinary-message startup redrive failed: {error:#}"
@@ -2060,6 +2116,7 @@ fn run_agent_bus_with_service_root(
     cutex::schedules::runtime::spawn(super::management_context::scheduled_online_management_v2_session)?;
     spawn_director_address_dispatch(Arc::clone(&state));
     super::agent_name_notices::spawn(Arc::clone(&state));
+    spawn_service_change_notices(Arc::clone(&state))?;
     super::profile_quota_notes::spawn(Arc::clone(&state))?; // r290 P12.
     let active_requests = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {

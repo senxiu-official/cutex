@@ -447,7 +447,13 @@ pub fn render_value(value: &mut Value, index: &Index, settings: Settings) {
             }
         }
         Value::Object(values) => {
+            // PA contact tools take the exact session ID from a scoped list row.
+            let assistant_contact = values.contains_key("projectRole")
+                && values.contains_key("requestableActions");
             for (key, value) in values {
+                if assistant_contact && key == "sessionId" {
+                    continue;
+                }
                 if matches!(key.as_str(), "detail" | "hint") {
                     if let Some(prose) = value.as_str() {
                         *value = json!(map_text(prose, show));

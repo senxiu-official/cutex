@@ -92,6 +92,8 @@ fn authority(
                     Err(e) => panic!("{e}"),
                 }
             };
+            // A socket accepted from a nonblocking listener can inherit that mode on Windows.
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();

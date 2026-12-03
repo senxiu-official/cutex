@@ -391,8 +391,20 @@ impl CatalogCache {
     ) -> Option<(&str, &LibraryPrice)> {
         let prefixes = provider_prefixes(provider, category);
         let candidates = model_candidates(model);
-        for candidate in &candidates {
-            for prefix in &prefixes {
+        self.lookup_candidates(&prefixes, &candidates).or_else(|| {
+            // Antigravity's tiered Flash ID uses the public Gemini 3.8 Flash rate.
+            // https://aistudio.google.com/docs/pricing#gemini-3.8-flash (2026-12-03)
+            if candidates.iter().any(|candidate| candidate == "gemini-3.8-flash-tiered") {
+                self.lookup_candidates(&prefixes, &["gemini-3.8-flash".into()])
+            } else {
+                None
+            }
+        })
+    }
+
+    fn lookup_candidates(&self, prefixes: &[String], candidates: &[String]) -> Option<(&str, &LibraryPrice)> {
+        for candidate in candidates {
+            for prefix in prefixes {
                 if let Some((key, price)) = self.models.get_key_value(&format!("{prefix}/{candidate}")) {
                     return Some((key.as_str(), price));
                 }
@@ -403,9 +415,17 @@ impl CatalogCache {
         }
         // A provider the library has no name for (a Claude account, a custom
         // provider id): the model's own family names the library prefix.
-        let family = candidates.iter().find_map(|candidate| category_for_model_name(candidate))?;
-        for candidate in &candidates {
-            for prefix in category_prefixes(family) {
+        let family_prefixes = candidates.iter().find_map(|candidate| {
+            if candidate.starts_with("gemini-") {
+                // LiteLLM's Gemini API and models.dev's Google catalog use
+                // separate prefixes. Keep an exact provider or bare key first.
+                Some(&["gemini", "google"][..])
+            } else {
+                category_for_model_name(candidate).map(category_prefixes)
+            }
+        })?;
+        for candidate in candidates {
+            for prefix in family_prefixes {
                 if prefixes.iter().any(|tried| tried == prefix) {
                     continue;
                 }

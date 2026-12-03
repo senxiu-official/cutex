@@ -240,14 +240,19 @@ pub(super) fn create_native(
     #[cfg(unix)]
     let socket = directory.join("native.sock");
     use super::stock_lifecycle::{clean_launch, configured, permission_profile};
-    let launch = configured(
-        clean_launch(&bundle.executable.path, &deployment.native_home)?,
-        &configuration,
-        true,
-        None,
-        &bundle,
-        &deployment.native_home,
-    )?;
+    let launch = bundle.prepare_native_arguments(&deployment.bundle_manifest, || {
+        configured(
+            clean_launch(&bundle.executable.path, &deployment.native_home)?,
+            configuration,
+            true,
+            None,
+            &bundle,
+            &deployment.native_home,
+        )
+    })?;
+    let current = LocalDeployment::selected()?.context("local deployment disappeared during bootstrap")?;
+    ensure!(current.native_home == deployment.native_home && current.bundle_manifest == deployment.bundle_manifest,
+        "local deployment changed while preparing native arguments");
     let launch = permission_profile(launch, configuration)?;
     #[cfg(unix)]
     let launch = launch.arg("--listen").arg(format!("unix://{}", socket.display()));

@@ -1,7 +1,7 @@
 {
   "schema": "cutex/external-runtime/v1",
   "name": "kimi-runtime",
-  "version": "kimi-r3",
+  "version": "kimi-r5",
   "payload": "adapter-v1",
   "externalRoot": {
     "kind": "npm-prefix",

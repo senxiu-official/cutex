@@ -76,6 +76,7 @@ pub const MCP_ROUTE_PATHS: &[&str] = &[
     crate::agent_bus::native_subagent::PATH,
     MCP_AGENT_LIST_PATH,
     "/api/agent-management/v1/actions",
+    crate::management::v2::member_settings::BUS_PATH,
     crate::agent_bus::mcp::archive_mcp::PATH,
     "/api/services/v1",
     BROWSER_FENCE_PATH,

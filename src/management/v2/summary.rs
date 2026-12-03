@@ -16,7 +16,7 @@
 //! projections and diffs the synthesised rows every few seconds; events go to
 //! a journal (`<cutex home>/summary/summary.sqlite3`) kept for 7 days.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
@@ -29,6 +29,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::attention;
 use super::model::{EventEnvelope, NativeMessageKind};
 use super::repository::{EventRepository, ReplayError, ReplayQuery};
 use crate::http::server::{write_json_response, SimpleHttpRequest};
@@ -429,6 +430,9 @@ pub fn ask_events(ask: &Value) -> Vec<(&'static str, &'static str)> {
     if ask["ownerQuestions"].as_u64().unwrap_or(0) > 0 {
         events.push(("delegation.ownerQuestion", "question"));
     }
+    if ask["_continuationDecision"].is_object() {
+        events.push(("delegation.continuationPaused", "continuationPaused"));
+    }
     match execution {
         "pendingReview" => events.push(("delegation.pendingReview", "delegationReview")),
         "interrupted"
@@ -486,6 +490,8 @@ pub struct NeedSources {
     pub native: Vec<(String, Value, String)>,
     /// Pending owner approvals (`ApprovalRecord` JSON).
     pub approvals: Vec<Value>,
+    /// PA Director requests the owner can confirm. Self grants use the approval store.
+    pub personal_assistant_requests: Vec<crate::personal_assistants::owner_views::PendingOwnerRequest>,
     /// Ask summaries (`/v2/asks` rows).
     pub asks: Vec<Value>,
     /// Agent → owner messages (owner-notify records).
@@ -537,6 +543,7 @@ pub fn needs_by_agent(sources: &NeedSources) -> BTreeMap<String, Vec<Value>> {
                 },
                 "title": title,
                 "at": crate::management::instance::normalize_utc(at),
+                "_attentionOccurrence": at,
                 "level": decision.level,
             }));
         }
@@ -562,6 +569,23 @@ pub fn needs_by_agent(sources: &NeedSources) -> BTreeMap<String, Vec<Value>> {
             "level": decision.level,
         }));
     }
+    for request in &sources.personal_assistant_requests {
+        let decision = sources.evaluator.decide(
+            &["personalAssistant.requestPending"], sources.scope(&request.session_id),
+        );
+        if !decision.needs_you() {
+            continue;
+        }
+        needs.entry(request.session_id.clone()).or_default().push(json!({
+            "kind": "personalAssistantRequest",
+            "id": request.request_id,
+            "assistantId": request.assistant_id,
+            "title": "Personal assistant request",
+            "at": crate::management::instance::normalize_utc(&request.updated_at),
+            "_attentionOccurrence": request.revision,
+            "level": decision.level,
+        }));
+    }
     let mut asks: Vec<(&Value, &'static str, crate::notification_levels::Level)> = sources
         .asks
         .iter()
@@ -572,14 +596,23 @@ pub fn needs_by_agent(sources: &NeedSources) -> BTreeMap<String, Vec<Value>> {
         let Some(target) = ask["target"].as_str() else {
             continue;
         };
-        needs.entry(target.to_string()).or_default().push(json!({
+        let decision = &ask["_continuationDecision"];
+        let at = if kind == "continuationPaused" { &decision["requestedAt"] } else { &ask["createdAt"] };
+        let mut need = json!({
             "kind": kind,
             "id": ask["askId"],
+            "_attentionOccurrence": ask["_attentionOccurrence"],
             "activityLink": ask.get("activityLink"),
             "title": title(ask["title"].as_str().unwrap_or_default()),
-            "at": ask["createdAt"].as_str().map(crate::management::instance::normalize_utc),
+            "at": at.as_str().map(crate::management::instance::normalize_utc),
             "level": level,
-        }));
+        });
+        if kind == "continuationPaused" {
+            need["_attentionOccurrence"] = decision["id"].clone();
+            need["pauseReason"] = decision["reason"].clone();
+            need["projectId"] = ask["projectId"].clone();
+        }
+        needs.entry(target.to_string()).or_default().push(need);
     }
     for record in sources.owner_notifications.iter().filter(|record| record.pending()) {
         needs.entry(record.agent_id.clone()).or_default().push(json!({
@@ -661,6 +694,22 @@ pub fn agent_row(
     )
     .or_else(|| session["createdAt"].as_str().map(str::to_string))
     .map(|at| crate::management::instance::normalize_utc(&at));
+    let running = runtime["activeTurnId"].as_str().filter(|_| online).map(|turn_id| {
+        json!({
+            "turnId": turn_id,
+            "observedAt": runtime["activeTurnObservedAt"].as_str()
+                .map(crate::management::instance::normalize_utc),
+        })
+    });
+    let runtime_error = (runtime["status"] == "error").then(|| {
+        let need = json!({
+            "kind": "runtimeError", "id": "runtime-error", "title": "Runtime error",
+            "at": runtime["lastEventAt"].as_str().map(crate::management::instance::normalize_utc),
+            "level": "needsYou",
+            "_attentionOccurrence": [runtime["runtimeGeneration"], runtime["lastError"]],
+        });
+        attention::stamp_needs(id, &[need], None).into_iter().next()
+    }).flatten();
     Some(json!({
         "id": id,
         "name": session["displayName"].as_str().unwrap_or(id),
@@ -668,7 +717,11 @@ pub fn agent_row(
         "projectId": meta.and_then(|m| m.project_id.clone()),
         "provider": meta.map(|m| m.provider).unwrap_or("codex"),
         "status": status,
-        "needs": needs,
+        "needs": attention::stamp_needs(id, needs, runtime["runtimeGeneration"].as_u64()),
+        "attentionRuntimeError": runtime_error,
+        "attentionRunning": running,
+        "attentionLastTurnStartedAt": session["activity"]["lastTurnStartedAt"].as_str()
+            .map(crate::management::instance::normalize_utc),
         "preview": preview,
         "lastActivityAt": last_activity,
         "lastTurn": projection.and_then(|p| p.last_turn.clone()).map(|mut turn| {
@@ -700,6 +753,7 @@ pub struct Synthesis {
     pub approvals_count: usize,
     pub asks_count: usize,
     pub needs_you_count: usize,
+    attention_unlisted: Vec<Value>,
 }
 
 pub fn synthesize(
@@ -736,18 +790,20 @@ pub fn synthesize(
     let unlisted_needs = needs
         .iter()
         .filter(|(id, list)| !listed.contains(*id) && !list.is_empty())
-        .count();
+        .map(|(id, list)| json!({"agentId": id, "needs": attention::stamp_needs(id, list, None)}))
+        .collect::<Vec<_>>();
     let needs_you_count = agents
         .iter()
         .filter(|row| row["needs"].as_array().is_some_and(|n| !n.is_empty()))
         .count()
-        + unlisted_needs;
+        + unlisted_needs.len();
     Synthesis {
         agents,
         projects: used_projects.into_values().collect(),
         approvals_count: sources.approvals.len(),
         asks_count: sources.asks.iter().filter(|ask| sources.ask_need(ask).is_some()).count(),
         needs_you_count,
+        attention_unlisted: unlisted_needs,
     }
 }
 
@@ -886,7 +942,26 @@ fn collect_need_sources(sessions: &[Value], meta: &HashMap<String, AgentMeta>) -
                 .asks
                 .values()
                 .filter(|ask| ask.closed.is_none())
-                .map(|ask| crate::asks::view::summary(&state, ask))
+                .map(|ask| {
+                    let mut summary = crate::asks::view::summary(&state, ask);
+                    if let Some(card) = crate::asks::continuation::approval::pending(ask) {
+                        summary["_continuationDecision"] = json!({
+                            "id": card.id, "requestedAt": card.requested_at, "reason": card.reason,
+                        });
+                    }
+                    let questions: BTreeSet<_> = state.questions.values()
+                        .filter(|question| question.ask_id == ask.ask_id
+                            && question.state == crate::asks::model::QuestionState::Open
+                            && (question.route == crate::asks::model::QuestionRoute::Owner
+                                || question.routed_to_owner_at.is_some()))
+                        .map(|question| &question.question_id)
+                        .collect();
+                    summary["_attentionOccurrence"] = json!([
+                        ask.admission_occurrence, summary["attempts"], summary["holdSince"],
+                        summary["review"], questions,
+                    ]);
+                    summary
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -894,6 +969,11 @@ fn collect_need_sources(sessions: &[Value], meta: &HashMap<String, AgentMeta>) -
         native,
         approvals,
         asks,
+        personal_assistant_requests: crate::personal_assistants::owner_views::pending_owner_requests()
+            .unwrap_or_else(|error| {
+                eprintln!("host summary: personal assistant requests unavailable: {error:#}");
+                Vec::new()
+            }),
         owner_notifications: super::owner_notify::pending_records(),
         evaluator: crate::notification_levels::Evaluator::current(),
         agent_projects: meta
@@ -946,6 +1026,7 @@ impl Journal {
              CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, projection TEXT, row TEXT);
              CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL);",
         )?;
+        attention::initialize(&db)?;
         let journal = Self { db };
         if journal.meta("streamId")?.is_none() {
             journal.put_meta("streamId", &uuid::Uuid::new_v4().to_string())?;
@@ -1072,7 +1153,17 @@ impl Journal {
         meta: &[(&str, String)],
         events: &[PendingSummaryEvent],
     ) -> anyhow::Result<Vec<JournalEvent>> {
-        let now = chrono::Utc::now().timestamp();
+        self.commit_tick(projections, rows, meta, events, AttentionTick::default())
+    }
+
+    fn commit_tick(
+        &mut self,
+        projections: &HashMap<String, AgentProjection>,
+        rows: Option<RowsUpdate<'_>>,
+        meta: &[(&str, String)],
+        events: &[PendingSummaryEvent],
+        attention_tick: AttentionTick<'_>,
+    ) -> anyhow::Result<Vec<JournalEvent>> {
         let tx = self.db.transaction()?;
         for (id, projection) in projections {
             tx.execute(
@@ -1097,6 +1188,81 @@ impl Journal {
                 params![key, value],
             )?;
         }
+        let mut affected = attention::project(&tx, attention_tick.changes)?;
+        if let Some(rows) = rows {
+            let changed = |old: &Value, new: &Value| {
+                old["needs"] != new["needs"]
+                    || old["attentionRuntimeError"] != new["attentionRuntimeError"]
+                    || old["attentionRunning"]["turnId"] != new["attentionRunning"]["turnId"]
+                    || old["attentionLastTurnStartedAt"] != new["attentionLastTurnStartedAt"]
+            };
+            affected.extend(rows.previous.iter().filter(|(id, old)| {
+                rows.next.get(*id).is_none_or(|new| changed(old, new))
+            }).map(|(id, _)| id.clone()));
+            affected.extend(rows.next.keys().filter(|id| !rows.previous.contains_key(*id)).cloned());
+        }
+        if let Some(sessions) = attention_tick.retained_sessions {
+            attention::prune_removed_sessions(&tx, sessions)?;
+        }
+        if attention_tick.retained_sessions.is_some() || attention_tick.unlisted_changed || !affected.is_empty() {
+            attention::settle_dismissals(&tx, chrono::Utc::now().timestamp())?;
+        }
+        let change = if attention_tick.unlisted_changed {
+            Some((attention::CHANGED.into(), json!({"resync": true})))
+        } else {
+            (!affected.is_empty()).then(|| attention::event(&affected, None))
+        };
+        let journaled = Self::journal_events(&tx, events.iter().chain(change.iter()))?;
+        tx.commit()?;
+        Ok(journaled)
+    }
+
+    fn attention_ready(&self) -> anyhow::Result<bool> {
+        Ok(self.meta(attention::FENCE)?.is_some())
+    }
+
+    fn unlisted_attention(&self) -> anyhow::Result<Vec<Value>> {
+        self.meta(attention::UNLISTED)?
+            .map(|text| serde_json::from_str(&text).map_err(Into::into))
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    fn attention_snapshot(&self, person: &str) -> anyhow::Result<Value> {
+        let (agents, unlisted, count) = attention::visible_needs(
+            &self.db, person, &self.load_rows()?, &self.unlisted_attention()?
+        )?;
+        Ok(json!({
+            "instanceId": crate::management::instance::instance_id(),
+            "personKey": person,
+            "cursor": {"streamId": self.stream_id(), "after": self.assigned_seq()?.to_string()},
+            "agents": agents,
+            "unlistedNeeds": unlisted,
+            "needsYouCount": count,
+        }))
+    }
+
+    fn attention_mutation(
+        &mut self, person: &str, mutation: &attention::Mutation,
+    ) -> Result<(usize, Vec<JournalEvent>), attention::MutationError> {
+        use attention::MutationError::Database;
+        let rows = self.load_rows().map_err(Database)?;
+        let unlisted = self.unlisted_attention().map_err(Database)?;
+        let tx = self.db.transaction()?;
+        let (changed, affected) = mutation.apply(&tx, person, &rows, &unlisted)?;
+        let events = if changed == 0 {
+            Vec::new()
+        } else {
+            Self::journal_events(&tx, [&attention::event(&affected, Some(person))]).map_err(Database)?
+        };
+        tx.commit()?;
+        Ok((changed, events))
+    }
+
+    fn journal_events<'a>(
+        tx: &rusqlite::Transaction<'_>,
+        events: impl IntoIterator<Item = &'a PendingSummaryEvent>,
+    ) -> anyhow::Result<Vec<JournalEvent>> {
+        let now = chrono::Utc::now().timestamp();
         let mut journaled = Vec::new();
         for (name, data) in events {
             tx.execute(
@@ -1114,9 +1280,15 @@ impl Journal {
             "DELETE FROM events WHERE seq <= (SELECT MAX(seq) FROM events) - ?",
             [MAX_JOURNAL_ROWS],
         )?;
-        tx.commit()?;
         Ok(journaled)
     }
+}
+
+#[derive(Default)]
+struct AttentionTick<'a> {
+    changes: &'a [attention::SourceChange],
+    unlisted_changed: bool,
+    retained_sessions: Option<&'a crate::session::model::CutexSessionStore>,
 }
 
 /// New summary rows against the rows the journal holds (`previous`).
@@ -1301,6 +1473,19 @@ pub fn handle_read(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyho
     )
 }
 
+const RELAY_ENROLLMENTS_CHANGED: &str = "cutex/summary/relayEnrollmentsChanged";
+
+fn publish_relay_enrollments(hub: &Hub, last_revision: &mut u64, revision: u64) -> anyhow::Result<()> {
+    if revision == *last_revision {
+        return Ok(());
+    }
+    hub.append(&HashMap::new(), None, &[], &[
+        (RELAY_ENROLLMENTS_CHANGED.into(), json!({"changed": true})),
+    ])?;
+    *last_revision = revision;
+    Ok(())
+}
+
 /// Start the summary thread (daemon only; once).
 pub fn start(context: ManagementRequestContext) -> anyhow::Result<()> {
     let path = crate::config::paths::config_dir()?.join("summary").join("summary.sqlite3");
@@ -1314,8 +1499,11 @@ pub fn start(context: ManagementRequestContext) -> anyhow::Result<()> {
         .spawn(move || {
             let mut state = TickState::default();
             let mut last_error: Option<String> = None;
+            let mut relay_revision = 0;
             loop {
-                match tick(&hub, context, &mut state) {
+                let relay_update = crate::management::relay::credentials::enrollment_change_revision()
+                    .map_or(Ok(()), |revision| publish_relay_enrollments(&hub, &mut relay_revision, revision));
+                match relay_update.and(tick(&hub, context, &mut state)) {
                     Ok(()) => last_error = None,
                     Err(error) => {
                         let text = format!("{error:#}");
@@ -1335,6 +1523,7 @@ pub fn start(context: ManagementRequestContext) -> anyhow::Result<()> {
 #[derive(Default)]
 struct TickState {
     last_full: Option<Instant>,
+    last_attention_gc: Option<Instant>,
     /// Last `agentChanged` per agent (activity-only throttle).
     last_pushed: HashMap<String, Instant>,
     /// What the journal holds after the last successful commit (the summary
@@ -1351,6 +1540,8 @@ struct Persisted {
     initialized: bool,
     approvals_count: Option<usize>,
     asks_count: Option<usize>,
+    attention_fence: Option<(String, u64)>,
+    attention_unlisted: Vec<Value>,
 }
 
 impl Persisted {
@@ -1367,6 +1558,9 @@ impl Persisted {
             initialized: journal.meta("initialized")?.is_some(),
             approvals_count: count("approvalsCount")?,
             asks_count: count("asksCount")?,
+            attention_fence: journal.meta(attention::FENCE)?
+                .map(|value| serde_json::from_str(&value)).transpose()?,
+            attention_unlisted: journal.unlisted_attention()?,
         })
     }
 }
@@ -1395,7 +1589,19 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
         initialized,
         approvals_count: counts_approvals,
         asks_count: counts_asks,
+        attention_fence,
+        attention_unlisted: mut unlisted,
     } = persisted;
+    let source_head = || -> anyhow::Result<_> {
+        let head = repository.checkpoint()?;
+        Ok((head.stream_id, head.sequence))
+    };
+    let mut fence = match &attention_fence {
+        Some(previous) => previous.clone(),
+        None => source_head()?,
+    };
+    let mut attention_changes = Vec::new();
+    let mut unlisted_changed = false;
     let mut projections = persisted_projections.clone();
     let reads = hub.take_reads();
     for (id, at) in &reads {
@@ -1424,7 +1630,17 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
             }
             Err(error) => return Err(error.into()),
         };
+        if page.stream_id != fence.0 {
+            fence = source_head()?;
+            if fence.0 != page.stream_id {
+                anyhow::bail!("summary source stream changed while capturing attention fence");
+            }
+        }
         for event in &page.events {
+            if event.sequence > fence.1 {
+                fence.1 = event.sequence;
+                attention_changes.extend(attention::source_change(event));
+            }
             if let Some(summary_event) = reduce(&mut projections, event) {
                 if !silent && !resync {
                     events.push(summary_event);
@@ -1447,15 +1663,25 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
     let full_due = last_full.is_none_or(|at| at.elapsed() >= FULL_REFRESH)
         || consumed > 0
         || hub.dirty.swap(false, Ordering::SeqCst);
+    let attention_gc_due = state.last_attention_gc.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600));
     let mut rows_to_store = None;
     let mut counts = (counts_approvals, counts_asks);
     let mut meta: Vec<(&str, String)> = Vec::new();
     if let Some(position) = &position {
         meta.push(("sourceCheckpoint", serde_json::to_string(position)?));
     }
+    let fence_changed = attention_fence.as_ref() != Some(&fence);
+    if fence_changed {
+        meta.push((attention::FENCE, serde_json::to_string(&fence)?));
+    }
     if full_due {
         *last_full = Some(Instant::now());
         let synthesis = collect(context, repository, &projections)?;
+        if synthesis.attention_unlisted != unlisted {
+            unlisted = synthesis.attention_unlisted.clone();
+            meta.push((attention::UNLISTED, serde_json::to_string(&unlisted)?));
+            unlisted_changed = true;
+        }
         let now = Instant::now();
         let last_pushed = &state.last_pushed;
         let activity_due = |id: &str| {
@@ -1499,7 +1725,7 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
     let rows_changed = rows_to_store.as_ref().is_some_and(|rows| *rows != previous_rows);
     // The journal keeps its checkpoint when no position was found.
     let next_checkpoint = position.clone().or(checkpoint.clone());
-    if !silent && consumed == 0 && reads.is_empty() && !rows_changed && events.is_empty() && position == checkpoint {
+    if !silent && consumed == 0 && reads.is_empty() && !rows_changed && events.is_empty() && position == checkpoint && !fence_changed && !unlisted_changed && !attention_gc_due {
         // Nothing is written: keep exactly what the journal holds.
         state.persisted = Some(Persisted {
             projections: persisted_projections,
@@ -1508,6 +1734,8 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
             initialized,
             approvals_count: counts.0,
             asks_count: counts.1,
+            attention_fence: Some(fence),
+            attention_unlisted: unlisted,
         });
         return Ok(());
     }
@@ -1520,7 +1748,13 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
         .filter(|(id, projection)| persisted_projections.get(*id) != Some(*projection))
         .map(|(id, projection)| (id.clone(), projection.clone()))
         .collect();
-    hub.append(
+    let retained_sessions = if attention_gc_due {
+        Some(crate::session::store::load_cutex_session_store_shared()?)
+    } else {
+        None
+    };
+    let mut journal = hub.lock();
+    let journaled = journal.commit_tick(
         &changed_projections,
         rows_to_store.as_ref().map(|next| RowsUpdate {
             previous: &previous_rows,
@@ -1528,7 +1762,14 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
         }),
         &meta,
         &events,
+        AttentionTick {
+            changes: &attention_changes,
+            unlisted_changed,
+            retained_sessions: retained_sessions.as_deref(),
+        },
     )?;
+    hub.publish(&journaled);
+    if attention_gc_due { state.last_attention_gc = Some(Instant::now()); }
     state.persisted = Some(Persisted {
         projections,
         rows: rows_to_store.unwrap_or(previous_rows),
@@ -1536,11 +1777,87 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
         initialized: initialized || silent,
         approvals_count: counts.0,
         asks_count: counts.1,
+        attention_fence: Some(fence),
+        attention_unlisted: unlisted,
     });
     Ok(())
 }
 
 // ---------------------------------------------------------------- HTTP
+
+fn attention_person() -> Result<String, crate::management::users::UserError> {
+    use crate::management::users::{UserError, UserStore};
+    let store = UserStore::open_default().map_err(|_| {
+        UserError::new(503, "attention_unavailable", "owner person registry is unavailable")
+    })?;
+    crate::management::user_layout::attention_person_key(&store)
+}
+
+pub(super) fn handle_attention(
+    stream: &mut TcpStream, request: &SimpleHttpRequest, path: &str,
+) -> anyhow::Result<()> {
+    use attention::MutationError;
+    use super::server::write_v2_error;
+    let unavailable = |stream: &mut TcpStream| write_v2_error(
+        stream, 503, "Service Unavailable", "attention_unavailable",
+        "the host attention projection is unavailable", true, json!({}),
+    );
+    let invalid = |stream: &mut TcpStream| write_v2_error(
+        stream, 400, "Bad Request", "invalid_request",
+        "invalid attention request", false, json!({}),
+    );
+    if request.path.contains('?') {
+        return invalid(stream);
+    }
+    let Some(hub) = hub() else { return unavailable(stream) };
+    let person = match attention_person() {
+        Ok(person) => person,
+        Err(error) => return write_v2_error(
+            stream, error.status, crate::management::users::reason_phrase(error.status),
+            error.code, &error.message, error.status == 503, error.details,
+        ),
+    };
+    let mut journal = hub.lock();
+    if !journal.attention_ready().unwrap_or(false) {
+        drop(journal);
+        return unavailable(stream);
+    }
+    if path == attention::SNAPSHOT_PATH {
+        let snapshot = journal.attention_snapshot(&person);
+        drop(journal);
+        return match snapshot {
+            Ok(snapshot) => write_json_response(stream, 200, "OK", &snapshot),
+            Err(error) => {
+                eprintln!("host attention projection could not be read: {error:#}");
+                unavailable(stream)
+            }
+        };
+    }
+    let Some(mutation) = attention::Mutation::parse(path, &request.body) else {
+        drop(journal);
+        return invalid(stream);
+    };
+    let result = journal.attention_mutation(&person, &mutation);
+    if let Ok((_, events)) = &result {
+        hub.publish(events);
+    }
+    drop(journal);
+    match result {
+        Ok((changed, _)) => write_json_response(stream, 200, "OK", &json!({"changed": changed})),
+        Err(MutationError::Stale) => write_v2_error(
+            stream, 409, "Conflict", "attention_stale",
+            "refresh attention before marking a reply read", false, json!({}),
+        ),
+        Err(MutationError::Limit) => write_v2_error(
+            stream, 409, "Conflict", "attention_dismissal_limit",
+            "the owner person has reached the dismissal limit", false, json!({}),
+        ),
+        Err(MutationError::Database(error)) => {
+            eprintln!("host attention projection could not be updated: {error:#}");
+            unavailable(stream)
+        }
+    }
+}
 
 /// `GET /v2/summary`.
 pub fn handle_summary(
@@ -1601,12 +1918,18 @@ pub(super) fn summary_resource_with_table(
 }
 
 fn write_summary_event(stream: &mut impl Write, event: &JournalEvent) -> anyhow::Result<()> {
+    let mut data = std::borrow::Cow::Borrowed(&event.data);
+    if event.name == attention::CHANGED {
+        if let Some(data) = data.to_mut().as_object_mut() {
+            data.remove("_attentionAudience");
+        }
+    }
     write!(
         stream,
         "id: {}\nevent: {}\ndata: {}\n\n",
         event.seq,
         event.name,
-        serde_json::to_string(&event.data)?
+        serde_json::to_string(data.as_ref())?
     )?;
     stream.flush()?;
     Ok(())
@@ -1614,8 +1937,20 @@ fn write_summary_event(stream: &mut impl Write, event: &JournalEvent) -> anyhow:
 
 /// `GET /v2/summary/events`.
 pub fn handle_events(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Result<()> {
-    let full_device = crate::management::listeners::current_client_token().is_none_or(|token| token.scope.is_full());
-    handle_events_filtered(stream, request, &mut |event| full_device || event.name != "cutex/summary/serviceNotification")
+    let token = crate::management::listeners::current_client_token();
+    let full_device = token.as_ref().is_none_or(|token| token.scope.is_full());
+    let attention_device = full_device || token.as_ref().is_some_and(attention::allows_narrowed_device);
+    let person = attention_device.then(|| attention_person().ok()).flatten();
+    handle_events_filtered(stream, request, &mut |event| {
+        if event.name == attention::CHANGED {
+            return attention::visible(&event.data, person.as_deref());
+        }
+        full_device || event.name != "cutex/summary/serviceNotification"
+    })
+}
+
+fn relay_enrollments_event_visible(name: &str, owner_local: bool) -> bool {
+    name != RELAY_ENROLLMENTS_CHANGED || owner_local
 }
 
 /// `handle_events` writing only the journal events `visible` accepts (a
@@ -1671,13 +2006,14 @@ pub(super) fn handle_events_filtered(
     stream.write_all(crate::http::server::sse_response_head().as_bytes())?;
     stream.flush()?;
     let watch = crate::management::listeners::RevocationWatch::for_stream(stream)?;
+    let owner_local = crate::management::users::request_has_owner_local_secret_access();
     stream_summary_filtered(
         stream,
         backlog,
         receiver,
         lagged,
         watch,
-        visible,
+        &mut |event| relay_enrollments_event_visible(&event.name, owner_local) && visible(event),
     )
 }
 
@@ -1689,7 +2025,9 @@ pub fn stream_summary(
     lagged: Arc<AtomicBool>,
     watch: crate::management::listeners::RevocationWatch,
 ) -> anyhow::Result<()> {
-    stream_summary_filtered(stream, backlog, receiver, lagged, watch, &mut |_| true)
+    stream_summary_filtered(stream, backlog, receiver, lagged, watch, &mut |event| {
+        event.name != attention::CHANGED || event.data["_attentionAudience"].is_null()
+    })
 }
 
 pub fn stream_summary_filtered(

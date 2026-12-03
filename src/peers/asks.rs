@@ -18,6 +18,12 @@ pub fn ask_error(error: Error) -> AskError {
         return refusal.ask_error().with(error.details);
     }
     let code = match error.code.as_str() {
+        "personal_assistant_request_required" => "personal_assistant_request_required",
+        "grantRevoked" => "grantRevoked",
+        "grantNotFound" => "grantNotFound",
+        "peerPolicyDenied" => "peerPolicyDenied",
+        "peerUnavailable" => "peer_unavailable",
+        "persistenceUnavailable" => "persistence_unavailable",
         "peer_not_found" => "peer_not_found",
         "peer_unavailable" => "peer_unavailable",
         "peer_unreachable" => "peer_unreachable",
@@ -39,7 +45,10 @@ pub fn ask_error(error: Error) -> AskError {
         "wake_not_allowed" => "wake_not_allowed",
         _ => "peer_request_failed",
     };
-    let message = error.details["detail"].as_str().unwrap_or(code);
+    let fallback = if code == crate::personal_assistants::boundaries::REQUEST_REQUIRED {
+        "Send an asynchronous Personal Assistant request instead."
+    } else { code };
+    let message = error.details["detail"].as_str().unwrap_or(fallback);
     AskError::new(code, message).with(error.details)
 }
 fn from_ask(e: AskError) -> Error {
@@ -125,9 +134,11 @@ pub fn snapshot(state: &AskState, ask: &AskRecord) -> Snapshot {
     }
 }
 pub fn queue_snapshots(state: &mut AskState, before: &AskState) {
-    let events: Vec<_> = state
-        .asks
-        .values()
+    use crate::agent_management::roster_map::Delta;
+    let events: Vec<_> = state.asks.diff(&before.asks).into_iter().filter_map(|change| match change {
+        Delta::Put(_, ask) => Some(ask),
+        Delta::Delete(_) => None,
+    })
         .filter(|a| {
             a.peer_inbound.as_ref().is_some_and(|i| !i.delivery_stopped)
                 && before
@@ -239,6 +250,9 @@ pub fn gate_inputs(
             .peer_inbound
             .as_ref()
             .ok_or_else(|| AskError::new("peer_unavailable", "missing peer request"))?;
+        if let Some(proof)=source.request.contact_proof(&ask.ask_id) {
+            crate::mention_grants::peer_contact::inbound(&peer,&proof).map_err(|e|ask_error(crate::mention_grants::peer_contact::error(e)))?;
+        }
         let needs = peer.policy.needs_review(&Caps::from(&inputs.target.caps));
         // Keep incomparable host-local roots and reach equal. The peer policy determines the gate.
         let mut caps = inputs.target.caps.clone();
@@ -376,6 +390,7 @@ pub fn receive(store: &AskStore, peer: &Peer, id: &str, request: Create) -> Resu
     // under the lifecycle fence immediately before its first durable enqueue.
     let current_peer=Store::open().and_then(|s|s.get(&peer.peer_id)).map_err(ask_error)?;
     validate_inbound(&current_peer, &new.target_cutex_session_id).map_err(ask_error)?;
+    crate::personal_assistants::boundaries::delegation_handler(&new.target_cutex_session_id)?;
     let controllers=crate::asks::routing_policy::integration::ControllerView::load(authority)?;
     let routing_host=crate::asks::routing_policy::integration::local_host_id();
     store.with_records(&[id],|state| -> Result<()> {
@@ -661,12 +676,30 @@ pub(crate) fn resolve_action(target:&str,scope:Option<crate::agent_names::NameSc
     caller:&str,tool:&str,action:&str,digest:&str)->Result<(Peer,Value)> {
     let store=Store::open()?;
     let key=super::name_bindings::Key{caller,tool,action,digest};
-    if let Some((id,target))=super::name_bindings::lookup(&store,&key)? {
-        return Ok((super::name_bindings::peer(&store,&id)?,target));
+    use crate::mention_grants::peer_contact::{self,Kind};
+    let kind=match tool {"agent_tell"=>Some(Kind::Message),"agent_delegate"=>Some(Kind::Delegate),_=>None};
+    if let Some((id,row))=super::name_bindings::lookup(&store,&key)? {
+        if row.get("mentionGrantId").is_some() {
+            let peer=store.get(&id)?;
+            let kind=kind.ok_or_else(||Error::new("peer_policy_denied",403))?;
+            peer_contact::check_bound(&store,&peer,&row,caller,kind).map_err(peer_contact::error)?;
+            return Ok((peer,row));
+        }
+        return Ok((super::name_bindings::peer(&store,&id)?,row));
     }
-    let (peer,resolved)=resolve_scoped(target,scope)?;
-    let (id,target)=super::name_bindings::bind(&store,&key,&peer,&resolved)?;
-    Ok((super::name_bindings::peer(&store,&id)?,target))
+    let (peer,resolved)=match resolve_scoped(target,scope.clone()) {
+        Ok((peer,mut row))=>{
+            if let Some(object)=row.as_object_mut(){object.remove("mentionGrantId");}
+            (peer,row)
+        }
+        Err(e)=>match kind.filter(|_|scope.is_none()) {
+            Some(kind)=>peer_contact::resolve(&store,target,caller,kind).map_err(|_|e)?,
+            None=>return Err(e),
+        }
+    };
+    let (id,row)=super::name_bindings::bind(&store,&key,&peer,&resolved)?;
+    let bound=if row.get("mentionGrantId").is_some(){store.get(&id)?}else{super::name_bindings::peer(&store,&id)?};
+    Ok((bound,row))
 }
 
 pub fn resolve_scoped(target: &str, scope: Option<crate::agent_names::NameScope>) -> Result<(Peer, Value)> {
@@ -791,6 +824,7 @@ pub fn delegate_scoped_fenced(
             .ok_or_else(|| Error::new("peer_protocol_error", 502))?
             .to_string();
         let mut request = Create {
+            mention_grant_id:target["mentionGrantId"].as_str().map(str::to_owned),
             requester: super::model::Requester {
                 cutex_session_id: ctx.caller.into(),
                 name: directory

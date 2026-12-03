@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:mention-grants",
+  "title": "MentionGrant",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["grantId", "parentId", "depth", "revision", "recipient", "resource", "rights", "issuer", "createdAt", "expiresAt", "revokedAt", "originMessageId", "state", "sync", "childCount"],
+  "properties": {
+    "grantId": {"type":"string"},
+    "parentId": {"type":["string","null"]},
+    "depth": {"enum":[0,1]},
+    "revision": {"type":"integer","minimum":1},
+    "recipient": {"$ref":"#/$defs/Agent"},
+    "resource": {"$ref":"#/$defs/Resource"},
+    "rights": {"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["see","read","message","delegate"]}},
+    "issuer": {"oneOf":[
+      {"type":"object","additionalProperties":false,"required":["kind","hostId"],"properties":{"kind":{"const":"owner"},"hostId":{"type":"string"}}},
+      {"type":"object","additionalProperties":false,"required":["kind","agent","projectId"],"properties":{"kind":{"const":"agent"},"agent":{"$ref":"#/$defs/Agent"},"projectId":{"type":"string"}}}
+    ]},
+    "createdAt": {"type":"string","format":"date-time"},
+    "expiresAt": {"type":["string","null"],"format":"date-time"},
+    "revokedAt": {"type":["string","null"],"format":"date-time"},
+    "originMessageId": {"type":"string"},
+    "state": {"enum":["pending","active","expired","revoked"]},
+    "sync": {"enum":["confirmed","pending"]},
+    "childCount": {"type":"integer","minimum":0}
+  },
+  "$defs": {
+    "Agent": {"type":"object","additionalProperties":false,"required":["hostId","sessionId"],"properties":{
+      "hostId":{"type":"string","minLength":1},"sessionId":{"type":"string","minLength":1}
+    }},
+    "Resource": {"oneOf":[
+      {"type":"object","additionalProperties":false,"required":["kind","agent"],"properties":{"kind":{"const":"agent"},"agent":{"$ref":"#/$defs/Agent"}}},
+      {"type":"object","additionalProperties":false,"required":["kind","hostId","artifactId","version"],"properties":{
+        "kind":{"const":"artifact"},"hostId":{"type":"string","minLength":1},"artifactId":{"type":"string","pattern":"^af-[0-9a-f]{32}$"},"version":{"type":"integer","minimum":1}
+      }}
+    ]}
+  }
+}

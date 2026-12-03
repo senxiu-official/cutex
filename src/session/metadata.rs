@@ -202,6 +202,7 @@ pub fn apply_session_metadata_patch(
         };
     }
     if let Some(value) = object.get("avatar") {
+        next.avatar_picture_sha256 = None;
         next.avatar = match value {
             Value::Null => None,
             value => {
@@ -221,6 +222,7 @@ pub fn apply_session_metadata_patch(
             anyhow::bail!("avatarMode inherit cannot include a non-null avatar");
         }
         next.avatar = None;
+        next.avatar_picture_sha256 = None;
     } else if object.contains_key("avatar") && !object.contains_key("avatarMode") {
         // Legacy explicit selection/reset stays compatible and is now pinned.
         next.avatar_mode = Some(crate::session::model::CutexSessionAvatarMode::Fixed);
@@ -281,7 +283,8 @@ pub fn note_session_metadata_changes(before: &CutexSessionRecord, record: &mut C
     let revision = record.durable_revision();
     let display_name = before.display_name_override != record.display_name_override;
     let note = before.note != record.note;
-    let avatar = before.avatar != record.avatar || before.avatar_mode != record.avatar_mode;
+    let avatar = before.avatar != record.avatar || before.avatar_mode != record.avatar_mode
+        || before.avatar_picture_sha256 != record.avatar_picture_sha256;
     let badge = before.badge != record.badge;
     let changes = record
         .metadata_changes

@@ -10,9 +10,13 @@
       "type": "object",
       "required": ["kind", "id", "title", "at"],
       "properties": {
-        "kind": { "enum": ["approval", "question", "input", "ownerApproval", "delegationReview", "acceptance", "ownerMessage", "ownerReply", "delegationFailed"], "description": "delegationFailed: an owner delegation that failed (notification-levels event delegation.failed.owner, needsYou in the default preset)" },
+        "kind": { "enum": ["approval", "question", "input", "ownerApproval", "delegationReview", "acceptance", "ownerMessage", "ownerReply", "delegationFailed", "continuationPaused", "personalAssistantRequest"] },
         "id": { "type": ["string", "null"] },
         "title": { "type": "string" },
+        "pauseReason": { "enum": ["stall", "quota"] },
+        "projectId": { "type": ["string", "null"] },
+        "assistantId": { "type": "string" },
+        "itemKey": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "at": { "anyOf": [{ "$ref": "#/$defs/utcTimestamp" }, { "type": "null" }] },
         "level": { "enum": ["urgent", "needsYou", "inform", "record"], "description": "Notification level of the need (capability notification-levels)" }
       }
@@ -94,6 +98,7 @@
         { "type": "object", "required": ["name", "data"], "properties": { "name": { "const": "cutex/summary/messageToOwner" }, "data": { "type": "object", "required": ["id", "preview"], "properties": { "id": { "type": "string" }, "notificationId": { "type": "string" }, "preview": { "type": ["string", "null"] }, "level": { "enum": ["info", "attention", "urgent"] }, "needsReply": { "type": "boolean" } } } }, "description": "An agent owner_notify message whose delivery includes the phone (capability owner-messages)." },
         { "type": "object", "required": ["name", "data"], "properties": { "name": { "const": "cutex/summary/serviceNotification" }, "data": { "type": "object", "required": ["id", "slug", "desktop", "phone"], "additionalProperties": false, "properties": { "id": { "type": "string" }, "slug": { "type": "string" }, "desktop": { "type": "boolean" }, "phone": { "type": "boolean" } } } }, "description": "A service notification locator visible to full owner devices (capability service-notifications-v1)." },
         { "type": "object", "required": ["name", "data"], "properties": { "name": { "enum": ["cutex/summary/approvalsChanged", "cutex/summary/asksChanged"] }, "data": { "type": "object", "required": ["count"], "properties": { "count": { "type": "integer", "minimum": 0 } } } } },
+        { "type": "object", "required": ["name", "data"], "properties": { "name": { "const": "cutex/summary/attentionChanged" }, "data": { "oneOf": [{ "type": "object", "required": ["agentIds"], "additionalProperties": false, "properties": { "agentIds": { "type": "array", "items": { "type": "string" }, "maxItems": 100 } } }, { "type": "object", "required": ["resync"], "additionalProperties": false, "properties": { "resync": { "const": true } } }] } }, "description": "Attention invalidation for the authenticated owner person (capability attention-state-v1)." },
         { "type": "object", "required": ["name", "data"], "properties": { "name": { "const": "cutex/summary/resync" }, "data": { "type": "object", "required": ["reason"], "properties": { "reason": { "type": "string" } } } } },
         { "type": "object", "required": ["name", "data"], "properties": { "name": { "const": "cutex/device/revoked" }, "data": { "type": "object", "required": ["tokenId", "revokedAt"], "properties": { "tokenId": { "type": "string" }, "revokedAt": { "$ref": "#/$defs/utcTimestamp" } } } } }
       ]

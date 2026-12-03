@@ -44,6 +44,7 @@ pub const CUTEX_METHOD_REGISTRY_METHODS: &[&str] = &[
     "cutex/session/retire",
     "cutex/session/restore",
     "cutex/session/defaults/update",
+    "cutex/session/memberSettings/revert",
     "cutex/session/profile/set",
     "cutex/session/profile/clear",
     "cutex/session/metadata/update",
@@ -590,8 +591,10 @@ fn insert_claude_account(object: &mut serde_json::Map<String, Value>, record: &C
 /// pinned Claude runtime and a repin waiting for the next fresh start
 /// (capability `session-claude-runtime`). Absent on other sessions. Part of
 /// the fingerprint, so a repin moves the session revision.
-fn insert_claude_runtime(value: &mut Value, record: &CutexSessionRecord) {
-    if let Some(pin) = super::claude_runtime_api::session_pin_json(record) {
+fn insert_claude_runtime(value: &mut Value, record: &CutexSessionRecord, context: &ProjectionContext) {
+    if let Some(pin) = super::claude_runtime_api::session_pin_json(record, |deployment| {
+        context.claude_display(deployment)
+    }) {
         value["runtime"]["claudeRuntime"] = pin;
     }
 }
@@ -610,7 +613,7 @@ fn retired_session_resource_value_with(
 ) -> Value {
     let mut value = retired_session_resource_fields(record, activity, context);
     insert_claude_account(value.as_object_mut().expect("session resource object"), record,);
-    insert_claude_runtime(&mut value, record);
+    insert_claude_runtime(&mut value, record, context);
     value
 }
 
@@ -640,6 +643,7 @@ fn retired_session_resource_fields(
         "displayNameOverride": record.display_name_override,
         "note": record.note,
         "avatar": record.avatar,
+        "avatarPicture": crate::session::model::session_avatar_picture(record),
         "avatarMode": record.avatar_mode,
         "createdBy": record.created_by,
         "badge": record.badge,
@@ -974,6 +978,9 @@ pub(super) fn project_session_entry(
 /// so a config change is visible on the next request.
 #[derive(Default)]
 struct ProjectionContext {
+    claude_displays: std::cell::RefCell<std::collections::HashMap<
+        std::path::PathBuf, crate::components::claude_runtime::DisplayVersion,
+    >>,
     overload_retry: std::cell::OnceCell<Option<(super::model_overload_retry::State,
         std::collections::BTreeMap<String, crate::asks::model::AdmissionLease>,
         )>,>,
@@ -985,6 +992,17 @@ struct ProjectionContext {
 }
 
 impl ProjectionContext {
+    fn claude_display(
+        &self,
+        deployment: &crate::runtime::claude::ClaudeDeployment,
+    ) -> crate::components::claude_runtime::DisplayVersion {
+        self.claude_displays
+            .borrow_mut()
+            .entry(deployment.adapter_source.clone())
+            .or_insert_with(|| super::claude_runtime_api::display_of(deployment))
+            .clone()
+    }
+
     fn auto_retry(&self, record: &CutexSessionRecord, active_turn: Option<&str>,) -> Option<super::model_overload_retry::AutoRetry> {
         let (retry, leases) = self.overload_retry.get_or_init(|| { (|| -> anyhow::Result<_> {
             let store = super::model_overload_retry::Store::open_default()?;
@@ -1331,11 +1349,14 @@ fn prepare_session_projection(
     );
     presentation.insert("note".to_string(), json!(record.note));
     presentation.insert("avatar".to_string(), json!(record.avatar));
+    if let Some(picture) = crate::session::model::session_avatar_picture(record) {
+        presentation.insert("avatarPicture".to_string(), picture);
+    }
     presentation.insert("avatarMode".to_string(), json!(record.avatar_mode));
     presentation.insert("createdBy".to_string(), json!(record.created_by));
     presentation.insert("badge".to_string(), json!(record.badge));
     insert_claude_account(presentation, record);
-    insert_claude_runtime(&mut value, record);
+    insert_claude_runtime(&mut value, record, context);
     context.archive.annotate(&mut value, record);
     annotate_agent_activity(&mut value,activity);
     annotate_continuation_capabilities(&mut value);
@@ -1420,6 +1441,7 @@ fn runtime_backend_name(backend: CutexSessionRuntimeBackend) -> &'static str {
         CutexSessionRuntimeBackend::Future => "future",
         CutexSessionRuntimeBackend::Dsh => "dsh",
         CutexSessionRuntimeBackend::Kimi => "kimi",
+        CutexSessionRuntimeBackend::Antigravity => "antigravity",
     }
 }
 

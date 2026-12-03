@@ -288,6 +288,8 @@ fn observe_inner(
             }
             store.with_state(|state| {
                 state.update_ask(&ask_id, now, |ask| {
+                    let track_progress = method == "item/completed"
+                        && ask.bounded_continuation.current.is_some();
                     let Some(record) = ask.attempts.iter_mut().find(|record| record.n == attempt) else {
                         return;
                     };
@@ -301,6 +303,9 @@ fn observe_inner(
                             }
                         }
                         record.activity.last_activity_at = Some(now_rfc3339(now));
+                    }
+                    if track_progress {
+                        super::continuation::runtime::observe_tool_progress(&mut record.activity, &item);
                     }
                     if method == "item/started" {
                         if is_tool_item(&kind) || kind == "agentMessage" {
@@ -366,6 +371,8 @@ fn observe_inner(
             // r290 P7: quota requeue is still permitted, but its requester also
             // receives the bounded failure diagnostic rather than only a hold.
             if crate::management::v2::quota_continue::quota_failure(&turn)
+                && !store.inspect(|state| state.asks.get(&ask_id)
+                    .is_some_and(|ask| super::continuation::runtime::has_active_plan(ask, attempt)))?
                 && requeue_quota_failure(store, session, &ask_id, attempt, &turn, requeue_on_quota, now, expected)?
             {
                 return Ok(());
@@ -653,6 +660,8 @@ fn finalize_inner(
     } else { Default::default() };
     let bounded_director = ask.bounded_continuation.current.as_ref()
         .and_then(|_| super::continuation::runtime::current_director(&ask));
+    let quota_failure = interrupt_reason.is_none()
+        && crate::management::v2::quota_continue::quota_failure(turn);
     before_commit();
     store.with_state(|state| {
         // Decided under the store lock: the observer's `turn/completed` and
@@ -664,6 +673,15 @@ fn finalize_inner(
             || state.asks.get(ask_id).and_then(|a|a.attempts.iter().find(|r|r.n==attempt))
                 .is_some_and(|r| r.turn_id != record.turn_id || r.runtime_generation != record.runtime_generation) {
             return;
+        }
+        if quota_failure {
+            if let Some(context) = &bounded_context {
+                if super::continuation::runtime::finish_turn(state, context,
+                    super::continuation::EndKind::Quota, message_artifact.clone(), preview.clone(),
+                    now, bounded_director.as_deref(), &items) {
+                    return;
+                }
+            }
         }
         // r290 P7: settle errors before bounded continuation can retain Running.
         if interrupt_reason != Some(InterruptReason::OwnerStopped)
@@ -678,7 +696,7 @@ fn finalize_inner(
                 AnswerStatus::Failed => super::continuation::EndKind::Failed,
             };
             if super::continuation::runtime::finish_turn(state, context, end,
-                message_artifact.clone(), preview.clone(), now, bounded_director.as_deref()) {
+                message_artifact.clone(), preview.clone(), now, bounded_director.as_deref(), &items) {
                 return;
             }
         }

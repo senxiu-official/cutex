@@ -1,10 +1,11 @@
 //! Device-authenticated enrollment and renewal. Initial issuance requires a
 //! trusted transport plus owner-local confirmation of the exact signed CSR.
 use super::*;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::CertificateSigningRequestDer;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use x509_parser::prelude::FromDer;
@@ -16,12 +17,35 @@ struct Enrollment {
     key_sha256: String,
     expires: Instant,
     expires_at: String,
+    requested_at: String,
     issued: Option<serde_json::Value>,
 }
 static ENROLLMENTS: OnceLock<Mutex<HashMap<String, Enrollment>>> = OnceLock::new();
 fn enrollments() -> &'static Mutex<HashMap<String, Enrollment>> {
     ENROLLMENTS.get_or_init(Mutex::default)
 }
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+fn changed() {
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+fn prune(map: &mut HashMap<String, Enrollment>, now: Instant) {
+    let previous = map.len();
+    map.retain(|_, enrollment| enrollment.expires > now);
+    if map.len() != previous {
+        changed();
+    }
+}
+
+/// The summary worker skips a tick if an approval already holds the map.
+pub(crate) fn enrollment_change_revision() -> Option<u64> {
+    if let Some(enrollments) = ENROLLMENTS.get() {
+        prune(&mut *enrollments.try_lock().ok()?, Instant::now());
+    }
+    Some(REVISION.load(Ordering::Relaxed))
+}
+
 fn invalid() -> ApiError {
     ApiError(
         400,
@@ -90,14 +114,39 @@ fn public_enrollment(id: &str, e: &Enrollment) -> serde_json::Value {
 }
 pub(super) fn pending(store: &Store) -> anyhow::Result<serde_json::Value> {
     let devices = store.tokens.list()?;
+    let users = crate::management::users::UserStore::open_default()?.snapshot()?;
     let mut map = enrollments().lock().map_err(|_| invalid())?;
-    map.retain(|_, e| e.expires > Instant::now());
-    Ok(json!({"enrollments":map.iter().map(|(id,e)|{
-        let mut value=public_enrollment(id,e);
-        if let Some(device)=devices.iter().find(|d|d.token_id==e.device_id){value["deviceLabel"]=json!(device.label);value["deviceName"]=json!(device.device_name);}
-        value
-    }).collect::<Vec<_>>()}))
+    prune(&mut map, Instant::now());
+    let rows = map
+        .iter()
+        .map(|(id, enrollment)| {
+            let device = devices
+                .iter()
+                .find(|device| device.token_id == enrollment.device_id);
+            owner_enrollment(id, enrollment, device, &users)
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"enrollments": rows}))
 }
+fn owner_enrollment(
+    id: &str,
+    enrollment: &Enrollment,
+    device: Option<&crate::management::client_tokens::ClientTokenSummary>,
+    users: &crate::management::users::State,
+) -> serde_json::Value {
+    let mut value = public_enrollment(id, enrollment);
+    value["requestedAt"] = json!(enrollment.requested_at);
+    if let Some(device) = device {
+        value["deviceLabel"] = json!(device.label);
+        value["deviceName"] = json!(device.device_name);
+    }
+    value["deviceScope"] = json!(device.map(|device| device.scope));
+    let user = device.and_then(|device| users.user_of_token(&device.token_id));
+    value["userId"] = json!(user.map(|user| user.id.as_str()));
+    value["userName"] = json!(user.map(|user| user.name.as_str()));
+    value
+}
+
 pub(super) fn approve(
     store: &Store,
     body: &serde_json::Value,
@@ -119,6 +168,7 @@ pub(super) fn approve(
     }
     let reply = store.issue(&e.device_id, &e.csr_pem)?;
     e.issued = Some(reply.clone());
+    changed();
     Ok(reply)
 }
 fn current_leaf(store: &Store, token: &VerifiedClientToken) -> anyhow::Result<CertificateRecord> {
@@ -173,7 +223,7 @@ fn route(request: &crate::http::server::SimpleHttpRequest) -> anyhow::Result<ser
             let csr = body["csrPem"].as_str().ok_or_else(invalid)?;
             let (csr_sha256, key_sha256) = csr_fingerprints(csr)?;
             let mut map = enrollments().lock().map_err(|_| invalid())?;
-            map.retain(|_, e| e.expires > Instant::now());
+            prune(&mut map, Instant::now());
             if let Some((id, e)) = map
                 .iter()
                 .find(|(_, e)| e.device_id == token.token_id && e.csr_sha256 == csr_sha256)
@@ -199,17 +249,20 @@ fn route(request: &crate::http::server::SimpleHttpRequest) -> anyhow::Result<ser
                 .fill(&mut random)
                 .map_err(|_| invalid())?;
             let id = URL_SAFE_NO_PAD.encode(random);
+            let requested_at = chrono::Utc::now();
             let e = Enrollment {
                 device_id: token.token_id.clone(),
                 csr_pem: csr.into(),
                 csr_sha256,
                 key_sha256,
                 expires: Instant::now() + Duration::from_secs(600),
-                expires_at: (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),
+                expires_at: (requested_at + chrono::Duration::minutes(10)).to_rfc3339(),
+                requested_at: requested_at.to_rfc3339(),
                 issued: None,
             };
             let result = public_enrollment(&id, &e);
             map.insert(id, e);
+            changed();
             return Ok(result);
         }
         if request.method == "GET" {
@@ -276,5 +329,59 @@ pub(crate) fn handle(
                 json!({}),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod enrollment_admin_tests {
+    use super::*;
+    use crate::management::client_tokens::{ClientTokenSummary, DeviceScope, IssuedVia};
+
+    fn enrollment() -> Enrollment {
+        Enrollment {
+            device_id: "device-1".into(),
+            csr_pem: "private CSR".into(),
+            csr_sha256: "csr-hash".into(),
+            key_sha256: "spki-hash".into(),
+            expires: Instant::now(),
+            expires_at: "2026-12-02T00:10:00Z".into(),
+            requested_at: "2026-12-02T00:00:00Z".into(),
+            issued: None,
+        }
+    }
+
+    #[test]
+    fn relay_enrollment_admin_uses_the_bound_user_not_the_device_label() {
+        let request = enrollment();
+        let device = ClientTokenSummary {
+            token_id: "device-1".into(),
+            label: "claimed name".into(),
+            kind: KIND_DEVICE.into(),
+            device_name: Some("phone".into()),
+            platform: None,
+            owner_name: None,
+            scope: DeviceScope::Chat,
+            issued_via: IssuedVia::Pairing,
+            created_at: request.requested_at.clone(),
+            last_used_at: None,
+            last_address: None,
+        };
+        let state = serde_json::from_value(json!({
+            "schema":"cutex.users.v1","revision":1,"bindings":{"device-1":"user-1"},
+            "users":[{"id":"user-1","name":"Bound user","createdAt":request.requested_at,
+                "updatedAt":request.requested_at,"grant":null}],
+        }))
+        .unwrap();
+        let row = owner_enrollment("rs-test", &request, Some(&device), &state);
+        assert_eq!(row["deviceId"], "device-1");
+        assert_eq!(row["deviceLabel"], "claimed name");
+        assert_eq!(row["userId"], "user-1");
+        assert_eq!(row["userName"], "Bound user");
+        assert_eq!(row["deviceScope"], "chat");
+        assert_eq!(row["requestedAt"], request.requested_at);
+        assert!(row.get("csrPem").is_none());
+        let revoked = owner_enrollment("rs-test", &request, None, &state);
+        assert!(revoked["userId"].is_null());
+        assert!(revoked["deviceScope"].is_null());
     }
 }

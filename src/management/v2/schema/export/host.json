@@ -32,6 +32,12 @@
         "arch": { "type": "string", "description": "Rust std::env::consts::ARCH: x86_64, aarch64, ..." },
         "osVersion": { "$ref": "#/$defs/nullableString", "description": "Short human OS version, best effort, e.g. \"Windows 11 Pro 10.0.26200\" or \"Ubuntu 24.04.1 LTS\" (os-release PRETTY_NAME); null when unknown." },
         "cutexBuild": { "$ref": "#/$defs/cutexBuild" },
+        "features": {
+          "type": "object",
+          "description": "Selected additive features for the host switcher. Older hosts may omit the map.",
+          "properties": { "projectColorHex": { "type": "boolean" } }
+        },
+        "featureList": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
         "executable": { "$ref": "#/$defs/nullableString", "description": "Path of the running cutex executable." },
         "serviceManager": { "$ref": "#/$defs/serviceManager" },
         "owner": { "$ref": "#/$defs/owner" },

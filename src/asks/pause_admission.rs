@@ -150,6 +150,34 @@ pub fn gate_bounded(store:&AskStore,session:&str)->anyhow::Result<Gate> {
     unreachable!("the last attempt returns")
 }
 
+/// A passive tell cannot start a turn. During a project turn-end pause it may
+/// still reach a turn the caller has confirmed is active. Other holds retain
+/// their existing authority, and a deferred roster check never opens a gate.
+pub fn delivery_gate(store: &AskStore, session: &str, passive_tell_in_turn: bool) -> anyhow::Result<Gate> {
+    if !passive_tell_in_turn {
+        return gate(store, session);
+    }
+    Ok(match try_with_authority(|roster| {
+        store.inspect(|state| passive_tell_held_in(state, roster, session))
+    })? {
+        Admission::Ready(true) => Gate::Paused,
+        Admission::Ready(false) => Gate::Open,
+        Admission::Deferred => Gate::Deferred,
+    })
+}
+
+fn passive_tell_held_in(state: &AskState, roster: &AgentManagementSnapshot, session: &str) -> bool {
+    if state.presence.get(session).is_some_and(|p| p.agent_pause.is_some()) {
+        return true;
+    }
+    let mut reasons = super::project_control::current_reasons(state, session, roster).peekable();
+    if reasons.peek().is_none() {
+        return false;
+    }
+    state.pauses.contains_key(session) || super::control::stop_held(state, session)
+        || reasons.any(|reason| reason.mode == super::project_control::Mode::Interrupt)
+}
+
 /// A transient deferred admission is a hold, not a persisted project pause.
 pub fn is_held(store:&AskStore,session:&str)->anyhow::Result<bool> {
     Ok(gate(store,session)?!=Gate::Open)

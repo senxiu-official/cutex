@@ -226,9 +226,21 @@ impl Reader {
         &mut self,
         limit: usize,
     ) -> anyhow::Result<Option<(Vec<EventEnvelope>, LookupCheckpoint)>> {
+        self.batch_matching(limit, |_| true)
+    }
+
+    /// Filter raw records before decoding. The limit counts all scanned
+    /// records and the checkpoint also advances through unselected records.
+    pub(crate) fn batch_matching(
+        &mut self,
+        limit: usize,
+        matches: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<Option<(Vec<EventEnvelope>, LookupCheckpoint)>> {
         let mut events = Vec::new();
         let mut end = None;
-        while events.len() < limit && self.next <= self.target {
+        let mut scanned = 0;
+        let mut line = String::new();
+        while scanned < limit && self.next <= self.target {
             if self.current.is_none() {
                 let Some(mut entry) = self.files.pop_front() else {
                     break;
@@ -237,7 +249,7 @@ impl Reader {
                 self.current = Some((BufReader::new(entry.file.take(entry.length)), entry.path, 0));
             }
             let (reader, path, offset) = self.current.as_mut().unwrap();
-            let mut line = String::new();
+            line.clear();
             let count = reader
                 .read_line(&mut line)
                 .with_context(|| format!("read lookup snapshot {}", path.display()))?;
@@ -249,23 +261,31 @@ impl Reader {
                 line.ends_with('\n'),
                 "snapshot has a partial journal record"
             );
-            let event = decoded(line.as_bytes(), &self.stream)?;
-            anyhow::ensure!(
-                event.sequence == self.next,
-                "snapshot sequence gap: expected {}, found {}",
-                self.next,
-                event.sequence
-            );
+            let selected = matches(&line);
             *offset += count as u64;
+            scanned += 1;
+            if selected || scanned == limit || self.next == self.target {
+                let event = decoded(line.as_bytes(), &self.stream)?;
+                anyhow::ensure!(
+                    event.sequence == self.next,
+                    "snapshot sequence gap: expected {}, found {}",
+                    self.next,
+                    event.sequence
+                );
+                if scanned == limit || self.next == self.target {
+                    end = Some((
+                        self.stream.clone(),
+                        event.cursor.clone(),
+                        event.sequence,
+                        *offset,
+                    ));
+                }
+                if selected {
+                    events.push(event);
+                }
+            }
             self.next += 1;
             self.bytes += count as u64;
-            end = Some((
-                self.stream.clone(),
-                event.cursor.clone(),
-                event.sequence,
-                *offset,
-            ));
-            events.push(event);
         }
         if let Some(end) = end {
             Ok(Some((events, end)))

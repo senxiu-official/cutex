@@ -1,0 +1,11 @@
+{
+  "version": "antigravity-acp-v1",
+  "runtimeBackend": "antigravity",
+  "nativeProtocol": {"name": "acp", "version": 1, "product": "Google Antigravity CLI", "productVersion": "1.5.20"},
+  "requests": ["initialize", "thread/start", "thread/resume", "thread/read", "thread/turns/list", "thread/items/list", "thread/loaded/list", "thread/busy", "thread/inter_agent_message", "thread/inter_agent_message/status", "turn/start", "turn/interrupt", "model/list", "thread/settings/update", "dsh/input/submit", "dsh/input/status", "dsh/runtime/status", "dsh/server/shutdown"],
+  "notifications": ["initialized", "turn/started", "turn/completed", "item/started", "item/completed", "item/updated", "item/agentMessage/delta", "item/reasoning/textDelta", "turn/plan/updated", "thread/status/changed", "serverRequest/resolved", "thread/settings/updated", "antigravity/contextUsage/updated"],
+  "serverRequests": ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"],
+  "approvalDecisions": ["accept", "decline", "cancel"],
+  "capabilities": {"resume": true, "interrupt": true, "steer": false, "fork": false, "revert": false, "delete": false, "contextOccupancy": true, "billingUsage": false, "textInputOnly": false, "imageInput": true, "threadSettingsUpdate": true, "osSandbox": false},
+  "transcriptAuthority": "acp-with-atomic-sqlite-projection"
+}

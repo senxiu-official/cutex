@@ -64,6 +64,9 @@ pub(super) fn remember(root: &Path, session: &str) {
 pub(super) fn registered(session: &str) -> Option<bool> {
     let root = Store::default_root().ok()?;
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let known=Bindings::for_root(&mut cache,&root).sessions.contains(session);
+    if known {return Some(true)}
+    match Store::present() {Ok(false)|Err(_)=>return None,Ok(true)=>{}}
     Bindings::for_root(&mut cache, &root).contains(session, Instant::now(), |sessions| {
         Store::visit_bound_sessions(&root, |id| {
             sessions.insert(id);

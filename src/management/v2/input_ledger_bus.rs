@@ -175,6 +175,8 @@ pub fn new_input(
         || canonical.is_none() && message_id.starts_with(crate::agent_bus::claude_task::MESSAGE_ID_PREFIX)
     {
         system(InputKind::SystemNotice, SenderKind::ClaudeTask, crate::agent_bus::claude_task::SOURCE_ID)
+    } else if canonical.is_some_and(crate::services::change_notice::is_notice) {
+        system(InputKind::SystemNotice, SenderKind::Cutex, crate::services::change_notice::SOURCE)
     } else if canonical.is_some_and(|m| m.sender_kind.is_agent()) {
         let id = from.clone().unwrap_or_else(|| "unknown".into());
         (InputKind::AgentMessage, InputSender { kind: SenderKind::Agent, name: id.clone(), id, host: None, cutex_session_id: None }, None)

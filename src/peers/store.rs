@@ -44,6 +44,18 @@ pub struct Peer {
     pub inbound_token_sha256: String,
     pub policy: Policy,
     pub policy_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_grant_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pair_epoch: Option<String>,
+    #[serde(default)]
+    pub owner_pair_confirmed: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pa_scopes: BTreeMap<String, super::pa_scope::Projection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pa_outgoing: BTreeMap<String, super::pa_scope::Outgoing>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(crate) pa_catalog:Option<super::pa_catalog::Snapshot>,
     pub protocol: u32,
     pub created_at: String,
     pub last_seen_at: Option<String>,
@@ -65,10 +77,18 @@ pub struct Peer {
     pub allow_loopback: bool,
 }
 impl Peer {
+    pub(crate) fn grant_revision(&self) -> u64 {
+        self.mention_grant_revision.unwrap_or(self.policy_revision)
+    }
+
     pub fn view(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or_default();
         v.as_object_mut().unwrap().remove("inboundTokenSha256");
         for key in [
+            "mentionGrantRevision",
+            "paScopes",
+            "paOutgoing",
+            "paCatalog",
             "pendingUntil",
             "probeFailures",
             "lastSuccessfulUrl",
@@ -152,6 +172,27 @@ impl Store {
         }
         let before = state.clone();
         let result = update(&mut state)?;
+        for (id, peer) in &mut state.peers {
+            let Some(old) = before.peers.get(id) else { continue };
+            if old == peer || peer.created_at != old.created_at { continue; }
+            let changed = peer.enabled != old.enabled || peer.user_id != old.user_id
+                || peer.policy.inbound.exports != old.policy.inbound.exports;
+            if !peer.enabled || peer.user_id != OWNER_USER_ID || peer.status == "removedByPeer" {
+                peer.owner_pair_epoch = None;
+                peer.owner_pair_confirmed = false;
+                peer.pa_scopes.clear();
+                peer.pa_outgoing.clear();
+                peer.pa_catalog=None;
+            }
+            // Older pairs used policyRevision. Preserve that value for existing grants
+            // across unrelated edits, then advance independently on authority changes.
+            if changed || peer.policy_revision != old.policy_revision {
+                let prior = old.grant_revision();
+                peer.mention_grant_revision = Some(if changed {
+                    prior.checked_add(1).ok_or_else(|| Error::new("revision_exhausted",409))?
+                } else { prior });
+            }
+        }
         if state
             .peers
             .values()

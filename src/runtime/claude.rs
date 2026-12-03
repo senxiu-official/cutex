@@ -29,6 +29,8 @@ pub mod side;
 mod start_refusal;
 #[cfg(target_os = "linux")]
 mod linux_scope;
+mod shell_context;
+pub use shell_context::{matches_shell_agent, shell_ancestors};
 pub use start_refusal::{ClaudeStartRefusal, SCHEMA_START_REFUSAL_CODE, SCHEMA_START_REFUSAL_DETAIL, is_schema_start_refusal};
 pub(crate) use start_refusal::hold_schema_refusal;
 #[cfg(test)]
@@ -428,7 +430,9 @@ pub fn profile_tools(profile: Option<&str>) -> anyhow::Result<(bool, bool)> {
 /// keeps its stored values: nothing to follow).
 pub fn effective_tools(record: &CutexSessionRecord, session: &ClaudeSession) -> anyhow::Result<(bool, bool)> {
     if crate::personal_assistants::host::is_assistant(record) {
-        return Ok((false, false));
+        return if crate::personal_assistants::runtime_policy::normal_agent(record)? {
+            Ok((if session.write_explicit {session.allow_write}else{true}, if session.exec_explicit {session.allow_exec}else{true}))
+        } else { Ok((false, false)) };
     }
     let profile = match record.profile.as_deref() {
         Some(name) if !(session.write_explicit && session.exec_explicit) => profile_tools(Some(name))?,
@@ -605,6 +609,15 @@ fn connect_with(session: &ClaudeSession, interactive: bool) -> anyhow::Result<(A
 }
 
 fn connect_with_request_timeout(session: &ClaudeSession, interactive: bool, request_timeout: Duration) -> anyhow::Result<(AppServerClient, Ready)> {
+    connect_with_timeouts(session, interactive, request_timeout, Duration::from_millis(300))
+}
+
+fn connect_with_timeouts(
+    session: &ClaudeSession,
+    interactive: bool,
+    request_timeout: Duration,
+    connect_timeout: Duration,
+) -> anyhow::Result<(AppServerClient, Ready)> {
     let ready: Ready =
         serde_json::from_slice(&std::fs::read(session.state_dir.join("server.json"))?)?;
     #[cfg(target_os = "linux")]
@@ -617,7 +630,7 @@ fn connect_with_request_timeout(session: &ClaudeSession, interactive: bool, requ
     if interactive {
         options.extra_capabilities.insert("claudeInteractiveApprovals".to_string(), Value::Bool(true));
     }
-    options.connect_timeout = Duration::from_millis(300);
+    options.connect_timeout = connect_timeout;
     options.request_timeout = request_timeout;
     let client = AppServerClient::connect(options)?;
     let capabilities = client.handle().request("claude/capabilities", json!({}))?;
@@ -741,7 +754,7 @@ fn write_system_append(record: &CutexSessionRecord, session: &ClaudeSession, fea
     if features["systemAppend"] != true {
         return Ok(None);
     }
-    let (sections, snapshot) = crate::memory::harness::claude_system_append_with_snapshot(record, features["systemAppendFile"] == true);
+    let (sections, snapshot) = crate::memory::harness::claude_system_append_with_snapshot(record, features["systemAppendFile"] == true)?;
     let text = crate::memory::harness::join_sections(&sections);
     let path = session.state_dir.join(SYSTEM_APPEND_FILE);
     crate::config::atomic::write_private_bytes_atomic(&path, text.as_bytes())
@@ -881,7 +894,9 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
     #[cfg(target_os = "linux")]
     linux_scope::verify_empty(record, session)?;
     session.deployment.validate()?;
-    let mcp = std::env::current_exe()?.with_file_name(if cfg!(windows) { "cutex-mcp.exe" } else { "cutex-mcp" });
+    let mcp = if crate::personal_assistants::runtime_policy::normal_agent(record)? {
+        crate::personal_assistants::runtime_policy::verified_current_facade()?
+    } else { std::env::current_exe()?.with_file_name(if cfg!(windows) { "cutex-mcp.exe" } else { "cutex-mcp" }) };
     ensure!(mcp.is_file(), "Cutex MCP executable missing: {}", mcp.display());
     write_private_pretty_json_atomic(&session.state_dir.join("cutex-mcp-tools.json"),
         // Role-filtered at launch, like a stock runtime's tools/list.
@@ -951,15 +966,21 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
     command.args(tool_args(record, session)?);
     let features = native_schema(session)["capabilities"]["features"].clone();
     let assistant = crate::personal_assistants::host::is_assistant(record);
-    if assistant {
-        command.arg("--personal-assistant");
-    }
+    let normal_assistant = assistant && crate::personal_assistants::runtime_policy::normal_agent(record)?;
+    let restricted_assistant = assistant && !normal_assistant;
+    if normal_assistant {
+        ensure!(features["personalAssistantAgent"]==true,"this assistant needs a personalAssistantAgent adapter");
+        command.arg("--personal-assistant-agent");
+    } else if restricted_assistant { command.arg("--personal-assistant"); }
     if features["externalInput"] == true {
         command.arg("--external-owner-id").arg(&record.cutex_session_id)
             .arg("--external-runtime-generation")
             .arg(record.runtime_generation.checked_add(1).context("generation overflow")?.to_string());
     }
-    if !assistant && features["managedSkills"] == true {
+    if features["externalInput"] == true && features["externalInputImagesSidecar"] == true {
+        command.arg("--external-input-images-sidecar").arg(image_sidecar(&record.cutex_session_id,session,record.runtime_generation.checked_add(1).context("generation overflow")?)?);
+    }
+    if !restricted_assistant && features["managedSkills"] == true {
         for path in structure::managed_skill_roots(record)? {
             command.arg("--managed-skills-root").arg(path);
         }
@@ -997,7 +1018,7 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
     // claude-code-sources: Claude Code settings sources, claude.ai connectors
     // and the host's MCP layers (secret values only in this env). A broken MCP
     // store must not block the agent: warn and launch without these flags.
-    let code_plan = if assistant {
+    let code_plan = if restricted_assistant {
         None
     } else {
         match code_sources::prepare_launch(record, &session.state_dir, &features) {
@@ -1017,6 +1038,9 @@ fn ensure_server(record: &CutexSessionRecord) -> anyhow::Result<(AppServerClient
     if let Some(path) = write_system_append(record, session, &features)? {
         command.arg("--system-append-file").arg(path);
     }
+    // The CLI resolves the current Claude occurrence from the shell's OS ancestry.
+    // An ambient identity from the daemon or a previous launch is never a Claude hint.
+    command.env_remove(crate::config::env::CUTEX_AGENT_ID_ENV_VAR);
     #[cfg(target_os = "linux")]
     let (mut command, scope_start_lease) = linux_scope::prepare_command(record, session, command, log)?;
     #[cfg(unix)]
@@ -1119,6 +1143,24 @@ pub fn launch_permission_modes() -> Vec<String> {
     permission_modes_of(&adapter_features(&deployment.adapter_source))
 }
 
+fn image_sidecar(owner:&str,session:&ClaudeSession,generation:u64)->anyhow::Result<PathBuf> {
+    let binding=crate::launch::stock::ExternalInputBinding {
+        version:1,owner_id:owner.to_owned(),thread_id:session.thread_id.clone(),
+        runtime_generation:generation,canonical_byte_limit:Default::default()
+    };
+    let directory=session.state_dir.join(format!("external-images-{}",uuid::Uuid::new_v4()));
+    crate::management::client_tokens::ensure_private_dir(&directory)?;
+    binding.stage_image_sidecar(&directory)
+}
+
+fn external_bind_params(owner:&str,record:&CutexSessionRecord)->anyhow::Result<Value> {
+    let session=record.claude_session.as_ref().context("Claude session missing")?;
+    let mut params=json!({"ownerId":owner,"runtimeGeneration":record.runtime_generation});
+    if adapter_features(&session.deployment.adapter_source)["externalInputImagesSidecar"]==true {
+        params["imageSidecarPath"]=json!(image_sidecar(owner,session,record.runtime_generation)?);
+    }
+    Ok(params)
+}
 fn permission_modes_of(features: &Value) -> Vec<String> {
     let listed = features["claudePermissionModes"].as_array().cloned().unwrap_or_default();
     crate::config::new_thread::CLAUDE_PERMISSION_MODES
@@ -1393,9 +1435,7 @@ pub fn start_expected(id: &str, expected_generation: Option<u64>) -> anyhow::Res
     .context("session removed during start")?;
     if adapter_features(&session.deployment.adapter_source)["externalInput"] == true {
         let current = self::record(id)?;
-        client.handle().request("claude/externalInput/bind", json!({
-            "ownerId": id, "runtimeGeneration": current.runtime_generation
-        }))?;
+        client.handle().request("claude/externalInput/bind", external_bind_params(id,&current)?)?;
     }
     refresh_mcp_binding(id)?;
     Ok(status)
@@ -2400,27 +2440,47 @@ mod tests {
     // r290 P13
     #[test]
     fn context_percent_only_requires_actual_adapter_marker() {
-        let _home=crate::profiles::lifecycle::tests::TestHome::new();
-        let source=crate::config::paths::home_dir().unwrap().join("adapter-context");
-        std::fs::create_dir_all(source.join("src/cute_claude")).unwrap();
+        let home = crate::profiles::lifecycle::tests::TestHome::new();
+        let root = home.root();
+        let unmarked = root.join("adapter-without-context-marker");
+        let legacy = root.join("adapter-legacy-context");
+        let supported = root.join("adapter-model-context");
+        for source in [&legacy, &supported] {
+            std::fs::create_dir_all(source.join("src/cute_claude")).unwrap();
+            std::fs::create_dir_all(source.join("scripts")).unwrap();
+            std::fs::write(source.join("scripts/connect_tui.py"), b"# fixture").unwrap();
+            std::fs::write(source.join("src/cute_claude/__main__.py"), b"# fixture").unwrap();
+        }
+        // Upgrades select a different adapter source. Give each fixture its
+        // own path so these checks don't depend on timestamp granularity.
+        std::fs::write(
+            legacy.join("src/cute_claude/features.json"),
+            r#"{"version":1,"features":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            supported.join("src/cute_claude/features.json"),
+            r#"{"version":1,"features":{"modelContextSettingsV1":true}}"#,
+        )
+        .unwrap();
         let percent=crate::profiles::claude_compaction::ClaudeCompaction {auto_compact_window:None,auto_compact_percent:75};
-        assert!(validate_model_context_adapter(Some(percent),None,&source).is_err());
+        assert!(validate_model_context_adapter(Some(percent), None, &unmarked).is_err());
         let fixed=crate::profiles::claude_compaction::ClaudeCompaction {auto_compact_window:Some(533000),auto_compact_percent:75};
-        validate_model_context_adapter(Some(fixed),None,&source).unwrap();
-        std::fs::write(source.join("src/cute_claude/features.json"),r#"{"version":1,"features":{"modelContextSettingsV1":true}}"#).unwrap();
-        validate_model_context_adapter(Some(percent),None,&source).unwrap();
+        validate_model_context_adapter(Some(fixed), None, &unmarked).unwrap();
+        validate_model_context_adapter(Some(percent), None, &supported).unwrap();
         let models=[("opus".into(),percent)].into();
-        validate_model_context_adapter(None,Some(&models),&source).unwrap();
-        std::fs::write(source.join("src/cute_claude/features.json"),r#"{"version":1,"features":{}}"#).unwrap();
-        assert!(validate_model_context_adapter(None,Some(&models),&source).is_err());
-        let root=crate::config::paths::home_dir().unwrap();
+        validate_model_context_adapter(None, Some(&models), &supported).unwrap();
+        assert!(validate_model_context_adapter(None, Some(&models), &legacy).is_err());
         let executable=root.join("fixture-executable"); std::fs::write(&executable,b"fixture data, never executed").unwrap();
-        std::fs::create_dir_all(source.join("scripts")).unwrap();
-        std::fs::write(source.join("scripts/connect_tui.py"),b"# fixture").unwrap();
-        std::fs::write(source.join("src/cute_claude/__main__.py"),b"# fixture").unwrap();
         let claude_home=root.join("claude-login");std::fs::create_dir_all(&claude_home).unwrap();
-        ClaudeDeployment {python:executable.clone(),adapter_source:source.clone(),claude_cli:executable.clone(),
-            claude_home,tui_binary:executable}.install().unwrap();
+        let mut deployment = ClaudeDeployment {
+            python: executable.clone(),
+            adapter_source: legacy,
+            claude_cli: executable.clone(),
+            claude_home,
+            tui_binary: executable,
+        };
+        deployment.install().unwrap();
         assert!(!selected_model_context_supported());
         use crate::profiles::{lifecycle::{create_profile,NewProfile,NewProfileKind},settings_api::{update_profile,ProfileApiPatch}};
         let account=create_profile(&NewProfile {name:"Claude percent".into(),kind:NewProfileKind::Claude,
@@ -2428,7 +2488,8 @@ mod tests {
         let patch=ProfileApiPatch {claude_compaction:crate::config::global_settings::ConfigValueUpdate::Set(percent),..Default::default()};
         assert!(update_profile(&account.id,&patch).is_err());
         assert_eq!(crate::profiles::model_context::support(&account)["reason"],"claudeModelContextSettingsV1Required");
-        std::fs::write(source.join("src/cute_claude/features.json"),r#"{"version":1,"features":{"modelContextSettingsV1":true}}"#).unwrap();
+        deployment.adapter_source = supported;
+        deployment.install().unwrap();
         assert!(selected_model_context_supported());
         assert_eq!(crate::profiles::model_context::support(&account)["supported"],true);
         update_profile(&account.id,&patch).unwrap();

@@ -103,7 +103,7 @@ impl DeviceResult {
                 .guest_id
                 .as_ref()
                 .is_some_and(|id| !identifier(id))
-            || self.target.guest_id.is_none() && self.operation_kind != "tabs.open"
+            || self.target.guest_id.is_none() && !targetless_operation(&self.operation_kind)
         {
             return Err(invalid());
         }
@@ -136,6 +136,7 @@ impl DeviceResult {
 #[derive(Clone)]
 pub struct Authority {
     pub agent: AgentContext,
+    pub actor: Option<Actor>,
     // Holds only trusted credential/fence data, never model text or page data.
     pub current: Arc<dyn Fn() -> bool + Send + Sync>,
     // The same credential/runtime fence without active-turn equality. Only the
@@ -211,10 +212,13 @@ pub struct Receipt {
 }
 pub fn has_side_effects(operation: &Value) -> bool {
     match operation["kind"].as_str() {
-        Some("tab.snapshot" | "tab.find" | "tab.screenshot" | "tabs.list") => false,
+        Some("tab.snapshot" | "tab.find" | "tab.screenshot" | "tabs.list" | "identities.list") => false,
         Some("tab.act") => operation["action"]["kind"] != "wait",
         _ => true,
     }
+}
+fn targetless_operation(kind: &str) -> bool {
+    matches!(kind, "tabs.open" | "tabs.claim" | "identities.list")
 }
 fn operation(input: &AgentCommand) -> Result<Value> {
     Ok(match input.tool.as_str() {
@@ -230,21 +234,45 @@ fn operation(input: &AgentCommand) -> Result<Value> {
             value
         }
         "browser_open" => json!({"kind":"tabs.open","url":input.arguments["url"]}),
+        "browser_identities" => json!({"kind":"identities.list"}),
+        "browser_claim" => {
+            let mut value = json!({"kind":"tabs.claim","reason":input.arguments["reason"]});
+            if let Some(hint) = input.arguments.get("urlHint") {
+                value["urlHint"] = hint.clone();
+            }
+            value
+        }
         _ => return Err(RelayError::new("unsupported_operation")),
     })
 }
 impl Relay {
     pub fn plan(&self, agent: &AgentContext, input: &AgentCommand) -> Result<Plan> {
         input.validate()?;
-        let operation = operation(input)?;
+        let mut operation = operation(input)?;
         let state = self
             .state
             .lock()
             .map_err(|_| RelayError::new("browser_unavailable"))?;
-        if input.tool == "browser_open" {
+        if targetless_operation(operation["kind"].as_str().unwrap_or_default()) {
             let device =
                 state::preferred_device(&state).ok_or(RelayError::new("browser_unavailable"))?;
             let identity = device.identity.clone();
+            let negotiated = device.registration.identities_v1();
+            if let Some(requested) = input.arguments.get("identity") {
+                if negotiated {
+                    operation["identity"] = requested.clone();
+                } else if requested != "own" {
+                    return Err(RelayError::new("unsupported_operation"));
+                }
+            }
+            if input.tool == "browser_identities" && !negotiated {
+                return Err(RelayError::new("unsupported_operation"));
+            }
+            if input.tool == "browser_claim" && negotiated
+                && input.arguments["reason"].as_str().is_some_and(|value| value.chars().any(char::is_control))
+            {
+                return Err(RelayError::new("invalid_request"));
+            }
             let plan = Plan {
                 target: Target {
                     host_id: device.registration.host_id.clone(),
@@ -358,7 +386,7 @@ impl Relay {
             {
                 return Err(RelayError::new("stale_ref"));
             }
-        } else if admission.plan.operation["kind"] != "tabs.open" {
+        } else if !admission.plan.operation["kind"].as_str().is_some_and(targetless_operation) {
             return Err(RelayError::new("permission_denied"));
         }
         let kind = admission.plan.operation["kind"]
@@ -369,6 +397,13 @@ impl Relay {
             .devices
             .get_mut(&admission.plan.target.device_id)
             .unwrap();
+        if !device.registration.identities_v1()
+            && (matches!(kind.as_str(), "tabs.claim" | "identities.list")
+                || admission.plan.operation.get("identity").is_some()
+                || admission.authority.actor.is_some())
+        {
+            return Err(RelayError::new("unsupported_operation"));
+        }
         if device.sequence >= MAX_SEQUENCE {
             return Err(RelayError::new("stale_connection"));
         }
@@ -391,11 +426,7 @@ impl Relay {
                 RelayError::new("busy")
             })?;
         if let Some(id) = &admission.plan.lease_id {
-            let lease = state.leases.get_mut(id).unwrap();
-            lease.touched = now;
-            if admission.purpose == "agent" {
-                lease.agent_used = now;
-            }
+            state.leases.get_mut(id).unwrap().touched = now;
         }
         let key = admission.key.clone();
         let mutating = has_side_effects(&admission.plan.operation);
@@ -501,6 +532,9 @@ impl Relay {
         if let Some(id) = &request.lease_id {
             fields["leaseId"] = json!(id);
         }
+        if let Some(actor) = &request.authority.actor {
+            fields["actor"] = json!(actor);
+        }
         super::shots::mark_dispatched(&mut state, &key);
         let device = state.devices.get(binding.device_id).unwrap();
         Ok(Some(state::event(device, "command", fields)))
@@ -601,11 +635,21 @@ impl Relay {
         let mut status = result.status;
         let mut code = result.error.as_ref().map(|e| RelayError::provider(&e.code));
         let device_code = code;
-        let detail = result
+        let mut detail = result
             .error
             .as_ref()
             .and_then(|e| e.detail.as_ref())
             .and_then(crate::agent_bus::mcp_browser::failure_details);
+        if request.authority.actor.is_none() && code.is_some_and(|value| matches!(value.code,
+            "identity_not_allowed" | "identity_unknown" | "identity_ambiguous" | "no_matching_tab"))
+        {
+            return Err(RelayError::new("invalid_result"));
+        }
+        if status == Status::Failed && kind == "tab.act" && request.authority.actor.is_some()
+            && code.is_some_and(|value| value.code == "approval_required")
+        {
+            detail.get_or_insert_with(|| json!({}))["reason"] = json!("send_confirmation");
+        }
         let mut valid_projection = None;
         if let Some(projected) = projection {
             match projected {
@@ -615,7 +659,7 @@ impl Relay {
                         .as_ref()
                         .or(request.open_lease.as_ref())
                         .cloned();
-                    if kind == "tabs.open" {
+                    if matches!(kind.as_str(), "tabs.open" | "tabs.claim") {
                         let matches = projected
                             .opened
                             .as_ref()
@@ -626,6 +670,8 @@ impl Relay {
                                     && lease.view.cutex_session_id
                                         == request.authority.agent.session
                                     && lease.generation == request.generation
+                                    && (kind != "tabs.claim" || lease.view.origin == "owner")
+                                    && tab.identity.is_some() == request.authority.actor.is_some()
                             });
                         if !matches {
                             status = Status::OutcomeUnknown;
@@ -650,6 +696,9 @@ impl Relay {
                                     "stale_ref"
                                 }));
                             } else {
+                                if let Some(tab) = &projected.opened {
+                                    lease.identity = tab.identity.clone();
+                                }
                                 if projected.page_generation != lease.page_generation {
                                     lease.refs.clear();
                                 }
@@ -1047,6 +1096,9 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
+            Self::with_identities(false)
+        }
+        fn with_identities(negotiated: bool) -> Self {
             let relay = Arc::new(Relay::new());
             let identity = DesktopIdentity {
                 id: "root:test".into(),
@@ -1060,6 +1112,7 @@ mod tests {
                         host_id: "local".into(),
                         provider_id: "browser".into(),
                         executor: "inApp".into(),
+                        capabilities: if negotiated { vec![IDENTITIES_V1.into()] } else { Vec::new() },
                     },
                     10000,
                     30000,
@@ -1110,6 +1163,7 @@ mod tests {
                 request_id: id.into(),
                 digest: crate::approvals::request_digest(&operation),
                 authority: Authority {
+                    actor: None,
                     agent: AgentContext {
                         session: "cutex.s".into(),
                         runtime: "stock.a".into(),
@@ -1155,6 +1209,118 @@ mod tests {
             serde_json::from_value(value).unwrap()
         }
     }
+
+    #[test]
+    fn browser_identity_commands_keep_legacy_frames_and_require_current_claim_proof() {
+        let old = Fixture::new();
+        let fresh = Fixture::with_identities(true);
+        let input = |tool: &str, arguments| AgentCommand {
+            request_id: "fixture".into(), tool: tool.into(), arguments,
+        };
+        let open = |identity: &str| input("browser_open", json!({"title":"Open","url":"about:blank","identity":identity}));
+        let agent = old.admission("agent", json!({})).authority.agent;
+        assert!(old.relay.plan(&agent, &open("own")).unwrap().operation.get("identity").is_none());
+        assert_eq!(old.relay.plan(&agent, &open("once")).err().unwrap().code, "unsupported_operation");
+        let list = input("browser_identities", json!({}));
+        assert_eq!(old.relay.plan(&agent, &list).err().unwrap().code, "unsupported_operation");
+
+        let mut identities = fresh.admission("list", json!({}));
+        identities.authority.actor = Some(Actor::Assistant { assistant_id: "pa-fixture".into() });
+        identities.plan = fresh.relay.plan(&agent, &list).unwrap();
+        assert!(!has_side_effects(&identities.plan.operation));
+        fresh.relay.enqueue(identities).unwrap();
+        let frame = fresh.dispatch();
+        assert_eq!(frame["actor"], json!({"kind":"assistant","assistantId":"pa-fixture"}));
+        assert!(frame["target"]["guestId"].is_null());
+        let result = fresh.result(&frame, "succeeded", Some(json!({"kind":"identities.list","identities":[
+            {"id":"own","kind":"own","name":"own","confirmSends":false},
+            {"id":"once","kind":"once","name":"once","confirmSends":false}
+        ]})));
+        fresh.relay.accept_result(&fresh.binding(), "list", result).unwrap();
+        assert_eq!(fresh.relay.receipt("list").unwrap().status, Status::Succeeded);
+
+        let claim = input("browser_claim", json!({"title":"Claim","reason":"Review","urlHint":"about:blank"}));
+        let mut dispatch = fresh.admission("claim", json!({}));
+        dispatch.plan = fresh.relay.plan(&agent, &claim).unwrap();
+        dispatch.authority.actor = Some(Actor::Director { project_id: "project-a".into() });
+        assert!(has_side_effects(&dispatch.plan.operation));
+        fresh.relay.enqueue(dispatch).unwrap();
+        let proof = super::super::owner::grant_proof;
+        assert!(proof(&fresh.relay, &fresh.binding(), "claim", "cutex.s", "tabs.claim", None).is_err());
+        let frame = fresh.dispatch();
+        assert_eq!(frame["actor"], json!({"kind":"director","projectId":"project-a"}));
+        assert!(proof(&fresh.relay, &fresh.binding(), "claim", "cutex.s", "tabs.open", None).is_err());
+        assert!(proof(&fresh.relay, &fresh.binding(), "claim", "cutex.other", "tabs.claim", None).is_err());
+        proof(&fresh.relay, &fresh.binding(), "claim", "cutex.s", "tabs.claim", None).unwrap();
+        let lease = fresh.relay.grant_checked(&fresh.binding(), GrantRequest {
+            device_id: "d".into(), guest_id: "owner-tab".into(), cutex_session_id: "cutex.s".into(),
+            title: "An owner tab".into(), url: "about:blank".into(),
+            source: GrantSource::AgentClaim { request_id: "claim".into() },
+        }, "Agent".into()).unwrap();
+        assert_eq!(lease.origin, "owner");
+        proof(&fresh.relay, &fresh.binding(), "claim", "cutex.s", "tabs.claim", Some(&lease.lease_id)).unwrap();
+        fresh.relay.activate(&fresh.binding(), &lease.lease_id).unwrap();
+        let result = fresh.result(&frame, "succeeded", Some(json!({"kind":"tabs.claim","tab":{
+            "guestId":"owner-tab","title":"An owner tab","url":"about:blank","pageGeneration":1,
+            "identity":{"kind":"owner","name":"Work"}
+        }})));
+        fresh.relay.accept_result(&fresh.binding(), "claim", result).unwrap();
+        assert_eq!(fresh.relay.receipt("claim").unwrap().status, Status::Succeeded);
+        assert!(proof(&fresh.relay, &fresh.binding(), "claim", "cutex.s", "tabs.claim", None).is_err());
+    }
+    #[test]
+    fn browser_leases_persist_across_turns_but_commands_require_the_active_turn() {
+        let f = Fixture::with_identities(true);
+        let binding = f.binding();
+        let mut leases = vec![f.lease.clone()];
+        for (guest, source) in [
+            ("approved", GrantSource::Claim { approval_id: "approval".into() }),
+            ("opened", GrantSource::AgentOpen { request_id: "open".into() }),
+            ("claimed", GrantSource::AgentClaim { request_id: "claim".into() }),
+            ("popup", GrantSource::Popup { opener_lease_id: f.lease.clone() }),
+        ] {
+            let lease = f.relay.grant_checked(&binding, GrantRequest {
+                device_id: "d".into(),
+                guest_id: guest.into(),
+                cutex_session_id: "cutex.s".into(),
+                title: "Page".into(),
+                url: "about:blank".into(),
+                source,
+            }, "Agent".into()).unwrap();
+            f.relay.activate(&binding, &lease.lease_id).unwrap();
+            leases.push(lease.lease_id);
+        }
+
+        let operation = json!({"kind":"tab.snapshot"});
+        f.relay.enqueue(f.admission("before", operation.clone())).unwrap();
+        let before = f.dispatch();
+        super::super::complete_turn(&f.relay, "cutex.s", "t", 1, "turn1");
+        assert!(f.stream.receiver.try_recv().is_err());
+
+        let mut outside = f.admission("outside", operation.clone());
+        outside.authority.current = Arc::new(|| false);
+        assert_eq!(f.relay.enqueue(outside).unwrap_err().code, "permission_denied");
+
+        for (index, lease) in leases.iter().enumerate() {
+            let mut next = f.admission(&format!("next-{index}"), operation.clone());
+            next.authority.agent.turn = "turn2".into();
+            next.plan.target.guest_id = Some(["g", "approved", "opened", "claimed", "popup"][index].into());
+            next.plan.lease_id = Some(lease.clone());
+            f.relay.enqueue(next).unwrap();
+            let frame = f.dispatch();
+            assert_eq!(frame["leaseId"], lease.as_str());
+            assert_eq!(frame["operation"], before["operation"]);
+        }
+
+        // The desktop uses this same revoke endpoint when the owner takes
+        // the tab back, closes it, or its identity permission is withdrawn.
+        f.relay.owner_revoke(&binding, &f.lease).unwrap();
+        assert_eq!(
+            f.relay.enqueue(f.admission("after-revoke", operation)).unwrap_err().code,
+            "lease_revoked",
+        );
+    }
+
     #[test]
     fn browser_command_duplicate_does_not_redispatch_or_extend_deadline() {
         let f = Fixture::new();
@@ -1451,12 +1617,12 @@ mod tests {
         f.relay.enqueue(admission).unwrap();
         f.dispatch();
         assert!(
-            super::super::owner::open_proof(&f.relay, &f.binding(), "open", "cutex.s", None)
+            super::super::owner::grant_proof(&f.relay, &f.binding(), "open", "cutex.s", "tabs.open", None)
                 .is_ok()
         );
         live.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            super::super::owner::open_proof(&f.relay, &f.binding(), "open", "cutex.s", None)
+            super::super::owner::grant_proof(&f.relay, &f.binding(), "open", "cutex.s", "tabs.open", None)
                 .unwrap_err()
                 .code,
             "permission_denied"

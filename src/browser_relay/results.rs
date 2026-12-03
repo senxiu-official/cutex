@@ -1,6 +1,6 @@
 //! Strict provider results and bounded model projection. No raw exception text.
 use super::model::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 #[derive(Deserialize)]
@@ -60,6 +60,32 @@ pub struct Tab {
     pub title: String,
     pub page_generation: u64,
     pub tab_ref: Option<String>,
+    pub identity: Option<TabIdentity>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum TabIdentity {
+    Owner { name: String },
+    Own,
+    Once,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IdentityEntry {
+    id: String,
+    kind: String,
+    name: String,
+    confirm_sends: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed_in_sites: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Identities {
+    kind: String,
+    identities: Vec<IdentityEntry>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,7 +306,7 @@ pub fn project(value: Value, kind: &str) -> Result<Projection> {
             projection.content =
                 json!({"content":[{"type":"image","mimeType":image.mime_type,"data":image.data}]});
         }
-        "tabs.open" => {
+        "tabs.open" | "tabs.claim" => {
             let open: Open = parsed(value)?;
             seq(open.tab.page_generation)?;
             if open.kind != kind
@@ -289,11 +315,17 @@ pub fn project(value: Value, kind: &str) -> Result<Projection> {
                 || safe_url(&open.tab.url).is_empty()
                 || open.tab.tab_ref.as_ref().is_some_and(|v| !identifier(v))
                 || open.load_state.as_deref().is_some_and(|state| !matches!(state, "loading" | "loaded"))
+                || matches!(&open.tab.identity, Some(TabIdentity::Owner { name }) if !display_text(name, 40))
+                || kind == "tabs.claim" && (open.load_state.is_some()
+                    || !matches!(&open.tab.identity, Some(TabIdentity::Owner { .. })))
             {
                 return Err(bad());
             }
             projection.page_generation = Some(open.tab.page_generation);
             let mut body = json!({"kind":kind,"tab":{"guestId":open.tab.guest_id,"url":safe_url(&open.tab.url),"title":open.tab.title,"pageGeneration":open.tab.page_generation}});
+            if let Some(identity) = &open.tab.identity {
+                body["tab"]["identity"] = json!(identity);
+            }
             if let Some(state) = &open.load_state {
                 body["loadState"] = json!(state);
                 if state == "loading" {
@@ -302,6 +334,45 @@ pub fn project(value: Value, kind: &str) -> Result<Projection> {
             }
             projection.content = text_result(body);
             projection.opened = Some(open.tab);
+        }
+        "identities.list" => {
+            let mut listing: Identities = parsed(value)?;
+            let mut ids = std::collections::HashSet::new();
+            if listing.identities.len() > 66 || listing.identities.iter().any(|item| {
+                !identifier(&item.id) || !ids.insert(item.id.as_str()) || !display_text(&item.name, 40)
+                    || match item.kind.as_str() {
+                        "own" => item.id != "own" || item.confirm_sends,
+                        "once" => item.id != "once" || item.confirm_sends || item.signed_in_sites.is_some(),
+                        "owner" => matches!(item.id.as_str(), "own" | "once"),
+                        _ => true,
+                    }
+                    || item.signed_in_sites.as_ref().is_some_and(|sites| sites.len() > 50 || sites.iter().any(|site| {
+                        let domain = site.strip_prefix('.').unwrap_or(site);
+                        site.len() > 253 || domain.is_empty()
+                            || !domain.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+                    }))
+            }) {
+                return Err(bad());
+            }
+            let sites: Vec<_> = listing.identities.iter_mut().map(|item| item.signed_in_sites.take()).collect();
+            let empty = text_result(json!({"kind":listing.kind,"identities":listing.identities}));
+            let mut remaining = crate::agent_bus::mcp_browser::MAX_TEXT_BYTES
+                .saturating_sub(serde_json::to_vec(&empty).map_err(|_| bad())?.len());
+            for (item, domains) in listing.identities.iter_mut().zip(sites) {
+                let Some(domains) = domains else { continue };
+                // Account conservatively for the field and nested JSON quoting.
+                // Keep every identity even when optional cookie domains do not fit.
+                let Some(budget) = remaining.checked_sub(32) else { continue };
+                remaining = budget;
+                let mut kept = Vec::new();
+                for domain in domains {
+                    let Some(budget) = remaining.checked_sub(domain.len() + 5) else { break };
+                    remaining = budget;
+                    kept.push(domain);
+                }
+                item.signed_in_sites = Some(kept);
+            }
+            projection.content = text_result(json!({"kind":listing.kind,"identities":listing.identities}));
         }
         _ => return Err(RelayError::new("unsupported_operation")),
     }
@@ -331,6 +402,29 @@ fn blocked_popup_note(reason: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_identity_inventory_keeps_all_identity_ids_under_the_mcp_budget() {
+        let sites: Vec<_> = (0..50).map(|index| format!("{index:02}.{}.fixture.test", "e".repeat(230))).collect();
+        let mut entries = vec![
+            json!({"id":"own","kind":"own","name":"own","confirmSends":false}),
+            json!({"id":"once","kind":"once","name":"once","confirmSends":false}),
+        ];
+        entries.extend((0..64).map(|index| json!({"id":format!("id-{index}"),"kind":"owner",
+            "name":format!("Private identity {index}"),"confirmSends":true,"signedInSites":sites})));
+        let projected = project(json!({"kind":"identities.list","identities":entries}), "identities.list").unwrap();
+        let valid = crate::agent_bus::mcp_browser::validate_result(projected.content).unwrap();
+        let body: Value = serde_json::from_str(valid["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["identities"].as_array().unwrap().len(), 66);
+        assert_eq!(body["identities"][65]["id"], "id-63");
+    }
+    #[test]
+    fn browser_identity_inventory_rejects_duplicate_ids() {
+        let identity = json!({"id":"shared","kind":"owner","name":"Shared","confirmSends":true});
+        let listing = json!({"kind":"identities.list","identities":[identity, identity]});
+        assert!(project(listing, "identities.list").is_err());
+    }
+
     /// browser-page-links-v1: links / images carry a redacted url; a click that
     /// opened a tab says so; reads and navigations report the page for the lease view.
     #[test]

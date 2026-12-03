@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Real SDK180 + CLI321 + adapter stdio, loopback provider and dummy key only.
+"""Real SDK 0.2.188 + CLI 2.1.331 + adapter stdio, loopback provider and dummy key only.
 
-Run with the SDK180 virtualenv Python; --runtime-root names components/claude-runtime.
+Run with the candidate SDK environment; --runtime-root names components/claude-runtime.
 No inherited account/provider environment, real credentials, or daemon are used.
 Each invocation owns a new isolated directory beside this script (or --output-root).
 """
@@ -213,7 +213,7 @@ class Rpc:
 
 async def run(args):
     import sys
-    require(importlib.metadata.version('claude-agent-sdk') == '0.2.187', 'requires installed SDK 0.2.187')
+    require(importlib.metadata.version('claude-agent-sdk') == '0.2.188', 'requires installed SDK 0.2.188')
     bundled = Path(importlib.util.find_spec('claude_agent_sdk').origin).parent / '_bundled'
     cli = bundled / ('claude.exe' if os.name == 'nt' else 'claude')
     require(cli.is_file(), 'bundled CLI missing')
@@ -247,12 +247,12 @@ async def run(args):
     version_proc = await asyncio.create_subprocess_exec(str(cli), '--version', env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     version_bytes, _ = await asyncio.wait_for(version_proc.communicate(), 30)
-    require(version_proc.returncode == 0 and version_bytes.decode().split()[0] == '2.1.330', 'requires bundled CLI 2.1.330')
+    require(version_proc.returncode == 0 and version_bytes.decode().split()[0] == '2.1.331', 'requires bundled CLI 2.1.331')
     command = [sys.executable, '-B', '-m', 'cute_claude', '--backend', 'subscription',
                '--claude-cli', str(cli), '--claude-config-dir', str(dirs['config']),
                '--api-account-config', str(account), '--workspace', str(dirs['workspace']),
                '--state-dir', str(dirs['state']), '--model', 'claude-sonnet-4-6', '--thinking', 'disabled']
-    report = {'sdk': '0.2.187', 'cli': '2.1.330', 'adapterPid': None, 'cases': [], 'success': False,
+    report = {'sdk': '0.2.188', 'cli': '2.1.331', 'adapterPid': None, 'cases': [], 'success': False,
               'scope': 'real SDK/CLI/adapter; loopback API fixture only, not claude.ai account quota'}
     process = rpc = None
     try:

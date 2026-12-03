@@ -291,6 +291,7 @@ fn nextup_registered_producer_constructor_set_is_closed() {
         ["timeline", "nextUp", "pendingNotes", "none"]
     );
     let controls: BTreeSet<_> = [
+        "src/services/change_notice.rs::queued",
         "src/agent_bus/claude_task.rs::send_request",
         "src/agent_bus/client.rs::agent_message_send_request",
         "src/agent_bus/client.rs::peer_tell_send_request",

@@ -230,6 +230,18 @@ pub(crate) fn validate_pinned_selection(
     validate_selection_rows(&models, model, effort, require_reference_choice)
 }
 
+/// Validate an owner-facing choice for a new agent before starting a session.
+pub fn validate_creation_selection(
+    account: &StoredAccount,
+    model: &str,
+    effort: Option<&str>,
+) -> anyhow::Result<()> {
+    let deployment = ClaudeDeployment::selected()?;
+    let account_id = account.claude_account.as_deref().unwrap_or("default");
+    let models = from_deployment(&deployment, account_id, Some(model));
+    validate_selection_rows(&models, model, effort, true)
+}
+
 fn validate_selection_rows(
     models: &NativeModels,
     model: &str,

@@ -55,7 +55,7 @@ impl UnresolvedClaude {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ProcessInspection {
     pub paths: Vec<PathBuf>,
     pub unresolved_claude: UnresolvedClaude,

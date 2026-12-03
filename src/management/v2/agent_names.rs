@@ -72,6 +72,8 @@ pub(super) fn handle(
             };
             let result = (|| {
                 payload.validate_typed()?;
+                let record=crate::session::store::shared_session_row(session_id)?;
+                crate::personal_assistants::naming::require_external_rename_allowed(session_id,record.as_deref())?;
                 let provider = crate::agent_management::AgentManagementProvider::open_default()?;
                 provider.rename_formal_name_for_management(
                     &crate::management::control_plane::HumanManagementPrincipal::authenticated(),

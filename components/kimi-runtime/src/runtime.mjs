@@ -12,6 +12,8 @@ import { WireTail, MAIN_AGENT, usageOf, addUsage } from './wire.mjs';
 // cutex runs fork / revert / delete through this component's one-shot session-ops.mjs.
 const structureOps = existsSync(fileURLToPath(new URL('./session-ops.mjs', import.meta.url)));
 export const capabilities = Object.freeze({ resume: true, interrupt: true, steer: false, fork: structureOps, revert: structureOps, delete: structureOps, threadSettingsUpdate: true });
+export const antigravityCapabilities = Object.freeze({ ...capabilities, fork: false, revert: false, delete: false });
+const VERIFICATION_NOTICE = '⚠ Verification Required';
 
 /** Kimi's ACP modes for the agent's cutex permission settings (Kimi has no OS sandbox). */
 export const MODES = new Set(['default', 'auto', 'yolo']);
@@ -53,9 +55,12 @@ export function approvalText(call, params, cwd) {
 /** ACP controller of one Kimi Code session (`kimi acp`). */
 export class KimiRuntime {
   constructor({ command, args, cwd, env, database, kimiHome, threadId, model, reasoningEffort, mode = 'default', approvalPolicy, sandboxReadOnly = false, imageModels,
-    secrets = [], approve = async () => null, emit = () => {}, liveness = {}, stopGrace }) {
+    provider = 'kimi', instructions, secrets = [], approve = async () => null, emit = () => {}, liveness = {}, stopGrace }) {
     if (!isAbsolute(cwd) || !isAbsolute(database)) throw new Error('absolute cwd and database required');
     if (!MODES.has(mode)) throw new Error('unsupported Kimi permission mode');
+    this.antigravity = provider === 'antigravity';
+    this.name = this.antigravity ? 'Antigravity' : 'Kimi';
+    this.instructions = this.antigravity && typeof instructions === 'string' ? instructions : null;
     this.cwd = resolve(cwd);
     this.kimiHome = kimiHome;
     this.threadId = threadId;
@@ -107,35 +112,46 @@ export class KimiRuntime {
     this.turnController?.abort();
     const savedSelection = this.store.latest('kimi/launchSelection')?.params;
     const init = await this.rpc.request('initialize', { protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 'cutex-kimi', version: '1' } }, 120000);
-    if (init.protocolVersion !== 1) throw new Error('Kimi did not negotiate ACP v1');
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: this.antigravity ? 'cutex-antigravity' : 'cutex-kimi', version: '1' } }, 120000);
+    if (init.protocolVersion !== 1) throw new Error(this.name + ' did not negotiate ACP v1');
     this.agentVersion = init.agentInfo?.version ?? null;
     this.imagePrompts = init.agentCapabilities?.promptCapabilities?.image === true;
     const resumed = Boolean(this.sessionId);
-    if (resumed && !init.agentCapabilities?.sessionCapabilities?.resume) throw new Error('Kimi cannot resume');
+    if (resumed && !init.agentCapabilities?.sessionCapabilities?.resume) throw new Error(this.name + ' cannot resume');
     // Product launches know the facade thread id up front: the cutex MCP server gets it at session/new.
     const servers = typeof mcpServers === 'function' ? mcpServers(this.threadId ?? this.sessionId) : mcpServers;
+    const params = { cwd: this.cwd, mcpServers: servers };
+    if (this.instructions) {
+      if (init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append !== true) throw new Error('Antigravity cannot append cutex instructions');
+      params._meta = { antigravity: { systemPrompt: { append: this.instructions } } };
+    }
     const session = resumed
-      ? await this.rpc.request('session/resume', { sessionId: this.sessionId, cwd: this.cwd, mcpServers: servers }, 120000)
-      : await this.rpc.request('session/new', { cwd: this.cwd, mcpServers: servers }, 120000);
+      ? await this.rpc.request('session/resume', { sessionId: this.sessionId, ...params }, 120000)
+      : await this.rpc.request('session/new', params, 120000);
+    if (this.antigravity && resumed && session.sessionId && this.sessionId !== session.sessionId) throw new Error('Antigravity returned a different session on resume');
     this.sessionId = session.sessionId ?? this.sessionId;
     if (!this.sessionId) throw new Error('Kimi did not return session identity');
     this.store.bind(this.sessionId, this.cwd);
     this.configOptions = session.configOptions ?? [];
-    this.currentMode = session.modes?.currentModeId;
+    this.currentMode = this.antigravity ? this.option('mode')?.currentValue ?? session.modes?.currentModeId : session.modes?.currentModeId;
+    if (this.antigravity && this.currentMode !== this.mode && this.option('mode')) {
+      this.currentMode = await this.setOption('mode', this.mode);
+    }
     // The agent's permission settings at every start (a resumed session keeps Kimi's last mode).
     if (this.currentMode !== this.mode) {
       await this.rpc.request('session/set_mode', { sessionId: this.sessionId, modeId: this.mode });
       this.currentMode = this.mode;
     }
     await this.configureSelection({ savedSelection });
-    let offsets = {};
-    try { offsets = JSON.parse(this.store.meta('wireOffsets') ?? '{}'); } catch {}
-    this.wire = new WireTail({ kimiHome: this.kimiHome, sessionId: this.sessionId, offsets });
-    this.syncWire();
-    if (!this.poller) {
-      this.poller = setInterval(() => { try { this.syncWire(); } catch {} }, 500);
-      this.poller.unref();
+    if (!this.antigravity) {
+      let offsets = {};
+      try { offsets = JSON.parse(this.store.meta('wireOffsets') ?? '{}'); } catch {}
+      this.wire = new WireTail({ kimiHome: this.kimiHome, sessionId: this.sessionId, offsets });
+      this.syncWire();
+      if (!this.poller) {
+        this.poller = setInterval(() => { try { this.syncWire(); } catch {} }, 500);
+        this.poller.unref();
+      }
     }
     // A turn the previous adapter never closed (crash) ends now; history keeps what it saw.
     const open = this.openTurn();
@@ -160,6 +176,7 @@ export class KimiRuntime {
     if (option.currentValue === match.value) return match.value;
     const result = await this.rpc.request('session/set_config_option', { sessionId: this.sessionId, configId: option.id, value: match.value });
     if (Array.isArray(result?.configOptions)) this.configOptions = result.configOptions;
+    if (this.antigravity && this.option(category)?.currentValue !== match.value) throw fault('Antigravity did not confirm the requested setting');
     return match.value;
   }
 
@@ -198,7 +215,8 @@ export class KimiRuntime {
     const option = this.option('model');
     const thinking = this.option('thought_level');
     const efforts = (thinking?.options ?? []).map(choice => ({ reasoningEffort: choice.value, description: choice.name ?? choice.value }));
-    return (option?.options ?? []).map(choice => {
+    const choices = option?.options ?? [];
+    return (this.antigravity ? choices.flatMap(entry => entry.options ?? [entry]) : choices).map(choice => {
       const current = choice.value === option.currentValue;
       const image = this.imageModels ? this.imageModels.has(choice.value) : this.imagePrompts;
       return { id: choice.value, model: choice.value, displayName: choice.name ?? choice.value, description: choice.description ?? '', hidden: false,
@@ -270,6 +288,7 @@ export class KimiRuntime {
     this.projection = new TurnProjection({ threadId: this.sessionId, turnId, cwd: this.cwd });
     this.turnKimi = undefined;
     this.turnEnded = undefined;
+    this.verificationPrefix = this.antigravity ? '' : null;
     const base = { threadId: this.sessionId, turnId };
     const userItems = [...claimed.map((entry, index) => externalItem(`${turnId}:external:${index}`, entry.frame))];
     if (text || images.length) {
@@ -293,9 +312,14 @@ export class KimiRuntime {
         prompt: [...(prompt ? [{ type: 'text', text: prompt }] : []), ...images.map(image => ({ type: 'image', data: image.data, mimeType: image.mimeType }))] }, null);
       this.admit();
       status = result?.stopReason === 'cancelled' ? 'interrupted' : result?.stopReason === 'end_turn' ? 'completed' : 'failed';
-      if (result?.stopReason === 'refusal') error = { message: 'Kimi refused this turn (provider policy or a blocking hook).' };
+      if (result?.stopReason === 'refusal') error = { message: this.name + ' refused this turn (provider policy or a blocking hook).' };
+      if (status === 'completed' && this.verificationPrefix?.trim() === VERIFICATION_NOTICE) {
+        this.verificationPrefix = null;
+        status = 'failed';
+        error = { message: 'Antigravity account verification is required', code: 'antigravity_verification_required' };
+      }
       // Kimi answers `end_turn` for a failed turn too; its log says why.
-      const ended = await this.awaitTurnEnd(rpc);
+      const ended = this.antigravity ? null : await this.awaitTurnEnd(rpc);
       if (ended?.reason === 'failed') { status = 'failed'; error = { message: this.redact(ended.error?.message ?? ended.error?.code ?? 'the Kimi turn failed') }; }
       if (ended?.reason === 'cancelled') status = 'interrupted';
       return result;
@@ -309,6 +333,8 @@ export class KimiRuntime {
     } finally {
       clearInterval(watchdog);
       this.livenessError = undefined;
+      if (this.verificationPrefix) this.projectUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: this.verificationPrefix } });
+      this.verificationPrefix = null;
       for (const event of this.projection.finish({ interrupted: status === 'interrupted' })) this.emitProjected(event);
       this.syncWire();
       this.record('turn/completed', { threadId: this.sessionId, turn: { id: turnId, status, items: [], ...(error ? { error } : {}) } });
@@ -367,6 +393,9 @@ export class KimiRuntime {
         this.store.append({ method: TURN_BINDING, params: { threadId: this.sessionId, turnId: this.turnId, kimiTurnId: record.turnId, promptId: record.promptId ?? null } });
       } else if (agent === MAIN_AGENT && record.type === 'turn.ended' && this.turnId && record.turnId === this.turnKimi) {
         this.turnEnded = record;
+      } else if (agent === MAIN_AGENT && record.type === 'turn.step.retrying' && this.turnId && record.turnId === this.turnKimi) {
+        this.live('cutex/acp/modelRetry', { threadId: this.sessionId, turnId: this.turnId,
+          attempt: record.failedAttempt, max: record.maxAttempts - 1, status: record.statusCode });
       } else if (record.type === 'usage.record') {
         this.noteUsage(agent, record);
       }
@@ -446,6 +475,22 @@ export class KimiRuntime {
     }
     if (kind === 'current_mode_update') { this.currentMode = update.currentModeId; return; }
     if (!this.projection) return;
+    if (this.verificationPrefix !== null && kind === 'agent_message_chunk'
+      && update.content?.type === 'text' && typeof update.content.text === 'string') {
+      // ACP may split the provider's standalone account notice across text deltas.
+      // Keep only its possible prefix and release ordinary text immediately.
+      const text = this.verificationPrefix + update.content.text;
+      if (text.length <= 128 && VERIFICATION_NOTICE.startsWith(text.trim())) {
+        this.verificationPrefix = text;
+        return;
+      }
+      this.verificationPrefix = null;
+      update = { ...update, content: { ...update.content, text } };
+    }
+    this.projectUpdate(update);
+  }
+
+  projectUpdate(update) {
     this.admit?.();
     for (const event of this.projection.update(update)) this.emitProjected(event);
   }
@@ -464,7 +509,7 @@ export class KimiRuntime {
     const call = this.projection?.tools.get(toolCallId);
     const title = params.toolCall?.title;
     const name = call?.name ?? title;
-    if (typeof name === 'string' && name.startsWith('mcp__cutex__')) return permissionOutcome(params, 'accept');
+    if (!this.antigravity && typeof name === 'string' && name.startsWith('mcp__cutex__')) return permissionOutcome(params, 'accept');
     // Kimi's question bridge (`q<n>_*` options): cutex agents do not ask the owner mid-turn questions.
     if (options.length && options.every(option => /^q\d+_/.test(option.optionId))) {
       const skip = options.find(option => option.kind === 'reject_once');
@@ -474,16 +519,17 @@ export class KimiRuntime {
     const plan = options.some(option => /^plan_/.test(option.optionId));
     const fileChange = !plan && call && (this.projection.items.get(toolCallId)?.type === 'fileChange');
     const base = { threadId: this.sessionId, turnId, itemId: toolCallId ?? randomUUID(), approvalId: randomUUID() };
+    const decisions = this.antigravity ? ['accept', 'decline', 'cancel'] : ['accept', 'acceptForSession', 'decline', 'cancel'];
     const request = plan
       ? { method: 'item/commandExecution/requestApproval', params: { ...base, command: 'ExitPlanMode', cwd: this.cwd, reason: `Kimi asks to carry out its plan:\n${textOf(params.toolCall?.content)}`, availableDecisions: ['accept', 'decline', 'cancel'] } }
       : fileChange
-        ? { method: 'item/fileChange/requestApproval', params: { ...base, reason: approvalText(call, params, this.cwd).reason, grantRoot: null, availableDecisions: ['accept', 'acceptForSession', 'decline', 'cancel'] } }
-        : { method: 'item/commandExecution/requestApproval', params: { ...base, ...approvalText(call, params, this.cwd), availableDecisions: ['accept', 'acceptForSession', 'decline', 'cancel'] } };
+        ? { method: 'item/fileChange/requestApproval', params: { ...base, reason: approvalText(call, params, this.cwd).reason, grantRoot: null, availableDecisions: decisions } }
+        : { method: 'item/commandExecution/requestApproval', params: { ...base, ...approvalText(call, params, this.cwd), availableDecisions: decisions } };
     let answer = null;
     try { answer = await this.approve({ ...request, signal }); }
     catch { answer = null; }
     if (signal.aborted || this.turnId !== turnId) return { outcome: { outcome: 'cancelled' } };
-    return permissionOutcome(params, answer?.decision);
+    return permissionOutcome(params, this.antigravity && answer?.decision === 'acceptForSession' ? 'accept' : answer?.decision);
   }
 
   cancel() {

@@ -472,6 +472,14 @@ otherwise list it as an eligible next step forever (owner input held about
 `tellWakesPerHour` and drop them on their next policy write; their hello
 lacks `tells.v2`, so senders refuse wakes to them.
 
+## Browser identity directory
+
+The optional `browser-identities.v2` feature syncs names, colors, looks and
+deletion records between the owner's enrolled desktop hosts. Pairing credentials and a proof of the
+owner's person key for the authenticated daemon instance are required. See
+[Browser identity directory sync](BROWSER-IDENTITY-SYNC.md) for Management APIs,
+conflict handling and durable receipts.
+
 ## Owner profiles
 
 Capability `peer-owner-profile` (`peerOwnerProfile`), code `src/peers/profiles.rs`.

@@ -21,6 +21,12 @@ const MAX_RULES: usize = 500;
 const MAX_AUDIT: usize = 2_000;
 const CONFIRMATION_MINUTES: i64 = 5;
 const DIRECTOR_GRANTED_BY: &str = "role:director";
+#[derive(Debug)]
+pub(crate) struct ApprovalRulesFull;
+impl std::fmt::Display for ApprovalRulesFull {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str("approval rules are full")}
+}
+impl std::error::Error for ApprovalRulesFull {}
 const DIRECTOR_KINDS: [ApprovalKind; 3] = [
     ApprovalKind::ServiceLifetime,
     ApprovalKind::AskDelivery,
@@ -225,7 +231,10 @@ impl std::fmt::Display for RuleError {
 fn always_high(kind: ApprovalKind) -> bool {
     matches!(
         kind,
-        ApprovalKind::ManagedService
+        ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantWrite
+            | ApprovalKind::PersonalAssistantProjectCreation | ApprovalKind::PersonalAssistantStandaloneBatch
+            | ApprovalKind::PersonalAssistantResetCredit | ApprovalKind::PersonalAssistantProjectRoles
+            | ApprovalKind::ManagedService
             | ApprovalKind::StaticRoot
             | ApprovalKind::BrowserClaim
             | ApprovalKind::WorkflowRun
@@ -249,6 +258,9 @@ fn turn_capable(kind: ApprovalKind) -> bool {
 
 pub fn risk_for(request: &ApprovalRequest) -> ApprovalRisk {
     match request.kind {
+        ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantWrite
+        | ApprovalKind::PersonalAssistantProjectCreation | ApprovalKind::PersonalAssistantStandaloneBatch
+        | ApprovalKind::PersonalAssistantResetCredit | ApprovalKind::PersonalAssistantProjectRoles => ApprovalRisk::High,
         ApprovalKind::ManagedService
         | ApprovalKind::StaticRoot
         | ApprovalKind::BrowserClaim
@@ -318,6 +330,11 @@ pub fn risk_for(request: &ApprovalRequest) -> ApprovalRisk {
 }
 
 fn validate_draft(draft: &ApprovalRuleDraft) -> Result<(), RuleError> {
+    for kind in [ApprovalKind::PersonalAssistantSelfExpansion, ApprovalKind::PersonalAssistantDirectorRuntime, ApprovalKind::PersonalAssistantProjectCreation, ApprovalKind::PersonalAssistantStandaloneBatch, ApprovalKind::PersonalAssistantResetCredit, ApprovalKind::PersonalAssistantProjectRoles] {
+        if draft.kinds.contains(&kind) || draft.high_risk_kinds_explicit.contains(&kind) {
+            return Err(RuleError::Invalid("This PA action always requires an owner decision".into()));
+        }
+    }
     if draft.subject.subject_type != "agent" {
         return Err(RuleError::Invalid("subject.type must be agent".into()));
     }
@@ -326,9 +343,9 @@ fn validate_draft(draft: &ApprovalRuleDraft) -> Result<(), RuleError> {
     {
         return Err(RuleError::Invalid("invalid subject cutexSessionId".into()));
     }
-    if draft.kinds.is_empty() || draft.kinds.len() > 8 {
+    if draft.kinds.is_empty() || draft.kinds.len() > 9 {
         return Err(RuleError::Invalid(
-            "kinds must contain 1..=8 explicit kinds".into(),
+            "kinds must contain 1..=9 explicit kinds".into(),
         ));
     }
     if !draft.high_risk_kinds_explicit.is_subset(&draft.kinds) {
@@ -644,7 +661,15 @@ fn current_directors() -> Result<Vec<DirectorGrant>, RuleError> {
     Ok(directors_from_snapshot(&snapshot))
 }
 
+pub(crate) fn browser_director_project(session: &str) -> Result<Option<String>, RuleError> {
+    let grants = current_directors()?;
+    let mut matches = grants.into_iter().filter(|grant| grant.session_id == session);
+    let project = matches.next().map(|grant| grant.project_id);
+    Ok(if matches.next().is_none() { project } else { None })
+}
+
 pub(crate) fn current_director_for(request: &ApprovalRequest) -> Option<DirectorGrant> {
+    if matches!(request.kind, ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantProjectCreation | ApprovalKind::PersonalAssistantStandaloneBatch | ApprovalKind::PersonalAssistantResetCredit | ApprovalKind::PersonalAssistantProjectRoles) {return None;}
     let project_id = request.project_id.as_deref()?;
     current_directors().ok()?.into_iter().find(|grant| {
         grant.session_id == request.requester_cutex_session_id && grant.project_id == project_id
@@ -768,11 +793,69 @@ fn set_director_rule_enabled_in(
 }
 
 impl ApprovalStore {
+    pub(crate) fn cleanup_pa_creation_defaults(&self,creation:&str,kinds:&BTreeSet<ApprovalKind>,selection:Value,now:DateTime<Utc>)->anyhow::Result<()> {
+        let mut row=audit("paCreationDefaultRolledBack","allowed",now);
+        row.actor="system".into();
+        row.details=json!({"label":"PA creation default","creationId":creation,"reason":"unboundCreation"});
+        if let Some(revision)=self.sql_cleanup_pa_creation_rules(creation,kinds,&selection,&row)? {
+            crate::management::v2::documents::publish_host_event("cutex/approvalRules/changed",json!({"action":"paCreationDefaultRolledBack","revision":revision}));
+        }
+        Ok(())
+    }
+
+    /// Consent saved by the owner while creating a PA, before that PA is bound
+    /// or runnable. This uses ordinary rules; it never supplies owner identity.
+    pub(crate) fn create_pa_defaults(
+        &self,
+        _owner: &crate::management::control_plane::HumanManagementPrincipal,
+        creation: &str,
+        session: &str,
+        name: &str,
+        kinds: BTreeSet<ApprovalKind>,
+        selection: Value,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let allowed = [ApprovalKind::BrowserOpen, ApprovalKind::AskDelivery,
+            ApprovalKind::ManagedService, ApprovalKind::ServiceLifetime,
+            ApprovalKind::WorkflowRun, ApprovalKind::BrowserClaim, ApprovalKind::StaticRoot];
+        anyhow::ensure!(kinds.iter().all(|kind| allowed.contains(kind)), "invalid PA creation rule kind");
+        let digest = request_digest(&json!([creation,session,&kinds,&selection]));
+        let rule = if kinds.is_empty() { None } else {
+            let draft = normalized_draft(ApprovalRuleDraft {
+                enabled:true,
+                subject:RuleSubject {subject_type:"agent".into(),cutex_session_id:session.into(),display_name:Some(name.into())},
+                project_id:None,
+                high_risk_kinds_explicit:kinds.iter().copied().filter(|kind|always_high(*kind)).collect(),
+                kinds, constraints:RuleConstraints::default(),
+                expiry:RuleExpiry {mode:ExpiryMode::Revoked,expires_at:None,turn:None},
+            }, now).map_err(|e|anyhow::anyhow!(e))?;
+            Some(ApprovalRule {
+                rule_id:format!("aar-pa-{}",request_digest(&json!([creation,session]))),
+                enabled:draft.enabled,subject:draft.subject,project_id:draft.project_id,
+                kinds:draft.kinds,constraints:draft.constraints,expiry:draft.expiry,
+                high_risk_kinds_explicit:draft.high_risk_kinds_explicit,revision:1,
+                created_at:now.to_rfc3339(),updated_at:now.to_rfc3339(),created_by:"owner".into(),
+                source:Some("paCreationDefault".into()),granted_by:Some("owner".into()),last_matched_at:None,expired:false,
+            })
+        };
+        let mut row=audit("paCreationDefault","allowed",now);
+        row.requester_cutex_session_id=Some(session.into());
+        row.rule_id=rule.as_ref().map(|r|r.rule_id.clone());
+        row.rule_revision=rule.as_ref().map(|r|r.revision);
+        row.details=json!({"label":"PA creation default","creationId":creation,"selection":selection});
+        if let Some(revision)=self.sql_apply_pa_creation_rules(creation,session,&digest,rule.as_ref(),&row,MAX_RULES)? {
+            crate::management::v2::documents::publish_host_event("cutex/approvalRules/changed",
+                json!({"action":"paCreationDefault","ruleId":row.rule_id,"revision":revision}));
+        }
+        Ok(())
+    }
+
     pub fn rule_catalog() -> Value {
         let rows = [
             (ApprovalKind::ManagedService, "high", false),
             (ApprovalKind::ServiceLifetime, "dynamic", true),
             (ApprovalKind::StaticRoot, "high", false),
+            (ApprovalKind::PersonalAssistantWrite, "high", false),
             (ApprovalKind::AgentProfile, "dynamic", true),
             (ApprovalKind::AskDelivery, "dynamic", true),
             (ApprovalKind::BrowserClaim, "high", false),
@@ -1190,6 +1273,7 @@ pub(crate) fn auto_decide(
     consume: bool,
     director_grant: Option<&DirectorGrant>,
 ) -> Option<ApprovalRecord> {
+    if matches!(request.kind, ApprovalKind::PersonalAssistantSelfExpansion | ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantProjectCreation | ApprovalKind::PersonalAssistantStandaloneBatch | ApprovalKind::PersonalAssistantResetCredit | ApprovalKind::PersonalAssistantProjectRoles) {return None;}
     if request.kind == ApprovalKind::WorkflowRun
         && request.details["unconfirmedSteps"].as_bool() == Some(true)
     {
@@ -2281,6 +2365,7 @@ mod tests {
                 updated_at: at.clone(),
                 archived_at: Some(at.clone()),
                 workspace_root: None,
+                allow_director_ultrafast: false,
                 last_director_epoch: None,
             },
         );

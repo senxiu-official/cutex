@@ -9,13 +9,16 @@ use std::{
 
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::http::server::{write_json_response, SimpleHttpRequest};
+use crate::http::server::{SimpleHttpRequest, write_json_response};
 use crate::profiles::stored_keys::SecretKey;
 
+mod connectivity;
+
 pub(super) const PATH: &str = "/v2/feature-profiles";
+pub(super) const TEST_PATH: &str = "/v2/feature-profiles/test";
 pub const DIR: &str = "feature-profiles";
 const PREFIX: &str = "fp-";
 const MAX_BYTES: u64 = 16 * 1024;
@@ -213,20 +216,22 @@ fn clean(record: &mut Record) -> anyhow::Result<()> {
             && !record.name.chars().any(char::is_control),
         "invalid profile name"
     );
-    record.model = record.model.trim().to_string();
-    ensure!(
-        !record.model.is_empty()
-            && record.model.len() <= 256
-            && !record
-                .model
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control()),
-        "invalid model"
-    );
+    record.model = clean_model(&record.model)?.to_owned();
     record.base_url = record.base_url.trim().to_string();
     endpoint(record.protocol, &record.base_url)?;
     record.api_key = SecretKey::new(&record.api_key)?.expose().to_string();
     Ok(())
+}
+
+fn clean_model(raw: &str) -> anyhow::Result<&str> {
+    let model = raw.trim();
+    ensure!(
+        !model.is_empty()
+            && model.len() <= 256
+            && !model.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "invalid model"
+    );
+    Ok(model)
 }
 
 fn view(record: &Record) -> Value {
@@ -301,7 +306,7 @@ pub(super) fn endpoint(protocol: Protocol, base: &str) -> anyhow::Result<url::Ur
     Ok(url)
 }
 
-/// Only the isolated rewrite worker loads this protected credential.
+/// Protected credential used by explicit owner Feature Profile operations.
 pub(super) struct Provider {
     pub protocol: Protocol,
     pub endpoint: url::Url,
@@ -444,38 +449,59 @@ pub(super) fn handle(
     request: &SimpleHttpRequest,
     request_path: &str,
 ) -> anyhow::Result<()> {
-    let id = request_path.strip_prefix(&format!("{PATH}/"));
+    let testing = request_path == TEST_PATH;
+    let id = if testing {
+        None
+    } else {
+        request_path.strip_prefix(&format!("{PATH}/"))
+    };
+    let allowed = if testing {
+        request.method == "POST"
+    } else {
+        matches!(
+            (request.method.as_str(), id),
+            ("GET", _) | ("POST", None) | ("PATCH" | "DELETE", Some(_))
+        )
+    };
     let (status, code, message) = if id.is_some_and(|id| !is_reserved(id) || id.trim() != id) {
         (
             404,
             "feature_profile_not_found",
             "Feature Profile not found",
         )
-    } else if !matches!(
-        (request.method.as_str(), id),
-        ("GET", _) | ("POST", None) | ("PATCH" | "DELETE", Some(_))
-    ) {
+    } else if !allowed {
         (
             405,
             "method_not_allowed",
-            "Use the Feature Profile list or item methods",
+            if testing {
+                "Use POST to test a Feature Profile"
+            } else {
+                "Use the Feature Profile list or item methods"
+            },
         )
     } else {
-        match apply(&request.method, id, &request.body) {
+        let result = if testing {
+            connectivity::apply(&request.body)
+        } else {
+            apply(&request.method, id, &request.body)
+        };
+        match result {
             Ok((status, value)) => {
                 return write_json_response(
                     stream,
                     status,
                     if status == 201 { "Created" } else { "OK" },
                     &value,
-                )
+                );
             }
             Err(Failure::Invalid) => (
                 400,
                 "invalid_feature_profile",
                 "Invalid Feature Profile settings",
             ),
-            Err(Failure::ControlPort) => (400, "feature_profile_control_port", CONTROL_PORT_MESSAGE),
+            Err(Failure::ControlPort) => {
+                (400, "feature_profile_control_port", CONTROL_PORT_MESSAGE)
+            }
             Err(Failure::Missing) => (
                 404,
                 "feature_profile_not_found",
@@ -514,7 +540,7 @@ pub(super) fn create_rewrite_fixture() -> String {
     let body = serde_json::to_vec(
         &json!({"name":"Rewrite fixture","protocol":"openaiResponses",
         "baseUrl":"http://127.0.0.1:9/v1","model":"fixture","quotaType":"payAsYouGo",
-        "apiKey":"fixture-key"}),
+        "apiKey":"demo"}),
     )
     .unwrap();
     let (_, result) = apply("POST", None, &body)
@@ -555,9 +581,11 @@ mod tests {
                 .code,
             AGENT_REFUSAL_CODE
         );
-        assert!(crate::config::new_session::resolve_profile_name(id)
-            .unwrap_err()
-            .is::<AgentRefusal>());
+        assert!(
+            crate::config::new_session::resolve_profile_name(id)
+                .unwrap_err()
+                .is::<AgentRefusal>()
+        );
         assert!(!root().unwrap().exists());
     }
 

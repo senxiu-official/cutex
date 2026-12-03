@@ -228,7 +228,7 @@ fn carrier(method: &str) -> serde_json::Value {
                 owner_id: "cutex.s".into(),
                 thread_id: "t".into(),
                 runtime_generation: 1,
-                message: Message {
+                message: Message { images: vec![],
                     id: "another-service-input".into(),
                     source: Source {
                         kind: SourceKind::Service,

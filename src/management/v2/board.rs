@@ -358,6 +358,7 @@ fn collect(
                     .filter(|a| a.is_open())
                     .map(|a| crate::asks::view::summary(asks, a))
                     .collect(),
+                personal_assistant_requests: Vec::new(),
                 owner_notifications: notifications,
                 evaluator: crate::notification_levels::Evaluator::current(),
                 agent_projects: memberships

@@ -260,6 +260,27 @@ function catalogOptions() {
   return options;
 }
 
+test('managed DSH admits images according to the selected model after a live switch', async t => {
+  const { runtime } = setup(t, { model: 'deepseek-v4-pro', imageSwitching: true });
+  const state = { options: catalogOptions() };
+  configuredRpc(runtime, state, []);
+  try {
+    await runtime.initialize();
+    const modalities = () => runtime.modelList().map(model => [model.id, model.inputModalities]);
+    assert.equal(runtime.acceptsImages, false, 'a bridge that declines images must stay disabled');
+    runtime.imagePrompts = true; // The patched rc.3 bridge advertises image decoding.
+    const expected = [['deepseek-flash', ['text', 'image']], ['deepseek-v4-pro', ['text']]];
+    assert.deepEqual(modalities(), expected);
+    assert.equal(runtime.acceptsImages, false);
+    await runtime.updateSelection({ model: 'deepseek-v4-flash' });
+    assert.equal(runtime.acceptsImages, true, 'the legacy Flash alias selects the image-capable route');
+    assert.deepEqual(modalities(), expected);
+    await runtime.updateSelection({ model: 'deepseek-v4-pro' });
+    assert.equal(runtime.acceptsImages, false);
+    assert.deepEqual(modalities(), expected);
+  } finally { await runtime.close(); }
+});
+
 test('effort-only launch defaults to flash and unavailable choices fail closed', async t => {
   const { runtime } = setup(t, { reasoningEffort: 'off' });
   configuredRpc(runtime, { options: catalogOptions() }, []);

@@ -943,7 +943,7 @@ fn profile_ref(account: &StoredAccount) -> Value {
 
 fn supported_login_types(account: &StoredAccount) -> Vec<&'static str> {
     match account.cli_kind {
-        CliKind::Claude | CliKind::Dsh | CliKind::Kimi => Vec::new(),
+        CliKind::Claude | CliKind::Dsh | CliKind::Kimi | CliKind::Antigravity => Vec::new(),
         // Third-party API-key profiles route through a custom provider; a
         // ChatGPT credential would not launch on them.
         CliKind::Codex if account.source.as_deref() == Some("api-key") => vec!["apiKey"],

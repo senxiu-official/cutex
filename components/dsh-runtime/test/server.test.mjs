@@ -355,13 +355,33 @@ test('live launch selection cannot be changed by resume or turn overrides', asyn
   await assert.rejects(c.request('turn/start', { threadId: server.threadId, effort: 'low', input: [{ type: 'text', text: 'must not run' }] }), /thread\/settings\/update/);
 });
 
+test('the managed DSH image patch follows the product patch and precedes the private overlay', t => {
+  const cfg = config(t), file = join(cfg.cwd, 'product-config.json');
+  const patch = join(cfg.cwd, 'profile.patch.yml'), overlay = join(cfg.cwd, 'test.patch.yml');
+  const product = { ...cfg, args: [fixture, '--profile', 'acp', '--patch', patch, '--patch', overlay],
+    sessionsRoot: join(cfg.cwd, 'sessions'), secretEnvMappings: [{ source: 'PROFILE_KEY', target: 'DEEPSEEK_API_KEY' }] };
+  writeFileSync(file, JSON.stringify(product));
+  const env = { DSH_CUTEX_CONFIG: file, PROFILE_KEY: 'synthetic-key' };
+  const mapped = configFromEnv(env);
+  assert.equal(mapped.imageSwitching, true);
+  const imagePatch = fileURLToPath(new URL('../src/acp-images.yml', import.meta.url));
+  assert.ok(existsSync(imagePatch));
+  assert.deepEqual(mapped.args, [...product.args.slice(0, 5), '--patch', imagePatch, '--patch', overlay]);
+  writeFileSync(file, JSON.stringify({ ...product, secretEnvMappings: [] }));
+  const legacy = configFromEnv(env);
+  assert.equal(legacy.imageSwitching, false);
+  assert.deepEqual(legacy.args, product.args);
+});
+
 test('facade identity fences clients and MCP while native replay keeps its own session identity', async t => {
   const cfg = { ...config(t), threadId: 'facade-conversation-uuid', mcpServers: [{ name: 'cutex', command: process.execPath, args: [], env: [] }] };
   let runtime, mcp;
   const initialize = DshRuntime.prototype.initialize;
-  t.mock.method(DshRuntime.prototype, 'initialize', async function (factory) {
+  t.mock.method(DshRuntime.prototype, 'initialize', async function (servers) {
     runtime = this;
-    return initialize.call(this, nativeId => { mcp = factory(nativeId); return mcp; });
+    assert.ok(Array.isArray(servers), 'the managed MCP binding is known before the first ACP session request');
+    mcp = servers;
+    return initialize.call(this, servers);
   });
   let server = await startServer(cfg);
   const native = runtime.sessionId;

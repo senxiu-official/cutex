@@ -158,6 +158,20 @@ pub struct ManagementRequestContext {
         crate::agent_management::AgentArchiveReview,
         crate::agent_management::AgentManagementError,
     >,
+    pub prepare_pa_project_director: crate::personal_assistants::project_admin::ProjectDirectorPreparer,
+    pub plan_pa_project_director: crate::personal_assistants::project_admin::ProjectDirectorPlanner,
+    pub execute_pa_self_effect: fn(&crate::personal_assistants::self_actions::EffectIntent)->anyhow::Result<serde_json::Value>,
+    pub settle_pa_self_action: fn(
+        &crate::management::control_plane::HumanManagementPrincipal,
+        &str,
+        &str,
+        &crate::personal_assistants::self_settlement::SettlementRequest,
+        &ManagementRequestContext,
+    )->anyhow::Result<serde_json::Value>,
+    pub settle_project_helper_archive: fn(
+        &crate::management::control_plane::HumanManagementPrincipal,
+        &crate::agent_management::AgentActionId,
+    ) -> Result<crate::agent_management::AgentArchiveReceipt, crate::agent_management::AgentManagementError>,
     pub execute_agent_archive: fn(
         &crate::management::control_plane::HumanManagementPrincipal,
         &crate::agent_management::AgentArchiveRequest,
@@ -211,6 +225,8 @@ pub struct ManagementRequestContext {
     pub update_management_project_presentation: HumanManagementPresentationUpdateHandler,
     pub execute_management_operator_action: HumanManagementOperatorActionHandler,
     pub execute_management_project_mutation: HumanManagementProjectMutationHandler,
+    /// Only durable whole-PA lifecycle effects use this trusted callback.
+    pub execute_personal_assistant_project_lifecycle: HumanManagementProjectMutationHandler,
     /// Root-only `POST /v2/human/agents`; returns the new cutex session ID.
     pub create_human_agent: ManagementHumanCreateAgentHandler,
     /// Root-only `POST /v2/human/sessions`; returns the new cutex session ID.
@@ -229,6 +245,7 @@ static SERVER: OnceLock<ServerShared> = OnceLock::new();
 /// Eager recovery hook, also shared by isolated process-startup tests.
 pub(crate) fn initialize_runtime_observation() -> anyhow::Result<()> {
     crate::management::v2::repository::management_v2_repository()?;
+    crate::management::v2::mention_grant_recovery::resume_after_start();
     crate::management::v2::native_events::start_stop_observer()
 }
 
@@ -284,6 +301,12 @@ pub fn run_management_server_on(
     let _ = crate::management::instance::instance_id();
     if crate::management::v2::text_rewrite::sweep_startup().is_err() {
         eprintln!("text rewrite: startup scratch recovery incomplete");
+    }
+    if let Err(error) = crate::management::v2::runtime_skills::sweep_startup() {
+        eprintln!("runtime skills: startup cleanup incomplete: {error}");
+    }
+    if let Err(error) = crate::management::v2::session_avatars::start_sweeper() {
+        eprintln!("session avatar cleanup unavailable: {error:#}");
     }
     crate::management::v2::host_files::prime_secret_path_cache();
     crate::management::v2::runtimes_api::start_inventory();
@@ -585,7 +608,7 @@ pub fn handle_parsed_management_request(
         );
     }
     // A verified Management client token (remote clients) stands for the
-    if path.starts_with("/peer/v1/") { return crate::peers::routes::handle(stream, &request); }
+    if path.starts_with("/peer/v1/") { return crate::peers::routes::handle(stream, &request, context); }
     // root credential from here on; see `management::client_tokens`.
     let verified = if crate::management::client_tokens::presents_client_token(&request) {
         match crate::management::client_tokens::ClientTokenStore::open_default() {
@@ -787,8 +810,21 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
         assert!(response.contains("Access-Control-Allow-Origin: http://localhost\r\n"));
-        assert!(response.contains("Access-Control-Allow-Headers: Authorization, Content-Type, If-Match, Last-Event-ID"));
-        assert!(response.contains("Accept-Encoding, X-Cutex-Read-Priority\r\n"));
+        let allowed_headers: std::collections::BTreeSet<_> = response
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("Access-Control-Allow-Headers"))
+            .flat_map(|(_, value)| value.split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect();
+        let required_headers: std::collections::BTreeSet<_> = [
+            "authorization", "content-type", "if-match", "last-event-id", "range", "if-range",
+            "accept-encoding", "if-none-match", "x-cutex-read-priority", "x-cutex-session-avatar-pictures",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(required_headers.is_subset(&allowed_headers), "{response}");
         assert!(response.contains("Access-Control-Allow-Methods: GET, POST"));
         assert!(response.contains("Connection: keep-alive\r\n"));
         assert_eq!(state, KeepAlive::Kept);

@@ -83,6 +83,33 @@ fn driver(context: ManagementRequestContext) -> anyhow::Result<&'static Driver<D
     Ok(DRIVER.get_or_init(|| Driver::new(store, DaemonEffects { context })))
 }
 
+pub(crate) fn prior_pa_rotation(
+    context: ManagementRequestContext,
+    request: &StartRequest,
+) -> anyhow::Result<Option<Value>> {
+    let digest = super::native_requests::canonical_request_sha256(&serde_json::to_value(request)?)?;
+    let prior = driver(context)?.store.list(None, usize::MAX)?.into_iter()
+        .find(|rotation| rotation.request_id == request.request_id);
+    if let Some(prior) = prior {
+        crate::personal_assistants::require(prior.request_sha256 == digest, "action_conflict")?;
+        return Ok(Some(rotation_body(&prior)));
+    }
+    Ok(None)
+}
+
+pub(crate) fn start_pa_rotation(
+    context: ManagementRequestContext,
+    request: &StartRequest,
+) -> anyhow::Result<Value> {
+    let driver = driver(context)?;
+    let (rotation, _) = driver.start(request).map_err(|error| {
+        crate::peers::Error::new(&error.code, error.status)
+    })?;
+    start_driver(context);
+    wake();
+    Ok(rotation_body(&rotation))
+}
+
 fn wake_pair() -> &'static (Mutex<bool>, Condvar) {
     WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
 }
@@ -334,6 +361,8 @@ impl RotationEffects for DaemonEffects {
     }
 
     fn project(&self, project_id: &str) -> Result<Option<ProjectFacts>, EffectError> {
+        crate::personal_assistants::boundaries::individual_project(project_id).map_err(|e|
+            EffectError::new("personal_assistant_lifecycle_managed",e.to_string(),false))?;
         let collection = (self.context.list_management_projects)(&principal()).map_err(am_error)?;
         let found = collection
             .projects
@@ -510,6 +539,7 @@ impl RotationEffects for DaemonEffects {
         };
         let request = super::human_agents::HumanCreateAgentRequest {
             memory_injection: true,
+            avatar_mode: None,
             request_id: format!("owner-rotation-{}-successor", rotation.rotation_id),
             name: spec.name.clone(),
             project_id: Some(rotation.project_id.clone()),

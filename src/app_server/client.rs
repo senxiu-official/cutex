@@ -421,6 +421,28 @@ fn local_event_size(event: &AppServerEvent) -> usize {
     }
 }
 
+thread_local! {
+    static RPC_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Limit all synchronous RPCs on this thread to a single operation deadline.
+/// Nested scopes can shorten but cannot extend the enclosing deadline.
+pub fn with_rpc_deadline<T>(deadline: Instant, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RPC_DEADLINE.with(|value| value.set(self.0));
+        }
+    }
+    let previous = RPC_DEADLINE.with(|value| {
+        let previous = value.get();
+        value.set(Some(previous.map_or(deadline, |old| old.min(deadline))));
+        previous
+    });
+    let _restore = Restore(previous);
+    run()
+}
+
 #[derive(Clone)]
 pub struct AppServerHandle {
     request_hook: Arc<std::sync::OnceLock<Arc<dyn RequestHook>>>,
@@ -627,6 +649,11 @@ impl AppServerHandle {
         wait_until: Instant,
         response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
     ) -> Result<RpcResponse, AppServerClientError> {
+        let (deadline, wait_until) = RPC_DEADLINE.with(|scope| {
+            scope.get().map_or((deadline, wait_until), |limit| {
+                (deadline.min(limit), wait_until.min(limit))
+            })
+        });
         let (id, method) = request_identity(&message)?;
         if method.is_empty() {
             return Err(AppServerClientError::Protocol(
@@ -2501,6 +2528,45 @@ mod tests {
             Err(AppServerClientError::Timeout { .. })
         ));
         assert!(matches!(commands.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn rpc_scope_bounds_the_actor_deadline_and_caller_wait() {
+        let (command_tx, commands) = mpsc::sync_channel(1);
+        let handle = AppServerHandle {
+            command_tx,
+            next_id: Arc::new(AtomicU64::new(1)),
+            default_timeout: Duration::from_secs(30),
+            disconnect_reason: Arc::new(Mutex::new(None)),
+            initialize_response: Default::default(),
+            request_hook: Default::default(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let caller = thread::spawn(move || {
+            with_rpc_deadline(deadline, || {
+                with_rpc_deadline(deadline + Duration::from_secs(1), || {
+                    assert!(matches!(
+                        handle.request("thread/turn/start", json!({})),
+                        Err(AppServerClientError::Timeout { .. })
+                    ));
+                });
+                assert!(matches!(
+                    handle.request("thread/externalInput/status", json!({})),
+                    Err(AppServerClientError::Timeout { .. })
+                ));
+            });
+            assert_eq!(RPC_DEADLINE.with(|value| value.get()), None);
+        });
+        let ActorCommand::Request { deadline: actor_deadline, response_tx, .. } =
+            commands.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected a request");
+        };
+        assert_eq!(actor_deadline, deadline);
+        // Hold the reply sender open to model an actor behind a stalled runtime.
+        caller.join().unwrap();
+        drop(response_tx);
+        assert!(matches!(commands.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     }
 
     #[test]

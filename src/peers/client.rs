@@ -18,16 +18,37 @@ use std::{
 mod resolver;
 
 type PeerGate = Mutex<()>;
-type PeerGates = BTreeMap<(PathBuf, String), Weak<PeerGate>>;
+type PeerGates = BTreeMap<(PathBuf, String, PeerLane), Weak<PeerGate>>;
 
-fn peer_gate(store: &Store, peer: &Peer) -> Arc<PeerGate> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PeerLane { General, Authority, Folder, BrowserDirectory, ImageChunk, GrantRead, GrantConfirmation }
+
+// Bulk work never owns the ordinary RPC lane. Count ordinary requests
+// before DNS/serialization, so a waiting foreground caller also has priority.
+use std::sync::atomic::{AtomicUsize,Ordering};
+static FOREGROUND: AtomicUsize = AtomicUsize::new(0);
+struct Foreground;
+impl Foreground {
+    fn enter() -> Self { FOREGROUND.fetch_add(1,Ordering::SeqCst); Self }
+}
+impl Drop for Foreground {
+    fn drop(&mut self) { FOREGROUND.fetch_sub(1,Ordering::SeqCst); }
+}
+static LAST_CHUNK: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn chunk_slot_due(last: Option<Instant>, now: Instant, foreground: bool) -> bool {
+    let interval = Duration::from_secs(if foreground { 5 } else { 1 });
+    last.is_none_or(|last| now.saturating_duration_since(last) >= interval)
+}
+
+fn peer_gate(store: &Store, peer: &Peer, lane: PeerLane) -> Arc<PeerGate> {
     static GATES: OnceLock<Mutex<PeerGates>> = OnceLock::new();
     let mut gates = GATES
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     gates.retain(|_, gate| gate.strong_count() != 0);
-    let key = (store.dir.clone(), peer.peer_id.clone());
+    let key = (store.dir.clone(), peer.peer_id.clone(), lane);
     if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
         return gate;
     }
@@ -297,10 +318,51 @@ fn call_with_lookup(
 ) -> Result<Value> {
     // Network attempts share a serial lane. DNS runs before acquiring it so
     // a stuck name cannot prevent an IP-address callback to the same peer.
-    let gate = peer_gate(store, peer);
+    // A normal request can ask home for authority; that check can read a
+    // paired folder catalog. Each nested hop has its own bounded serial lane.
+    let lane = match (method, path) {
+        ("POST", super::owner_images::CHUNK_ROUTE | super::owner_images::DIRECTOR_CHUNK_ROUTE) => PeerLane::ImageChunk,
+        ("POST", "/peer/v1/pa/check-scope" | "/peer/v1/pa/check-delivery"
+            | "/peer/v1/pa/check-project-role") => PeerLane::Authority,
+        ("POST", crate::personal_assistants::communications::peer::CHECK_DIRECTOR_ROUTE) => PeerLane::Authority,
+        // PA delivery holds General while the recipient reads a pinned grant.
+        // That read calls back to validate its one-time use before returning.
+        ("POST", "/peer/v1/mention-grants/read" | "/peer/v1/mention-grants/see") => PeerLane::GrantRead,
+        ("POST", "/peer/v1/mention-grants/validate-use") => PeerLane::GrantConfirmation,
+        ("POST", "/peer/v1/pa/folder") => PeerLane::Folder,
+        ("POST", crate::browser_identities::peer::PATH) => PeerLane::BrowserDirectory,
+        _ => PeerLane::General,
+    };
+    let _foreground = (lane != PeerLane::ImageChunk).then(Foreground::enter);
+    let _chunk_slot = if lane == PeerLane::ImageChunk {
+        let busy = || Error::new("attachmentTransferBusy",429);
+        let mut slot = LAST_CHUNK.try_lock().map_err(|_| busy())?;
+        let now = Instant::now();
+        if !chunk_slot_due(*slot, now, FOREGROUND.load(Ordering::SeqCst) != 0) {
+            return Err(busy());
+        }
+        // Peer IPs may use relay even when the callback URL stays the same.
+        *slot = Some(now);
+        Some(slot)
+    } else { None };
+    let gate = peer_gate(store, peer, lane);
     let required = match (method, path) {
+        (_, super::owner_images::CHUNK_ROUTE | super::owner_images::DIRECTOR_CHUNK_ROUTE) => Some(super::owner_images::FEATURE),
+        (_, crate::personal_assistants::communications::peer::ROUTE
+            | crate::personal_assistants::communications::peer::CHECK_DIRECTOR_ROUTE) =>
+            Some(crate::personal_assistants::communications::peer::FEATURE),
+        (_, crate::personal_assistants::project_admin::roles_peer::APPLY
+            | crate::personal_assistants::project_admin::roles_peer::CHECK) =>
+            Some(crate::personal_assistants::project_admin::roles_peer::FEATURE),
+        (_,path) if path.starts_with("/peer/v1/pa/") => Some(super::pa_scope::FEATURE),
+        (_,path) if path.starts_with("/peer/v1/mention-grants/") => Some(crate::mention_grants::peer::FEATURE),
+        (_,crate::personal_assistants::default_target::ROUTE)=>Some(crate::personal_assistants::default_target::FEATURE),
+        (_, crate::browser_identities::peer::PATH) => Some(crate::browser_identities::PEER_FEATURE),
         (_, super::names::ROUTE) => Some(super::names::FEATURE),
         (_, "/peer/v1/agents") => Some("agents.list.v1"),
+        ("GET", path) if path.starts_with("/peer/v1/agents/") && path.contains("/avatar/") => {
+            Some(crate::management::v2::session_avatars::PEER_FEATURE)
+        }
         (_, "/peer/v1/events") => Some("asks.snapshot.v1"),
         (_, path) if path.starts_with("/peer/v1/asks/") && path.ends_with("/ops") => {
             Some("asks.close.v1")
@@ -339,6 +401,16 @@ fn call_with_lookup(
         result = match resolved {
             Ok((url, addresses)) => {
                 let secret = store.secret(&peer.peer_id)?;
+                let wire;
+                let body = if crate::mention_grants::peer_envelope::applies(path) {
+                    if !crate::management::v2::input_ledger::enabled() { return Err(Error::new("featureUnsupported",409)); }
+                    let current = store.get(&peer.peer_id)?;
+                    if current.created_at != peer.created_at || current.inbound_token_sha256 != peer.inbound_token_sha256 || current.grant_revision() != peer.grant_revision() {
+                        return Err(Error::new("peerPolicyDenied",403));
+                    }
+                    wire = crate::mention_grants::peer_envelope::send(method,path,peer,&secret,body.ok_or_else(||Error::new("invalidIntent",400))?)?;
+                    Some(&wire)
+                } else {body};
                 request_resolved(url, addresses, method, path, Some(&secret), body, &settings, peer.allow_loopback)
             }
             Err(error) => Err(error),
@@ -377,6 +449,19 @@ fn call_with_lookup(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_chunk_slots_reopen_under_continuous_foreground_load() {
+        use super::{chunk_slot_due, Duration, Instant};
+        let start = Instant::now();
+        assert!(chunk_slot_due(None, start, true));
+        for seconds in [5, 10, 15] {
+            let last = Some(start + Duration::from_secs(seconds - 5));
+            assert!(!chunk_slot_due(last, start + Duration::from_secs(seconds - 1), true));
+            assert!(chunk_slot_due(last, start + Duration::from_secs(seconds), true));
+        }
+        assert!(!chunk_slot_due(Some(start), start, false));
+        assert!(chunk_slot_due(Some(start), start + Duration::from_secs(1), false));
+    }
     #[test]
     fn fallback_url_gets_a_fresh_dns_budget() {
         let (url, server) = test_server(200, 1);

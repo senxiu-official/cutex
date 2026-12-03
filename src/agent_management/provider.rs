@@ -8,6 +8,10 @@ use crate::role_revision::{CutexSessionId, Rfc3339, Sha256};
 use super::store::{now, request_sha256, AgentManagementSnapshot};
 use super::*;
 
+#[path = "provider/project_helper.rs"]
+pub(super) mod project_helper;
+pub use project_helper::{project_helper_create_request, preflight_project_helper_rollback, preflight_project_helper_rollback_at};
+
 #[path = "provider_archive.rs"]
 mod archive_operations;
 pub use archive_operations::ManagedAgentArchiveRequest;
@@ -401,6 +405,7 @@ pub trait AuthorityTransitionHook: Send + Sync {
 pub struct AgentManagementProvider {
     store: AgentManagementStore,
     automatic_online: Option<AutomaticManagedOnline>,
+    pa_director_runtime: Option<crate::personal_assistants::director_runtime::Authorization>,
     pub(super) current_names_path: Option<std::path::PathBuf>,
     phase_observer: Arc<dyn AgentManagementPhaseObserver>,
     authority_hook: Option<Arc<dyn AuthorityTransitionHook>>,
@@ -497,6 +502,7 @@ impl AgentManagementProvider {
         Ok(Self {
             store: AgentManagementStore::open(&root)?,
             automatic_online: None,
+            pa_director_runtime: None,
             current_names_path: None,
             phase_observer: Arc::new(NoopPhaseObserver),
             authority_hook: None,
@@ -509,6 +515,7 @@ impl AgentManagementProvider {
         Ok(Self {
             store: AgentManagementStore::open_default()?,
             automatic_online: None,
+            pa_director_runtime: None,
             current_names_path: Some(crate::session::store::cutex_sessions_path()?),
             phase_observer: Arc::new(NoopPhaseObserver),
             authority_hook: crate::director_address::management::default_authority_hook(),
@@ -529,7 +536,24 @@ impl AgentManagementProvider {
         self
     }
 
+    pub fn with_pa_director_runtime(
+        mut self,
+        authority: crate::personal_assistants::director_runtime::Authorization,
+    ) -> Self {
+        self.pa_director_runtime = Some(authority);
+        self
+    }
+
+    fn check_pa_director_runtime(&self) -> anyhow::Result<()> {
+        if let Some(authority) = &self.pa_director_runtime {
+            let snapshot = self.store.directory_snapshot_shared()?;
+            authority.check(&snapshot)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn check_automatic_online(&self) -> anyhow::Result<()> {
+        self.check_pa_director_runtime()?;
         if let Some(context) = &self.automatic_online {
             let authority = self.store.directory_snapshot_shared()?;
             let budget = crate::asks::budget::AskLimits::load().agent_started_online_per_domain;
@@ -1138,17 +1162,18 @@ impl AgentManagementProvider {
             Ok(permit) => permit,
             Err(error) => return no_write(&request.action_id, "runtime_reference_unavailable", &error.to_string()),
         };
-        let response = self.execute_with_lifecycle_locks(invocation, request, lifecycle);
+        let response = self.execute_with_lifecycle_locks(invocation, request, lifecycle, None);
         // Provider/session locks are gone before asks settlement.
         self.settle_soft_archive_for_request(request, lifecycle);
         response
     }
 
-    fn execute_with_lifecycle_locks(
+    fn execute_with_lifecycle_locks<'a>(
         &self,
         invocation: &AgentManagementInvocation,
-        request: &AgentManagementRequest,
+        request: &'a AgentManagementRequest,
         lifecycle: &dyn AgentLifecycle,
+        helper: Option<&'a project_helper::HelperAuthorization<'a>>,
     ) -> AgentManagementResponse {
         // r273 (051 step 3): the execution mutex and the host fence are
         // registered, not held on this frame, so the runtime-online wait of
@@ -1175,7 +1200,7 @@ impl AgentManagementProvider {
             let hold = super::host_hold::HostHold::enter(&self.store, Some(execution), mutation);
             match super::host_hold::InFlight::try_register(keys.clone()) {
                 Ok(Some(flight)) => {
-                    let response = self.execute_registered(invocation, request, lifecycle);
+                    let response = self.execute_registered(invocation, request, lifecycle, helper);
                     drop(hold);
                     drop(flight);
                     return response;
@@ -1198,11 +1223,12 @@ impl AgentManagementProvider {
 
     /// Caller registered the execution mutex and the fence (HostHold) and
     /// this action's in-flight keys.
-    fn execute_registered(
+    fn execute_registered<'a>(
         &self,
         invocation: &AgentManagementInvocation,
-        request: &AgentManagementRequest,
+        request: &'a AgentManagementRequest,
         lifecycle: &dyn AgentLifecycle,
+        helper: Option<&'a project_helper::HelperAuthorization<'a>>,
     ) -> AgentManagementResponse {
         if let Some(context) = &self.automatic_online {
             if invocation.caller_cutex_session.as_str() != context.controller
@@ -1215,6 +1241,17 @@ impl AgentManagementProvider {
                 return no_write(&request.action_id, "automatic_wake_blocked", &error.to_string());
             }
         }
+        if let Some(authority) = &self.pa_director_runtime {
+            if authority.invocation() != invocation
+                || authority.core_request().ok().as_ref() != Some(request)
+            {
+                return no_write(&request.action_id, "project_not_authorized", "PA Director runtime action mismatch");
+            }
+            if let Err(error) = self.check_pa_director_runtime() {
+                let (_, code) = crate::personal_assistants::error_status(&error);
+                return no_write(&request.action_id, code, &error.to_string());
+            }
+        }
         if let Err(error) = request.validate() {
             return error_response(&request.action_id, error);
         }
@@ -1222,7 +1259,7 @@ impl AgentManagementProvider {
             Ok(digest) => digest,
             Err(error) => return error_response(&request.action_id, error),
         };
-        let request = match self.authorize_request(invocation, request, &digest) {
+        let request = match self.authorize_request(invocation, request, &digest, helper) {
             Ok(request) => request,
             Err(error) => return error_response(&request.action_id, error),
         };
@@ -1257,11 +1294,19 @@ impl AgentManagementProvider {
                     }
                     if let Err(error) = intent
                         .validate_authority(&state)
-                        .and_then(|_| intent.validate_evidence())
+                        .and_then(|_| self.prepare_bootstrap_catalog(intent.spec()?))
+                        .and_then(|prepared| intent.validate_evidence(
+                            crate::profiles::native_models::StockCatalogRead::Locked(prepared.as_ref()),
+                        ))
                     {
+                        let code = if crate::asks::pause_admission::is_deferred(&error) {
+                            "admission_busy"
+                        } else {
+                            "bootstrap_intent_stale"
+                        };
                         return no_write(
                             &request.action_id,
-                            "bootstrap_intent_stale",
+                            code,
                             &error.to_string(),
                         );
                     }
@@ -1602,8 +1647,14 @@ impl AgentManagementProvider {
         invocation: &AgentManagementInvocation,
         request: &'a AgentManagementRequest,
         digest: &Sha256,
+        helper: Option<&'a project_helper::HelperAuthorization<'a>>,
     ) -> Result<AuthorizedAgentManagementRequest<'a>, AgentManagementError> {
         let snapshot = self.store.snapshot()?;
+        if helper.is_none() && project_helper::is_helper_action(&snapshot, &request.action_id)
+            && !snapshot.actions.get(&request.action_id).is_some_and(|record| record.response.is_some())
+        {
+            return Err(AgentManagementError::ProjectNotAuthorized);
+        }
         if let Some(existing) = snapshot.actions.get(&request.action_id) {
             if existing.caller_cutex_session != invocation.caller_cutex_session {
                 return Err(AgentManagementError::NotAuthorizedDirector);
@@ -1620,7 +1671,13 @@ impl AgentManagementProvider {
                 || legacy_offline_revision_conflict_candidate(existing)
                 || offline_scope_timeout_candidate(existing).is_some()
             {
-                let role = authorize_operation(
+                let role = if let Some(helper) = helper {
+                    helper.admit_create(self, &snapshot, request)
+                        .map_err(|_| AgentManagementError::ProjectNotAuthorized)?;
+                    AgentManagementRole::PersonalAssistant
+                } else if self.pa_director_runtime.is_some() {
+                    AgentManagementRole::PersonalAssistant
+                } else { authorize_operation(
                     &snapshot,
                     &invocation.caller_cutex_session,
                     &existing.project_id,
@@ -1632,25 +1689,33 @@ impl AgentManagementProvider {
                     } else {
                         error
                     }
-                })?;
+                })? };
                 return Ok(AuthorizedAgentManagementRequest {
                     project_id: existing.project_id.clone(),
                     role,
                     request,
+                    helper,
                 });
             }
             return Ok(AuthorizedAgentManagementRequest {
                 project_id: existing.project_id.clone(),
                 role: AgentManagementRole::ReceiptReplay,
                 request,
+                helper: None,
             });
         }
-        let (project_id, role) =
-            authorize_new_request(&snapshot, &invocation.caller_cutex_session, request)?;
+        let (project_id, role) = if let Some(helper) = helper {
+            helper.admit_create(self, &snapshot, request)
+                .map_err(|_| AgentManagementError::ProjectNotAuthorized)?;
+            (request.project_id.clone().ok_or(AgentManagementError::ProjectSelectionRequired)?, AgentManagementRole::PersonalAssistant)
+        } else if self.pa_director_runtime.is_some() {
+            (request.project_id.clone().ok_or(AgentManagementError::ProjectSelectionRequired)?, AgentManagementRole::PersonalAssistant)
+        } else { authorize_new_request(&snapshot, &invocation.caller_cutex_session, request)? };
         Ok(AuthorizedAgentManagementRequest {
             role,
             project_id,
             request,
+            helper,
         })
     }
 
@@ -1764,18 +1829,22 @@ impl AgentManagementProvider {
                         None => (state, (BeginAction::Execute(existing), None), false),
                     });
                 }
-                let authority = state
-                    .projects
-                    .get(&request.project_id)
-                    .ok_or(AgentManagementError::Unauthorized)?;
-                let role = authorize_operation(
-                    &state,
-                    &invocation.caller_cutex_session,
-                    &request.project_id,
-                    &request.operation,
-                )?;
-                if role != request.role || authority.project_id != request.project_id {
-                    return Err(AgentManagementError::Unauthorized);
+                if let Some(helper) = request.helper {
+                    helper.admit_create(self, &state, request.request)
+                        .map_err(|_| AgentManagementError::ProjectNotAuthorized)?;
+                } else if let Some(authority) = &self.pa_director_runtime {
+                    // Check against the same roster snapshot that records the action.
+                    authority.check(&state).map_err(|error| {
+                        AgentManagementError::OwnerActionRequired(error.to_string())
+                    })?;
+                } else {
+                    let authority = state.projects.get(&request.project_id)
+                        .ok_or(AgentManagementError::Unauthorized)?;
+                    let role = authorize_operation(&state, &invocation.caller_cutex_session,
+                        &request.project_id, &request.operation)?;
+                    if role != request.role || authority.project_id != request.project_id {
+                        return Err(AgentManagementError::Unauthorized);
+                    }
                 }
                 let reservation = operation_reservation(request);
                 if let Some(spec) = reservation {
@@ -1820,7 +1889,7 @@ impl AgentManagementProvider {
                     project_id: request.project_id.clone(),
                     caller_cutex_session: invocation.caller_cutex_session.clone(),
                     created_by: matches!(request.operation.kind(), AgentOperationKind::Create | AgentOperationKind::Replace)
-                        .then(|| captured_creator(&invocation.caller_cutex_session, role)).flatten(),
+                        .then(|| captured_creator(&invocation.caller_cutex_session, request.role)).flatten(),
                     phase: AgentActionPhase::Prepared,
                     phase_sequence: 0,
                     reserved_agent_name: reservation.map(|spec| spec.name.clone()),
@@ -2151,6 +2220,7 @@ impl AgentManagementProvider {
         message: Option<&str>,
         lifecycle: &dyn AgentLifecycle,
     ) -> Result<CreatedAgent, AgentManagementError> {
+        request.revalidate_helper(self)?;
         let bootstrap_state = self.store.snapshot()?;
         let permit = bootstrap_state
             .bootstrap_intents
@@ -2181,9 +2251,11 @@ impl AgentManagementProvider {
             )
         {
             self.reject_active_collision(spec, &action.caller_cutex_session)?;
+            request.revalidate_helper(self)?;
             lifecycle
                 .prepare_private_cwd(spec)
                 .map_err(lifecycle_error)?;
+            request.revalidate_helper(self)?;
             action = self.set_phase(request, AgentActionPhase::PrivateCwdReady)?;
         }
         if action.known_native_session_id.is_none()
@@ -2207,6 +2279,7 @@ impl AgentManagementProvider {
                     "bootstrap intent expired; no native create attempted".into(),
                 ));
             }
+            request.revalidate_helper(self)?;
             match if let Some(permit) = &permit {
                 crate::session::creation_identity::with_action(
                     &format!("agent-action:{}",request.action_id.as_str()),
@@ -2220,6 +2293,7 @@ impl AgentManagementProvider {
             } {
                 Ok(native_session_id) => {
                     action = self.capture_native_session(request, &native_session_id)?;
+                    request.revalidate_helper(self)?;
                     bootstrap_acknowledged = permit.is_some();
                     #[cfg(feature = "stock-launch-test-hook")]
                     if permit.is_some()
@@ -2255,6 +2329,7 @@ impl AgentManagementProvider {
             )
         })?;
         if action.known_successor_cutex_session.is_none() {
+            request.revalidate_helper(self)?;
             let cutex_session_id = if let Some(permit) = &permit {
                 if !bootstrap_acknowledged {
                     lifecycle
@@ -2272,25 +2347,55 @@ impl AgentManagementProvider {
                 )
             }
             .map_err(lifecycle_error)?;
-            action = self.capture_adopted_agent(
-                invocation,
-                request,
-                &cutex_session_id,
-                &native_session_id,
-                spec,
-            )?;
+            if request.helper.is_some() {
+                action = self.capture_helper_identity_evidence(request,&cutex_session_id,&native_session_id)?;
+            } else {
+                action = self.capture_adopted_agent(invocation,request,&cutex_session_id,&native_session_id,spec)?;
+            }
+            request.revalidate_helper(self)?;
         }
         let cutex_session_id = action
             .known_successor_cutex_session
             .clone()
             .ok_or(AgentManagementError::InvalidStore)?;
+        if let Some(helper) = request.helper {
+            if action.phase == AgentActionPhase::NativeSessionCaptured {
+                action = helper.with_create_grant(self, || {
+                    let current=self.store.snapshot()?;
+                    let current=current.actions.get(&request.action_id).ok_or(AgentManagementError::InvalidStore)?;
+                    if current.phase_sequence!=action.phase_sequence || current.response.is_some() {
+                        return Err(AgentManagementError::OwnerActionRequired("helper action changed before member publication".into()));
+                    }
+                    let record = crate::session::store::shared_session_row(cutex_session_id.as_str())
+                        .map_err(|_|AgentManagementError::PersistenceUnavailable)?
+                        .ok_or(AgentManagementError::NotFound("helper_durable_session"))?;
+                    if record.creation_action.as_deref() != Some(format!("agent-action:{}",request.action_id.as_str()).as_str())
+                        || record.app_server_thread_id() != Some(native_session_id.as_str())
+                        || record.is_retired()
+                        || crate::session::archive::record_has_runtime_claim(&record)
+                    {
+                        return Err(AgentManagementError::Conflict("helper_adopted_identity_changed"));
+                    }
+                    self.capture_adopted_agent(invocation,request,&cutex_session_id,&native_session_id,spec)
+                })?;
+            }
+        }
         if matches!(action.phase, AgentActionPhase::Adopted) {
+            request.revalidate_helper(self)?;
             if permit.is_none() {
                 lifecycle
                     .configure(&cutex_session_id, &native_session_id, spec)
                     .map_err(lifecycle_error)?;
             }
+            request.revalidate_helper(self)?;
             action = self.set_phase(request, AgentActionPhase::Configured)?;
+        }
+        if request.helper.is_some() {
+            request.revalidate_helper(self)?;
+            let sequence = self.action_phase_sequence(request)?;
+            let result = project_helper::offline_create_result(self, request, &cutex_session_id, lifecycle)?;
+            self.ensure_action_unchanged(request,sequence)?;
+            return Ok(result);
         }
         let registered_sequence = Some(action.phase_sequence);
         if matches!(action.phase, AgentActionPhase::Configured) {
@@ -2529,6 +2634,8 @@ impl AgentManagementProvider {
         let before = lifecycle
             .observe(cutex_session_id)
             .map_err(lifecycle_error)?;
+        self.check_pa_director_runtime()
+            .map_err(|error| AgentManagementError::OwnerActionRequired(error.to_string()))?;
         match occurrence_fence {
             Some(fence) => lifecycle
                 .offline_if_occurrence(cutex_session_id, fence)
@@ -2805,6 +2912,23 @@ impl AgentManagementProvider {
         )
     }
 
+    fn capture_helper_identity_evidence(
+        &self, request:&AuthorizedAgentManagementRequest<'_>, id:&CutexSessionId, native:&str,
+    ) -> Result<AgentActionRecord,AgentManagementError> {
+        self.update_action(request,AgentActionPhase::NativeSessionCaptured,|action| {
+            if action.response.is_some() || action.phase!=AgentActionPhase::NativeSessionCaptured {
+                return Err(AgentManagementError::OwnerActionRequired("helper action changed during adoption".into()));
+            }
+            if action.known_native_session_id.as_deref()!=Some(native)
+                || action.known_successor_cutex_session.as_ref().is_some_and(|previous|previous!=id)
+            { return Err(AgentManagementError::Conflict("helper_adopted_identity_changed")); }
+            // Record a positive Native result even if the owner revoked the
+            // grant during adoption; publishing project membership is separate.
+            action.known_successor_cutex_session=Some(id.clone());
+            Ok(())
+        })
+    }
+
     fn capture_adopted_agent(
         &self,
         invocation: &AgentManagementInvocation,
@@ -2838,16 +2962,18 @@ impl AgentManagementProvider {
                     ));
                 }
             } else {
-                let primary_director = state
-                    .projects
-                    .get(&request.project_id)
-                    .map(|authority| authority.authorized_director_session.clone())
-                    .ok_or(AgentManagementError::InvalidStore)?;
+                let primary_director = if request.role == AgentManagementRole::PersonalAssistant {
+                    None
+                } else {
+                    Some(state.projects.get(&request.project_id)
+                        .map(|authority| authority.authorized_director_session.clone())
+                        .ok_or(AgentManagementError::InvalidStore)?)
+                };
                 state.agents.insert(
                     cutex_session_id.clone(),
                     ManagedAgentRecord {
                         project_id: Some(request.project_id.clone()),
-                        created_by_director_session: Some(primary_director),
+                        created_by_director_session: primary_director,
                         created_by_operator_session: (request.role
                             == AgentManagementRole::Operator)
                             .then(|| invocation.caller_cutex_session.clone()),
@@ -2881,6 +3007,11 @@ impl AgentManagementProvider {
         request: &AuthorizedAgentManagementRequest<'_>,
         expected_phase_sequence: Option<u64>,
     ) -> Result<(), AgentManagementError> {
+        if let Some(helper) = request.helper {
+            helper.revalidate(self).map_err(|_| AgentManagementError::ProjectNotAuthorized)?;
+        }
+        self.check_pa_director_runtime()
+            .map_err(|error| AgentManagementError::OwnerActionRequired(error.to_string()))?;
         let state = self.store.snapshot()?;
         let current = state.actions.get(&request.action_id);
         if current.map(|action| action.phase_sequence) != expected_phase_sequence
@@ -3349,12 +3480,23 @@ struct AuthorizedAgentManagementRequest<'a> {
     project_id: ProjectId,
     role: AgentManagementRole,
     request: &'a AgentManagementRequest,
+    helper: Option<&'a project_helper::HelperAuthorization<'a>>,
+}
+
+impl AuthorizedAgentManagementRequest<'_> {
+    fn revalidate_helper(&self, provider: &AgentManagementProvider) -> Result<(), AgentManagementError> {
+        if let Some(helper) = self.helper {
+            helper.revalidate(provider).map_err(|_| AgentManagementError::ProjectNotAuthorized)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AgentManagementRole {
     PrimaryDirector,
     Operator,
+    PersonalAssistant,
     /// Exact terminal receipts remain replayable by their original caller.
     ReceiptReplay,
 }
@@ -3362,6 +3504,7 @@ enum AgentManagementRole {
 fn captured_creator(caller: &CutexSessionId, role: AgentManagementRole) -> Option<crate::session::model::SessionCreatedBy> {
     use crate::session::model::{SessionCreatedBy, SessionCreatorRole};
     let role = match role {
+        AgentManagementRole::PersonalAssistant => return Some(SessionCreatedBy::Agent { cutex_session_id:caller.clone(),role:None }),
         AgentManagementRole::PrimaryDirector => SessionCreatorRole::Director,
         AgentManagementRole::Operator => SessionCreatorRole::Member,
         AgentManagementRole::ReceiptReplay => return None,

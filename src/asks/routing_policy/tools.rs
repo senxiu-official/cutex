@@ -20,7 +20,7 @@ pub fn definition() -> Value {
             "requester_ref":reference,"target_refs":{"type":"array","items":reference,"minItems":1,"maxItems":64},"root_delegation_ref":reference,"delegation_ref":reference,
             "expires_at":{"type":["string","null"],"format":"date-time"},"grant_id":{"type":"string"},"approval_id":{"type":"string"},
             "expected_revision":{"type":"integer","minimum":0},"expected_digest":{"type":"string"},"decision":{"type":"string","enum":["approve","deny"]},
-            "expected_epoch":{"type":"integer","minimum":0},"pause_id":{"type":"string"},"mode":{"type":"string","enum":["afterTurn","interrupt"]},"scope":{"type":"string","enum":["members","all"],"description":"Agents may pause members only; all is owner-only and refused."},
+            "expected_epoch":{"type":"integer","minimum":0},"pause_id":{"type":"string"},"note":{"type":"string","maxLength":512},"mode":{"type":"string","enum":["afterTurn","interrupt"]},"scope":{"type":"string","enum":["members","all"],"description":"Agents may pause members only; all is owner-only and refused."},
             "decision_note":{"type":["string","null"],"maxLength":200},"action_id":{"type":"string"}
         },"required":["operation"],"allOf":[{"if":{"properties":{"operation":{"type":"string","const":"lookup_action"}}},"then":{"required":["lookup_action_id"]},"else":{"required":["project_id"]}}],"additionalProperties":false}})
 }
@@ -43,6 +43,7 @@ enum Args {
         mode: crate::asks::project_control::Mode,
         #[serde(default)]
         scope: crate::asks::project_control::Scope,
+        note: Option<String>,
     },
     ResumeProject {
         project_id: String,
@@ -196,9 +197,9 @@ pub fn handle(ctx: &ToolContext<'_>, value: Value, action: &str) -> Result<Value
             operations::execute(state,ctx.caller,NAME,action,&request,ctx.now,|next| {
                 let result=match &args {
                     Args::Read{..}|Args::ReadRunControl{..}|Args::LookupAction{..}=>unreachable!(),
-                    Args::PauseProject{expected_epoch,mode,scope,..}=> {
+                    Args::PauseProject{expected_epoch,mode,scope,note,..}=> {
                         let mut result=crate::asks::project_control::pause(next,&authority,&crate::asks::project_control::PauseRequest{
-                            action_id:action.into(),expected_epoch:*expected_epoch,mode:*mode,scope:*scope},&membership,&host,ctx.now)?;
+                            action_id:action.into(),expected_epoch:*expected_epoch,mode:*mode,scope:*scope,note:note.clone() },&membership,&host,ctx.now)?;
                         result["ok"]=json!(true);result
                     }
                     Args::ResumeProject{pause_id,expected_epoch,..}=> {

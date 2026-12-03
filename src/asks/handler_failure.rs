@@ -325,8 +325,8 @@ mod tests {
         fn interrupt_keep_gate(&self, s: &str, t: &str) -> anyhow::Result<()> {
             self.inner.interrupt_keep_gate(s, t)
         }
-        fn resume_gate(&self, s: &str) -> anyhow::Result<()> {
-            self.inner.resume_gate(s)
+        fn resume_gate(&self, s: &str, command_id: &str) -> bool {
+            self.inner.resume_gate(s, command_id)
         }
         fn read_turn(&self, s: &str, t: &str) -> Option<Value> {
             self.inner.read_turn(s, t)
@@ -723,6 +723,7 @@ mod tests {
                         delivery_stopped: false,
                         last_error: None,
                         request: crate::peers::model::Create {
+                            mention_grant_id: None,
                             requester: crate::peers::model::Requester {
                                 cutex_session_id: REQUESTER.into(),
                                 name: None,

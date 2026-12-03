@@ -3,7 +3,8 @@
 use super::migration_files as files;
 pub use super::migration_files::MigrationFile;
 use super::*;
-use crate::launch::stock::{StockBundle, StockConfiguration, VerifiedFile, current_configuration};
+use crate::launch::stock::{StockBundle, StockConfiguration, VerifiedFile};
+use crate::profiles::native_models::StockCatalogRead;
 use crate::management::control_plane::HumanManagementPrincipal;
 use crate::role_revision::{CutexSessionId, Sha256};
 use crate::session::model::{
@@ -31,6 +32,24 @@ pub struct MaintenanceCatalog {
 
 fn catalog_metadata(home: &Path, native: &str) -> anyhow::Result<MaintenanceCatalog> {
     catalog_metadata_in(home, native, &std::env::temp_dir())
+}
+
+fn capture_catalog_files(home: &Path) -> anyhow::Result<Vec<MigrationFile>> {
+    let mut files = vec![MigrationFile::capture(&home.join("state_5.sqlite"), MAX_HISTORY)?];
+    let wal = home.join("state_5.sqlite-wal");
+    match std::fs::symlink_metadata(&wal) {
+        Ok(_) => files.push(MigrationFile::capture(&wal, MAX_HISTORY)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(files)
+}
+
+fn capture_catalog(home: &Path, native: &str) -> anyhow::Result<(Vec<MigrationFile>, MaintenanceCatalog)> {
+    let files = capture_catalog_files(home)?;
+    let metadata = catalog_metadata(home, native)?;
+    ensure!(capture_catalog_files(home)? == files, "source catalog changed during inspection");
+    Ok((files, metadata))
 }
 
 fn catalog_metadata_in(
@@ -590,7 +609,7 @@ impl AgentManagementProvider {
         // r271 (051 §2): fence-first when the owner route opted in.
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         let lane = super::fence_first::fence_first_session_lane(None)?;
-        let _locks = self.entry_locks(lane.as_deref(), true, "maintenance start")?;
+        let _locks = self.entry_locks(lane.as_deref(), true, "maintenance start")?.register(self.store());
         let mut receipt = self
             .maintenance_receipt(human, path, action)?
             .context("maintenance action not applied")?;
@@ -640,7 +659,7 @@ impl AgentManagementProvider {
         // r271 (051 §2): fence-first when the owner route opted in.
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         let lane = super::fence_first::fence_first_session_lane(None)?;
-        let _locks = self.entry_locks(lane.as_deref(), true, "maintenance recovery start")?;
+        let _locks = self.entry_locks(lane.as_deref(), true, "maintenance recovery start")?.register(self.store());
         ensure!(
             request.expires_at_unix > chrono::Utc::now().timestamp()
                 && request.expires_at_unix <= chrono::Utc::now().timestamp() + 600,
@@ -680,12 +699,14 @@ impl AgentManagementProvider {
                     .sessions
                     .get(frozen.subject.cutex_session_id.as_str())
                     .context("maintenance recovery target absent")?;
+                let prepared = self.prepare_stock_catalog(path, &frozen.subject.cutex_session_id, record)?;
+                let catalog = crate::profiles::native_models::StockCatalogRead::Locked(prepared.as_ref());
                 ensure!(
                     !crate::session::archive::record_has_runtime_claim(record)
                         && record.revision == frozen.subject.revision
                         && record.runtime_generation == frozen.subject.runtime_generation
                         && record.explicit_launch.as_ref() == Some(&frozen.contract)
-                        && current_configuration(record)? == frozen.configuration,
+                        && crate::launch::stock::current_configuration_with_catalog(record, catalog)? == frozen.configuration,
                     "maintenance recovery target/configuration/claim changed"
                 );
                 ensure!(
@@ -732,7 +753,7 @@ impl AgentManagementProvider {
         action: &AgentActionId,
     ) -> anyhow::Result<MaintenanceRecoveryStartRequest> {
         // r271.1: only tries the fence when the caller holds a lane.
-        let _locks = self.fence_locks("maintenance recovery review")?;
+        let _locks = self.fence_locks("maintenance recovery review")?.register(self.store());
         let receipt = self
             .maintenance_receipt(human, path, action)?
             .context("maintenance action not applied")?;
@@ -760,12 +781,25 @@ impl AgentManagementProvider {
             .sessions
             .get(frozen.subject.cutex_session_id.as_str())
             .context("maintenance recovery target absent")?;
+        let prepared = self.prepare_stock_catalog(path, &frozen.subject.cutex_session_id, record)?;
+        let catalog = StockCatalogRead::Locked(prepared.as_ref());
+        if prepared.is_some() {
+            let runtime = runtime_action(action)?;
+            let latest = crate::session::store::stock_evidence_at(
+                path, record, &[action.as_str(), runtime.as_str()], None,
+            )?;
+            crate::session::receipt_retention::ensure_action_not_pruned(&latest, runtime.as_str())?;
+            ensure!(!latest.explicit_launch_receipts.contains_key(runtime.as_str())
+                && matches!(latest.explicit_launch_receipts.get(action.as_str()),
+                    Some(ExplicitLaunchActionReceipt::Maintenance(current)) if current == &receipt),
+                "maintenance recovery changed during profile preparation");
+        }
         ensure!(
             !crate::session::archive::record_has_runtime_claim(record)
                 && record.revision == frozen.subject.revision
                 && record.runtime_generation == frozen.subject.runtime_generation
                 && record.explicit_launch.as_ref() == Some(&frozen.contract)
-                && current_configuration(record)? == frozen.configuration,
+                && crate::launch::stock::current_configuration_with_catalog(record, catalog)? == frozen.configuration,
             "maintenance recovery target/configuration/claim changed"
         );
         ensure!(
@@ -845,8 +879,9 @@ impl AgentManagementProvider {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         // r271 (051 §2): fence-first when the owner route opted in.
         let lane = super::fence_first::fence_first_session_lane(Some(review.subject.cutex_session_id.as_str()))?;
-        let _locks = self.entry_locks(lane.as_deref(), true, "maintenance apply")?;
-        let mut receipt=if let Some(prior)=self.maintenance_receipt(human,path,&review.action_id)? {
+        let _locks = self.entry_locks(lane.as_deref(), true, "maintenance apply")?.register(self.store());
+        let prior_receipt = self.maintenance_receipt(human, path, &review.action_id)?;
+        let mut receipt=if let Some(prior)=prior_receipt.clone() {
             ensure!(&prior.review==review,"maintenance action changed semantics");
             if matches!(prior.phase,MaintenancePhase::Applied|MaintenancePhase::Activated){return Ok(prior)}
             prior
@@ -855,7 +890,33 @@ impl AgentManagementProvider {
         let sessions=load_cutex_session_store_from_path(path)?;
         ensure!(!sessions.explicit_launch_receipts.values().any(|r|matches!(r,ExplicitLaunchActionReceipt::Maintenance(r) if r.review.subject.cutex_session_id==review.subject.cutex_session_id && r.review.action_id!=review.action_id)),"target already has a migration action; use original status/recovery, not duplicate materialization");
         let record=sessions.sessions.get(review.subject.cutex_session_id.as_str()).context("maintenance target absent")?;
-        validate_review(review,record,&state)?;
+        let id = &review.subject.cutex_session_id;
+        let prepared = self.prepare_stock_candidate(path, id, record, |catalog| {
+            crate::launch::stock::migration_configuration(record, catalog).map(drop)
+        })?;
+        let catalog = StockCatalogRead::Locked(prepared.as_ref());
+        let source = crate::config::paths::host_codex_home_dir()?;
+        ensure!(review.source_home == source, "source home changed");
+        let expected = selected(id)?;
+        offline(record)?;
+        let catalog_capture = self.prepare_stock_effect("maintenance native catalog inspection",
+            || capture_catalog(&source, &expected.native_id),
+            || Ok(crate::session::store::session_record_at(path, id.as_str())?.as_ref() == Some(record)),
+        )?;
+        let sessions = crate::session::store::stock_evidence_at(
+            path, record, &[review.action_id.as_str()], Some("maintenance"),
+        )?;
+        let latest = crate::session::receipt_retention::explicit_launch_receipt(
+            &sessions, review.action_id.as_str(),
+        )?;
+        ensure!(match (latest, prior_receipt.as_ref()) {
+            (None, None) => true,
+            (Some(ExplicitLaunchActionReceipt::Maintenance(current)), Some(prior)) => current == prior,
+            _ => false,
+        }, "maintenance receipt changed during catalog preparation");
+        ensure!(!sessions.explicit_launch_receipts.values().any(|r|matches!(r,ExplicitLaunchActionReceipt::Maintenance(r) if r.review.subject.cutex_session_id==*id && r.review.action_id!=review.action_id)),"target already has a migration action; use original status/recovery, not duplicate materialization");
+        let record = sessions.sessions.get(id.as_str()).context("maintenance target absent")?;
+        validate_review(review,record,&state,catalog,&catalog_capture)?;
         if !sessions.explicit_launch_receipts.contains_key(review.action_id.as_str()) {
             save_maintenance(path,&receipt)?;
         }
@@ -871,7 +932,7 @@ impl AgentManagementProvider {
         save_maintenance(path,&receipt)?;
         with_locked_session_store(path,|store| {
             let record=store.sessions.get(review.subject.cutex_session_id.as_str()).context("maintenance target absent")?;
-            validate_review(review,record,&state)?;
+            validate_review(review,record,&state,catalog,&catalog_capture)?;
             ensure!(store.sessions.values().filter(|r|r.codex_session_id==record.codex_session_id).count()==1,"native identity became ambiguous");
             let mut next=record.clone();
             next.runtime_backend=CutexSessionRuntimeBackend::Host;
@@ -898,7 +959,7 @@ impl AgentManagementProvider {
     ) -> anyhow::Result<MaintenanceReview> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         // r271.1: only tries the fence when the caller holds a lane.
-        let _locks = self.fence_locks("maintenance review")?;
+        let _locks = self.fence_locks("maintenance review")?.register(self.store());
         let expected=selected(&request.cutex_session_id)?;
         let state=self.store().snapshot()?;
         let (project,authority)=authority_digest(&state,&request.cutex_session_id)?;
@@ -930,17 +991,27 @@ impl AgentManagementProvider {
         bundle.launch_config_sha256=Some(crate::launch::stock::launch_config_digest(&shared_projection)?);
         bundle.shared_config=VerifiedFile{path:destination.join("config.toml"),sha256:bytes_digest(shared_projection.as_bytes())};
         let contract=ExplicitLaunchContract{version:3,migration_action_id:Some(request.action_id.clone()),native_id:expected.native_id.clone(),native_home:destination.clone(),bundle_manifest:destination.join("bundle.json"),bundle_sha256:bytes_digest(&serde_json::to_vec(&bundle)?)};
-        let configuration=crate::launch::stock::migration_configuration(record)?;
+        let id = &request.cutex_session_id;
+        let prepared = self.prepare_stock_candidate(path, id, record, |catalog| {
+            crate::launch::stock::migration_configuration(record, catalog).map(drop)
+        })?;
+        let catalog_read = StockCatalogRead::Locked(prepared.as_ref());
+        let (catalog_files, catalog) = self.prepare_stock_effect("maintenance native catalog inspection",
+            || capture_catalog(&source_home, &expected.native_id),
+            || Ok(crate::session::store::session_record_at(path, id.as_str())?.as_ref() == Some(record)),
+        )?;
+        let latest = crate::session::store::stock_evidence_at(
+            path, record, &[request.action_id.as_str()], Some("maintenance"),
+        )?;
+        crate::session::receipt_retention::ensure_action_not_pruned(&latest, request.action_id.as_str())?;
+        ensure!(!latest.explicit_launch_receipts.contains_key(request.action_id.as_str())
+            && !latest.explicit_launch_receipts.values().any(|r|matches!(r,ExplicitLaunchActionReceipt::Maintenance(r) if r.review.subject.cutex_session_id==*id)),
+            "target gained migration evidence during review");
+        ensure!(latest.sessions.values().filter(|r|r.codex_session_id==record.codex_session_id).count()==1,"native mapping ambiguous");
+        let configuration=crate::launch::stock::migration_configuration(record, catalog_read)?;
         let job_mcp=request.job_mcp.as_ref().map(|j|j.review(&request.bundle)).transpose()?;
         configuration.validate_job_requirement(job_mcp.is_some())?;
-        let mut catalog_files=Vec::new();
-        for file in ["state_5.sqlite","state_5.sqlite-wal"] {
-            let catalog=source_home.join(file);
-            if catalog.try_exists()? {catalog_files.push(MigrationFile::capture(&catalog,MAX_HISTORY)?);}
-        }
-        ensure!(!catalog_files.is_empty(),"source native catalog evidence missing");
-        let catalog=catalog_metadata(&source_home,&expected.native_id)?;
-        for file in &catalog_files{file.validate()?;}
+        ensure!(capture_catalog_files(&source_home)? == catalog_files, "source catalog changed during review");
         let history=history(&source_home,&expected.native_id)?;
         ensure!(catalog.rollout_path==history.path,"catalog/rollout mapping disagreement");
         Ok(MaintenanceReview{version:1,action_id:request.action_id.clone(),subject:ExplicitLaunchSubject{cutex_session_id:request.cutex_session_id.clone(),formal_name:record.formal_agent_name.clone().unwrap_or(expected.formal_name),durable_sha256:record_digest(record)?,authority_sha256:authority,current_project_id:Some(project),revision:record.revision,runtime_generation:record.runtime_generation},expires_at_unix:request.expires_at_unix,preserve_offline:expected.status!="online-observed",history,assets:assets(&source_home)?,source_home,shared,catalog_files,catalog,destination_parent_device:parent.metadata()?.dev(),destination_parent_inode:parent.metadata()?.ino(),contract,bundle,shared_projection,configuration,job_mcp})
@@ -971,6 +1042,8 @@ fn validate_review(
     review: &MaintenanceReview,
     record: &CutexSessionRecord,
     state: &AgentManagementSnapshot,
+    catalog_read: StockCatalogRead<'_>,
+    catalog_capture: &(Vec<MigrationFile>, MaintenanceCatalog),
 ) -> anyhow::Result<()> {
     ensure!(
         review.version == 1
@@ -1058,7 +1131,7 @@ fn validate_review(
     source_bundle.validate_components()?;
     ensure!(source_bundle.soon_ingress(), "unsupported migration bundle");
     ensure!(
-        crate::launch::stock::migration_configuration(record)? == review.configuration,
+        crate::launch::stock::migration_configuration(record, catalog_read)? == review.configuration,
         "effective projection/auth custody changed"
     );
     review
@@ -1071,19 +1144,13 @@ fn validate_review(
         history(&review.source_home, &expected.native_id)? == review.history,
         "source history changed/missing/ambiguous"
     );
-    let mut catalog = Vec::new();
-    for name in ["state_5.sqlite", "state_5.sqlite-wal"] {
-        let path = review.source_home.join(name);
-        if path.try_exists()? {
-            catalog.push(MigrationFile::capture(&path, MAX_HISTORY)?);
-        }
-    }
+    let catalog = capture_catalog_files(&review.source_home)?;
     ensure!(
-        !catalog.is_empty() && catalog == review.catalog_files,
+        catalog == review.catalog_files && catalog == catalog_capture.0,
         "source catalog changed"
     );
     ensure!(
-        catalog_metadata(&review.source_home, &expected.native_id)? == review.catalog
+        catalog_capture.1 == review.catalog
             && review.catalog.rollout_path == review.history.path,
         "source catalog semantics changed"
     );

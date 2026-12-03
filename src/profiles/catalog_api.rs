@@ -124,6 +124,10 @@ pub fn model_view(row: &Value, snapshot: &CodexProfileConfigSnapshot, discovered
         "resolvedDisplayName": row.get("resolvedDisplayName"),
         "resolvedDisplayVersion": row.get("resolvedDisplayVersion"),
         "displayName": row.get("display_name"),
+        "modelSpecialty": row.get("model_specialty"),
+        "visibility": if matches!(row["visibility"].as_str(), Some("hide" | "none")) { "hide" } else { "list" },
+        "visibilityOwnerSet": row["visibility_owner_set"] == true,
+        "revision": model_revision(row),
         "contextWindow": context_window,
         "maxContextWindow": max_context_window,
         "autoCompactTokenLimit": catalog_auto_compact,
@@ -131,6 +135,8 @@ pub fn model_view(row: &Value, snapshot: &CodexProfileConfigSnapshot, discovered
         "effectiveContextWindowPercent": int(row, "effective_context_window_percent"),
         "inputModalities": row.get("input_modalities").cloned().unwrap_or(json!(["text", "image"])),
         "supportedReasoningEfforts": efforts,
+        "serviceTiers": row.get("service_tiers"),
+        "defaultServiceTier": row.get("default_service_tier"),
         "effortSupportKnown": row["effortSupportKnown"].as_bool()
             .unwrap_or_else(|| row["supported_reasoning_levels"].is_array()),
         "defaultReasoningEffort": row.get("default_reasoning_level"),
@@ -154,6 +160,11 @@ pub fn model_view(row: &Value, snapshot: &CodexProfileConfigSnapshot, discovered
         if let Some(value) = row.get(field) { view[field] = value.clone(); }
     }
     view
+}
+
+fn model_revision(row: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(row.to_string()))
 }
 
 fn context_settings_json(value: &Value) -> Value {
@@ -193,24 +204,19 @@ pub fn models_resource(account: &StoredAccount) -> anyhow::Result<Value> {
         CliKind::Claude => claude_selected_model(account),
         CliKind::Dsh => Some(account.options.dsh.model.clone()),
         CliKind::Kimi => crate::profiles::kimi::profile_selected_model(account, &crate::profiles::kimi::profile_catalog(account)),
+        CliKind::Antigravity => account.variants.antigravity_defaults.as_ref().and_then(|defaults| defaults.model.clone()),
         CliKind::Codex => state.snapshot.model.clone(),
     };
     let mut unavailable = Vec::new();
     // An emptied overlay (the "migrated" marker) shows the plain native list.
     let edits = catalog_overlay.as_ref().filter(|edits| !edits.entries.is_empty());
     let (rows, models_source, models_unavailable) = if let Some(edits) = edits {
-        // Resolve against the complete upstream (hidden rows included), then
-        // apply the picker's visibility for display only.
+        // Profile management shows the complete catalog, including hidden rows.
         match crate::profiles::native_models::upstream_for_profile(account) {
             Ok(native) => {
                 let resolved = if state.snapshot.model_context_settings_v1 {overlay::resolve_context(&native.rows, edits)}else{overlay::resolve(&native.rows,edits)};
                 unavailable = resolved.unavailable;
-                let rows = resolved
-                    .rows
-                    .into_iter()
-                    .filter(|row| crate::profiles::native_models::shown_in_picker(row, selected_model.as_deref()))
-                    .collect();
-                (rows, Some(json!({ "kind": "overlay", "upstream": native.source })), None)
+                (resolved.rows, Some(json!({ "kind": "overlay", "upstream": native.source })), None)
             }
             // Upstream unavailable: show the catalog the profile last launched with.
             Err(reason) => {
@@ -228,7 +234,12 @@ pub fn models_resource(account: &StoredAccount) -> anyhow::Result<Value> {
             .unwrap_or_default();
         (rows, state.catalog.is_some().then(|| json!({ "kind": "catalog" })), None)
     } else {
-        match crate::profiles::native_models::for_profile(account, selected_model.as_deref()) {
+        let source = if account.cli_kind == CliKind::Codex {
+            crate::profiles::native_models::upstream_for_profile(account)
+        } else {
+            crate::profiles::native_models::for_profile(account, selected_model.as_deref())
+        };
+        match source {
             Ok(models) => (models.rows, Some(models.source), None),
             Err(reason) => (Vec::new(), None, Some(reason)),
         }
@@ -333,6 +344,7 @@ pub fn models_resource(account: &StoredAccount) -> anyhow::Result<Value> {
         "profile": { "id": account.id, "name": account.name },
         "catalogSupported": discovery_supported(account) || variants_supported,
         "modelVariantsSupported": variants_supported,
+        "modelVisibilitySupported": catalog_supported(account),
         "modelContextSettingsSupport": context_support,
         "modelContextSettingsV1Supported": context_supported, // r290 P13
         "modelContextSettingsV1": state.snapshot.model_context_settings_v1,
@@ -563,6 +575,8 @@ pub struct ModelPatch {
     pub restore_preserved_auto_compaction: bool,
     pub request_model: ConfigValueUpdate<String>,
     pub display_name: ConfigValueUpdate<String>,
+    pub visibility: Option<ModelVisibility>,
+    pub expected_revision: Option<String>,
     pub context_window: ConfigValueUpdate<u64>,
     pub max_context_window: ConfigValueUpdate<u64>,
     pub auto_compact_percent: ConfigValueUpdate<u64>, // r290 P13
@@ -571,6 +585,12 @@ pub struct ModelPatch {
     pub input_modalities: ConfigValueUpdate<Vec<String>>,
     pub supported_reasoning_efforts: ConfigValueUpdate<Vec<String>>,
     pub default_reasoning_effort: ConfigValueUpdate<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelVisibility {
+    List,
+    Hide,
 }
 
 fn set_or_clear<T: serde::Serialize>(row: &mut Map<String, Value>, key: &str, update: &ConfigValueUpdate<T>, clear: Value) {
@@ -594,6 +614,14 @@ pub fn apply_model_patch(row: &mut Value, patch: &ModelPatch) -> anyhow::Result<
     let context=patch.validation_profile.as_ref().filter(|profile|profile.model_context_settings_v1);
     let before=context.map(|_|row.clone());
     let object = row.as_object_mut().context("catalog row must be an object")?;
+    if let Some(visibility) = patch.visibility {
+        let value = match visibility {
+            ModelVisibility::List => "list",
+            ModelVisibility::Hide => "hide",
+        };
+        object.insert("visibility".into(), json!(value));
+        object.insert("visibility_owner_set".into(), json!(true));
+    }
     set_or_clear(object, "display_name", &patch.display_name, Value::Null);
     if matches!(patch.display_name, ConfigValueUpdate::Clear) {
         let slug = object.get("slug").cloned().unwrap_or(Value::Null);
@@ -695,6 +723,7 @@ pub(crate) fn pinned_keys(patch: &ModelPatch) -> Vec<&'static str> {
     use ConfigValueUpdate::Unchanged;
     [
         touched(matches!(patch.display_name, Unchanged), "display_name"),
+        touched(patch.visibility.is_none(), "visibility"),
         touched(matches!(patch.context_window, Unchanged), "context_window"),
         touched(matches!(patch.max_context_window, Unchanged), "max_context_window"),
         touched(matches!(patch.auto_compact_percent, Unchanged)

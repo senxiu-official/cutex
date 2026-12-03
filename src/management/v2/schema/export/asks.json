@@ -182,10 +182,11 @@
           "required": ["state", "kind", "since", "nextWakeAt"],
           "additionalProperties": false,
           "properties": {
-            "state": {"type": "string", "enum": ["waiting", "ready", "limited"]},
+            "state": {"type": "string", "enum": ["waiting", "ready", "limited", "paused"]},
             "kind": {"type": "string", "enum": ["after", "children", "jobs"]},
             "since": {"type": ["string", "null"]},
             "nextWakeAt": {"type": ["string", "null"]},
+            "pauseReason": {"enum": ["stall", "quota"]},
             "blockedReason": {
               "type": "string",
               "enum": ["quota", "login", "runtimeDown", "budget", "runtimeOffline", "reconnecting", "paused", "planMode", "profileSwitchPending", "targetBusy", "admission", "routing", "runtimeUnsupported", "reconciling"]

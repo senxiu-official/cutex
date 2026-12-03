@@ -9,7 +9,7 @@
 //! --bundled`). Cutex reads the same two sources without a running session:
 //! the shared native home's cache file first (what a runtime would show,
 //! including server-side additions), else the bundled catalog of the selected
-//! deployment's CLI, run once and memoized per CLI digest. Neither path
+//! deployment's CLI, run once and memoized for its verified file. Neither path
 //! contacts the network or starts an app-server. Rows keep the native
 //! `ModelInfo` (snake_case) shape so `catalog_api::model_view` renders them.
 //! `modelsSource.native {version, cliSha256}` names the deployed native CLI
@@ -20,13 +20,16 @@
 //! Claude: the selected adapter's shared reference catalog, filtered by its
 //! CLI version; older adapters retain the legacy alias fallback.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::Context;
 use serde_json::{json, Value};
 
 use crate::launch::stock::VerifiedFile;
+use crate::launch::stock::StockBundle;
+use crate::agent_management::{launch_file_stamp, LaunchFileStamp};
+use crate::launch::local_deployment::LocalDeployment;
 use crate::profiles::model::{CliKind, StoredAccount};
 
 /// Native models cache file inside a codex home (models-manager `MODEL_CACHE_FILE`).
@@ -55,9 +58,10 @@ pub struct NativeModels {
 pub fn for_profile(account: &StoredAccount, selected: Option<&str>) -> Result<NativeModels, String> {
     match account.cli_kind {
         CliKind::Claude => Ok(super::claude_models::for_profile(account, selected)),
-        CliKind::Codex => codex_models(Rows::Picker(selected)),
+        CliKind::Codex => codex_models(Rows::Picker(selected), true),
         CliKind::Dsh => Ok(super::dsh::models(account)),
         CliKind::Kimi => Ok(super::kimi::native_models(account)),
+        CliKind::Antigravity => Ok(antigravity_models()),
     }
 }
 
@@ -76,44 +80,222 @@ pub enum Rows<'a> {
 pub fn upstream_for_profile(account: &StoredAccount) -> Result<NativeModels, String> {
     match account.cli_kind {
         CliKind::Claude => Ok(super::claude_models::for_profile(account, None)),
-        CliKind::Codex => codex_models(Rows::All),
+        CliKind::Codex => codex_models(Rows::All, true),
         CliKind::Dsh => Ok(super::dsh::models(account)),
         CliKind::Kimi => Ok(super::kimi::native_models(account)),
+        CliKind::Antigravity => Ok(antigravity_models()),
     }
 }
 
-fn codex_models(which: Rows<'_>) -> Result<NativeModels, String> {
+/// Launch configuration needs the effective rows. Source details for the
+/// settings UI can start two extra processes even when those rows are on disk.
+pub(crate) fn codex_rows(which: Rows<'_>) -> Result<Vec<Value>, String> {
+    codex_models(which, false).map(|models| models.rows)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StockCatalogRead<'a> {
+    Direct,
+    Locked(Option<&'a PreparedStockCatalog>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StockProbeKind {
+    BundledRows,
+    ModelContext,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StockCatalogSource {
+    kind: StockProbeKind,
+    home: PathBuf,
+    manifest: PathBuf,
+    manifest_stamp: LaunchFileStamp,
+    executable: VerifiedFile,
+    executable_stamp: LaunchFileStamp,
+}
+
+impl StockCatalogSource {
+    fn selected(deployment: &LocalDeployment, kind: StockProbeKind) -> anyhow::Result<(Self, StockBundle)> {
+        let manifest = deployment.bundle_manifest.clone();
+        let manifest_stamp = launch_file_stamp(&manifest).context("native catalog manifest unavailable")?;
+        let bundle: StockBundle = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        let executable = match kind {
+            StockProbeKind::BundledRows => bundle.cli.clone().context("the selected native bundle has no CLI to list bundled models")?,
+            StockProbeKind::ModelContext => bundle.executable.clone(),
+        };
+        let executable_stamp = executable.launch_stamp()?;
+        anyhow::ensure!(
+            launch_file_stamp(&manifest).as_ref() == Some(&manifest_stamp),
+            StockCatalogChanged
+        );
+        Ok((Self { kind, home: deployment.native_home.clone(), manifest, manifest_stamp, executable, executable_stamp }, bundle))
+    }
+
+    fn recheck_selected(&self) -> Result<(LocalDeployment, StockBundle), StockCatalogChanged> {
+        if let Ok(Some(deployment)) = LocalDeployment::selected() {
+            if let Ok((selected, bundle)) = Self::selected(&deployment, self.kind) {
+                if selected == *self {
+                    return Ok((deployment, bundle));
+                }
+            }
+        }
+        Err(StockCatalogChanged)
+    }
+}
+
+/// Identity of the installed executables used during managed configuration.
+pub(crate) fn selected_probe_witnesses() -> anyhow::Result<Vec<StockCatalogSource>> {
+    let Some(deployment) = LocalDeployment::selected()? else {
+        return Ok(Vec::new());
+    };
+    let mut sources = Vec::new();
+    for kind in [StockProbeKind::ModelContext, StockProbeKind::BundledRows] {
+        match StockCatalogSource::selected(&deployment, kind) {
+            Ok((source, _)) => sources.push(source),
+            Err(error) if stock_catalog_boundary_error(&error) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok(sources)
+}
+
+#[derive(Debug)]
+pub(crate) struct StockCatalogChanged;
+
+impl std::fmt::Display for StockCatalogChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stock native catalog deployment changed; retry with the current deployment")
+    }
+}
+impl std::error::Error for StockCatalogChanged {}
+
+#[derive(Debug)]
+pub(crate) struct StockCatalogRequired(StockCatalogSource);
+
+impl std::fmt::Display for StockCatalogRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.kind {
+            StockProbeKind::BundledRows => f.write_str("stock native catalog requires preparation outside the host fence"),
+            StockProbeKind::ModelContext => f.write_str("stock model-context capability requires preparation outside the host fence"),
+        }
+    }
+}
+impl std::error::Error for StockCatalogRequired {}
+
+#[derive(Default)]
+pub(crate) struct PreparedStockCatalog {
+    // Existing offline fallback is preserved when the native CLI fails.
+    rows: Option<(StockCatalogSource, Result<Vec<Value>, String>)>,
+    context: Option<(StockCatalogSource, bool)>,
+}
+
+impl StockCatalogRequired {
+    pub(crate) fn prepare(&self, prepared: &mut PreparedStockCatalog) -> anyhow::Result<()> {
+        let (_, bundle) = self.0.recheck_selected()?;
+        match self.0.kind {
+            StockProbeKind::BundledRows => {
+                let rows = bundled_models(&self.0.executable, &self.0.home).map_err(|error| format!("{error:#}"));
+                prepared.rows = Some((self.0.clone(), rows));
+            }
+            StockProbeKind::ModelContext => {
+                let supported = super::model_variants::bundle_context_supported(&bundle, &self.0.home).unwrap_or(false);
+                prepared.context = Some((self.0.clone(), supported));
+            }
+        }
+        self.0.recheck_selected()?;
+        Ok(())
+    }
+}
+
+impl StockCatalogRead<'_> {
+    pub(crate) fn rows(self, which: Rows<'_>) -> anyhow::Result<Vec<Value>> {
+        let Self::Locked(prepared) = self else {
+            return codex_rows(which).map_err(anyhow::Error::msg);
+        };
+        let prepared = prepared.and_then(|prepared| prepared.rows.as_ref());
+        let deployment = match prepared {
+            Some((source, _)) => source.recheck_selected()?.0,
+            None => LocalDeployment::selected()?.context("no local runtime deployment is selected")?,
+        };
+        if let Some(models) = cached_rows(&deployment.native_home, which) {
+            return Ok(models.rows);
+        }
+        if let Some((_, rows)) = prepared {
+            return rows.clone().map(|rows| select_rows(rows, which)).map_err(anyhow::Error::msg);
+        }
+        let (source, _) = StockCatalogSource::selected(&deployment, StockProbeKind::BundledRows)?;
+        if let Some(rows) = cached_bundled_rows(&source.executable, &source.executable_stamp)? {
+            source.recheck_selected()?;
+            return Ok(select_rows(rows, which));
+        }
+        Err(StockCatalogRequired(source).into())
+    }
+
+    pub(crate) fn context_supported(self, account: &StoredAccount) -> anyhow::Result<bool> {
+        let Self::Locked(prepared) = self else {
+            return Ok(super::model_variants::context_supported(account));
+        };
+        if account.cli_kind != CliKind::Codex {
+            return Ok(false);
+        }
+        if let Some((source, supported)) = prepared.and_then(|prepared| prepared.context.as_ref()) {
+            source.recheck_selected()?;
+            return Ok(*supported);
+        }
+        let Ok(Some(deployment)) = LocalDeployment::selected() else {
+            return Ok(false);
+        };
+        let (source, bundle) = match StockCatalogSource::selected(&deployment, StockProbeKind::ModelContext) {
+            Ok(value) => value,
+            Err(error) if stock_catalog_boundary_error(&error) => return Err(error),
+            Err(_) => return Ok(false),
+        };
+        if let Some(supported) = super::model_variants::cached_bundle_context_support(&bundle)? {
+            source.recheck_selected()?;
+            return Ok(supported);
+        }
+        Err(StockCatalogRequired(source).into())
+    }
+}
+
+pub(crate) fn stock_catalog_boundary_error(error: &anyhow::Error) -> bool {
+    error.is::<StockCatalogRequired>() || error.is::<StockCatalogChanged>()
+}
+
+fn selected_cli(deployment: &LocalDeployment) -> Result<VerifiedFile, String> {
+    let bundle: crate::launch::stock::StockBundle = std::fs::read(&deployment.bundle_manifest)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))?;
+    bundle.cli.ok_or_else(|| "the selected native bundle has no CLI to list bundled models".to_string())
+}
+
+fn codex_models(which: Rows<'_>, include_source_details: bool) -> Result<NativeModels, String> {
     let deployment = crate::launch::local_deployment::LocalDeployment::selected()
         .map_err(|error| format!("{error:#}"))?
         .ok_or_else(|| "no local runtime deployment is selected".to_string())?;
-    let bundle_cli = || -> Result<VerifiedFile, String> {
-        let bundle: crate::launch::stock::StockBundle = std::fs::read(&deployment.bundle_manifest)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))?;
-        bundle
-            .cli
-            .ok_or_else(|| "the selected native bundle has no CLI to list bundled models".to_string())
-    };
     if let Some(mut models) = cached_rows(&deployment.native_home, which) {
         // Which deployed native the cache is compared against, and
         // which cached models that native does not bundle.
-        if let Ok(cli) = bundle_cli() {
-            models.source["native"] = native_view(&cli, &deployment.native_home);
-            models.source["notInBundled"] = match bundled_models(&cli, &deployment.native_home) {
-                Ok(bundled) => json!(not_in_bundled(&models.rows, &bundled)),
-                Err(_) => Value::Null,
-            };
+        if include_source_details {
+            if let Ok(cli) = selected_cli(&deployment) {
+                models.source["native"] = native_view(&cli, &deployment.native_home);
+                models.source["notInBundled"] = match bundled_models(&cli, &deployment.native_home) {
+                    Ok(bundled) => json!(not_in_bundled(&models.rows, &bundled)),
+                    Err(_) => Value::Null,
+                };
+            }
         }
         return Ok(models);
     }
-    let cli = bundle_cli()?;
+    let cli = selected_cli(&deployment)?;
     let rows = bundled_models(&cli, &deployment.native_home).map_err(|error| format!("{error:#}"))?;
     Ok(NativeModels {
         rows: select_rows(rows, which),
         source: json!({
             "kind": "nativeBundled",
             "cliSha256": cli.sha256.as_str(),
-            "native": native_view(&cli, &deployment.native_home),
+            "native": if include_source_details { native_view(&cli, &deployment.native_home) } else { Value::Null },
         }),
     })
 }
@@ -274,26 +456,35 @@ pub(crate) fn run_cli(cli: &VerifiedFile, args: &[&str], native_home: &Path, tim
     Ok(out)
 }
 
-static BUNDLED: Mutex<Option<(String, Vec<Value>)>> = Mutex::new(None);
+type BundledCatalogMemo = (VerifiedFile, LaunchFileStamp, Vec<Value>);
+static BUNDLED: Mutex<Option<BundledCatalogMemo>> = Mutex::new(None);
 
-/// `<cli> debug models --bundled`, memoized per CLI digest (the catalog is
-/// compiled into the binary). The CLI is verified before its first run.
+fn cached_bundled_rows(cli: &VerifiedFile, stamp: &LaunchFileStamp) -> anyhow::Result<Option<Vec<Value>>> {
+    let memo = BUNDLED.lock().map_err(|_| anyhow::anyhow!("bundled model cache poisoned"))?;
+    Ok(memo.as_ref().and_then(|(cached, identity, rows)| {
+        (cached == cli && identity == stamp).then(|| rows.clone())
+    }))
+}
+
+/// `<cli> debug models --bundled`, memoized for the verified CLI file.
 pub fn bundled_models(cli: &VerifiedFile, native_home: &Path) -> anyhow::Result<Vec<Value>> {
-    let key = cli.sha256.as_str().to_string();
-    if let Some((cached, rows)) = BUNDLED.lock().map_err(|_| anyhow::anyhow!("bundled model cache poisoned"))?.as_ref() {
-        if *cached == key {
-            return Ok(rows.clone());
-        }
+    let stamp = cli.launch_stamp()?;
+    if let Some(rows) = cached_bundled_rows(cli, &stamp)? {
+        cli.require_launch_stamp(&stamp)?;
+        return Ok(rows);
     }
     cli.validate()?;
+    cli.require_launch_stamp(&stamp)?;
     let out = run_cli(cli, &["debug", "models", "--bundled"], native_home, std::time::Duration::from_secs(15))?;
+    cli.require_launch_stamp(&stamp)?;
     let value: Value = serde_json::from_slice(&out).context("native bundled model list is not JSON")?;
     let rows = value
         .get("models")
         .and_then(Value::as_array)
         .cloned()
         .context("native bundled model list has no models")?;
-    *BUNDLED.lock().map_err(|_| anyhow::anyhow!("bundled model cache poisoned"))? = Some((key, rows.clone()));
+    *BUNDLED.lock().map_err(|_| anyhow::anyhow!("bundled model cache poisoned"))? =
+        Some((cli.clone(), stamp, rows.clone()));
     Ok(rows)
 }
 
@@ -388,4 +579,9 @@ mod tests {
         let models = claude_models(Some("claude-fable-5-1[1m]"));
         assert_eq!(models.rows.last().unwrap()["slug"], "claude-fable-5-1[1m]");
     }
+}
+
+fn antigravity_models() -> NativeModels {
+    let status = crate::runtime::antigravity::cached_status();
+    NativeModels { rows: status["models"].as_array().cloned().unwrap_or_default(), source: json!({"kind":"antigravity","observedAt":status["observedAt"]}) }
 }

@@ -114,9 +114,8 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "cutex/input/list",
 ];
 
-/// Owner dispositions have their own durable per-input identity. They cannot
-/// queue behind a hung native request or consume its request-cache budget.
-pub const SELF_IDEMPOTENT_METHODS:&[&str]=&["cutex/input/dispose","cutex/input/dismiss"];
+/// These commands keep their own durable receipts and bypass the shared request cache.
+pub const SELF_IDEMPOTENT_METHODS:&[&str]=&["cutex/input/dispose","cutex/input/dismiss",super::member_settings::REVERT];
 
 /// Whether a request of `method` is recorded for `requestId` replay.
 /// Unknown methods are recorded (safe default).

@@ -189,7 +189,13 @@ fn kimi_account_profiles_bind_the_account_and_share_one_credential_dir() {
     assert_eq!(profile["runtimeVariants"][0]["id"], "kimi");
     assert_eq!(profile["runtimeVariants"][0]["models"][0]["id"], "kimi-code/kimi-for-coding");
     let rows = profile["runtimeCompatibility"].as_array().unwrap();
-    assert!(rows.iter().filter(|row| row["runtime"] != "kimi").all(|row| row["reason"] == "kimiAccountKimiOnly"), "{rows:?}");
+    let antigravity = rows.iter().find(|row| row["runtime"] == "antigravity")
+        .expect("Antigravity compatibility row");
+    assert_eq!(antigravity["reason"], "antigravitySubscriptionRequired");
+    assert_eq!(antigravity["status"], "unsupported");
+    assert_eq!(antigravity["variantPresent"], false);
+    assert!(rows.iter().filter(|row| row["runtime"] != "kimi" && row["runtime"] != "antigravity")
+        .all(|row| row["reason"] == "kimiAccountKimiOnly"), "{rows:?}");
     assert!(!profile.to_string().contains(FAKE_TOKEN_A));
     // Models resource: the account's catalog.
     let models = crate::profiles::catalog_api::models_resource(&store_account(&id)).unwrap();

@@ -1129,7 +1129,7 @@ impl AppServerRuntimeManager {
 
         let mut options = AppServerClientOptions::new(endpoint.clone());
         // The ACP adapters (DSH, Kimi Code) relay asks to Management clients.
-        if runtime_backend == "dsh" || runtime_backend == "kimi" {
+        if matches!(runtime_backend, "dsh" | "kimi" | "antigravity") {
             options.extra_capabilities.insert("dshInteractiveApprovals".to_string(), Value::Bool(true));
         }
         if runtime_backend == "claude_subscription" {
@@ -1189,6 +1189,11 @@ impl AppServerRuntimeManager {
                 anyhow::bail!(
                     "thread/resume returned {response_thread_id}, expected {expected_thread_id}"
                 );
+            }
+        }
+        if runtime_backend=="host" {
+            if let Some(record)=crate::session::store::shared_session_row(cutex_session_id)? {
+                crate::personal_assistants::write_check::verify_loaded_native_hook(&record,&response_thread_id,&handle)?;
             }
         }
         if let Some(snapshot) = memory_snapshot.filter(|snapshot| developer_instructions.as_ref().is_some_and(|text| text.contains(&snapshot.path))) {
@@ -1439,6 +1444,18 @@ fn run_event_worker(
         };
         match received {
             Ok(Some(mut event)) => {
+                if let AppServerEvent::Notification(notification) = &event {
+                    if notification.method == super::acp_retry::METHOD {
+                        let Some(notice) = super::acp_retry::notification(
+                            notification,
+                            &event_context.runtime_backend,
+                            &event_context.thread_id,
+                        ) else {
+                            continue;
+                        };
+                        event = AppServerEvent::Notification(notice);
+                    }
+                }
                 let split_after = ownership
                     .as_ref()
                     .and_then(super::single_writer::ConnectionOwnership::split_after);

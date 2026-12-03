@@ -6,6 +6,9 @@ use std::path::PathBuf;
 #[cfg(windows)]
 #[path = "runtime_prune_names.rs"]
 mod names_cache;
+#[cfg(windows)]
+#[path = "runtime_prune_windows.rs"]
+mod windows_native;
 pub const UNKNOWN_CLAUDE: &str = "__cutex_unresolved_claude_interpreter__";
 #[path = "runtime_prune_process_diagnostics.rs"]
 mod diagnostics;
@@ -74,10 +77,18 @@ fn windows_arguments(text: &str) -> Vec<String> {
 #[cfg(windows)]
 fn windows_process_paths(
     bytes: &[u8], names: &std::collections::HashSet<String>,
+    references: impl FnMut(Option<crate::runtime::claude::process_receipt::ProcessIdentity>, &[String], &mut Vec<PathBuf>),
+) -> anyhow::Result<ProcessInspection> {
+    windows_process_rows(serde_json::from_slice(bytes)?, names, references)
+}
+
+#[cfg(windows)]
+fn windows_process_rows(
+    processes: Vec<serde_json::Value>,
+    names: &std::collections::HashSet<String>,
     mut references: impl FnMut(Option<crate::runtime::claude::process_receipt::ProcessIdentity>, &[String], &mut Vec<PathBuf>),
 ) -> anyhow::Result<ProcessInspection> {
     use crate::runtime::claude::process_receipt::ProcessIdentity;
-    let processes: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
     super::runtime_prune_inventory::timing::count("processRows", processes.len());
     let mut out = Vec::new();
     let mut unresolved_claude = UnresolvedClaude::default();
@@ -257,6 +268,35 @@ pub(super) fn test_inspection(value: Result<Vec<PathBuf>, String>) -> TestInspec
     }
 }
 
+/// Advisory Windows observations only. Mutating callers always query afresh.
+pub(super) fn preview_processes(targets: &[PathBuf]) -> anyhow::Result<ProcessInspection> {
+    #[cfg(windows)]
+    {
+        use std::{sync::Mutex, time::{Duration, Instant}};
+        const TTL: Duration = Duration::from_secs(3);
+        type Cached = (Vec<PathBuf>, Instant, ProcessInspection);
+        static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+        let mut key = targets.to_vec();
+        key.sort_unstable();
+        key.dedup();
+        if let Ok(cache) = CACHE.lock() {
+            if let Some((saved, observed, snapshot)) = cache.as_ref() {
+                if saved == &key && observed.elapsed() < TTL {
+                    super::runtime_prune_inventory::timing::count("processPreviewCacheHit", 1);
+                    return Ok(snapshot.clone());
+                }
+            }
+        }
+        let snapshot = inspect_processes(targets)?;
+        if let Ok(mut cache) = CACHE.lock() {
+            *cache = Some((key, Instant::now(), snapshot.clone()));
+        }
+        Ok(snapshot)
+    }
+    #[cfg(not(windows))]
+    inspect_processes(targets)
+}
+
 pub fn inspect_processes(targets: &[PathBuf]) -> anyhow::Result<ProcessInspection> {
     #[cfg(test)]
     if let Some(value) = TEST_INSPECTION.with(|slot| slot.borrow().clone()) {
@@ -279,27 +319,7 @@ pub fn inspect_processes(targets: &[PathBuf]) -> anyhow::Result<ProcessInspectio
     drop(discovery);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // One read-only inventory, with no window, no command interpolation and no logged command
-        // lines. Include interpreter arguments: an external Python/Node can run a managed adapter.
-        let mut command = std::process::Command::new("powershell.exe");
-        command
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); @(Get-CimInstance Win32_Process -OperationTimeoutSec 1 -ErrorAction Stop | Select-Object ProcessId,Name,ExecutablePath,CommandLine,@{Name='StartedAt';Expression={$_.CreationDate.ToUniversalTime().ToString('o')}}) | ConvertTo-Json -Compress"])
-            .creation_flags(0x08000000).stdin(std::process::Stdio::null());
-        let cim = super::runtime_prune_inventory::timing::stage("process_cim");
-        let result = bounded_output(command, std::time::Duration::from_secs(2))?;
-        ensure!(result.status.success(), "process inventory unavailable");
-        ensure!(
-            result.stdout.len() <= 16 * 1024 * 1024,
-            "process inventory exceeded budget"
-        );
-        drop(cim);
-        let validation = super::runtime_prune_inventory::timing::stage("filename_validation");
-        let names = names_cache::runtime_names(targets)?;
-        drop(validation);
-        let _receipts = super::runtime_prune_inventory::timing::stage("process_receipts");
-        let inspection = windows_process_paths(&result.stdout, &names, claude_references)?;
+        let inspection = inspect_windows(targets)?;
         out.extend(inspection.paths);
         unresolved_claude = inspection.unresolved_claude;
     }
@@ -326,6 +346,45 @@ pub fn inspect_processes(targets: &[PathBuf]) -> anyhow::Result<ProcessInspectio
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     anyhow::bail!("runtime process inventory unsupported");
     Ok(ProcessInspection { paths: out, unresolved_claude })
+}
+
+
+#[cfg(windows)]
+fn inspect_windows(targets: &[PathBuf]) -> anyhow::Result<ProcessInspection> {
+    use super::runtime_prune_inventory::{budget, timing};
+    let native = timing::stage("process_native");
+    let rows = windows_native::snapshot();
+    drop(native);
+    let validated_names = || {
+        let _validation = timing::stage("filename_validation");
+        names_cache::runtime_names(targets)
+    };
+    if let Ok(rows) = rows {
+        let names = validated_names()?;
+        let receipts = timing::stage("process_receipts");
+        let inspection = windows_process_rows(rows, &names, claude_references);
+        drop(receipts);
+        if inspection.is_ok() {
+            return inspection;
+        }
+    }
+
+    budget::check()?;
+    // Retain the former source for hosts where native process information is
+    // unavailable. Incomplete evidence from both sources still blocks pruning.
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new("powershell.exe");
+    command
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); @(Get-CimInstance Win32_Process -OperationTimeoutSec 2 -ErrorAction Stop | Select-Object ProcessId,Name,ExecutablePath,CommandLine,@{Name='StartedAt';Expression={$_.CreationDate.ToUniversalTime().ToString('o')}}) | ConvertTo-Json -Compress"])
+        .creation_flags(0x08000000).stdin(std::process::Stdio::null());
+    let cim = timing::stage("process_cim");
+    let result = bounded_output(command, std::time::Duration::from_secs(4))?;
+    ensure!(result.status.success(), "process inventory unavailable");
+    drop(cim);
+    let names = validated_names()?;
+    let _receipts = timing::stage("process_receipts");
+    windows_process_paths(&result.stdout, &names, claude_references)
 }
 
 #[cfg(test)]

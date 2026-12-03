@@ -61,6 +61,12 @@ sqlite_domain!(
     "rebuildable advisory submitted-input fingerprints and atomic journal byte checkpoint; included in kit SQLite snapshots; journal remains authoritative"
 );
 sqlite_domain!(
+    MEMBER_SETTINGS_INDEX,
+    "member-settings-index",
+    "runtime/management-v2/member-settings-index.sqlite3",
+    "rebuildable member settings audit projection and atomic journal checkpoint"
+);
+sqlite_domain!(
     REQUEST_IDEMPOTENCY,
     "request-idempotency",
     "runtime/management-v2/request-idempotency.sqlite3",
@@ -72,6 +78,8 @@ sqlite_domain!(PROFILE_QUOTA_NOTES, "profile-quota-notes", "runtime/profile-quot
 sqlite_domain!(SCHEDULES, "schedules", "runtime/schedules/schedules-v1.sqlite3", "owner recurring schedules, occurrence audit and idempotent writes");
 sqlite_domain!(INTERACTION_HISTORY, "interaction-history", "runtime/management-v2/interaction-history/history.sqlite3", "submitted question and approval replies; keyed retention within each session");
 sqlite_domain!(PERSONAL_ASSISTANTS, "personal-assistants", "runtime/personal-assistants/assistants-v1.sqlite3", "assistant bindings, Director requests, confirmations and audit");
+sqlite_domain!(MENTION_GRANTS, "mention-grants", "runtime/mention-grants/mention-grants-v1.sqlite3", "mention grant authority and submission receipts");
+sqlite_domain!(BROWSER_IDENTITIES, "browser-identities", "runtime/browser-identities/directory.sqlite3", "owner browser identity directory, durable deletion fences and peer receipts");
 sqlite_domain!(NAME_TARGET_PINS, "name-target-pins", "runtime/name-target-pins.sqlite3", "immutable action recipient bindings");
 sqlite_domain!(
     INTEGRATION_DEDUPE,
@@ -185,6 +193,7 @@ pub static DOMAINS: &[&TxDomain] = &[
     &INTERACTION_HISTORY,
     &SCHEDULES, // r290 P5 schedules.
     &PERSONAL_ASSISTANTS,
+    &BROWSER_IDENTITIES,
     &OWNER_NOTIFY,
     &APPROVALS,
     &MANAGEMENT_STATE,
@@ -192,7 +201,9 @@ pub static DOMAINS: &[&TxDomain] = &[
     &INPUT_LEDGER,
     &INPUT_DISPOSITIONS,
     &SUBMITTED_INPUT_INDEX,
+    &MEMBER_SETTINGS_INDEX,
     &REQUEST_IDEMPOTENCY,
+    &MENTION_GRANTS,
     &NAME_TARGET_PINS,
     &PAN,
     &PROFILE_QUOTA_NOTES, // r290 P12.

@@ -682,6 +682,35 @@
         }
       ]
     },
+    "agentAvatarPicture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "value", "version"],
+      "properties": {
+        "kind": { "const": "picture" },
+        "value": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "version": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "agentAvatarProxyQuery": {
+      "description": "Capability peer-agent-avatar-pictures. GET /v2/peers/{peerId}/agents/{id}/avatar requires the version from the current peer directory and returns raw image bytes with that version as the ETag.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version"],
+      "properties": {
+        "version": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "agentAvatarPeerResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "contentType", "data"],
+      "properties": {
+        "version": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "contentType": { "enum": ["image/png", "image/jpeg", "image/webp"] },
+        "data": { "type": "string", "minLength": 1, "maxLength": 87384, "contentEncoding": "base64" }
+      }
+    },
     "agents": {
       "type": "object",
       "required": [
@@ -709,6 +738,9 @@
             "properties": {
               "cutexSessionId": {
                 "type": "string"
+              },
+              "avatarPicture": {
+                "oneOf": [{ "$ref": "#/$defs/agentAvatarPicture" }, { "type": "null" }]
               },
               "name": {
                 "type": [

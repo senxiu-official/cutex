@@ -19,6 +19,11 @@ fn context() -> crate::management::server::ManagementRequestContext {
         adopt_saved_native: |_, _| panic!("unused"),
         review_agent_archive: |_, _| panic!("unused"),
         owner_archive_action: |_, _| panic!("unexpected permanent archive"),
+        settle_project_helper_archive: |_, _| panic!("unexpected helper settlement"),
+        prepare_pa_project_director: |_, _| panic!("unexpected PA project Director preparation"),
+        plan_pa_project_director: |_, _, _, _| panic!("unexpected PA project Director planner"),
+        execute_pa_self_effect: |_| panic!("unexpected PA self effect"),
+        settle_pa_self_action: |_,_,_,_,_| panic!("unexpected PA self settlement"),
         execute_agent_archive: |_, _| panic!("unused"),
         durable_agent_candidates: |_| panic!("unused"),
         import_durable_agent: |_, _| panic!("unused"),
@@ -50,6 +55,7 @@ fn context() -> crate::management::server::ManagementRequestContext {
         read_management_project: |_, _| panic!("unused"),
         update_management_project_presentation: |_, _| panic!("unused"),
         execute_management_operator_action: |_, _| panic!("unused"),
+        execute_personal_assistant_project_lifecycle: |_, _| panic!("unexpected PA lifecycle effect"),
         execute_management_project_mutation: |principal, request| {
             provider().execute_project_mutation_for_management(principal, request)
         },

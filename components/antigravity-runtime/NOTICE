@@ -1,0 +1,5 @@
+cutex Antigravity adapter
+
+Copyright the cutex contributors. Includes cutex's shared ACP runtime and
+projection code from the Kimi adapter, adapted for Google's ACP implementation.
+Antigravity, agy, Node and the external ws package are not distributed here.

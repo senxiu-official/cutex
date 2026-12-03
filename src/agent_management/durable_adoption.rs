@@ -163,9 +163,54 @@ impl AgentManagementProvider {
             "absolute native cwd required"
         );
         let import_action = AgentActionId::new(format!("{}-import", request.action_id))?;
+        let requested_profile = request
+            .creation_defaults
+            .as_ref()
+            .map(|defaults| defaults.profile.clone())
+            .or_else(|| source_profile.filter(|p| !p.trim().is_empty()).map(str::to_owned));
+        let seed = crate::session::service::CutexSessionEnsureSeed {
+            host_id: host.into(),
+            cwd: request.cwd.clone(),
+            profile: requested_profile.clone(),
+        };
         let mut adopted = {
-            let _mutation = self.store().lock_mutations()?;
+            let _locks = self.fence_locks("saved native adoption")?.register(self.store());
             let roster = self.store().snapshot()?;
+            let read_evidence = || crate::session::store::adoption_evidence_at(
+                path, &request.native_id, request.action_id.as_str(),
+            );
+            let initial = match read_evidence()? {
+                Some(initial) if crate::launch::local_deployment::LocalDeployment::selected()?.is_some() => Some(initial),
+                _ => None,
+            };
+            let prepared = if let Some(mut initial) = initial {
+                let observed = initial.sessions.clone();
+                let key = crate::session::service::ensure_cutex_session_record_for_user_id(
+                    &mut initial, &request.native_id, seed.clone(),
+                )?;
+                let mut candidate = initial.sessions[&key].clone();
+                if let Some(defaults) = &request.creation_defaults {
+                    apply_creation_defaults(&mut candidate, defaults)?;
+                } else if candidate.profile.is_none() {
+                    candidate.profile = requested_profile.clone();
+                }
+                if request.session_only {
+                    candidate.agent_enabled = false;
+                    candidate.registration_class = crate::agent_bus::model::AgentRegistrationClass::LocalOnly;
+                    if let Some(source) = fork_source {
+                        crate::session::fork::inherit_fork_preferences(source, &mut candidate);
+                    }
+                }
+                self.prepare_stock_probes(
+                    |catalog| crate::launch::stock::migration_configuration(&candidate, catalog).map(drop),
+                    || {
+                        Ok(read_evidence()?.is_some_and(|latest| latest.sessions == observed))
+                    },
+                )?
+            } else {
+                None
+            };
+            let catalog = crate::profiles::native_models::StockCatalogRead::Locked(prepared.as_ref());
             crate::session::store::with_locked_session_store(path, |sessions| {
                 if let Some(receipt) = sessions
                     .human_adoption_receipts
@@ -178,14 +223,6 @@ impl AgentManagementProvider {
                     return Ok(receipt.clone());
                 }
                 anyhow::ensure!(!sessions.sessions.values().any(|r| r.codex_session_id.as_deref() == Some(request.native_id.as_str()) && (r.registration_class == crate::agent_bus::model::AgentRegistrationClass::Persistent || r.is_retired())), "native identity already has a managed record; use existing Agent/import/Restore");
-                let requested_profile = request
-                    .creation_defaults
-                    .as_ref()
-                    .map(|defaults| defaults.profile.clone())
-                    .or_else(|| source_profile.filter(|p| !p.trim().is_empty()).map(str::to_owned));
-                let seed = crate::session::service::CutexSessionEnsureSeed {
-                    host_id: host.into(), cwd: request.cwd.clone(), profile: requested_profile.clone(),
-                };
                 // The record exists (possibly already, unmanaged) and carries the
                 // requested profile / model / permissions before deployment
                 // adoption validates its configuration against them.
@@ -206,7 +243,7 @@ impl AgentManagementProvider {
                 let key = if request.session_only {
                     key
                 } else {
-                    crate::session::service::adopt_cutex_session_from(
+                    crate::session::service::adopt_cutex_session_from_with_catalog(
                         sessions, &request.native_id, seed,
                         crate::session::service::CutexSessionAdoptOptions {
                             display_name: Some(request.formal_name.as_str()),
@@ -215,6 +252,7 @@ impl AgentManagementProvider {
                             reasoning_defaults: None,
                         },
                         history_home,
+                        catalog,
                     )?.key
                 };
                 anyhow::ensure!(
@@ -243,7 +281,7 @@ impl AgentManagementProvider {
                 if request.session_only {
                     crate::launch::local_deployment::LocalDeployment::selected()?
                         .ok_or_else(|| anyhow::anyhow!("Local runtime deployment required"))?
-                        .adopt_from(&mut candidate, sessions, history_home)?;
+                        .adopt_from_with_catalog(&mut candidate, sessions, history_home, catalog)?;
                     candidate.bump_durable_revision()?;
                     sessions.sessions.insert(candidate.cutex_session_id.clone(), candidate.clone());
                 }
@@ -373,7 +411,7 @@ mod tests {
                 permissions: None,
             }),
             action_id: AgentActionId::new("creation-effort-replay").unwrap(),
-            native_id: "00000000-0000-7000-8000-000000000001".into(),
+            native_id: uuid::Uuid::now_v7().to_string(),
             cwd: ".".into(),
             formal_name: "Creation effort".into(),
         };
@@ -381,7 +419,7 @@ mod tests {
         let creation_reasoning_resolution =
             take_creation_reasoning_resolution(&mut receipt_request);
         let mut record = crate::session::model::CutexSessionRecord::new(
-            "cutex.00000000-0000-7000-8000-000000000002".into(),
+            format!("cutex.{}", uuid::Uuid::now_v7()),
             Some(request.native_id.clone()), "test".into(), request.cwd.clone(), None,
         ).unwrap();
         apply_creation_defaults(&mut record, request.creation_defaults.as_ref().unwrap()).unwrap();

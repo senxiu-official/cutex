@@ -54,6 +54,7 @@ struct Envelope {
 #[serde(deny_unknown_fields)]
 struct SlugArgs {
     slug: String,
+    reason: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -929,12 +930,12 @@ pub fn handle_with_policy(
             // run covers its restarts), so no approval; ownership as for
             // update / unregister. The supervisor (Management serve) restarts
             // it on its next pass, about a second later.
-            let SlugArgs { slug } = match serde_json::from_value(args) {
+            let SlugArgs { slug, reason } = match serde_json::from_value(args) {
                 Ok(args) => args,
                 Err(error) => return parse_error(error),
             };
             match super::authority::commit(caller, policy.revalidate_authority, |fresh| {
-                store.request_restart(&slug, fresh)
+                store.request_restart_with_reason(&slug, fresh, reason.as_deref())
             }) {
                 Ok(record) => {
                     after_change();
@@ -945,10 +946,13 @@ pub fn handle_with_policy(
             }
         }
         "unregister" => {
-            let SlugArgs { slug } = match serde_json::from_value(args) {
+            let SlugArgs { slug, reason } = match serde_json::from_value(args) {
                 Ok(args) => args,
                 Err(error) => return parse_error(error),
             };
+            if let Err(error) = super::change_notice::validate_reason(reason.as_deref()) {
+                return rejected(error);
+            }
             let mut notes = Vec::new();
             let expected = match store.get(&slug) {
                 Ok(record) => record,
@@ -958,7 +962,7 @@ pub fn handle_with_policy(
                 return refusal;
             }
             match super::authority::commit(caller, policy.revalidate_authority, |fresh| {
-                store.remove_if_unchanged(&slug, fresh, &expected)
+                store.remove_if_unchanged_with_reason(&slug, fresh, &expected, reason.as_deref())
             }) {
                 Ok(_) => {
                     after_change();
@@ -980,12 +984,16 @@ pub fn handle_with_policy(
                 owner: mine.then(|| cutex_session_id.clone()),
                 ..Default::default()
             };
+            // This expands list visibility only. Never substitute a selected
+            // project into Caller: may_manage and redaction keep their authority.
+            let pa_projects = crate::personal_assistants::resource_access::projects(cutex_session_id);
             let services: Vec<Value> = list_views(&registry, &snapshots(store), &filter)
                 .into_iter()
                 .filter_map(|view| {
                     let record = registry.services.get(view["slug"].as_str()?)?;
                     let manage = may_manage(record, caller);
-                    (manage || policy.visible(cutex_session_id, record)).then(|| {
+                    let pa_read = record.project_id.as_ref().is_some_and(|project| pa_projects.contains(project));
+                    (manage || policy.visible(cutex_session_id, record) || pa_read).then(|| {
                         let mut view = redact_for(caller, record, view);
                         view["youMayManage"] = json!(manage);
                         view

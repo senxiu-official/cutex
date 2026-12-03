@@ -18,6 +18,182 @@ use std::{
 const ROOT: &str = "access-http-test-root-credential";
 
 #[test]
+fn owner_image_history_projects_only_the_bound_owner_item() {
+    use crate::management::v2::{owner_images,user_input::{self,InputDelivery}};
+    let _lock = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    let path = instance.root.join("source.gif");
+    std::fs::write(&path,b"GIF89aone").unwrap();
+    let input = user_input::UserInputSubmitParams {
+        client_user_message_id:"img-msg".into(),origin:user_input::UserInputOrigin {
+            kind:user_input::UserInputOriginKind::Android,client_id:"client".into()
+        },strategy:user_input::UserInputStrategy::Auto,
+        input:vec![json!({"type":"text","text":"see"}),json!({"type":"localImage","path":path})],
+        interrupt_send:None,expected_turn_id:None,join_delegation:None,
+    };
+    let session = "cutex.img-history";
+    let repo = user_input::user_input_repository().unwrap();
+    repo.register_identity_and_images(session,&input,true,||Ok(None)).unwrap();
+    let dir = crate::config::paths::runtime_dir().unwrap().join("owner-image-forward");
+    crate::management::client_tokens::ensure_private_dir(&dir).unwrap();
+    let mut db = rusqlite::Connection::open(dir.join("images.sqlite3")).unwrap();
+    let refs = owner_images::stage(&mut db,session,"img-msg",&user_input::input_identity_sha256(&input).unwrap(),
+        &["project".into()],&input.input).unwrap();
+    assert_eq!(refs[0]["inputIndex"],1);
+    assert_eq!(refs[0]["size"],9);
+    let accepted = InputDelivery::Accepted { thread_id:"thread".into(),turn_id:Some("turn".into()),
+        accepted_at:chrono::Utc::now().to_rfc3339() };
+    assert!(repo.set_delivery(session,"img-msg",None,Some(accepted)).unwrap());
+    let item = json!({"type":"userMessage","clientId":"img-msg"});
+    let mut native = json!({"result":{"thread":{"id":"thread","turns":[
+        {"id":"turn","items":[item,{"type":"agentMessage","clientId":"img-msg"}]},
+        {"id":"wrong-turn","items":[item]}]}}});
+    owner_images::annotate_history(session,&mut native).unwrap();
+    let turns = native.pointer("/result/thread/turns").unwrap();
+    assert_eq!(turns[0]["items"][0]["attachmentRefs"],json!(refs));
+    assert!(turns[0]["items"][1].get("attachmentRefs").is_none());
+    assert!(turns[1]["items"][0].get("attachmentRefs").is_none());
+}
+
+#[test]
+fn received_image_http_requires_owner_and_same_recipient_persisted_image() {
+    let _lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let session = "cutex.00000000-0000-0000-0000-0000000000a7";
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    let path = format!("/v2/sessions/{session}/received-images/{uuid}");
+    let reference = format!("cutex:attachment/{uuid}");
+    let bytes = b"GIF89aone";
+    let digest = crate::asks::sha256_hex(bytes);
+    let root = crate::launch::stock::ExternalInputBinding::image_snapshot_root(session).unwrap();
+    let snapshot = root.join(format!("{digest}.gif"));
+    crate::config::atomic::write_private_bytes_atomic(&snapshot,bytes).unwrap();
+    let parent = crate::config::paths::runtime_dir().unwrap().join("owner-image-forward");
+    let db = rusqlite::Connection::open(parent.join("images.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE image_message_modes(recipient,sender,message,refs,images);
+        CREATE TABLE image_ask_history(recipient,sender,message,thread,digest,images,persisted);").unwrap();
+    db.execute("INSERT INTO image_message_modes VALUES (?1,'director','ask',?2,1)",
+        rusqlite::params![session,json!([reference]).to_string()]).unwrap();
+    let images = json!([{"attachmentRef":reference,"mime":"image/gif","size":bytes.len(),
+        "sha256":digest,"localPath":snapshot,"origin":{"kind":"owner","sessionId":"director","messageId":"owner-msg"}}]);
+    db.execute("INSERT INTO image_ask_history VALUES (?1,'director','ask','thread','digest',?2,0)",
+        rusqlite::params![session,images.to_string()]).unwrap();
+    assert_eq!(exchange_raw("GET",&path,Some(ROOT),&Value::Null,"").0,404);
+    db.execute("UPDATE image_ask_history SET persisted=1",[]).unwrap();
+    let (status,head,body) = exchange_raw("GET",&path,Some(ROOT),&Value::Null,"");
+    assert_eq!(status,200,"{}",String::from_utf8_lossy(&body));
+    assert_eq!(body,bytes);
+    assert!(head.contains("Content-Type: image/gif"));
+    let other = path.replace(session,"cutex.00000000-0000-0000-0000-0000000000a8");
+    assert_eq!(exchange_raw("GET",&other,Some(ROOT),&Value::Null,"").0,404);
+    let outsider = UserStore::open_default().unwrap().create_user("Reader",None,Grant::default(),"root").unwrap();
+    let token = ClientTokenStore::open_default().unwrap().issue("reader").unwrap();
+    UserStore::open_default().unwrap().bind_token(&token.token_id,Some(&outsider.id),"root").unwrap();
+    assert_eq!(exchange_raw("GET",&path,Some(&token.token),&Value::Null,"").0,404);
+}
+
+#[test]
+fn session_avatar_picture_reads_respect_session_scope_and_owner_write() {
+    use std::io::Cursor;
+    const ID: &str = "cutex.00000000-0000-0000-0000-0000000000a7";
+    const PATH: &str = "/v2/sessions/cutex.00000000-0000-0000-0000-0000000000a7/avatar";
+
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    let mut buffer = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(32, 32).write_to(&mut buffer, image::ImageFormat::Png).unwrap();
+    let bytes = buffer.into_inner();
+    let version = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&bytes))
+    };
+    let mut record = crate::session::model::CutexSessionRecord::new(
+        ID.into(), None, crate::platform::host::current_host_name(),
+        instance.root.to_string_lossy().into_owned(), None,
+    ).unwrap();
+    record.agent_enabled = true;
+    record.registration_class = crate::agent_bus::model::AgentRegistrationClass::Persistent;
+    record.avatar_picture_sha256 = Some(version.clone());
+    let mut sessions = crate::session::model::CutexSessionStore::default();
+    sessions.sessions.insert(ID.into(), record);
+    let path = crate::config::paths::config_dir().unwrap().join(crate::management::v2::session_avatars::DIR).join(&version);
+    crate::config::atomic::write_private_bytes_atomic(&path, &bytes).unwrap();
+    crate::session::store::save_cutex_session_store(&sessions).unwrap();
+
+    let users = UserStore::open_default().unwrap();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let issue = |name: &str, grant| {
+        let user = users.create_user(name, None, grant, "root").unwrap();
+        let token = tokens.issue(name).unwrap();
+        users.bind_token(&token.token_id, Some(&user.id), "root").unwrap();
+        token.token
+    };
+    let reader = issue("Picture reader", Grant { standalone_agents: [ID.into()].into(), ..Grant::default() });
+    let outsider = issue("Outside picture", Grant::default());
+    assert_eq!(exchange("GET", PATH, None, &Value::Null).0, 401);
+    assert_eq!(exchange("PUT", PATH, None, &Value::Null).0, 401);
+    assert_eq!(exchange("GET", PATH, Some(&outsider), &Value::Null).0, 404);
+    assert_eq!(exchange("PUT", PATH, Some(&reader), &Value::Null).0, 403);
+    let path = format!("{PATH}?version={version}");
+    crate::management::v2::schema_export::assert_valid("sessions", "avatar", &json!({
+        "kind":"picture", "value":version, "version":version,
+    }));
+    let (status, headers, result) = exchange_raw("GET", &path, Some(&reader), &Value::Null, "");
+    assert_eq!((status, result), (200, bytes));
+    assert!(headers.contains(&format!("ETag: \"{version}\"")));
+    assert!(headers.contains("Content-Type: image/png"));
+    let (status, _, result) = exchange_raw("GET", &path, Some(&reader), &Value::Null,
+        &format!("If-None-Match: \"{version}\"\r\n"));
+    assert_eq!((status, result), (304, Vec::new()));
+    assert_eq!(exchange_raw("GET", &path, Some(&reader), &Value::Null, "If-None-Match: *\r\n").0, 304);
+    assert_eq!(exchange("GET", &format!("{PATH}?version={}", "0".repeat(64)), Some(ROOT), &Value::Null).0, 404);
+
+    let ctx = p2_context();
+    let read_session = |headers: &str| {
+        let (status, _, body) = exchange_with(ctx, "GET", &format!("/v2/sessions/{ID}"),
+            Some(&reader), vec![], "application/json", headers);
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, 200, "{value}");
+        value
+    };
+    let legacy = read_session("");
+    assert_eq!(legacy["avatar"], Value::Null);
+    assert!(legacy.get("avatarPicture").is_none());
+    let capable = read_session("X-Cutex-Session-Avatar-Pictures: 1\r\n");
+    assert_eq!(capable["avatar"]["version"], version);
+    assert_eq!(capable.get("avatarFallback"), Some(&Value::Null));
+}
+
+#[test]
+fn owner_fork_and_revert_refuse_unavailable_obligations_for_an_imported_native_session() {
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    let id = "cutex.00000000-0000-0000-0000-0000000000f1";
+    let mut record = crate::session::model::CutexSessionRecord::new(id.into(),
+        Some("imported-native-thread".into()), crate::platform::host::current_host_name(),
+        instance.root.to_string_lossy().into_owned(), None).unwrap();
+    record.agent_enabled = false;
+    record.registration_class = crate::agent_bus::model::AgentRegistrationClass::Persistent;
+    let mut sessions = crate::session::model::CutexSessionStore::default();
+    sessions.sessions.insert(id.into(), record);
+    crate::session::store::save_cutex_session_store(&sessions).unwrap();
+    for (method, params) in [("cutex/session/fork", json!({})),
+        ("cutex/session/history/revert", json!({"beforeTurnId":"turn-1"}))] {
+        let path = format!("/v2/sessions/{id}/cutex/requests");
+        let body = json!({"requestId":format!("gate-{}",uuid::Uuid::new_v4()),"method":method,"params":params});
+        // Both mutation callbacks panic: the gate must fail before native IO.
+        let (status, _, bytes) = crate::asks::lifecycle::with_unavailable_store(||
+            exchange_with(p2_context(), "POST", &path, Some(ROOT), body.to_string().into_bytes(), "application/json", ""));
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 503, "{method}: {result}");
+        assert_eq!(result["error"]["code"], "persistence_unavailable");
+        assert_eq!(result["error"]["retryable"], true);
+        assert!(result["error"]["message"].as_str().unwrap().contains("ask store is unavailable"));
+        assert_eq!(result["error"]["details"]["store"], "asks");
+    }
+}
+
+#[test]
 fn interaction_history_http_reads_submitted_replies_after_disconnect_with_session_scope() {
     use crate::app_server::manager::AppServerManagedRuntimeStatus;
     use crate::management::server::ManagementNativeForwardError;
@@ -292,7 +468,7 @@ fn path_reapproval_requires_full_owner_and_persists_a_fresh_snapshot() {
     // A valid ordinary Management/Agent Bus bridge bearer is insufficient,
     // even though that same bearer can read a normal bridge resource.
     const BUS: &str = "valid-agent-bus-bridge-credential";
-    let bus_call = |method: &str, path: &str| exchange_with_tokens(context(), method, path, Some(BUS), b"{}".to_vec(), "application/json", "", Some(BUS));
+    let bus_call = |method: &str, path: &str| exchange_with_tokens(context(), method, path, Some(BUS), b"{}".to_vec(), "application/json", "", (Some(BUS), Some(ROOT)));
     assert_eq!(bus_call("GET", "/v2/capabilities").0, 200);
     assert_eq!(bus_call("POST", &path).0, 403);
     assert!(crate::session::store::load_cutex_session_store().unwrap().sessions[&id].creator_path_snapshot.is_none());
@@ -475,6 +651,27 @@ fn feature_profiles_http_is_owner_only_and_never_projects_credentials() {
     assert!(!ordinary.to_string().contains("Rewrite provider"));
     let capability = exchange("GET", "/v2/capabilities", Some(ROOT), &json!({})).1;
     assert_eq!(capability["features"]["featureProfiles"], true);
+    assert_eq!(capability["features"]["featureProfileTestV1"], true);
+    let test_path = feature_profiles::TEST_PATH;
+    let saved = json!({"profileId":id});
+    assert_eq!(exchange("POST", test_path, None, &saved).0, 401);
+    assert_eq!(exchange("POST", test_path, Some(&member_token.token), &saved).0, 403);
+    assert_eq!(exchange("POST", test_path, Some(&narrowed.token), &saved).0, 403);
+    assert_eq!(exchange("GET", test_path, Some(ROOT), &json!({})).0, 405);
+    let mixed = json!({"profileId":id, "draft":{"apiKey":"synthetic-invalid-key"}});
+    let (status, error) = exchange("POST", test_path, Some(ROOT), &mixed);
+    assert_eq!(status, 400, "{error}");
+    assert!(!error.to_string().contains("synthetic-invalid-key"));
+    let draft = json!({"draft":{
+        "protocol":"openaiResponses", "baseUrl":"http://example.invalid/v1",
+        "model":"fixture", "apiKey":"synthetic-invalid-key"
+    }});
+    let (status, tested) = exchange("POST", test_path, Some(ROOT), &draft);
+    assert_eq!(status, 200, "{tested}");
+    assert_eq!(tested["error"]["class"], "badEndpoint");
+    assert_valid("feature-profiles", "testResult", &tested);
+    assert!(!tested.to_string().contains("synthetic-invalid-key"));
+
 
     let (status, patched) = exchange("PATCH", &item, Some(ROOT), &json!({"quotaType":"periodicAllowance"}));
     assert_eq!(status, 200, "{patched}");
@@ -492,6 +689,76 @@ fn feature_profiles_http_is_owner_only_and_never_projects_credentials() {
     assert_valid("feature-profiles", "deleted", &deleted);
     assert_eq!(exchange("GET", &item, Some(ROOT), &json!({})).0, 404);
     assert!(feature_profiles::provider(id).unwrap().is_none());
+    assert_eq!(exchange("POST", test_path, Some(ROOT), &saved).0, 404);
+}
+
+#[test]
+fn structured_text_rewrite_templates_are_full_owner_configuration() {
+    use crate::management::v2::schema_export::assert_valid;
+
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let users = UserStore::open_default().unwrap();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let narrowed = tokens.issue_scoped("rewrite-read", crate::management::client_tokens::DeviceScope::Read).unwrap();
+    users.bind_token(&narrowed.token_id, Some(OWNER), "root").unwrap();
+    let path = "/v2/text-rewrite/templates";
+    let global = "/v2/text-rewrite/route";
+    let correction = "/v2/text-rewrite/templates/grammar-correction-v1";
+    assert_eq!(exchange("GET", path, None, &json!({})).0, 401);
+    assert_eq!(exchange("GET", path, Some(&narrowed.token), &json!({})).0, 403);
+    assert_eq!(exchange("GET", global, None, &json!({})).0, 401);
+    assert_eq!(exchange("PATCH", global, Some(&narrowed.token), &json!({})).0, 403);
+    let (status, global_view) = exchange("GET", global, Some(ROOT), &json!({}));
+    assert_eq!(status, 200);
+    assert_valid("text-rewrite-v2", "globalRoute", &global_view);
+    let (status, default) = exchange("GET", path, Some(ROOT), &json!({}));
+    assert_eq!(status, 200, "{default}");
+    assert_valid("text-rewrite-v2", "templates", &default);
+    assert_eq!(default["templates"].as_array().unwrap().len(), 1);
+    let built_in = &default["templates"][0];
+    assert_eq!(built_in["id"], "grammar-correction-v1");
+    assert_eq!(built_in["builtIn"], true);
+    assert_eq!(built_in["kind"], "correction");
+    assert_eq!(built_in["name"], "语法纠错");
+    assert_eq!(built_in["route"], json!({"mode":"agent","model":null,"fallback":[]}));
+    let prompt = built_in["prompt"].as_str().unwrap();
+    for requirement in ["Never translate", "smallest necessary edits", "Leave protected spans unchanged"] {
+        assert!(prompt.contains(requirement), "{requirement}");
+    }
+
+    let route = json!({"mode":"agent","model":"strong-model","fallback":[]});
+    assert_valid("text-rewrite-v2", "globalRoutePatch", &json!({"route":route}));
+    assert_eq!(exchange("PATCH", correction, Some(ROOT), &json!({"prompt":"no"})).0, 409);
+    assert_eq!(exchange("DELETE", correction, Some(ROOT), &json!({})).0, 409);
+    let (status, saved) = exchange("PATCH", correction, Some(ROOT), &json!({"route":route}));
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(saved["template"]["route"], route);
+    let (_, reset) = exchange("PATCH", correction, Some(ROOT), &json!({"route":null}));
+    assert!(reset["template"]["route"]["model"].is_null());
+
+    let create = json!({"kind":"correction","name":"French","prompt":"Fix grammar only","route":{"mode":"agent"}});
+    assert_valid("text-rewrite-v2", "create", &create);
+    let (status, created) = exchange("POST", path, Some(ROOT), &create);
+    assert_eq!(status, 201, "{created}");
+    assert_valid("text-rewrite-v2", "detail", &created);
+    let id = created["template"]["id"].as_str().unwrap();
+    let item = format!("{path}/{id}");
+    let (status, renamed) = exchange("PATCH", &item, Some(ROOT), &json!({"name":"French practice"}));
+    assert_eq!(status, 200, "{renamed}");
+    let (_, list) = exchange("GET", path, Some(ROOT), &json!({}));
+    assert_eq!(list["templates"][1]["name"], "French practice");
+    let (status, deleted) = exchange("DELETE", &item, Some(ROOT), &json!({}));
+    assert_eq!(status, 200, "{deleted}");
+    assert_valid("text-rewrite-v2", "deleted", &deleted);
+
+    let request = json!({"templateId":id,"uiLanguage":"zh-CN","text":"fixture"});
+    assert_valid("text-rewrite-v2", "request", &request);
+    let (status, result) = exchange("POST", "/v2/text-rewrite/structured", Some(ROOT), &request);
+    assert_eq!((status, code(&result)), (404, "rewrite_template_not_found"));
+    let capability = exchange("GET", "/v2/capabilities", Some(ROOT), &json!({})).1;
+    assert_eq!(capability["features"]["textRewriteV2"], true);
+    assert_eq!(capability["features"]["textRewriteGlobalRoute"], true);
 }
 
 #[test]
@@ -761,6 +1028,11 @@ fn context() -> ManagementRequestContext {
         adopt_saved_native: |_, _| panic!("unexpected native adoption"),
         review_agent_archive: |_, _| panic!("unexpected archive review"),
         owner_archive_action: |_, _| panic!("unexpected permanent archive"),
+        settle_project_helper_archive: |_, _| panic!("unexpected helper settlement"),
+        prepare_pa_project_director: |_, _| panic!("unexpected PA project Director preparation"),
+        plan_pa_project_director: |_, _, _, _| panic!("unexpected PA project Director planner"),
+        execute_pa_self_effect: |_| panic!("unexpected PA self effect"),
+        settle_pa_self_action: |_,_,_,_,_| panic!("unexpected PA self settlement"),
         execute_agent_archive: |_, _| panic!("unexpected archive"),
         durable_agent_candidates: |_| panic!("unexpected agent candidates"),
         import_durable_agent: |_, _| panic!("unexpected agent import"),
@@ -792,6 +1064,7 @@ fn context() -> ManagementRequestContext {
         read_management_project: |_, _| panic!("unexpected project read"),
         update_management_project_presentation: |_, _| panic!("unexpected project update"),
         execute_management_operator_action: |_, _| panic!("unexpected operator action"),
+        execute_personal_assistant_project_lifecycle: |_, _| panic!("unexpected PA lifecycle effect"),
         execute_management_project_mutation: |_, _| panic!("unexpected project mutation"),
         create_human_agent: |_, _| panic!("unexpected agent create"),
         create_human_session: |_, _| panic!("unexpected session create"),
@@ -869,7 +1142,7 @@ fn exchange_with(
     content_type: &str,
     extra: &str,
 ) -> (u16, String, Vec<u8>) {
-    exchange_with_tokens(context, method, path, bearer, body, content_type, extra, None)
+    exchange_with_tokens(context, method, path, bearer, body, content_type, extra, (Some(ROOT), Some(ROOT)))
 }
 
 fn exchange_with_tokens(
@@ -880,7 +1153,7 @@ fn exchange_with_tokens(
     body: Vec<u8>,
     content_type: &str,
     extra: &str,
-    bridge_token: Option<&str>,
+    credentials: (Option<&str>, Option<&str>),
 ) -> (u16, String, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -919,7 +1192,8 @@ fn exchange_with_tokens(
     crate::http::server::set_keep_alive(crate::http::server::KeepAlive::Off);
     crate::http::server::set_extra_response_headers(String::new());
     crate::http::server::set_accept_gzip(false);
-    let handled = handle_management_request(&mut server, bridge_token, Some(ROOT), context);
+    let (ordinary, root) = credentials;
+    let handled = handle_management_request(&mut server, ordinary, root, context);
     listeners::set_current_connection(None);
     listeners::set_current_client_token(None);
     crate::management::users::set_current_principal(None);
@@ -930,6 +1204,108 @@ fn exchange_with_tokens(
     let headers = std::str::from_utf8(&response[..split]).unwrap();
     let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
     (status, headers.to_string(), response[split + 4..].to_vec())
+}
+
+#[test]
+fn management_v2_without_credentials_denies_every_generic_route_family() {
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let routes = [
+        ("GET", "/v2/capabilities"),
+        ("GET", "/v2/sessions"),
+        ("GET", "/v2/sessions/page"),
+        ("GET", "/v2/sessions/changes"),
+        ("GET", "/v2/sessions/cutex.fixture"),
+        ("GET", "/v2/sessions/cutex.fixture/bootstrap"),
+        ("GET", "/v2/sessions/cutex.fixture/history/interactions"),
+        ("GET", "/v2/sessions/cutex.fixture/server-requests"),
+        ("GET", "/v2/events"),
+        ("GET", "/v2/events/stream"),
+        ("GET", "/v2/summary"),
+        ("GET", "/v2/summary/events"),
+        ("GET", "/v2/projects/fixture/events"),
+        ("GET", "/v2/projects/fixture/events/stream"),
+        ("GET", "/v2/projects/fixture/background"),
+        ("GET", "/v2/attention"),
+        ("POST", "/v2/attention/read"),
+        ("POST", "/v2/attention/dismiss"),
+        ("POST", "/v2/summary/read"),
+        ("GET", "/v2/notifications/states"),
+        ("GET", "/v2/notifications/outbound"),
+        ("GET", "/v2/notifications/deliveries"),
+        ("GET", "/v2/notifications/session"),
+        ("POST", "/v2/notifications/ack"),
+        ("POST", "/v2/notifications/outbound"),
+        ("POST", "/v2/notifications/test"),
+        ("POST", "/v2/notifications/retry"),
+        ("POST", "/v2/notifications/session"),
+        ("POST", "/v2/sessions/cutex.fixture/app-server/requests"),
+        ("POST", "/v2/sessions/cutex.fixture/app-server/server-request-responses"),
+        ("POST", "/v2/sessions/cutex.fixture/cutex/requests"),
+        ("GET", "/v2/host"),
+        ("POST", "/v2/agent-management/actions"),
+    ];
+    for credential in [None, Some(""), Some(" \t ")] {
+        for (method, path) in routes {
+            let (status, _, body) = exchange_with_tokens(
+                context(), method, path, None, b"{}".to_vec(), "application/json", "",
+                (credential, credential),
+            );
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!((status, code(&value)), (401, "unauthorized"), "{method} {path}");
+        }
+    }
+
+    for (path, credentials) in [
+        ("/v2/capabilities", (None, Some(ROOT))),
+        ("/v2/host", (Some(ROOT), None)),
+    ] {
+        let (status, _, _) = exchange_with_tokens(
+            context(), "GET", path, Some(ROOT), vec![], "application/json", "", credentials,
+        );
+        assert_eq!(status, 401, "{path}");
+    }
+    for (method, path, expected) in [
+        ("GET", "/", 200),
+        ("OPTIONS", "/v2/capabilities", 204),
+        ("POST", "/v2/pair", 400),
+    ] {
+        let (status, _, _) = exchange_with_tokens(
+            context(), method, path, None, b"{}".to_vec(), "application/json", "",
+            (None, None),
+        );
+        assert_eq!(status, expected, "{method} {path}");
+    }
+}
+
+#[test]
+fn management_v2_accepts_configured_root_and_scoped_paired_devices() {
+    use crate::management::client_tokens::DeviceScope;
+
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    for path in ["/v2/capabilities", "/v2/host"] {
+        let (status, _) = exchange("GET", path, Some(ROOT), &json!({}));
+        assert_eq!(status, 200, "{path}");
+        for bearer in [None, Some("fixture-unrecognized-bearer")] {
+            assert_eq!(exchange("GET", path, bearer, &json!({})).0, 401, "{path}");
+        }
+    }
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let (device, _) = tokens.issue_device_scoped(
+        "fixture-owner", "Waveline fixture", "android", DeviceScope::Read,
+    ).unwrap();
+    UserStore::open_default().unwrap().bind_token(&device.token_id, Some(OWNER), "root").unwrap();
+    REMOTE.with(|remote| remote.set(true));
+    let (status, caps) = exchange("GET", "/v2/capabilities", Some(&device.token), &json!({}));
+    let (write_status, write_error) = exchange(
+        "POST", "/v2/notifications/outbound", Some(&device.token), &json!({}),
+    );
+    REMOTE.with(|remote| remote.set(false));
+    assert_eq!(status, 200, "{caps}");
+    assert_eq!(caps["user"]["scope"], "read");
+    assert_eq!(caps["user"]["isOwner"], true);
+    assert_eq!((write_status, code(&write_error)), (403, "device_scope_denied"));
 }
 
 fn code(value: &Value) -> &str {
@@ -1879,8 +2255,8 @@ fn p2_users_read_workspaces_send_own_images_and_act_on_visible_asks() {
 }
 
 /// Safety grants (capability `claude-safety-grants`): only the owner decides.
-/// Non-owner users (read or send grant) are refused by the gate, a caller
-/// without the root credential (an agent, any other process) by the route.
+/// The user gate, Management authentication, and the command's Owner check
+/// each refuse callers without the authority required at that layer.
 #[test]
 fn safety_check_decisions_and_list_are_the_owners_only() {
     let _home_lock = crate::config::paths::test_home_env_lock();
@@ -1911,12 +2287,17 @@ fn safety_check_decisions_and_list_are_the_owners_only() {
             let (status, value) = exchange("POST", path, Some(token), &body);
             assert_eq!((status, code(&value)), (403, "owner_required"), "{method}");
         }
-        // No root credential (what an agent or a bridge caller has): refused
-        // before any state is read.
         for bearer in [None, Some("agent-bus-token-is-not-a-management-credential")] {
             let (status, value) = exchange("POST", path, bearer, &body);
-            assert_eq!((status, code(&value)), (403, "cutex_method_denied"), "{method} {bearer:?}");
+            assert_eq!((status, code(&value)), (401, "unauthorized"), "{method} {bearer:?}");
         }
+        const BRIDGE: &str = "safety-check-fixture-bridge";
+        let (status, _, bytes) = exchange_with_tokens(
+            context(), "POST", path, Some(BRIDGE), body.to_string().into_bytes(),
+            "application/json", "", (Some(BRIDGE), Some(ROOT)),
+        );
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((status, code(&value)), (403, "cutex_method_denied"), "{method}");
     }
     for token in [send_token.token.as_str(), read_token.token.as_str()] {
         let (status, value) = exchange("GET", "/v2/safety-checks", Some(token), &Value::Null);
@@ -2799,6 +3180,7 @@ fn own_home_page_and_cover_per_user() {
     assert_eq!(status, 200);
     assert!(head.contains("Content-Type: image/png") && head.contains(&format!("ETag: \"{etag}\"")), "{head}");
     assert_eq!(bytes, cover_png);
+    assert_eq!(exchange_raw("GET", "/v2/users/me/home/cover", Some(&a.token), &json!({}), "If-None-Match: *\r\n").0, 200);
     let (status, _, bytes) = exchange_raw("GET", "/v2/users/me/home/cover", Some(&a.token), &json!({}), &format!("If-None-Match: \"{etag}\"\r\n"));
     assert_eq!((status, bytes.len()), (304, 0));
     let (status, value) = exchange("GET", "/v2/users/me/home/cover", Some(&b.token), &json!({}));
@@ -2942,14 +3324,13 @@ fn relay_certificate_api_requires_owner_local_and_issues_only_registered_devices
     assert_eq!(enroll_status,200,"{enrollment}");assert_eq!(enrollment["deviceId"],device.token_id);
     let body = json!({"enrollmentId":enrollment["enrollmentId"],"csrSha256":enrollment["csrSha256"],"keySha256":enrollment["keySha256"],"confirm":true});
     let (status, value) = exchange("POST", "/v2/relay/certificates", Some(&device.token), &body);
-    // r290 P10 (B6): a full-scope owner device must confirm first.
-    assert_eq!((status, code(&value)), (428, "owner_confirm_required"));
+    assert_eq!((status, code(&value)), (403, "owner_local_only"));
     REMOTE.with(|c| c.set(true));
     let host_cli = tokens.issue("owner desktop").unwrap();
     users.bind_token(&host_cli.token_id, Some(OWNER), "root").unwrap();
     let (status, value) = exchange("POST", "/v2/relay/certificates", Some(&host_cli.token), &body);
     REMOTE.with(|c| c.set(false));
-    assert_eq!((status, code(&value)), (428, "owner_confirm_required")); // r290 P10 (B6)
+    assert_eq!((status, code(&value)), (403, "owner_local_only"));
     let (status, value) = exchange("POST", "/v2/relay/certificates", Some(ROOT), &body);
     assert_eq!(status, 201, "{value}");
     assert_eq!(value["schema"], "cutex.relay-certificate.v1");
@@ -3052,6 +3433,17 @@ fn relay_enrollment_and_early_renewal_bind_csr_to_device_without_widening_read_s
     let(status,setup)=exchange("POST","/v2/relay/setup",Some(ROOT),&json!({"bind":"127.0.0.1:39485","serverNames":["renew.test"]}));assert_eq!(status,201,"{setup}");
     let key=rcgen::KeyPair::generate().unwrap();let csr=rcgen::CertificateParams::default().serialize_request(&key).unwrap().pem().unwrap();
     let(status,enrollment)=exchange("POST","/v2/relay-enrollment",Some(&a.token),&json!({"csrPem":csr,"deviceId":b.token_id}));assert_eq!(status,200,"{enrollment}");assert_eq!(enrollment["deviceId"],a.token_id);
+    let (status, owner_list) = exchange("GET", "/v2/relay/enrollments", Some(ROOT), &json!({}));
+    assert_eq!(status, 200, "{owner_list}");
+    let row = owner_list["enrollments"].as_array().unwrap().iter()
+        .find(|row| row["enrollmentId"] == enrollment["enrollmentId"]).unwrap();
+    assert_eq!(row["deviceId"], a.token_id);
+    assert_eq!(row["userId"], OWNER);
+    assert_eq!(row["deviceScope"], "read");
+    assert!(row["userName"].is_string() && row["requestedAt"].is_string());
+    assert!(row.get("csrPem").is_none());
+    assert!(enrollment.get("userId").is_none());
+    assert_eq!(exchange("GET", "/v2/relay/enrollments", Some(&b.token), &json!({})).0, 403);
     let poll=format!("/v2/relay-enrollment/{}",enrollment["enrollmentId"].as_str().unwrap());assert_eq!(exchange("GET",&poll,Some(&b.token),&json!({})).0,403);
     let mut approve=json!({"enrollmentId":enrollment["enrollmentId"],"csrSha256":"wrong","keySha256":enrollment["keySha256"],"confirm":true});assert_eq!(exchange("POST","/v2/relay/certificates",Some(ROOT),&approve).0,400);
     approve["csrSha256"]=enrollment["csrSha256"].clone();let(status,issued)=exchange("POST","/v2/relay/certificates",Some(ROOT),&approve);assert_eq!(status,201,"{issued}");
@@ -3063,6 +3455,11 @@ fn relay_enrollment_and_early_renewal_bind_csr_to_device_without_widening_read_s
     let _reset=Reset;let certificate_id=issued["certificateId"].as_str().unwrap().to_string();
     crate::management::relay::set_peer(Some(crate::management::relay::RelayPeer{device_id:a.token_id.clone(),certificate_id:certificate_id.clone()}));
     let(status,state)=exchange("GET","/v2/relay-certificate",Some(&a.token),&json!({}));assert_eq!(status,200,"{state}");assert_eq!(state["renewalRequired"],false);assert!(state["server"]["expiresAt"].is_string());
+    let overview = "/v2/personal-assistants/overview";
+    let (status, page) = exchange("GET", overview, Some(&a.token), &json!({}));
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["awaitingOwner"], json!({"items":[],"nextCursor":null}));
+    assert_eq!(exchange("GET", overview, Some(&b.token), &json!({})).0, 403);
     let new_key=rcgen::KeyPair::generate().unwrap();let new_csr=rcgen::CertificateParams::default().serialize_request(&new_key).unwrap().pem().unwrap();
     let(status,value)=exchange("POST","/v2/relay-certificate/renew",Some(&a.token),&json!({"csrPem":new_csr}));assert_eq!((status,code(&value)),(409,"relay_renewal_too_early"));
     let path=crate::config::paths::config_dir().unwrap().join("management-relay/certificates.json");let mut registry:Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();registry["certificates"][0]["expiresAt"]=json!((chrono::Utc::now()+chrono::Duration::days(6)).to_rfc3339());crate::config::atomic::write_private_pretty_json_atomic(&path,&registry,"test aging").unwrap();
@@ -3620,7 +4017,10 @@ fn r290_p10_device_rows_show_relay_certificate_expiry() {
     let (status, value) = exchange("GET", "/v2/users", Some(ROOT), &json!({}));
     assert_eq!(status, 200, "{value}");
     assert!(value["tokens"].as_array().unwrap().iter().all(|t| t["relayCertificate"].is_null()), "{value}");
-    let (status, value) = exchange("POST", "/v2/relay/setup", Some(ROOT), &json!({"bind":"127.0.0.1:39492", "serverNames":["rows.test"]}));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let (status, value) = exchange("POST", "/v2/relay/setup", Some(ROOT), &json!({"bind":bind, "serverNames":["rows.test"]}));
     assert_eq!(status, 201, "{value}");
     let key = rcgen::KeyPair::generate().unwrap();
     let csr = rcgen::CertificateParams::default().serialize_request(&key).unwrap().pem().unwrap();
@@ -3642,4 +4042,50 @@ fn r290_p10_device_rows_show_relay_certificate_expiry() {
         assert_eq!(expires - renewable, chrono::Duration::days(15));
         assert_eq!(grace - expires, chrono::Duration::days(30));
     }
+}
+
+#[test]
+fn attention_accepts_paired_owner_devices_at_narrowed_scope_only() {
+    let _lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let users = UserStore::open_default().unwrap();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let member = users.create_user("Attention member", None, Grant::default(), "root").unwrap();
+    let pair = |scope: &str, user: &str| {
+        let (status, code) = exchange(
+            "POST", "/v2/pairing-codes", Some(ROOT), &json!({"scope":scope,"userId":user}),
+        );
+        assert_eq!(status, 201, "{code}");
+        let (status, device) = exchange(
+            "POST", "/v2/pair", None, &json!({"code":code["code"],"deviceName":"Tablet","platform":"ios"}),
+        );
+        assert_eq!(status, 200, "{device}");
+        device["token"].as_str().unwrap().to_string()
+    };
+    let read = pair("read", OWNER);
+    let chat = pair("chat", OWNER);
+    let member = pair("read", &member.id);
+    let full_member = pair("full", &users.create_user("Full member", None, Grant::default(), "root").unwrap().id);
+    let automation = tokens.issue_scoped("owner-automation", crate::management::client_tokens::DeviceScope::Chat).unwrap();
+    users.bind_token(&automation.token_id, Some(OWNER), "root").unwrap();
+
+    for (method, path) in [
+        ("GET", "/v2/attention"), ("POST", "/v2/attention/read"), ("POST", "/v2/attention/dismiss"),
+    ] {
+        for token in [&read, &chat] {
+            let (status, value) = exchange(method, path, Some(token), &json!({}));
+            // The HTTP harness does not start the summary writer. Reaching its
+            // unavailable response proves the authenticated request passed both gates.
+            assert_eq!((status, code(&value)), (503, "attention_unavailable"), "{path}: {value}");
+        }
+        for token in [&member, &full_member, &automation.token] {
+            let (status, value) = exchange(method, path, Some(token), &json!({}));
+            assert_eq!(status, 403, "{path}: {value}");
+        }
+    }
+
+    let (status, value) = exchange("POST", "/v2/summary/read", Some(&read), &json!({"agentId":"cutex.a"}));
+    assert_eq!((status, code(&value)), (403, "device_scope_denied"), "{value}");
+    let (status, value) = exchange("POST", "/v2/summary/read", Some(&chat), &json!({"agentId":"cutex.a"}));
+    assert_eq!((status, code(&value)), (403, "device_scope_denied"), "{value}");
 }

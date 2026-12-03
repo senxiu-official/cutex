@@ -30,6 +30,10 @@ fn terminal_external_input_error(
     terminal_external_input_error_with(code, message, serde_json::json!({}))
 }
 
+pub(super) fn grant_revoked_delivery_error() -> anyhow::Error {
+    terminal_external_input_error("grantRevoked", "The note or wake no longer has contact authorization.")
+}
+
 fn terminal_external_input_error_with(
     code: &'static str,
     message: impl Into<String>,
@@ -248,6 +252,26 @@ fn size_rejected(e: &Envelope, policy: &crate::launch::stock::CanonicalBytePolic
         ),
         serde_json::json!({"itemBytes": item_bytes, "textBytes": e.message.text.len(), "limit": limit.item_limit()}),
     )
+}
+
+fn external_delivery_held(
+    store: &crate::asks::store::AskStore,
+    session: &str,
+    message: &AgentBusMessage,
+    delivery: &Delivery,
+    active: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    use crate::asks::pause_admission::{self, Gate};
+    match pause_admission::gate(store, session)? {
+        Gate::Open => Ok(false),
+        Gate::Deferred => Ok(true),
+        Gate::Paused => {
+            let may_join = *delivery == Delivery::Passive
+                && crate::agent_bus::delivery::is_passive_tell(message)
+                && pause_admission::delivery_gate(store, session, true)? == Gate::Open;
+            Ok(!(may_join && active()?))
+        }
+    }
 }
 
 fn retry_known_unsent<T>(store:&crate::asks::store::AskStore,session:&str,submit:impl FnOnce()->anyhow::Result<T>)->anyhow::Result<Option<T>> {
@@ -555,6 +579,9 @@ pub(super) fn quarantine_terminal(
     let Some(terminal) = error.downcast_ref::<TerminalExternalInputError>() else {
         return Ok(false);
     };
+    if terminal.code == "grantRevoked" {
+        return quarantine_revoked_contact(agent_bus_message_repository()?, owner, message, error);
+    }
     let quarantined = quarantine_or_audit_live_message(
         owner,
         &message.id,
@@ -585,6 +612,22 @@ pub(super) fn quarantine_terminal(
         }
     }
     Ok(quarantined)
+}
+
+pub(super) fn quarantine_revoked_contact(
+    repository: &crate::management::v2::agent_bus_state::AgentBusMessageRepository,
+    owner: &str,
+    message: &AgentBusMessage,
+    error: &anyhow::Error,
+) -> anyhow::Result<bool> {
+    let Some(terminal) = error.downcast_ref::<TerminalExternalInputError>()
+        .filter(|terminal| terminal.code == "grantRevoked") else { return Ok(false) };
+    let disposition = repository.quarantine_revoked_contact(owner, &message.id, serde_json::json!({
+        "source":"cutex", "code":terminal.code, "message":terminal.message, "retryable":false,
+        "details":{"mentionGrantCode":terminal.code}
+    }))?;
+    if disposition == Some(true) { notify_quarantine(message, owner, terminal); }
+    Ok(disposition.is_some())
 }
 
 pub(super) fn quarantine_projection(owner:&str,message:&AgentBusMessage,detail:&str)->anyhow::Result<bool> {
@@ -665,6 +708,7 @@ pub(super) fn envelope(
             "native ingress does not support interrupt; explicit sender decision required"
         ),
     };
+    let mut view=None;
     let (source, event_type, text) = match message.sender_kind {
         AgentMessageKind::AlarmSystem
         | AgentMessageKind::Agent
@@ -707,20 +751,41 @@ pub(super) fn envelope(
                     format!("durable alarm validation failed: {error:#}"),
                 )
             })?;
-            (
-                Source {
-                    kind: SourceKind::Service,
-                    id: crate::agent_bus::alarms::ALARM_SYSTEM_SENDER.into(),
-                },
-                "alarm",
-                format!("Message Type: ALARM\nPayload:\n{}", alarm.message),
-            )
+            use crate::personal_assistants::request_notice;
+            if let Some((text, visible_view)) = request_notice::update_alarm_context(&alarm, &binding.owner_id)? {
+                let sender = visible_view.data["senderId"].as_str()
+                    .context("Director request update sender missing")?.to_owned();
+                let kind = if visible_view.data["directorAuthored"] == true { SourceKind::Agent } else { SourceKind::Service };
+                view = Some(visible_view);
+                (Source { kind, id: sender }, request_notice::UPDATE_EVENT_TYPE, text)
+            } else {
+                let visible=format!("Message Type: ALARM\nPayload:\n{}",alarm.message);
+                let text=if let Some((text,visible_view))=crate::personal_assistants::request_notice::alarm_context(&alarm,&binding.owner_id)? {
+                    view=Some(visible_view);text
+                }else if let Some((text,visible_view))=crate::personal_assistants::recurring_source::alarm_context(&alarm,&binding.owner_id,&binding.thread_id,&visible)? {
+                    view=Some(visible_view);text
+                }else{visible};
+                (
+                    Source {
+                        kind: SourceKind::Service,
+                        id: crate::agent_bus::alarms::ALARM_SYSTEM_SENDER.into(),
+                    },
+                    "alarm",
+                    text,
+                )
+            }
         }
         AgentMessageKind::AlarmSystem => {
             return Err(terminal_external_input_error(
                 "alarm_provenance_invalid",
                 "alarm service sender mismatch",
             ));
+        }
+        AgentMessageKind::Agent if crate::services::change_notice::is_notice(message) => {
+            use crate::services::change_notice::{model_text, EVENT, SOURCE};
+            let text = model_text(message).map_err(|error|
+                terminal_external_input_error("service_notice_provenance_invalid", format!("{error:#}")))?;
+            (Source { kind: SourceKind::Service, id: SOURCE.into() }, EVENT, text)
         }
         AgentMessageKind::Agent if crate::agent_bus::rename_notice::is_notice(message) => {
             let text=crate::agent_bus::rename_notice::model_text(message).map_err(|error|
@@ -784,7 +849,7 @@ pub(super) fn envelope(
                     owner_id: binding.owner_id.clone(),
                     thread_id: binding.thread_id.clone(),
                     runtime_generation: binding.runtime_generation,
-                    message: Message {
+                    message: Message { images: vec![],
                         id: message.id.clone(),
                         source: Source {
                             kind: SourceKind::Service,
@@ -819,12 +884,12 @@ pub(super) fn envelope(
         _ => anyhow::bail!("Human/owner ingress not enabled through Agent Bus adapter"),
     };
     let mut e = Envelope {
-        version: 1,
-        view: None,
+        version: if view.is_some(){2}else{1},
+        view,
         owner_id: binding.owner_id.clone(),
         thread_id: binding.thread_id.clone(),
         runtime_generation: binding.runtime_generation,
-        message: Message {
+        message: Message { images: vec![],
             id: message.id.clone(),
             source,
             event_type: event_type.into(),
@@ -850,6 +915,11 @@ pub fn owner_carry_envelope(
     meta: Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,
     fallback_name: Option<&str>,
 ) -> anyhow::Result<Envelope> {
+    owner_carry_envelope_for_runtime(message,binding,meta,fallback_name,false)
+}
+
+pub fn owner_carry_envelope_for_runtime(message:&AgentBusMessage,binding:&crate::launch::stock::ExternalInputBinding,
+    meta:Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,fallback_name:Option<&str>,images:bool)->anyhow::Result<Envelope>{
     if super::is_agent_management_message(message) {
         validate_management_delivery(message, &binding.owner_id)?;
     }
@@ -861,7 +931,7 @@ pub fn owner_carry_envelope(
         let mut e = Envelope {
             version: 2, owner_id: binding.owner_id.clone(), thread_id: binding.thread_id.clone(),
             runtime_generation: binding.runtime_generation,
-            message: Message { id: message.id.clone(), source: Source { kind: SourceKind::Service,
+            message: Message { images: vec![], id: message.id.clone(), source: Source { kind: SourceKind::Service,
                 id: crate::agent_bus::claude_task::SOURCE_ID.into() },
                 event_type: crate::agent_bus::claude_task::EVENT_TYPE.into(),
                 delivery: Delivery::AfterTurn, text },
@@ -871,7 +941,7 @@ pub fn owner_carry_envelope(
         e.validate_shape()?;
         e
     } else { envelope(message, binding)? };
-    agent_message_view(&mut e, message, meta, fallback_name)?;
+    agent_message_view_negotiated(&mut e,message,meta,fallback_name,images)?;
     let limit = crate::app_server::external_input::size::ReceiverLimit::from_policy(&binding.canonical_byte_limit);
     fit_envelope(&mut e, message, limit, &crate::config::documents::current(),
         crate::documents::DocumentStore::open_default, false)?;
@@ -888,6 +958,10 @@ fn agent_message_view(
     meta: Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,
     fallback_name: Option<&str>,
 ) -> anyhow::Result<()> {
+    agent_message_view_negotiated(e,message,meta,fallback_name,false)
+}
+fn agent_message_view_negotiated(e: &mut Envelope, message:&AgentBusMessage,meta:Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,
+    fallback_name:Option<&str>,images:bool)->anyhow::Result<()> {
     if e.message.source.kind != SourceKind::Agent || e.message.event_type != "message" {
         return Ok(());
     }
@@ -896,6 +970,9 @@ fn agent_message_view(
     ensure!(projection.sender_id == e.message.source.id, "agent message sender changed");
     e.version = 2;
     e.message.text = projection.text;
+    if let Some(meta)=meta {
+        crate::management::v2::owner_images::project_to_envelope(e,&meta.facts.owner_image_refs,images)?;
+    }
     e.view = Some(projection.view);
     e.semantic_sha256 = e.digest();
     e.validate_shape()
@@ -1167,7 +1244,7 @@ fn ack_removed_task_service_message(
 /// message keeps its `after_turn` mode (wake kind, loop guard, receipts are
 /// unchanged); only the native envelope differs. Frozen envelopes keep theirs.
 pub(super) fn wake_at_next_step(e: &mut Envelope, next_step: bool) -> anyhow::Result<()> {
-    if e.message.delivery == Delivery::AfterTurn && next_step {
+    if e.version!=3 && e.message.delivery == Delivery::AfterTurn && next_step {
         e.message.delivery = Delivery::Soon;
         e.semantic_sha256 = e.digest();
         e.validate_shape()?;
@@ -1289,6 +1366,7 @@ pub(super) fn deliver(
                 Err(error) => return Err(error.into()),
             };
             if crate::management::v2::input_disposal::requested(&options.cutex_session_id,&message.id)? {return Ok(false);}
+            let unfrozen = repository.snapshot_by_message_id(&message.id)?.is_some_and(|snapshot| snapshot.external_input.is_none());
             let wake_wait = crate::agent_bus::delivery::busy_wait_for(&message);
             let wake_age = std::time::Duration::from_secs(
                 (Utc::now().timestamp().max(0) as u64).saturating_sub(message.created_at_epoch_secs),
@@ -1324,7 +1402,15 @@ pub(super) fn deliver(
                     return Ok(false);
                 }
             }
+            if unfrozen {
+                crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;
+            }
             let frozen =
+                {
+                let model=if unfrozen && meta.as_ref().is_some_and(|m|!m.facts.owner_image_refs.is_empty()) {
+                    options.image_model.and_then(|lookup|lookup(&options.cutex_session_id,&options.thread_id,generation))
+                } else {None};
+                let images=client.model_accepts_images(model.as_deref());
                 repository.freeze_external_input(&options.cutex_session_id, &message.id, |m| {
                     let mut e = envelope(m, client.binding())?;
                     let sender_name = m.from_cutex_session_id.as_ref().and_then(|id| {
@@ -1337,13 +1423,13 @@ pub(super) fn deliver(
                         .ok()
                         .flatten()
                     });
-                    agent_message_view(&mut e, m, meta.as_ref(), sender_name.as_deref())?;
+                    agent_message_view_negotiated(&mut e, m, meta.as_ref(), sender_name.as_deref(),images)?;
                     route_job_completion(&mut e, job_passive)?;
                     wake_at_next_step(&mut e, next_step)?;
                     client.require_delivery(&e.message.delivery)?;
                     fit_envelope(&mut e, m, receiver_limit, &settings, crate::documents::DocumentStore::open_default, false)?;
                     Ok(e)
-                })?;
+                })?};
             ensure!(
                 frozen.owner_id == options.cutex_session_id
                     && frozen.thread_id == options.thread_id,
@@ -1376,7 +1462,10 @@ pub(super) fn deliver(
                 // A frozen key is not proof of native acceptance. Reconcile
                 // current membership before every new submit, passive too;
                 // status/receipt recovery above remains available while paused.
-                if crate::asks::pause_admission::is_held(&crate::asks::store::AskStore::open_default()?, &options.cutex_session_id)? {
+                if external_delivery_held(
+                    &crate::asks::store::AskStore::open_default()?, &options.cutex_session_id,
+                    &message, &current.message.delivery, || client.thread_busy(),
+                )? {
                     held_wakes += 1;
                     return Ok(false);
                 }
@@ -1393,6 +1482,9 @@ pub(super) fn deliver(
                 let refused = |error: &anyhow::Error| crate::app_server::external_input::size::is_size_rejection(&format!("{error:#}"));
                 let starts_turn = current.message.delivery != Delivery::Passive && !client.thread_busy()?;
                 if starts_turn { crate::app_server::pre_turn_notes::with_client(&client).attach_to_input(&options.cutex_session_id,&message.id); }
+                if !unfrozen {
+                    crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;
+                }
                 let prepared_turn = starts_turn.then(|| crate::management::v2::admission::prepare_turn(&options.cutex_session_id, "delivery", None));
                 // 054 §2.9: frozen, native IO starts now.
                 repository.input_ledger_sending(&options.cutex_session_id, &message.id);
@@ -1411,7 +1503,7 @@ pub(super) fn deliver(
                         current.runtime_generation = generation;
                         // The first RPC was definitely refused. This second
                         // submit is a fresh opportunity, not receipt recovery.
-                        match retry_known_unsent(&crate::asks::store::AskStore::open_default()?,&options.cutex_session_id,||{crate::management::v2::input_disposal::check_envelope(&options.cutex_session_id,&current)?;client.submit(&current)}) {
+                        match retry_known_unsent(&crate::asks::store::AskStore::open_default()?,&options.cutex_session_id,||{crate::management::v2::input_disposal::check_envelope(&options.cutex_session_id,&current)?;crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;client.submit(&current)}) {
                             Ok(Some(mut submitted)) => submitted.statuses.remove(0),
                             Ok(None)=>{held_wakes+=1;return Ok(false);},
                             Err(error) if refused(&error) => {
@@ -1516,6 +1608,16 @@ pub(super) fn deliver(
             Ok(progress) => outcome.made_progress |= progress,
             Err(error) => {
                 if let Some(terminal) = error.downcast_ref::<TerminalExternalInputError>() {
+                    if terminal.code == "grantRevoked" {
+                        if quarantine_terminal(&options.cutex_session_id, &polled, &error)? {
+                            let acked = bus.ack(&options.registration.id, &[polled.id.clone()])?;
+                            mark_acknowledged(status, acked, 0);
+                            outcome.made_progress = true;
+                        } else {
+                            outcome.retained_pending = true;
+                        }
+                        continue;
+                    }
                     let quarantined = quarantine_or_audit_live_message(
                         &options.cutex_session_id,
                         &polled.id,
@@ -1630,6 +1732,13 @@ pub(super) fn deliver_test_fake(
                 Err(error) => return Err(error.into()),
             };
             let message = repository.canonical_message(&polled.id)?;
+            if repository.suppress_native_delivery(owner, &message.id)? {
+                let count = bus.ack(&options.registration.id, &[message.id.clone()])?;
+                mark_acknowledged(status, count, 0);
+                return Ok(true);
+            }
+            let meta = repository.message_meta(&message.id)?;
+            let grant_scoped = crate::agent_bus::contact_delivery::requires_check(&message, meta.as_ref());
             let unfrozen = repository.snapshot_by_message_id(&message.id)?.is_some_and(|snapshot| snapshot.external_input.is_none());
             let asks = crate::asks::store::AskStore::open_default()?;
             let paused = crate::asks::pause_admission::is_held(&asks, owner)?;
@@ -1658,12 +1767,25 @@ pub(super) fn deliver_test_fake(
                     }
                 }
             }
+            if unfrozen {
+                crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;
+            }
             let frozen = repository.freeze_external_input(owner, &message.id, |m| {
                 let mut e = envelope(m, &binding)?;
                 wake_at_next_step(&mut e, next_step)?;
                 Ok(e)
             })?;
-            if !repository.owner_delivery_blocked(owner, &message.id)?
+            let read_status = || -> anyhow::Result<Option<crate::app_server::external_input::Status>> {
+                let mut params = serde_json::json!({"version": 1, "ownerId": owner, "threadId": binding.thread_id,
+                    "runtimeGeneration": binding.runtime_generation});
+                params["messages"] = serde_json::to_value([frozen.key()])?;
+                let response: crate::app_server::external_input::Response =
+                    serde_json::from_value(client.handle().request("thread/externalInput/status", params)?)?;
+                Ok(response.statuses.into_iter().next())
+            };
+            let previous = if grant_scoped && !unfrozen { read_status()? } else { None };
+            if previous.as_ref().is_none_or(|status| status.delivery_state == DeliveryState::Unknown)
+                && !repository.owner_delivery_blocked(owner, &message.id)?
                 && !crate::asks::pause_admission::is_held(&asks, owner)? {
                 if frozen.message.delivery != Delivery::Passive {
                     let response = client.handle().request("thread/read", serde_json::json!({"threadId":binding.thread_id,"includeTurns":false}))?;
@@ -1671,15 +1793,17 @@ pub(super) fn deliver_test_fake(
                         crate::app_server::pre_turn_notes::before_start(owner, &binding.thread_id, Some(binding.runtime_generation)).attach_to_input(owner,&message.id);
                     }
                 }
+                if !unfrozen {
+                    crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;
+                }
                 repository.input_ledger_sending(owner, &message.id);
                 client.handle().request("thread/externalInput/submit", serde_json::to_value(&frozen)?)?;
             }
-            let mut params = serde_json::json!({"version": 1, "ownerId": owner, "threadId": binding.thread_id,
-                "runtimeGeneration": binding.runtime_generation});
-            params["messages"] = serde_json::to_value([frozen.key()])?;
-            let response: crate::app_server::external_input::Response =
-                serde_json::from_value(client.handle().request("thread/externalInput/status", params)?)?;
-            let Some(observed) = response.statuses.into_iter().next() else { return Ok(false) };
+            let observed = match previous.filter(|status| status.delivery_state != DeliveryState::Unknown) {
+                Some(status) => Some(status),
+                None => read_status()?,
+            };
+            let Some(observed) = observed else { return Ok(false) };
             repository.observe_external_input(&message.id, &frozen, &observed)?;
             // A fake that reports context_persisted with a well-formed receipt
             // (`Receipt::digest_id`) gets the ordinary commit and ACK.
@@ -1697,6 +1821,12 @@ pub(super) fn deliver_test_fake(
             Ok(true) => outcome.made_progress = true,
             Ok(false) => outcome.retained_pending = true,
             Err(error) => {
+                if quarantine_terminal(owner, &polled, &error)? {
+                    let count = bus.ack(&options.registration.id, &[polled.id.clone()])?;
+                    mark_acknowledged(status, count, 0);
+                    outcome.made_progress = true;
+                    continue;
+                }
                 mark_error(status, format!("test fake external input {}: {error:#}", polled.id));
                 outcome.retained_pending = true;
             }
@@ -1865,6 +1995,59 @@ mod tests {
         repository.record_external_input_delivered(&bind.owner_id, &m.id, &frozen, &receipt, 7).unwrap();
         repository.record_external_input_delivered(&bind.owner_id, &m.id, &frozen, &receipt, 8).unwrap();
         assert_eq!(repository.message_state(&m.id).unwrap().unwrap().0, "delivered");
+        // Exercise the real PA commit -> durable alarm -> Native projection.
+        let pa = crate::personal_assistants::Store::open(&std::env::temp_dir().join("native-pa-copy")).unwrap();
+        let row = pa.begin("owner", "create", crate::personal_assistants::Config {
+            name: "Actual PA".into(), profile: "fixture".into(),
+            home_instance_id: crate::management::instance::instance_id(), project_ids: ["work".into()].into(),
+        }, |_| Ok(())).unwrap();
+        let row = pa.bind(&row.id, "cutex.00000000-0000-0000-0000-000000000077").unwrap();
+        let seat = crate::personal_assistants::Seat { session_id: Some(bind.owner_id.clone()), epoch: 1 };
+        let draft = serde_json::from_value(json!({"projectId":"work","outcome":"Actual request body","sourceRef":"owner-input"})).unwrap();
+        let request = pa.prepare(row.session_id.as_deref().unwrap(), "draft", &draft, &seat).unwrap();
+        let request = pa.confirm("owner", &row.id, &request.id, "confirm", request.revision, row.revision, &seat, &seat).unwrap();
+        crate::personal_assistants::host::deliver_pending_notices(&mut Some(pa.clone()));
+        let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let key = format!("{}-{}", request.id, request.revision);
+        let stored = data.as_object().unwrap().values().find(|alarm| alarm["alarm_id"] == key).unwrap();
+        let saved: alarms::Alarm = serde_json::from_value(stored.clone()).unwrap();
+        for a in data.as_object_mut().unwrap().values_mut() { a["state"] = json!("queued"); }
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut copy = m.clone(); copy.id = saved.message_id.clone(); copy.external_message_id = Some(saved.message_id); copy.content = saved.message;
+        let copy = envelope(&copy, &bind).unwrap();
+        assert_eq!(copy.message.source.kind, SourceKind::Service);
+        assert_eq!(copy.message.source.id, "Cutex Alarm");
+        assert_eq!(copy.view.as_ref().unwrap().schema, crate::personal_assistants::request_notice::VIEW_SCHEMA);
+        assert_eq!(copy.view.as_ref().unwrap().data["senderSessionId"], row.session_id.as_deref().unwrap());
+        assert_eq!(copy.view.as_ref().unwrap().data["confirmation"]["confirmedBy"], "owner");
+        assert_eq!(copy.view.as_ref().unwrap().data["outcome"], "Actual request body");
+        assert!(copy.message.text.contains("Actual request body"));
+        let director_id = &bind.owner_id;
+        pa.respond(director_id, &request.id, "accept", request.revision,
+            serde_json::from_value(json!("accept")).unwrap(), "I will verify the result.", &seat).unwrap();
+        let mut update = None;
+        pa.deliver_notices(|id, to, text| {
+            update = Some(alarms::set_system_notice(crate::personal_assistants::host::NOTICE_OWNER, id, to, text)?);
+            Ok(())
+        }).unwrap();
+        let update = update.unwrap();
+        let mut alarms: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for a in alarms.as_object_mut().unwrap().values_mut() { a["state"] = json!("queued"); }
+        std::fs::write(&path, serde_json::to_vec(&alarms).unwrap()).unwrap();
+        let mut message = m.clone();
+        message.id = update.message_id.clone();
+        message.external_message_id = Some(update.message_id);
+        message.to_cutex_session_id = Some(update.to);
+        message.content = update.message;
+        let recipient = crate::launch::stock::ExternalInputBinding {
+            owner_id: row.session_id.unwrap(), ..bind.clone()
+        };
+        let update = envelope(&message, &recipient).unwrap();
+        assert_eq!(update.message.source.kind, SourceKind::Agent);
+        assert_eq!(update.message.source.id, *director_id);
+        assert_eq!(update.message.event_type, crate::personal_assistants::request_notice::UPDATE_EVENT_TYPE);
+        assert_eq!(update.view.as_ref().unwrap().data["state"], "accepted");
+        assert!(update.message.text.contains("I will verify the result."));
         if let Some(path) = std::env::var_os("CUTEX_ALARM_EVIDENCE_DIR") {
             let path = std::path::Path::new(&path);
             std::fs::create_dir_all(path).unwrap();

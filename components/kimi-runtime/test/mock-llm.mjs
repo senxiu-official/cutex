@@ -80,15 +80,18 @@ export function decide(body) {
   if (text.includes('EXTERNAL_INPUT_JSON')) {
     const frames = [...text.matchAll(/EXTERNAL_INPUT_JSON\n(\{.*?\})(?=\n\nEXTERNAL_INPUT_JSON|\n\n|$)/gs)].map(match => { try { return JSON.parse(match[1]); } catch { return null; } }).filter(Boolean);
     const frame = frames.at(-1) ?? {};
-    return { kind: 'text', text: `received ${frame.eventType}: ${String(frame.text ?? '').slice(0, 300)}` };
+    const message = String(frame.text ?? '');
+    const brief = /(?:^|\n)Brief:\n([^\n]+)/.exec(message)?.[1];
+    return { kind: 'text', text: `received ${frame.eventType ?? frame.type}: ${(brief ?? message).slice(0, 300)}` };
   }
   return { kind: 'text', text: `echo: ${text.slice(0, 200)}` };
 }
 
 const delay = ms => new Promise(done => setTimeout(done, ms));
 
-export function startMock({ port = 0, host = '127.0.0.1', logFile } = {}) {
+export function startMock({ port = 0, host = '127.0.0.1', logFile, retryStatuses = [] } = {}) {
   const requests = [];
+  const retries = [...retryStatuses];
   let callSeq = 0;
   const server = http.createServer((req, res) => {
     let raw = '';
@@ -110,6 +113,12 @@ export function startMock({ port = 0, host = '127.0.0.1', logFile } = {}) {
         return;
       }
       const step = decide(body);
+      const retryStatus = retries.shift();
+      if (retryStatus) {
+        res.writeHead(retryStatus, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Scripted provider retry', type: 'retry_fixture' } }));
+        return;
+      }
       if (step.kind === 'error') {
         res.writeHead(400, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'MOCK-FAILURE: scripted provider error', type: 'invalid_request_error' } }));

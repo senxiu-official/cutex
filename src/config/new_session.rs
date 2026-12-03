@@ -54,6 +54,10 @@ pub fn inherited(profile: &str) -> anyhow::Result<NewSessionDefaults> {
                 reasoning: defaults.reasoning_effort,
             });
         }
+        crate::profiles::model::CliKind::Antigravity => {
+            let defaults = account.variants.antigravity_defaults.clone().unwrap_or_default();
+            return Ok(NewSessionDefaults { model: defaults.model, reasoning: defaults.reasoning_effort });
+        }
         crate::profiles::model::CliKind::Codex => {}
     }
     let files = crate::profiles::materialize::materialized_account_files(account)?;

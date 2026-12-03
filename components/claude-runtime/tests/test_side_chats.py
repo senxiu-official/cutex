@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from cute_claude import side_chats
 from cute_claude.errors import RpcError
 from cute_claude.history import History
 from cute_claude.side_chats import SIDE_BOUNDARY_PROMPT, SIDE_DEVELOPER_INSTRUCTIONS
@@ -172,6 +173,70 @@ async def test_side_opens_on_a_busy_parent_and_keeps_one_chat_per_parent(ph, nat
     await ph.call('claude/runtime/close', {'threadId': tid})
     assert ph.server.side_chats.chats == {}
     assert ph.store.db.execute('SELECT count(*) FROM threads').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('close_while_opening', [False, True])
+async def test_opening_side_releases_parent_slot(ph, native, monkeypatch, close_while_opening):
+    tid = await ph.thread()
+    await ph.turn(tid, 'ALPHA')
+    await ph.drain()
+    sides = ph.server.side_chats
+    params = {'threadId': tid}
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+    original_call = native.call
+
+    async def hanging_fork(*args, **kwargs):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(native, 'call', hanging_fork)
+    if not close_while_opening:
+        monkeypatch.setattr(side_chats, 'OPEN_TIMEOUT_SECONDS', 0.2)
+    opening = asyncio.create_task(sides.open(params))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    with pytest.raises(RpcError) as pending:
+        await sides.open(params)
+    chat_id = pending.value.data['chatId']
+    assert pending.value.data['code'] == 'side_chat_opening'
+    chat = sides.chats[chat_id]
+    if close_while_opening:
+        assert await ph.call('claude/side/close', {**params, 'chatId': chat_id}) == {'closed': True}
+    with pytest.raises(RpcError) as stopped:
+        await asyncio.wait_for(opening, timeout=5)
+    assert stopped.value.data == {
+        'code': 'side_chat_not_found' if close_while_opening else 'side_chat_open_timeout',
+        'chatId': chat_id,
+    }
+    assert cancelled.is_set()
+    assert chat.status == ('closed' if close_while_opening else 'stale')
+    assert not sides.chats
+    assert ph.store.db.execute('SELECT count(*) FROM threads').fetchone()[0] == 1
+    monkeypatch.setattr(native, 'call', original_call)
+    opened = (await sides.open(params))['chat']
+    assert opened['status'] == 'ready' and opened['id'] != chat_id
+
+
+async def test_interrupt_without_an_active_turn_publishes_ready(ph):
+    tid = await ph.thread()
+    snapshot = (await ph.call('claude/side/open', {'threadId': tid}))['chat']
+    chat = ph.server.side_chats.chats[snapshot['id']]
+    chat.status = 'running'
+    waiting = chat.changed
+    result = await ph.call('claude/side/interrupt', {'threadId': tid, 'chatId': chat.id})
+    assert result['chat']['status'] == 'ready'
+    assert result['chat']['revision'] == snapshot['revision'] + 1
+    assert waiting.is_set()
+
+
+def test_push_keeps_a_copy_of_notification_params():
+    chat = side_chats.SideChat('parent', None, None, None)
+    params = {'item': {'content': ['before']}}
+    chat.push('item/completed', params)
+    params['item']['content'].append('after')
+    assert chat.snapshot()['events'][0]['params'] == {'item': {'content': ['before']}}
 
 
 async def test_side_approvals_stay_in_the_side_chat(ph, native):

@@ -124,6 +124,8 @@ pub struct NewVersion {
     pub name: String,
     /// An explicit kind (also changes the artifact's kind).
     pub kind: Option<String>,
+    pub audience: Option<String>,
+    pub purpose: Option<String>,
     /// The kind of a new artifact without an explicit one.
     pub default_kind: String,
     pub content: Content,
@@ -165,6 +167,10 @@ pub struct ListFilter {
     /// `None` = every scope.
     pub scopes: Option<Vec<Scope>>,
     pub q: Option<String>,
+    pub audience: Option<String>,
+    pub purpose: Option<String>,
+    pub file_kind: Option<String>,
+    pub view: Option<String>,
     pub kind: Option<String>,
     /// Artifacts with a version produced by (or attributed to) this session.
     pub producer: Option<String>,
@@ -233,7 +239,7 @@ pub fn decode_cursor(cursor: &str) -> Option<(String, String)> {
 }
 
 const ARTIFACT_COLUMNS: &str = "a.artifact_id, a.scope_kind, a.scope_id, a.name, a.kind, a.latest_version, a.revision, a.starred, \
-     a.archived_at, a.created_at, a.updated_at";
+     a.archived_at, a.created_at, a.updated_at, a.audience, a.purpose, cutex_file_kind(v.media_type, v.source_path)";
 const VERSION_COLUMNS: &str =
     "v.artifact_id, v.version, v.storage, v.sha256, v.bytes, v.media_type, v.source_path, v.source_mtime_ms, v.note, v.producer, v.git, v.created_at";
 
@@ -273,7 +279,10 @@ fn summary_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactSummary> {
         archived_at: row.get(8)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
-        latest: version_at(row, 11)?,
+        audience: row.get(11)?,
+        purpose: row.get(12)?,
+        file_kind: row.get(13)?,
+        latest: version_at(row, 14)?,
     })
 }
 
@@ -308,6 +317,30 @@ fn usage_of(connection: &Connection) -> rusqlite::Result<Usage> {
     Ok(Usage { bytes: bytes as u64, blobs: blobs as u64, artifacts: artifacts as u64, versions: versions as u64 })
 }
 
+fn migrate_audience(connection: &mut Connection) -> anyhow::Result<()> {
+    const DONE: &str = "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'artifactAudienceV1')";
+    if connection.query_row(DONE, [], |row| row.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !tx.query_row(DONE, [], |row| row.get::<_, bool>(0))? {
+        tx.execute_batch("ALTER TABLE artifacts ADD COLUMN audience TEXT NOT NULL DEFAULT 'team';
+            ALTER TABLE artifacts ADD COLUMN purpose TEXT;
+            ALTER TABLE artifacts ADD COLUMN file_kind TEXT NOT NULL DEFAULT 'other';")?;
+        let mut read = tx.prepare("SELECT a.artifact_id, v.media_type, v.source_path FROM artifacts a
+            JOIN artifact_versions v ON a.artifact_id = v.artifact_id AND a.latest_version = v.version")?;
+        let mut write = tx.prepare("UPDATE artifacts SET file_kind = ?2 WHERE artifact_id = ?1")?;
+        let mut rows = read.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind = super::paths::file_kind(&row.get::<_, String>(1)?, &row.get::<_, String>(2)?);
+            write.execute(params![row.get::<_, String>(0)?, kind])?;
+        }
+        tx.execute("INSERT INTO meta (key,value) VALUES ('artifactAudienceV1','1')", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn same_content(latest: &ArtifactVersion, new: &NewVersion) -> bool {
     match (latest.sha256.as_deref(), new.content.sha256()) {
         (Some(old), Some(new)) => old == new,
@@ -336,7 +369,7 @@ impl ArtifactStore {
     fn connection(&self) -> anyhow::Result<Connection> {
         crate::management::client_tokens::ensure_private_dir(&self.dir)?;
         let path = self.dir.join("artifacts-v1.sqlite3");
-        let connection = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let mut connection = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
@@ -414,6 +447,13 @@ impl ArtifactStore {
                 PRIMARY KEY (project_id, rel_path)
             );",
         )?;
+        // r298 writers can append versions without updating the v1 format cache.
+        // Queries (including filters before LIMIT) always use the version they join.
+        use rusqlite::functions::FunctionFlags;
+        connection.create_scalar_function("cutex_file_kind", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |args| {
+            Ok(super::paths::file_kind(&args.get::<String>(0)?, &args.get::<String>(1)?))
+        })?;
+        migrate_audience(&mut connection)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -463,7 +503,23 @@ impl ArtifactStore {
             )
             .optional()?;
         let mut changes = Vec::new();
+        let file_kind = super::paths::file_kind(&new.media_type, &new.source_path);
+        let audience = new.audience.as_deref().or_else(|| existing.as_ref().map(|a| a.audience.as_str()))
+            .unwrap_or(if new.producer.kind == "owner" { "owner" } else { "team" });
+        let purpose = new.purpose.as_deref().or_else(|| existing.as_ref().and_then(|a| a.purpose.as_deref()));
         if let Some(current) = &existing {
+            if audience != current.audience { changes.push("audience"); }
+            if purpose != current.purpose.as_deref() { changes.push("purpose"); }
+            if !changes.is_empty() && new.producer.kind != "owner" {
+                let original_publisher: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE artifact_id = ?1 AND version = 1
+                     AND producer_kind = 'agent' AND producer_session = ?2)",
+                    params![current.artifact_id, new.producer.session_id], |row| row.get(0),
+                )?;
+                if new.producer.kind != "agent" || !original_publisher {
+                    return Err(StoreError::Invalid("only the owner or original publisher may change audience or purpose".into()));
+                }
+            }
             let same_source = match &new.content {
                 Content::External { source_stamp: Some(stamp), .. } => {
                     let recorded: Option<String> = transaction.query_row(
@@ -485,8 +541,8 @@ impl ArtifactStore {
                 if !changes.is_empty() {
                     revision += 1;
                     transaction.execute(
-                        "UPDATE artifacts SET kind = ?2, archived_at = NULL, revision = ?3, updated_at = ?4 WHERE artifact_id = ?1",
-                        params![current.artifact_id, new.kind.as_deref().unwrap_or(&current.kind), revision as i64, at],
+                        "UPDATE artifacts SET kind = ?2, archived_at = NULL, revision = ?3, updated_at = ?4, audience = ?5, purpose = ?6 WHERE artifact_id = ?1",
+                        params![current.artifact_id, new.kind.as_deref().unwrap_or(&current.kind), revision as i64, at, audience, purpose],
                     )?;
                 }
                 transaction.commit()?;
@@ -535,14 +591,14 @@ impl ArtifactStore {
                         revision += 1;
                     }
                     transaction.execute(
-                        "UPDATE artifacts SET latest_version = ?2, kind = ?3, archived_at = NULL, revision = ?4, updated_at = ?5
-                         WHERE artifact_id = ?1",
+                        "UPDATE artifacts SET latest_version = ?2, kind = ?3, archived_at = NULL, revision = ?4, updated_at = ?5,
+                             audience = ?6, purpose = ?7, file_kind = ?8 WHERE artifact_id = ?1",
                         params![
                             current.artifact_id,
                             version as i64,
                             new.kind.as_deref().unwrap_or(&current.kind),
                             revision as i64,
-                            at
+                            at, audience, purpose, file_kind
                         ],
                     )?;
                     (current.artifact_id.clone(), version)
@@ -552,9 +608,9 @@ impl ArtifactStore {
                     let kind = new.kind.clone().unwrap_or_else(|| new.default_kind.clone());
                     transaction.execute(
                         "INSERT INTO artifacts (artifact_id, scope_kind, scope_id, name, kind, latest_version, revision, starred,
-                            archived_at, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 0, NULL, ?6, ?6)",
-                        params![artifact_id, new.scope.kind, new.scope.id, new.name, kind, at],
+                            archived_at, created_at, updated_at, audience, purpose, file_kind)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 0, NULL, ?6, ?6, ?7, ?8, ?9)",
+                        params![artifact_id, new.scope.kind, new.scope.id, new.name, kind, at, audience, purpose, file_kind],
                     )?;
                     (artifact_id, 1)
                 }
@@ -669,17 +725,46 @@ impl ArtifactStore {
             values.push(value);
             format!("?{}", values.len())
         };
+        match filter.view.as_deref() {
+            None | Some("all") => {}
+            Some("forOwner") => clauses.push("(a.audience = 'owner' OR a.starred = 1)".into()),
+            _ => return Err(StoreError::Invalid("view: forOwner or all".into())),
+        }
+        for (field, expression, value, allowed) in [
+            ("audience", "a.audience", &filter.audience, super::AUDIENCES),
+            ("purpose", "a.purpose", &filter.purpose, super::PURPOSES),
+            ("fileKind", "cutex_file_kind(v.media_type, v.source_path)", &filter.file_kind, super::FILE_KINDS),
+        ] {
+            if let Some(value) = value {
+                if field == "purpose" && value == "unset" {
+                    clauses.push("a.purpose IS NULL".into());
+                    continue;
+                }
+                if !allowed.contains(&value.as_str()) {
+                    return Err(StoreError::Invalid(format!("{field}: unsupported filter value")));
+                }
+                let parameter = bind(value.clone().into(), &mut values);
+                clauses.push(format!("{expression} = {parameter}"));
+            }
+        }
         if let Some(scopes) = &filter.scopes {
             if scopes.is_empty() {
                 return Ok((Vec::new(), None));
             }
-            let mut any = Vec::new();
-            for scope in scopes {
-                let kind = bind(scope.kind.clone().into(), &mut values);
-                let id = bind(scope.id.clone().into(), &mut values);
-                any.push(format!("(a.scope_kind = {kind} AND a.scope_id = {id})"));
+            if scopes.len() > 128 {
+                // PA selections can contain thousands of projects. One JSON
+                // parameter avoids SQL expression-depth and bind-count limits.
+                let scopes = bind(serde_json::to_string(scopes).map_err(anyhow::Error::from)?.into(), &mut values);
+                clauses.push(format!("(a.scope_kind,a.scope_id) IN (WITH selected_scopes(kind,id) AS MATERIALIZED (SELECT json_extract(value,'$.kind'),json_extract(value,'$.id') FROM json_each({scopes}) WHERE json_type(value,'$.kind')='text' AND json_type(value,'$.id')='text') SELECT kind,id FROM selected_scopes WHERE kind IS NOT NULL AND id IS NOT NULL)"));
+            } else {
+                let mut any = Vec::new();
+                for scope in scopes {
+                    let kind = bind(scope.kind.clone().into(), &mut values);
+                    let id = bind(scope.id.clone().into(), &mut values);
+                    any.push(format!("(a.scope_kind = {kind} AND a.scope_id = {id})"));
+                }
+                clauses.push(format!("({})", any.join(" OR ")));
             }
-            clauses.push(format!("({})", any.join(" OR ")));
         }
         if let Some(q) = filter.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
             let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
@@ -1188,6 +1273,8 @@ pub(crate) mod tests {
             scope: scope.clone(),
             name: name.into(),
             kind: None,
+            audience: None,
+            purpose: None,
             default_kind: "report".into(),
             content: Content::Blob { bytes: text.as_bytes().to_vec(), sha256: crate::asks::sha256_hex(text.as_bytes()) },
             media_type: "text/markdown".into(),
@@ -1353,6 +1440,113 @@ pub(crate) mod tests {
         assert!(store.explicit_has_sha(&project, &crate::asks::sha256_hex(b"12345")).unwrap());
         assert!(!store.explicit_has_sha(&Scope::project("proj-b"), &crate::asks::sha256_hex(b"12345")).unwrap());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_keeps_legacy_stars_history_and_timestamps() {
+        let (store, root) = temp_store("audience-migration");
+        let now = Utc::now();
+        let scope = Scope::session("s");
+        let before = store.publish(blob(&scope, "notes", "text", agent("s")), u64::MAX, now).unwrap().artifact;
+        let (before, _) = store.patch(&before.artifact_id, 1, Patch { starred: Some(true), ..Default::default() }, now).unwrap();
+        let conn = store.connection().unwrap();
+        conn.execute_batch("DELETE FROM meta WHERE key = 'artifactAudienceV1';
+            ALTER TABLE artifacts DROP COLUMN audience;
+            ALTER TABLE artifacts DROP COLUMN purpose;
+            ALTER TABLE artifacts DROP COLUMN file_kind;").unwrap();
+        drop(conn);
+        let filter = ListFilter { view: Some("forOwner".into()), ..Default::default() };
+        let migrated = store.list(&filter).unwrap().0.pop().unwrap();
+        assert_eq!(before, migrated);
+        assert_eq!(migrated.file_kind, "document");
+        let (unstarred, _) = store.patch(&before.artifact_id, before.revision, Patch { starred: Some(false), ..Default::default() }, now).unwrap();
+        assert_eq!(store.get(&before.artifact_id).unwrap().unwrap(), unstarred);
+        assert!(store.list(&filter).unwrap().0.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn classification_changes_require_owner_or_first_publisher() {
+        let (store, root) = temp_store("classification-owner");
+        let scope = Scope::project("test");
+        let now = Utc::now();
+        for (name, creator, requested) in [
+            ("owner-plan", Producer::owner(), "team"),
+            ("research", agent("first"), "owner"),
+        ] {
+            let original = store.publish(blob(&scope, name, "start", creator.clone()), u64::MAX, now).unwrap().artifact;
+            let mut member_copy = blob(&scope, name, "start", agent("second"));
+            member_copy.audience = Some(requested.into());
+            assert!(matches!(store.publish(member_copy.clone(), u64::MAX, now), Err(StoreError::Invalid(_))));
+            assert_eq!(store.get(&original.artifact_id).unwrap().unwrap(), original);
+            // The next version may be produced by a teammate. This does not transfer publisher authority.
+            let mut next = blob(&scope, name, "revision", agent("second"));
+            assert!(store.publish(next.clone(), u64::MAX, now).unwrap().new_version);
+            next.purpose = Some("report".into());
+            assert!(matches!(store.publish(next.clone(), u64::MAX, now), Err(StoreError::Invalid(_))));
+            next.producer = creator;
+            let changed = store.publish(next.clone(), u64::MAX, now).unwrap();
+            assert_eq!(changed.artifact.purpose.as_deref(), Some("report"));
+            assert_eq!(changed.artifact.audience, original.audience);
+            next.producer = Producer::owner();
+            next.purpose = Some("evidence".into());
+            assert!(store.publish(next, u64::MAX, now).is_ok());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_writer_formats_and_unset_filter_follow_the_latest_version() {
+        let (store, root) = temp_store("rollback-format");
+        let now = Utc::now();
+        let scope = Scope::project("p");
+        let initial = store.publish(blob(&scope, "deck", "version one", Producer::owner()), u64::MAX, now).unwrap().artifact;
+        let mut deck = blob(&scope, "deck", "version two", agent("second"));
+        deck.media_type = "application/zip".into();
+        deck.source_path = "talk.pptx".into();
+        store.publish(deck, u64::MAX, now).unwrap();
+        let other = store.publish(blob(&scope, "notes", "new under r298", agent("second")), u64::MAX, now).unwrap().artifact;
+        // r298 leaves the prior cache on version bumps and takes its SQL default on inserts.
+        let conn = store.connection().unwrap();
+        conn.execute("UPDATE artifacts SET file_kind='document' WHERE artifact_id=?1", [&initial.artifact_id]).unwrap();
+        conn.execute("UPDATE artifacts SET file_kind='other' WHERE artifact_id=?1", [&other.artifact_id]).unwrap();
+        drop(conn);
+        let filter = ListFilter { view: Some("forOwner".into()), file_kind: Some("slides".into()), purpose: Some("unset".into()), limit: 1, ..Default::default() };
+        assert_eq!(store.list(&filter).unwrap().0[0].artifact_id, initial.artifact_id);
+        assert_eq!(store.get(&other.artifact_id).unwrap().unwrap().file_kind, "document");
+        store.patch(&initial.artifact_id, initial.revision, Patch { archived: Some(true), ..Default::default() }, now).unwrap();
+        assert!(store.list(&filter).unwrap().0.is_empty());
+        assert_eq!(store.list(&ListFilter { archived: Archived::All, ..filter }).unwrap().0.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn owner_view_uses_declared_audience_and_reversible_stars() {
+        let (store, root) = temp_store("audience");
+        let scope = Scope::project("p");
+        let now = Utc::now();
+        let mut deck = blob(&scope, "Proposal", "slides", agent("a"));
+        deck.media_type = "application/zip".into();
+        deck.source_path = "proposal.PPTX".into();
+        let id = store.publish(deck.clone(), u64::MAX, now).unwrap().artifact.artifact_id;
+        let view = ListFilter { view: Some("forOwner".into()), file_kind: Some("slides".into()), limit: 1, ..Default::default() };
+        assert!(store.list(&view).unwrap().0.is_empty());
+        store.patch(&id, 1, Patch { starred: Some(true), ..Default::default() }, now).unwrap();
+        assert_eq!(store.list(&view).unwrap().0.len(), 1);
+        store.patch(&id, 2, Patch { starred: Some(false), ..Default::default() }, now).unwrap();
+        assert!(store.list(&view).unwrap().0.is_empty());
+        deck.audience = Some("owner".into());
+        deck.purpose = Some("preview".into());
+        let updated = store.publish(deck.clone(), u64::MAX, now).unwrap();
+        assert!(!updated.new_version);
+        assert_eq!(updated.artifact.revision, 4);
+        deck.audience = None;
+        deck.purpose = None;
+        store.publish(deck, u64::MAX, now).unwrap();
+        assert_eq!(store.list(&view).unwrap().0[0].purpose.as_deref(), Some("preview"));
+        assert!(store.list(&ListFilter { purpose: Some("evidence".into()), ..view.clone() }).unwrap().0.is_empty());
+        assert!(store.list(&ListFilter { view: Some("invalid".into()), ..view }).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

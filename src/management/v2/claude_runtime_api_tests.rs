@@ -209,6 +209,10 @@ fn session_resources_carry_the_pin_and_the_list_the_selected_release() {
     use crate::management::v2::sessions_watch::claude_stamps;
     let f = fixture();
     let id = agent(&f, "pin-in-resource").cutex_session_id;
+    std::fs::write(
+        f.r19.adapter_source.join("claude-cli-runtime.json"),
+        r#"{"schema":"cutex/claude-cli-runtime/v1","bundled":true,"sdk":"0.2.188","cliVersion":"2.1.331","displayVersion":"2.1.331-r19"}"#,
+    ).unwrap();
     let project = |id: &str| {
         project_session_entry(&record(id), true, None, None, &json!({}), &mut SessionProjectionEntry::default()).unwrap()
     };
@@ -216,15 +220,18 @@ fn session_resources_carry_the_pin_and_the_list_the_selected_release() {
 
     let resource = project(&id);
     assert_valid("sessions", "session", &resource);
-    assert_eq!(resource["runtime"]["claudeRuntime"], json!({"release": "claude-r17", "pendingRelease": null}));
-    assert_eq!(host_selected_json(), json!({"selectedRelease": "claude-r17"}));
+    assert_eq!(resource["runtime"]["claudeRuntime"], json!({
+        "release": "claude-r17", "displayVersion": "r17",
+        "pendingRelease": null, "pendingDisplayVersion": null,
+    }));
+    assert_eq!(host_selected_json(), json!({"selectedRelease": "claude-r17", "selectedDisplayVersion": "r17"}));
     let list = json!({"contractVersion": 2, "hostId": "h", "claudeRuntime": host_selected_json(), "sessions": [resource]});
     assert_valid("sessions", "sessionList", &list);
     let before = claude_stamps(&store());
 
     // `cutex human claude install` of a newer runtime: the list offers it.
     f.r19.install().unwrap();
-    assert_eq!(host_selected_json(), json!({"selectedRelease": "claude-r19"}));
+    assert_eq!(host_selected_json(), json!({"selectedRelease": "claude-r19", "selectedDisplayVersion": "2.1.331-r19"}));
     let installed = claude_stamps(&store());
     assert_ne!(installed.selected, before.selected, "the watcher sees the selection change");
     assert_eq!(installed.pending, before.pending);
@@ -232,16 +239,25 @@ fn session_resources_carry_the_pin_and_the_list_the_selected_release() {
     // A running agent: the repin waits for its next start (pendingRelease).
     set_runtime_pid(&id, Some(std::process::id()));
     let revision = |value: &Value| value["runtime"]["claudeRuntime"].clone();
-    assert_eq!(repin_now(&id, &RepinRequest::default(), Ok(f.r19.clone())).unwrap()["result"]["outcome"], "deferred");
+    let repin = repin_now(&id, &RepinRequest::default(), Ok(f.r19.clone())).unwrap();
+    assert_valid("claude-runtime", "repinResponse", &repin);
+    assert_eq!(repin["result"]["outcome"], "deferred");
+    assert_eq!(repin["runtime"]["pending"]["displayVersion"], "2.1.331-r19");
     let deferred = project(&id);
     assert_valid("sessions", "session", &deferred);
-    assert_eq!(revision(&deferred), json!({"release": "claude-r17", "pendingRelease": "claude-r19"}));
+    assert_eq!(revision(&deferred), json!({
+        "release": "claude-r17", "displayVersion": "r17",
+        "pendingRelease": "claude-r19", "pendingDisplayVersion": "2.1.331-r19",
+    }));
     assert_ne!(claude_stamps(&store()).pending[&id], installed.pending[&id], "the watcher sees the pending repin");
 
     // The next fresh start applies it.
     set_runtime_pid(&id, None);
     crate::runtime::claude_pin::apply_pending_at_start(record(&id)).unwrap();
-    assert_eq!(revision(&project(&id)), json!({"release": "claude-r19", "pendingRelease": null}));
+    assert_eq!(revision(&project(&id)), json!({
+        "release": "claude-r19", "displayVersion": "2.1.331-r19", "cliVersion": "2.1.331", "sdkVersion": "0.2.188",
+        "pendingRelease": null, "pendingDisplayVersion": null,
+    }));
 
     // Archived Claude agents carry it too; other sessions do not.
     let mut retired = record(&id);
@@ -251,14 +267,17 @@ fn session_resources_carry_the_pin_and_the_list_the_selected_release() {
         "cutex.codex-pin".into(), None, crate::platform::host::current_host_name(),
         f.root.to_string_lossy().into_owned(), None,
     ).unwrap();
-    assert_eq!(session_pin_json(&codex), None);
+    assert_eq!(session_pin_json(&codex, display_of), None);
     let codex_resource = project_session_entry(&codex, true, None, None, &json!({}), &mut SessionProjectionEntry::default()).unwrap();
     assert!(codex_resource["runtime"].get("claudeRuntime").is_none());
 
     // No usable runtime selected: null.
     std::fs::remove_file(crate::runtime::claude::deployment_path().unwrap()).unwrap();
-    assert_eq!(host_selected_json(), json!({"selectedRelease": null}));
+    assert_eq!(host_selected_json(), json!({"selectedRelease": null, "selectedDisplayVersion": null}));
     assert_valid("sessions", "sessionList", &json!({"contractVersion": 2, "hostId": "h", "claudeRuntime": host_selected_json(), "sessions": []}));
     assert!(crate::management::v2::capabilities::capabilities_resource()["featureList"]
         .as_array().unwrap().iter().any(|f| f == SESSION_FIELD_CAPABILITY));
+    let capabilities = crate::management::v2::capabilities::capabilities_resource();
+    assert!(capabilities["featureList"].as_array().unwrap().iter().any(|f| f == "claude-runtime-display-version"));
+    assert_eq!(capabilities["features"]["claudeRuntimeDisplayVersion"], true);
 }

@@ -227,6 +227,9 @@ fn the_non_owner_surface_is_exactly_the_reviewed_table() {
         ("GET", "/v2/sessions/s1/harness"),
         ("GET", "/v2/sessions/s1/claude-runtime"),
         ("POST", "/v2/sessions/s1/claude-runtime/repin"),
+        ("GET", "/v2/runtime-skills"),
+        ("POST", "/v2/runtime-skills/copy/preview"),
+        ("POST", "/v2/runtime-skills/copy"),
         ("GET", "/v2/sessions/s1/mcp"),
         ("GET", "/v2/sessions/s1/side-chats"),
         ("POST", "/v2/terminals"),
@@ -531,6 +534,9 @@ fn device_scope_needs_per_route_class() {
     assert_eq!(need("DELETE", "/v2/users/me/layout/sidebar", Value::Null), ScopeNeed::Chat);
     assert_eq!(need("PUT", "/v2/users/me/layout/pointer", Value::Null), ScopeNeed::Chat);
     assert_eq!(need("POST", "/v2/identity/claim", Value::Null), ScopeNeed::Read);
+    assert_eq!(need("GET", "/v2/attention", Value::Null), ScopeNeed::Full);
+    assert_eq!(need("POST", "/v2/attention/read", Value::Null), ScopeNeed::Full);
+    assert_eq!(need("POST", "/v2/attention/dismiss", Value::Null), ScopeNeed::Full);
     assert_eq!(need("DELETE", "/v2/users/me/devices/mct-self", Value::Null), ScopeNeed::Read, "sign itself out");
     assert_eq!(need("DELETE", "/v2/users/me/devices/mct-other", Value::Null), ScopeNeed::Full);
     // Native / cutex methods.

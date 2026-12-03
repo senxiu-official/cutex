@@ -5,6 +5,11 @@
   "description": "GET /v2/sessions (and GET /v2/sessions/{id} → one session). Fields not listed may be added in later versions.",
   "anyOf": [{ "$ref": "#/$defs/sessionList" }, { "$ref": "#/$defs/session" }],
   "$defs": {
+    "newAgentAvatarMode": {
+      "type": "object",
+      "description": "Additive POST /v2/human/agents field (human-agent-avatar-mode). Inherit follows the current Profile avatar. Fixed selects explicit fixed mode. Absent or null retains the legacy creation behavior.",
+      "properties": { "avatarMode": { "enum": ["fixed", "inherit", null] } }
+    },
     "newAgentMemoryInjection": {
       "type": "object",
       "description": "Additive POST /v2/human/agents field. Defaults true independently of the creator. False replaces project memory instructions and index with the one-line disabled notice and disables idle reminders; AGENTS.md remains active.",
@@ -39,7 +44,8 @@
           "description": "Capability session-claude-runtime: the Claude runtime the host uses for new Claude sessions. Compare with each Claude session's runtime.claudeRuntime to offer an upgrade (POST /v2/sessions/{id}/claude-runtime/repin).",
           "required": ["selectedRelease"],
           "properties": {
-            "selectedRelease": { "type": ["string", "null"], "description": "Runtime directory label such as claude-r19; null when no usable Claude runtime is installed." }
+            "selectedRelease": { "type": ["string", "null"], "description": "Runtime directory label such as claude-r19; null when no usable Claude runtime is installed." },
+            "selectedDisplayVersion": { "type": ["string", "null"] }
           }
         },
         "sessions": { "type": "array", "items": { "$ref": "#/$defs/session" } }
@@ -97,7 +103,11 @@
           "required": ["release", "pendingRelease"],
           "properties": {
             "release": { "type": "string", "description": "Runtime directory label such as claude-r17, never a path." },
-            "pendingRelease": { "type": ["string", "null"], "description": "A deferred repin's release (applies at the next fresh runtime start); null when none." }
+            "pendingRelease": { "type": ["string", "null"], "description": "A deferred repin's release (applies at the next fresh runtime start); null when none." },
+            "displayVersion": { "type": "string" },
+            "pendingDisplayVersion": { "type": ["string", "null"] },
+            "cliVersion": { "type": "string" },
+            "sdkVersion": { "type": "string" }
           }
         }
       }
@@ -129,16 +139,58 @@
       "type": "object", "required": ["text"], "additionalProperties": false,
       "properties": {
         "text": {"type": "string", "minLength": 1, "maxLength": 8, "description": "Display width 1..4; at most 32 UTF-8 bytes; no controls, whitespace, zero-width or format/default-ignorable scalars"},
-        "tint": {"enum": [null, "blue", "green", "amber", "pink", "violet"]}
+        "tint": {"anyOf": [{"enum": [null, "blue", "green", "amber", "pink", "violet"]}, {"type": "string", "maxLength": 7, "pattern": "^#[0-9a-f]{6}$"}]}
       }
     },
     "avatar": {
       "type": "object",
       "required": ["kind", "value"],
+      "if": { "properties": { "kind": { "const": "picture" } } },
+      "then": {
+        "required": ["version"],
+        "properties": { "value": { "pattern": "^[0-9a-f]{64}$" } }
+      },
       "properties": {
-        "kind": { "enum": ["emoji", "color", "icon"] },
+        "kind": { "enum": ["emoji", "color", "icon", "picture"] },
         "value": { "type": "string" },
+        "version": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "color": { "type": "string", "pattern": "^#[0-9a-f]{6}$", "description": "Capability agent-avatar-color: circle colour of an emoji / icon avatar (a color avatar keeps its colour in value)." }
+      }
+    },
+    "sessionAvatarPicturePut": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["expectedRevision", "contentType", "data"],
+      "properties": {
+        "expectedRevision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "contentType": { "enum": ["image/png", "image/jpeg", "image/webp"] },
+        "data": { "type": "string", "minLength": 1, "maxLength": 87384, "contentEncoding": "base64" }
+      }
+    },
+    "sessionAvatarPictureConflictDetails": {
+      "type": "object",
+      "required": ["revision", "expectedRevision", "currentRevision", "resyncRequired"],
+      "properties": {
+        "revision": { "type": "integer", "minimum": 1 },
+        "expectedRevision": { "type": "integer", "minimum": 1 },
+        "currentRevision": { "type": "integer", "minimum": 1 },
+        "resyncRequired": { "const": true }
+      }
+    },
+    "sessionAvatarPictureResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cutexSessionId", "revision", "avatarMode", "avatar"],
+      "properties": {
+        "cutexSessionId": { "type": "string", "minLength": 1 },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "avatarMode": { "const": "fixed" },
+        "avatar": {
+          "allOf": [
+            { "$ref": "#/$defs/avatar" },
+            { "properties": { "kind": { "const": "picture" } } }
+          ]
+        }
       }
     },
     "sessionCreatedBy": {
@@ -172,6 +224,7 @@
         "note": { "type": ["string", "null"] },
         "badge": {"anyOf": [{"$ref": "#/$defs/badge"}, {"type": "null"}]},
         "avatar": { "anyOf": [{ "$ref": "#/$defs/avatar" }, { "type": "null" }] },
+        "avatarFallback": { "anyOf": [{ "$ref": "#/$defs/avatar" }, { "type": "null" }] },
         "memoryInjection": { "type": "boolean", "default": true },
         "avatarMode": { "enum": ["fixed", "inherit", null] },
         "createdBy": { "$ref": "#/$defs/sessionCreatedBy" },

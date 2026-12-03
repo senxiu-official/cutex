@@ -4,7 +4,7 @@
 #[test]
 fn read_now_prepares_selected_bus_note_before_any_observer_submission() {
     if test_runs_in_private_home("read_now_prepares_selected_bus_note_before_any_observer_submission") { return; }
-    use cutex::management::v2::{input_ledger as il, agent_bus_state::{agent_bus_message_repository, AgentBusQueuedMessage}};
+    use cutex::management::v2::{input_ledger as il, agent_bus_state::{agent_bus_message_repository, AgentBusMessageMeta, AgentBusQueuedMessage}};
     use cutex::session::{model::CutexSessionRecord, store};
     let _enabled = il::pin_enabled(Some(true));
     let session = format!("cutex.{}", uuid::Uuid::new_v4());
@@ -26,16 +26,23 @@ fn read_now_prepares_selected_bus_note_before_any_observer_submission() {
         preview:"read selected note".into(),ask_id:None,remote:None,
     })).unwrap();
     let bus = agent_bus_message_repository().unwrap();
-    for id in ["selected-note", "unselected-note"] {
+    for id in ["revoked-note", "selected-note", "unselected-note"] {
         let message = serde_json::from_value(json!({"id":id,"kind":"message","from":sender,"to":"private-read-runtime",
             "fromCutexSessionId":sender,"toCutexSessionId":session,"content":"NOTE @verbatim-path",
             "deliveryMode":"passive","triggerTurn":false,"createdAtEpochSecs":1,"senderKind":"agent"})).unwrap();
-        bus.record_queued(AgentBusQueuedMessage {owner_cutex_session_id:sender.clone(),message_id:id.into(),
+        let queued = AgentBusQueuedMessage {owner_cutex_session_id:sender.clone(),message_id:id.into(),
             from_cutex_session_id:Some(sender.clone()),to_cutex_session_id:session.clone(),from_runtime_agent_id:None,
             to_runtime_agent_id:Some("private-read-runtime".into()),delivery_mode:"passive".into(),content:"NOTE @verbatim-path".into(),
-            queued_at:Utc::now(),canonical_envelope:message,semantic_sha256:"a".repeat(64)}).unwrap();
+            queued_at:Utc::now(),canonical_envelope:message,semantic_sha256:"a".repeat(64)};
+        if id == "revoked-note" {
+            let mut meta = AgentBusMessageMeta::default();
+            meta.facts.mention_grant_contact = true;
+            bus.record_queued_with_meta(queued, meta).unwrap();
+        } else {
+            bus.record_queued(queued).unwrap();
+        }
     }
-    ledger.put_payload(&session, client, &json!({"_cutexReadNotes":["selected-note"]})).unwrap();
+    ledger.put_payload(&session, client, &json!({"_cutexReadNotes":["revoked-note","selected-note"]})).unwrap();
     let lane = cutex::management::v2::user_input::session_input_lock(&session).unwrap();
     let _lane = lane.lock().unwrap();
     assert!(super::super::owner_carries::OwnerCarries::prepare(&session, client, thread, 8).is_err());
@@ -50,6 +57,10 @@ fn read_now_prepares_selected_bus_note_before_any_observer_submission() {
     assert_eq!(carried["message"]["source"]["id"], sender);
     assert!(carried["message"]["text"].as_str().unwrap().contains("NOTE @verbatim-path"));
     assert_eq!(ledger.get(&session, &[client.into()]).unwrap().records[0].carries, ["selected-note"]);
+    let revoked = bus.snapshot_by_message_id("revoked-note").unwrap().unwrap();
+    assert_eq!(revoked.state, "quarantined");
+    assert_eq!(revoked.error.unwrap()["code"], "grantRevoked");
+    assert!(revoked.external_input.is_none());
     assert!(bus.snapshot_by_message_id("unselected-note").unwrap().unwrap().external_input.is_none());
     assert!(super::super::owner_carries::OwnerCarries::prepare(&session, client, thread, 7).is_err(),
         "a source reservation cannot be silently sent again");

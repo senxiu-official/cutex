@@ -1,3 +1,9 @@
+## 0.2.7 "Beautiful World"
+
+Adds macOS Apple silicon release builds, ordered image delivery and personal assistant communications. Ships Native 0.172.0-r74, Claude r66, DSH r6 and Kimi r5. Job Service uses the original signed 0.1.3 package.
+
+新增 macOS Apple 芯片构建、有序图片投递与个人助理通信。配套 Native 0.172.0-r74、Claude r66、DSH r6 和 Kimi r5，Job Service 复用原签 0.1.3。
+
 ## 0.2.6 "Beautiful World"
 
 Adds personal assistants and recurring tasks, project controls and delivery recovery. Includes Native 0.172.0-r70 and Claude claude-r59. Job Service 0.1.3 is reused without changing its signed bytes. Existing agents retain their selected runtime.

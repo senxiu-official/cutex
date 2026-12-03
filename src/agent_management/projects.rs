@@ -28,6 +28,9 @@ use super::{
 };
 
 mod director;
+mod personal_assistant;
+pub(crate) use personal_assistant::CreationOutbox;
+pub(super) mod self_record;
 #[cfg(test)]
 mod icon_tests;
 
@@ -319,6 +322,8 @@ pub struct ProjectStateRecord {
     /// `assign_director` continues from it so epochs stay monotonic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_director_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_director_ultrafast: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -353,6 +358,7 @@ pub enum ProjectAuditKind {
     Restored,
     Removed,
     WorkspaceRootUpdated,
+    DirectorUltrafastPolicyUpdated,
     DirectorAssigned,
     DirectorCleared,
     /// `rotate_director` (owner-rotation): the seat moved to a successor.
@@ -451,6 +457,8 @@ pub struct CutexProjectWorkspace {
     pub lifecycle: ProjectLifecycle,
     #[serde(default)]
     pub project_revision: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_director_ultrafast: bool,
     /// Absent for a Project without a Director (`project-optional-director`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub director: Option<ProjectDirectorProjection>,
@@ -578,11 +586,12 @@ impl AgentManagementProvider {
                     .ok_or(AgentManagementError::Conflict(
                         "project_presentation_revision_overflow",
                     ))?;
-            let extra = state
+            let mut extra = state
                 .project_presentations
                 .get(&request.project_id)
                 .map(|settings| settings.extra.clone())
                 .unwrap_or_default();
+            extra.remove("updatedByPersonalAssistant");
             let settings = ProjectPresentationSettings {
                 display_name: request.presentation.display_name.trim().to_string(),
                 badge_label: request.presentation.badge_label.trim().to_string(),
@@ -700,6 +709,15 @@ impl AgentManagementProvider {
             .lock()
             .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
         let _mutation = self.store().lock_mutations()?;
+        self.update_project_presentation_as_locked(request, None)
+    }
+
+    fn update_project_presentation_as_locked(
+        &self,
+        request: &HumanManagementPresentationUpdateRequest,
+        assistant: Option<&personal_assistant::CommitContext<'_>>,
+    ) -> Result<ProjectPresentationSettings, AgentManagementError> {
+        request.presentation.validate()?;
         self.store().with_state(true, |mut state| {
             require_active_project(&state, &request.project_id)?;
             let (authority, _) = project_entry(&state, &request.project_id)
@@ -725,6 +743,11 @@ impl AgentManagementProvider {
                     && current.icon == request.presentation.resolved_icon(Some(current))
                 {
                     let current = current.clone();
+                    if let Some(assistant) = assistant {
+                        // An accepted no-op still needs a durable action receipt.
+                        assistant.finish_presentation(&mut state, &current)?;
+                        return Ok((state, current, true));
+                    }
                     return Ok((state, current, false));
                 }
             }
@@ -734,12 +757,13 @@ impl AgentManagementProvider {
                 .ok_or(AgentManagementError::Conflict(
                     "project_presentation_revision_overflow",
                 ))?;
-            let extra = state
+            let mut extra = state
                 .project_presentations
                 .get(&request.project_id)
                 .map(|settings| settings.extra.clone())
                 .unwrap_or_default();
-            let settings = ProjectPresentationSettings {
+            extra.remove("updatedByPersonalAssistant");
+            let mut settings = ProjectPresentationSettings {
                 display_name: request.presentation.display_name.trim().to_string(),
                 badge_label: request.presentation.badge_label.trim().to_string(),
                 color: request.presentation.color,
@@ -750,6 +774,11 @@ impl AgentManagementProvider {
                 updated_by_human_management: true,
                 extra,
             };
+            if let Some(assistant) = assistant {
+                settings.updated_by_human_management = false;
+                settings.extra.insert("updatedByPersonalAssistant".into(), assistant.actor());
+                assistant.finish_presentation(&mut state, &settings)?;
+            }
             state
                 .project_presentations
                 .insert(request.project_id.clone(), settings.clone());
@@ -768,6 +797,14 @@ impl AgentManagementProvider {
             .lock()
             .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
         let _mutation = self.store().lock_mutations()?;
+        self.execute_operator_action_locked(request, true)
+    }
+
+    fn execute_operator_action_locked(
+        &self,
+        request: &HumanManagementOperatorActionRequest,
+        performed_by_human_management: bool,
+    ) -> Result<HumanManagementOperatorReceipt, AgentManagementError> {
         let digest = super::store::request_sha256(request)?;
         self.store().with_state(true, |mut state| {
             if let Some(record) = state
@@ -856,7 +893,7 @@ impl AgentManagementProvider {
                         granted_by_primary_director_session: authority
                             .authorized_director_session
                             .clone(),
-                        performed_by_human_management: true,
+                        performed_by_human_management,
                     };
                     state
                         .operator_grants
@@ -882,10 +919,8 @@ impl AgentManagementProvider {
             state
                 .operator_grant_revisions
                 .insert(request.project_id.clone(), revision);
-            let event_id = format!(
-                "human-management:{}:operator-grant:{}",
-                request.action_id, revision
-            );
+            let source = if performed_by_human_management { "human-management" } else { "personal-assistant" };
+            let event_id = format!("{source}:{}:operator-grant:{revision}", request.action_id);
             let audit_event = super::AgentOperatorAuditEvent {
                 event_id: event_id.clone(),
                 action_id: request.action_id.clone(),
@@ -898,7 +933,7 @@ impl AgentManagementProvider {
                 previous_grant_revision: current_revision,
                 grant_revision: revision,
                 primary_director_cutex_session_id: authority.authorized_director_session.clone(),
-                performed_by_human_management: true,
+                performed_by_human_management,
                 committed_at: committed_at.clone(),
             };
             if state
@@ -954,6 +989,14 @@ impl AgentManagementProvider {
         &self,
         request: &HumanManagementProjectMutationRequest,
     ) -> Result<HumanManagementProjectMutationReceipt, AgentManagementError> {
+        self.execute_project_mutation_as_locked(request, None)
+    }
+
+    fn execute_project_mutation_as_locked(
+        &self,
+        request: &HumanManagementProjectMutationRequest,
+        assistant: Option<&personal_assistant::CommitContext<'_>>,
+    ) -> Result<HumanManagementProjectMutationReceipt, AgentManagementError> {
         // r219: the Director seat copy was removed. A recorded repair still
         // decodes, but neither a new request nor a replay of one executes.
         if matches!(
@@ -976,7 +1019,7 @@ impl AgentManagementProvider {
             );
         }
         if request.operation.is_optional_director_operation() {
-            return self.execute_optional_director_mutation(request);
+            return self.execute_optional_director_mutation_as(request, assistant);
         }
         // Epoch 0 is the fence of a Project that never had a Director.
         if request.expected_authority_epoch.is_some_and(|epoch| epoch > MAX_JSON_SAFE_INTEGER)
@@ -1021,7 +1064,8 @@ impl AgentManagementProvider {
                         canonical_workspace_root(root)?;
                     }
                 }
-                HumanManagementProjectMutationKind::AddMember { .. }
+                HumanManagementProjectMutationKind::SetDirectorUltrafast { .. }
+                | HumanManagementProjectMutationKind::AddMember { .. }
                 | HumanManagementProjectMutationKind::DetachMember { .. }
                 | HumanManagementProjectMutationKind::Create { .. }
                 | HumanManagementProjectMutationKind::CreateProject { .. }
@@ -1153,6 +1197,14 @@ impl AgentManagementProvider {
                         Some(cutex_session_id.clone()),
                     )
                 }
+                HumanManagementProjectMutationKind::SetDirectorUltrafast { allowed } => {
+                    require_state_lifecycle(&project_state, ProjectLifecycle::Active)?;
+                    if request.expected_project_revision.is_none() {
+                        return Err(AgentManagementError::InvalidRequest("project_revision_required"));
+                    }
+                    project_state.allow_director_ultrafast = *allowed;
+                    (ProjectAuditKind::DirectorUltrafastPolicyUpdated, None)
+                }
                 HumanManagementProjectMutationKind::SetWorkspaceRoot { workspace_root } => {
                     require_state_lifecycle(&project_state, ProjectLifecycle::Active)?;
                     project_state.workspace_root = workspace_root
@@ -1268,6 +1320,9 @@ impl AgentManagementProvider {
                     receipt: receipt.clone(),
                 },
             );
+            let receipt = if let Some(assistant) = assistant {
+                assistant.finish_mutation(&mut state, receipt)?
+            } else { receipt };
             Ok((state, receipt, true))
         })
     }
@@ -1344,6 +1399,7 @@ impl AgentManagementProvider {
                 updated_at: committed_at.clone(),
                 archived_at: None,
                 workspace_root: None,
+                allow_director_ultrafast: false,
                 last_director_epoch: None,
             };
             let membership = next_membership(
@@ -1602,6 +1658,7 @@ fn effective_project_state(
             updated_at: authority.updated_at.clone(),
             archived_at: None,
             workspace_root: None,
+            allow_director_ultrafast: false,
             last_director_epoch: None,
         })
 }
@@ -1831,6 +1888,7 @@ fn project_workspace(
         authority_epoch: effective_authority_epoch(snapshot, project_id, authority),
         lifecycle: state.lifecycle,
         project_revision: state.revision,
+        allow_director_ultrafast: state.allow_director_ultrafast,
         director: authority.map(|authority| ProjectDirectorProjection {
             cutex_session_id: authority.authorized_director_session.clone(),
             member: director_member,
@@ -2377,6 +2435,34 @@ mod tests {
             .unwrap();
         assert_eq!(workspace.project_id, project_id);
         assert_eq!(workspace.access_role, ProjectAccessRole::HumanManagement);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn member_settings_director_ultrafast_policy_defaults_off_and_owner_updates_use_project_cas() {
+        let (provider, root, project_id) = provider_with_project();
+        let principal = HumanManagementPrincipal::authenticated();
+        let workspace = provider
+            .read_cutex_project_for_management(&principal, &project_id, &observation)
+            .unwrap();
+        assert!(!workspace.allow_director_ultrafast);
+        let mut request = HumanManagementProjectMutationRequest {
+            schema: crate::management::control_plane::HumanManagementProjectMutationSchema::V1,
+            action_id: AgentActionId::new("allow-ultrafast").unwrap(),
+            project_id: project_id.clone(),
+            expected_authority_epoch: Some(workspace.authority_epoch),
+            expected_project_revision: None,
+            operation: HumanManagementProjectMutationKind::SetDirectorUltrafast { allowed: true },
+        };
+        assert_eq!(provider.execute_project_mutation_for_management(&principal, &request).unwrap_err(),
+            AgentManagementError::InvalidRequest("project_revision_required"));
+        request.expected_project_revision = Some(workspace.project_revision);
+        let receipt = provider.execute_project_mutation_for_management(&principal, &request).unwrap();
+        assert_eq!(receipt.audit_event.kind, ProjectAuditKind::DirectorUltrafastPolicyUpdated);
+        assert_eq!(provider.execute_project_mutation_for_management(&principal, &request).unwrap(), receipt);
+        assert!(provider.read_cutex_project_for_management(&principal, &project_id, &observation)
+            .unwrap().allow_director_ultrafast);
+        drop(provider);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -4,8 +4,8 @@
 //! arguments never carry identity, and provenance (turn, delegation,
 //! runtime generation, profile / model) comes from the server side.
 //!
-//! Read rule: an agent reads its own project's scope and its own session
-//! scope; anything else looks like an unknown artifact.
+//! Read rule: own project/session, plus a PA's current selected projects.
+//! Anything outside those scopes looks like an unknown artifact.
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -46,11 +46,13 @@ pub fn definitions(runtime: ToolRuntime) -> Vec<Value> {
                 "name": {"type": "string", "maxLength": super::MAX_NAME_CHARS, "description": "Artifact name (default: the path relative to the project workspace, else your working directory). The same name publishes a new version of the same artifact."},
                 "kind": {"type": "string", "enum": super::KINDS, "description": "Default: from the file type."},
                 "note": {"type": "string", "maxLength": super::MAX_NOTE_CHARS, "description": "What this version is or what changed."},
+                "audience": {"type":"string","enum":["owner","team"],"description":"Mark owner when the owner must read the result or decide something. Use team for reviews and evidence between members (default for new artifacts)."},
+                "purpose": {"type":"string","enum":["report","deliverable","preview","evidence"],"description":"Report: findings for a reader. Deliverable: the requested output. Preview: a page or draft to look at. Evidence: supporting logs or data."},
                 "show": {"type": "boolean", "description": "Open it beside your conversation in the owner's desktop app now (default false). Rate limited: shown is false with reason rate_limited when you show too often; the publish still succeeds."},
                 "action_id": {"type": "string", "maxLength": 128, "description": ACTION_ID}
             }, "required": ["path"], "additionalProperties": false}}),
         json!({"name": ARTIFACT_LIST,
-            "description": "List artifacts you can read, newest first: your project's (scope project, the default in a project) or your own (scope mine: your own scope and the project artifacts you produced). Each item has a ref (af-…@<version>) for artifact_read.",
+            "description": "List artifacts you can read, newest first: your project's (scope project, the default in a project; Personal Assistants also include their currently selected projects) or your own (scope mine: your own scope and readable project artifacts you produced). Each item has a ref (af-…@<version>) for artifact_read.",
             "inputSchema": {"type": "object", "properties": {
                 "scope": {"type": "string", "enum": ["project", "mine"]},
                 "q": {"type": "string", "maxLength": 200, "description": "Text in the name or the latest note."},
@@ -86,10 +88,9 @@ impl Caller {
 
     /// Scopes this agent may read.
     fn readable(&self) -> Vec<Scope> {
-        let mut scopes = Vec::new();
-        if let Some(project) = &self.project {
-            scopes.push(Scope::project(project));
-        }
+        let mut projects = crate::personal_assistants::resource_access::projects(&self.session);
+        projects.extend(self.project.iter().cloned());
+        let mut scopes: Vec<_> = projects.into_iter().map(Scope::project).collect();
         scopes.push(Scope::session(&self.session));
         scopes
     }
@@ -181,6 +182,8 @@ fn publish(host: &dyn ArtifactHost, caller: &Caller, args: Value, action_id: &st
         name: Option<String>,
         #[serde(default)]
         kind: Option<String>,
+        audience: Option<String>,
+        purpose: Option<String>,
         #[serde(default)]
         note: Option<String>,
         #[serde(default)]
@@ -198,20 +201,29 @@ fn publish(host: &dyn ArtifactHost, caller: &Caller, args: Value, action_id: &st
         let mut name_bases = Vec::new();
         name_bases.extend(project_root.clone());
         name_bases.extend(paths.cwd.clone());
+        let pa_workspace = super::paths::PrivateWorkspace::for_session(&caller.session);
+        if let Some(workspace) = &pa_workspace {
+            roots.push(workspace.root().to_path_buf());
+            name_bases.push(workspace.root().to_path_buf());
+        }
         let request = PublishRequest {
             scope: caller.scope(),
             path: args.path.clone(),
             base: paths.cwd.clone(),
             roots: roots.clone(),
+            pa_workspace: pa_workspace.clone(),
             name_bases,
             name: args.name.clone(),
             kind: args.kind.clone(),
+            audience: args.audience.clone(),
+            purpose: args.purpose.clone(),
             note: args.note.clone(),
             producer: caller.producer(),
         };
-        let resolved = super::paths::resolve(&args.path, paths.cwd.as_deref(), &roots).map_err(|error| match error {
+        let resolved = super::paths::resolve_with_workspace(&args.path, paths.cwd.as_deref(), &roots, pa_workspace.as_ref()).map_err(|error| match error {
             super::paths::PathError::Invalid(detail) => refusal("invalid_arguments", detail),
             super::paths::PathError::Forbidden(detail) => refusal("artifact_path_forbidden", detail),
+            super::paths::PathError::Busy(detail) => refusal("persistence_unavailable", detail),
         })?;
         // The derived default follows the file: the same call after the
         // file changed in the same turn is a new action.
@@ -220,13 +232,31 @@ fn publish(host: &dyn ArtifactHost, caller: &Caller, args: Value, action_id: &st
             let digest = crate::asks::sha256_hex(format!("{action_id}\u{1f}{fingerprint}").as_bytes());
             action_id = format!("auto-{}", &digest[..32]);
         }
-        let digest = crate::approvals::request_digest(&json!({
+        let mut payload = json!({
             "tool": ARTIFACT_PUBLISH, "path": args.path, "name": args.name, "kind": args.kind, "note": args.note, "file": fingerprint,
             "show": args.show,
-        }));
+        });
+        if let Some(audience) = args.audience { payload["audience"] = json!(audience); }
+        if let Some(purpose) = args.purpose { payload["purpose"] = json!(purpose); }
+        let digest = crate::approvals::request_digest(&payload);
         let store = host.store().map_err(|error| refusal("persistence_unavailable", crate::asks::truncate_chars(&format!("{error:#}"), 300)))?;
         match store.replay(&caller.session, &action_id, &digest) {
-            Ok(Ok(Some(result))) => return Ok(result),
+            Ok(Ok(Some(mut result))) => {
+                if result.get("audience").is_none() {
+                    // Old compact receipts lack a metadata snapshot. Use the pinned version's format
+                    // and the original request's declarations (legacy defaults for r298).
+                    let version = match (result["artifact_id"].as_str(), result["version"].as_u64()) {
+                        (Some(id), Some(n)) => store.version(id, super::Which::Version(n))
+                            .map_err(|error| refusal("persistence_unavailable", error.to_string()))?,
+                        _ => None,
+                    };
+                    let format = version.map(|(_, v)| super::paths::file_kind(&v.media_type, &v.source_path)).unwrap_or("other");
+                    result["audience"] = json!(request.audience.as_deref().unwrap_or("team"));
+                    result["purpose"] = json!(request.purpose);
+                    result["fileKind"] = json!(format);
+                }
+                return Ok(result);
+            }
             Ok(Err(())) => return Err(refusal("idempotency_conflict", "this action_id was used for a different request; use a new one")),
             Ok(Ok(None)) => {}
             Err(error) => return Err(refusal("persistence_unavailable", crate::asks::truncate_chars(&format!("{error:#}"), 300))),
@@ -263,6 +293,9 @@ fn publish(host: &dyn ArtifactHost, caller: &Caller, args: Value, action_id: &st
             "link": outcome.version.link,
             "markdown": markdown,
             "new_version": outcome.new_version,
+            "audience": outcome.artifact.audience,
+            "purpose": outcome.artifact.purpose,
+            "fileKind": outcome.artifact.file_kind,
             "scope": outcome.artifact.scope,
             "shown": shown,
             "detail": detail,
@@ -293,6 +326,9 @@ fn list_item(artifact: &ArtifactSummary) -> Value {
         "artifact_id": artifact.artifact_id,
         "name": artifact.name,
         "kind": artifact.kind,
+        "audience": artifact.audience,
+        "purpose": artifact.purpose,
+        "fileKind": artifact.file_kind,
         "latest_version": artifact.latest_version,
         "ref": artifact.latest.reference,
         "updated_at": artifact.updated_at,
@@ -326,21 +362,20 @@ fn list(host: &dyn ArtifactHost, caller: &Caller, args: Value) -> Value {
         Err(error) => return failure("persistence_unavailable", crate::asks::truncate_chars(&format!("{error:#}"), 300)),
     };
     let base = ListFilter { q: args.q.clone(), kind: args.kind.clone(), archived: Archived::No, limit, ..ListFilter::default() };
-    let scope = args.scope.as_deref().unwrap_or(if caller.project.is_some() { "project" } else { "mine" });
+    let project_scopes: Vec<_> = caller.readable().into_iter().filter(|scope| scope.kind == "project").collect();
+    let scope = args.scope.as_deref().unwrap_or(if project_scopes.is_empty() { "mine" } else { "project" });
     let items = match scope {
-        "project" => match &caller.project {
-            Some(project) => store.list(&ListFilter { scopes: Some(vec![Scope::project(project)]), ..base }).map(|(items, _)| items),
-            None => {
+        "project" => {
+            if project_scopes.is_empty() {
                 return json!({"ok": true, "items": [], "detail": "You are not in a project; scope mine lists your own artifacts."})
             }
+            store.list(&ListFilter { scopes: Some(project_scopes), ..base }).map(|(items, _)| items)
         },
         "mine" => {
             let own = store.list(&ListFilter { scopes: Some(vec![Scope::session(&caller.session)]), ..base.clone() });
-            let produced = match &caller.project {
-                Some(project) => store
-                    .list(&ListFilter { scopes: Some(vec![Scope::project(project)]), producer: Some(caller.session.clone()), ..base })
-                    .map(|(items, _)| items),
-                None => Ok(Vec::new()),
+            let produced = if project_scopes.is_empty() { Ok(Vec::new()) } else {
+                store.list(&ListFilter { scopes: Some(project_scopes), producer: Some(caller.session.clone()), ..base })
+                    .map(|(items, _)| items)
             };
             own.and_then(|(mut own, _)| {
                 own.extend(produced?);
@@ -378,13 +413,22 @@ fn read(host: &dyn ArtifactHost, caller: &Caller, args: Value) -> Value {
         Err(error) => return failure("persistence_unavailable", crate::asks::truncate_chars(&format!("{error:#}"), 300)),
     };
     let found = match store.version(&artifact_id, which) {
-        Ok(found) => found.filter(|(artifact, _)| caller.may_read(&artifact.scope)),
+        Ok(found) => found,
         Err(error) => return failure("persistence_unavailable", crate::asks::truncate_chars(&format!("{error:#}"), 300)),
     };
     let Some((artifact, version)) = found else {
-        return failure("artifact_not_found", "no such artifact you may read (your project's and your own artifacts only)");
+        if let super::Which::Version(number)=which {
+            if let Ok(number)=i64::try_from(number) {
+                match crate::mention_grants::peer_use::remote_read(&caller.session,&artifact_id,number,args.cursor.unwrap_or(0)){
+                    Ok(Some(read))=>return read, Ok(None)=>(),
+                    Err(_)=>return failure("peerUnavailable","The remote version is unavailable or its access has changed."),
+                }
+            }
+        }
+        return failure("artifact_not_found", "no such artifact you may read (own artifacts and currently readable projects only)");
     };
-    let mut value = json!({
+    let ordinary_access = caller.may_read(&artifact.scope);
+    let mut value = if ordinary_access { json!({
         "ok": true,
         "artifact_id": artifact.artifact_id,
         "name": artifact.name,
@@ -402,7 +446,23 @@ fn read(host: &dyn ArtifactHost, caller: &Caller, args: Value) -> Value {
         "cursor": null,
         "next_cursor": null,
         "text": null,
-    });
+    }) } else {
+        let permitted = matches!(which, super::Which::Version(_)) && version.storage == "blob"
+            && i64::try_from(version.version).ok().is_some_and(|number|
+                crate::mention_grants::local_root_readable(&caller.session,&artifact_id,number).unwrap_or(false));
+        if !permitted {
+            if matches!(which,super::Which::Version(_)) && version.storage=="blob" {
+                if let Ok(number)=i64::try_from(version.version) {
+                    let local=crate::peers::pair::host();
+                    if let Ok(Some(page))=crate::mention_grants::peer_child::usage::read(&caller.session,Some(&local),
+                        &artifact_id,number,args.cursor.unwrap_or(0)){return page;}
+                }
+            }
+            return failure("artifact_not_found", "no such artifact you may read (own artifacts and currently readable projects only)");
+        }
+        json!({"ok":true,"artifact_id":artifact_id,"name":artifact.name,"version":version.version,
+            "media_type":version.media_type,"bytes":version.bytes,"cursor":null,"next_cursor":null,"text":null})
+    };
     let located = super::read::locate(&store, &version);
     let Some(path) = located.path else {
         value["detail"] = json!(if located.external_changed == Some(true) {
@@ -418,7 +478,7 @@ fn read(host: &dyn ArtifactHost, caller: &Caller, args: Value) -> Value {
         return value;
     }
     let cursor = args.cursor.unwrap_or(0);
-    let (bytes, total) = match super::read::window(&path, cursor, PAGE_BYTES) {
+    let (bytes, total) = match super::read::window_for_version(&path, cursor, PAGE_BYTES, &version) {
         Ok(window) => window,
         Err(error) => return failure("persistence_unavailable", crate::asks::truncate_chars(&error.to_string(), 300)),
     };
@@ -500,13 +560,25 @@ pub(crate) mod tests {
         assert_eq!(event["producer"]["runtimeGeneration"], 3);
         assert_eq!(event["producer"]["profile"], "Zephyr");
         assert_eq!(event["name"], "reports/r.md", "named relative to the project workspace");
+        assert_eq!(published["audience"], "team");
+        assert_eq!(published["fileKind"], "document");
+        let db = host.store().unwrap().dir().join("artifacts-v1.sqlite3");
+        rusqlite::Connection::open(db).unwrap().execute(
+            "UPDATE actions SET result=json_remove(result,'$.audience','$.purpose','$.fileKind') WHERE caller=?1",
+            [&a.session],
+        ).unwrap();
         // The same call replays; a model action id reused for another request conflicts.
         let replay = handle(&host, &a, ARTIFACT_PUBLISH, json!({"path": "r.md", "note": "first"}), "auto-1", now);
-        assert_eq!(replay["artifact_id"], published["artifact_id"]);
+        assert_eq!(replay, published, "legacy compact receipt projects the same fields as a fresh result");
         assert_eq!(host.events.borrow().len(), 1, "a replay publishes nothing");
         handle(&host, &a, ARTIFACT_PUBLISH, json!({"path": "r.md"}), "mine-1", now);
         let conflict = handle(&host, &a, ARTIFACT_PUBLISH, json!({"path": "r.md", "note": "x"}), "mine-1", now);
         assert_eq!(conflict["code"], "idempotency_conflict");
+        let conflict = handle(&host, &a, ARTIFACT_PUBLISH, json!({"path":"r.md","audience":"owner"}), "mine-1", now);
+        assert_eq!(conflict["code"], "idempotency_conflict");
+        for bad in [json!({"path":"r.md","audience":"public"}), json!({"path":"r.md","purpose":"custom"})] {
+            assert_eq!(handle(&host, &a, ARTIFACT_PUBLISH, bad, "invalid", now)["code"], "invalid_arguments");
+        }
         // Editing the file: the same derived call is a new action and version.
         std::fs::write(workspace.join("reports/r.md"), "line one\nline 2\n").unwrap();
         let filetime = std::time::SystemTime::now() + std::time::Duration::from_secs(5);

@@ -5,6 +5,7 @@
 //! native identity and home, derive a fresh side-car manifest from the selected
 //! immutable deployment, and commit the new contract with a durable receipt.
 use super::*;
+use crate::profiles::native_models::StockCatalogRead;
 use crate::launch::local_deployment::LocalDeployment;
 use crate::launch::stock::StockBundle;
 use crate::management::control_plane::HumanManagementPrincipal;
@@ -81,13 +82,21 @@ impl AgentManagementProvider {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         // r271 (051 §2): fence-first when the owner route opted in.
         let lane = super::fence_first::fence_first_session_lane(Some(id.as_str()))?;
-        let _locks = self.entry_locks(lane.as_deref(), true, "runtime package revert")?;
+        let _locks = self.entry_locks(lane.as_deref(), true, "runtime package revert")?.register(self.store());
+        let record = crate::session::store::shared_session_row_at(path, id.as_str())?
+            .context("stock durable record missing")?;
+        let mut candidate = (*record).clone();
+        candidate.explicit_launch = Some(restore.clone());
+        let prepared = self.prepare_stock_candidate(path, id, &record, |catalog| {
+            crate::launch::stock::current_configuration_with_catalog(&candidate, catalog).map(drop)
+        })?;
+        let catalog = StockCatalogRead::Locked(prepared.as_ref());
         revert_locked(path, id, expected, restore, |candidate, sessions| {
             let state = self_runtime_guard_state(self)?;
             package_upgrade_subject(candidate, &state)?;
             crate::launch::stock::StockBundle::load(restore)
                 .context("previous runtime package is unavailable")?;
-            crate::launch::stock::validate_native(candidate, sessions, restore)
+            crate::launch::stock::validate_native_with_catalog(candidate, sessions, restore, catalog)
                 .context("previous runtime home is invalid")?;
             Ok(())
         })
@@ -100,7 +109,7 @@ impl AgentManagementProvider {
     ) -> anyhow::Result<RuntimePackageUpgradeReview> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         // r271.1: only tries the fence when the caller holds a lane.
-        let _locks = self.fence_locks("runtime package review")?;
+        let _locks = self.fence_locks("runtime package review")?.register(self.store());
         let state = self.store().snapshot()?;
         let sessions = crate::session::store::load_cutex_session_store_from_path(path)?;
         let record = sessions
@@ -108,7 +117,15 @@ impl AgentManagementProvider {
             .get(id.as_str())
             .ok_or_else(|| anyhow::anyhow!("stock durable record missing"))?;
         let subject = package_upgrade_subject(record, &state)?;
-        build_review(subject, record, &sessions)
+        let prepared = self.prepare_stock_catalog(path, id, record)?;
+        let catalog = StockCatalogRead::Locked(prepared.as_ref());
+        let sessions = if prepared.is_some() {
+            super::stock_runtime::stock_launch_evidence_at(path, record, None, false)?
+        } else {
+            sessions
+        };
+        let record = sessions.sessions.get(id.as_str()).context("stock durable record missing")?;
+        build_review(subject, record, &sessions, catalog)
     }
 
     pub fn apply_runtime_package_upgrade(
@@ -121,7 +138,22 @@ impl AgentManagementProvider {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         // r271 (051 §2): fence-first when the owner route opted in.
         let lane = super::fence_first::fence_first_session_lane(Some(review.subject.cutex_session_id.as_str()))?;
-        let _locks = self.entry_locks(lane.as_deref(), true, "runtime package upgrade")?;
+        let _locks = self.entry_locks(lane.as_deref(), true, "runtime package upgrade")?.register(self.store());
+        let id = &review.subject.cutex_session_id;
+        let record = crate::session::store::shared_session_row_at(path, id.as_str())?
+            .context("stock durable record missing")?;
+        let prepared = if record.explicit_launch.as_ref() == Some(&review.target_contract) {
+            // Exact committed replays return before inspecting a profile.
+            None
+        } else {
+            let mut target = (*record).clone();
+            target.explicit_launch = Some(review.target_contract.clone());
+            self.prepare_stock_candidate(path, id, &record, |catalog| {
+                crate::launch::stock::current_configuration_with_catalog(&record, catalog)?;
+                crate::launch::stock::current_configuration_with_catalog(&target, catalog).map(drop)
+            })?
+        };
+        let catalog = StockCatalogRead::Locked(prepared.as_ref());
         crate::session::store::with_locked_session_store(path, |sessions| {
             let record = sessions
                 .sessions
@@ -151,7 +183,7 @@ impl AgentManagementProvider {
             } else {
                 let state = self_runtime_guard_state(self)?;
                 let subject = package_upgrade_subject(record, &state)?;
-                let recomputed = build_review(subject, record, sessions)?;
+                let recomputed = build_review(subject, record, sessions, catalog)?;
                 ensure!(
                     review.version == 1 && &recomputed == review,
                     "runtime package review is stale; review again"
@@ -170,6 +202,7 @@ impl AgentManagementProvider {
                     sessions,
                     &review.current_contract,
                     &review.target_contract,
+                    catalog,
                 )?;
             }
             install_target_manifest(
@@ -181,10 +214,11 @@ impl AgentManagementProvider {
             crate::launch::stock::StockBundle::load(&review.target_contract)?;
             let mut candidate = record.clone();
             candidate.explicit_launch = Some(review.target_contract.clone());
-            crate::launch::stock::validate_native(
+            crate::launch::stock::validate_native_with_catalog(
                 &candidate,
                 sessions,
                 &review.target_contract,
+                catalog,
             )?;
 
             let record = sessions
@@ -358,11 +392,12 @@ fn build_review(
     subject: ExplicitLaunchSubject,
     record: &CutexSessionRecord,
     sessions: &crate::session::model::CutexSessionStore,
+    catalog: StockCatalogRead<'_>,
 ) -> anyhow::Result<RuntimePackageUpgradeReview> {
     let current_contract = explicit_contract(record)?.clone();
     let current_bundle = current_bundle(record)?;
     let selected = selected_bundle()?;
-    let repair = validate_upgrade_source(record, sessions, &current_contract)?;
+    let repair = validate_upgrade_source(record, sessions, &current_contract, catalog)?;
     ensure!(
         package_changed(&current_bundle, &selected.2),
         "agent already uses the selected runtime package"
@@ -444,6 +479,7 @@ fn validate_upgrade_source(
     record: &CutexSessionRecord,
     sessions: &crate::session::model::CutexSessionStore,
     contract: &ExplicitLaunchContract,
+    catalog: StockCatalogRead<'_>,
 ) -> anyhow::Result<Option<RuntimePackageRepair>> {
     ensure!(
         crate::runtime::lifecycle::cutex_session_host_is_local(
@@ -471,7 +507,7 @@ fn validate_upgrade_source(
     let repair = current_package_or_repair(contract)?;
     // The native identity, home, auth and history must validate either way:
     // a repair only replaces the package, never a broken home.
-    crate::launch::stock::validate_native(record, sessions, contract)
+    crate::launch::stock::validate_native_with_catalog(record, sessions, contract, catalog)
         .context("current runtime home is invalid")?;
     if contract.version == 4 {
         let native_home = contract.native_home.canonicalize()?;

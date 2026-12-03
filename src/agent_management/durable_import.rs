@@ -235,6 +235,7 @@ fn eligibility(key: &str, record: &CutexSessionRecord) -> Result<(), AgentManage
             | CutexSessionRuntimeBackend::ClaudeSubscription
             | CutexSessionRuntimeBackend::Dsh
             | CutexSessionRuntimeBackend::Kimi
+            | CutexSessionRuntimeBackend::Antigravity
     ) {
         return Err(conflict("unsupported_durable_backend"));
     }

@@ -692,7 +692,7 @@ fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn copy_file(source: &Path, dest: &Path) -> anyhow::Result<()> {
+pub(super) fn copy_file(source: &Path, dest: &Path) -> anyhow::Result<()> {
     ensure!(
         std::fs::symlink_metadata(source)?.is_file(),
         "ordinary source file required (no links): {}",

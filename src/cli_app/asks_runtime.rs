@@ -24,6 +24,7 @@ use cutex::app_server::external_input::size::ReceiverLimit;
 use cutex::asks::store::AskStore;
 
 mod client_cache;
+mod resume_gate;
 
 #[cfg(test)]
 mod pause_tests;
@@ -117,6 +118,7 @@ pub(crate) struct ManagementAskRuntime {
     clients: client_cache::ClientCache<ExternalInputClient>,
     /// Last reconnect attempt per session (rate limit; one at a time).
     reconnects: std::sync::Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    resume_retries: Mutex<HashMap<String, resume_gate::Retry>>,
 }
 
 /// RPC-only passive ingress keeps the stock bundle/occurrence custody fences
@@ -163,8 +165,29 @@ fn finish_wake_attempt(session: &str, reserved_at: Option<&str>) {
     }
 }
 
+pub(crate) fn image_model_for_occurrence(owner:&str,thread:&str,generation:u64)->Option<String>{
+    let live=super::management_context::load_app_server_runtime_status(owner).ok()??;
+    if !live.connected || !live.thread_settings_complete || live.runtime_generation!=generation || live.thread_id!=thread {return None}
+    live.thread_settings?.get("model")?.as_str().map(str::to_owned)
+}
+
 fn envelope(client: &ExternalInputClient, submission: &Submission) -> anyhow::Result<Envelope> {
-    build_envelope(client.binding(), client.supports_structured_view(), submission)
+    let b=client.binding();
+    let supports=submission.view.as_ref().and_then(|v|v.pointer("/data/ownerImageRefs")).is_some() &&
+        client.model_accepts_images(image_model_for_occurrence(&b.owner_id,&b.thread_id,b.runtime_generation).as_deref());
+    submission.envelope_for_runtime(b,client.supports_structured_view(),supports)
+}
+
+pub(super) fn pa_read_accepts_images(session:&str,thread:&str,generation:u64)->bool {
+    let Some(row)=record(session).filter(|r|r.runtime_generation==generation && r.app_server_thread_id()==Some(thread)) else {return false};
+    if row.claude_session.is_some() {
+        return super::asks_claude::adapter_capabilities(session,generation).is_some_and(|caps|caps["externalInputImagesV1"]==true);
+    }
+    if row.dsh_session.is_some() {return false;}
+    let Some(model)=image_model_for_occurrence(session,thread,generation) else {return false};
+    static CLIENTS: std::sync::OnceLock<ManagementAskRuntime>=std::sync::OnceLock::new();
+    CLIENTS.get_or_init(Default::default).with_client(session,generation,|client|
+        client.model_accepts_images(Some(&model))).unwrap_or(false)
 }
 
 /// Same inputs give the same envelope (message_status rebuilds its key).
@@ -431,7 +454,13 @@ impl AskRuntime for ManagementAskRuntime {
             size = (Some(model_item_bytes(&envelope)), canonical_limit(client));
             let store = AskStore::open_default()?;
             let scoped = store.inspect(|state| cutex::asks::returns::stop_answer_submission(state,session,generation,submission))??;
-            if scoped { client.submit_stop_answer(&envelope).map(Some) } else { client.submit_exclusive(&envelope).map(Some) }
+            let outcome = if scoped { client.submit_stop_answer(&envelope)? } else { client.submit_exclusive(&envelope)? };
+            if envelope.version == 3 {
+                if let ExclusiveSubmit::Started { status, .. } | ExclusiveSubmit::Replayed(status) = &outcome {
+                    cutex::management::v2::owner_images::observe_image_status(status)?;
+                }
+            }
+            Ok(Some(outcome))
         }, discard_submit_result);
         match result {
             // Connecting failed: nothing was sent.
@@ -482,10 +511,8 @@ impl AskRuntime for ManagementAskRuntime {
             return status;
         }
         let result = self.with_client_policy(session, generation, |client| {
-            let envelope = envelope(client, submission)?;
-            let key = MessageKey {
-                message_id: envelope.message.id.clone(),
-                semantic_sha256: envelope.semantic_sha256.clone(),
+            let key=match cutex::management::v2::owner_images::ask_key(session,submission)?{
+                Some((_,key))=>key,None=>envelope(client,submission)?.key(),
             };
             client.status(&[key])
         }, Result::is_err);
@@ -498,6 +525,11 @@ impl AskRuntime for ManagementAskRuntime {
                 return NativeMessageStatus::Unavailable(format!("{error:#}"));
             }
         };
+        if submission.view.as_ref().and_then(|v|v.pointer("/data/ownerImageRefs")).is_some() {
+            if let Err(error) = cutex::management::v2::owner_images::observe_image_status(&status) {
+                return NativeMessageStatus::Unavailable(error.to_string());
+            }
+        }
         let turn_id = status.receipt.as_ref().map(|receipt| receipt.turn_id.clone());
         if status.processing.state == ProcessingState::Held {
             return NativeMessageStatus::Held {
@@ -545,6 +577,19 @@ impl AskRuntime for ManagementAskRuntime {
         let supported = self.with_client(session, generation, ExternalInputClient::supports_gate_control)?;
         anyhow::ensure!(supported, "exact_interrupt_unsupported");
         self.with_client(session, generation, |client| client.interrupt_keep_gate(turn_id).map(|_| ()))?
+    }
+
+    fn project_pause_notice(&self, session: &str, generation: u64, turn: &str, pause: &str, text: &str) -> anyhow::Result<bool> {
+        let Some(record) = record(session).filter(|record| record.runtime_generation == generation) else {
+            return Ok(false);
+        };
+        if record.claude_session.is_some() {
+            return super::asks_claude::project_pause_notice(session, generation, turn, pause, text);
+        }
+        if record.dsh_session.is_some() || record.app_server_runtime.is_none() {
+            return Ok(false);
+        }
+        self.with_client(session, generation, |client| client.turn_notice(turn, pause, text))?
     }
 
     fn call_mcp_tool(&self, session: &str, server: &str, tool: &str, arguments: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
@@ -865,23 +910,8 @@ impl AskRuntime for ManagementAskRuntime {
                 .is_some_and(|caps| super::claude_runtime::supports_ordered_input(&caps))
     }
 
-    fn resume_gate(&self, session: &str) -> anyhow::Result<()> {
-        // A busy fence is not a pause: ride out a brief hold, then report the
-        // retryable deferral itself rather than a misleading `agent_paused`.
-        match cutex::asks::pause_admission::gate_bounded(&AskStore::open_default()?, session)? {
-            cutex::asks::pause_admission::Gate::Open => {},
-            cutex::asks::pause_admission::Gate::Paused => anyhow::bail!("agent_paused"),
-            cutex::asks::pause_admission::Gate::Deferred => return Err(cutex::asks::pause_admission::Deferred.into()),
-        }
-        let record = record(session).ok_or_else(|| anyhow::anyhow!("no such session"))?;
-        if record.claude_session.is_some() {
-            return super::asks_claude::resume(session);
-        }
-        // DSH: ACP cancel closes no input gate.
-        if record.dsh_session.is_some() {
-            return Ok(());
-        }
-        self.with_client(session, record.runtime_generation, |client| client.resume_gate().map(|_| ()))?
+    fn resume_gate(&self, session: &str, command_id: &str) -> bool {
+        self.dispatch_gate_resume(session, command_id)
     }
 }
 

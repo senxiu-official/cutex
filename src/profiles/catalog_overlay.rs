@@ -78,6 +78,7 @@ pub const OVERLAY_VERSION: u32 = 1;
 /// `ModelInfo` keys a profile may override (the Management model patch).
 pub const EDITABLE_KEYS: &[&str] = &[
     "display_name",
+    "visibility",
     "context_window",
     "max_context_window",
     // r290 P13
@@ -190,6 +191,9 @@ fn base_of<'a>(upstream: &'a [Value], overlay: &Overlay, target: &str) -> Option
 
 fn apply_overrides(row: &mut Value, overrides: &Map<String, Value>) {
     let Some(object) = row.as_object_mut() else { return };
+    if overrides.contains_key("visibility") {
+        object.insert("visibility_owner_set".into(), json!(true));
+    }
     for (key, value) in overrides {
         if value.is_null() {
             object.remove(key);
@@ -207,6 +211,7 @@ pub fn config_row(base: &Value, id: &str, request_model: &str) -> Value {
     row["display_name"] = json!(id);
     row["request_model"] = json!(request_model);
     row["visibility"] = json!("list");
+    row.as_object_mut().unwrap().remove("visibility_owner_set");
     row
 }
 
@@ -379,7 +384,7 @@ fn edited_entry(
             let mut overrides = stored.overrides.clone();
             for key in EDITABLE_KEYS {
                 let value = present(row.get(*key));
-                if present(before.get(*key)) == value {
+                if !pinned.contains(key) && present(before.get(*key)) == value {
                     continue;
                 }
                 if pinned.contains(key) || present(reference.get(*key)) != value {
@@ -523,6 +528,13 @@ fn effective_file(path: &Path) -> bool {
 /// for API-key profiles, profiles with an overlay, or without a catalog. When
 /// upstream is unavailable it leaves the snapshot in place and retries later.
 fn migrate_locked(account: &StoredAccount) -> anyhow::Result<bool> {
+    migrate_locked_with_catalog(account, super::native_models::StockCatalogRead::Direct)
+}
+
+fn migrate_locked_with_catalog(
+    account: &StoredAccount,
+    catalog_read: super::native_models::StockCatalogRead<'_>,
+) -> anyhow::Result<bool> {
     if !uses_overlay(account) || load(account)?.is_some() {
         return Ok(false);
     }
@@ -544,7 +556,11 @@ fn migrate_locked(account: &StoredAccount) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let Some(catalog) = state.catalog.as_ref() else { return Ok(false) };
-    let Ok(upstream) = upstream_rows(account) else { return Ok(false) };
+    let upstream = match catalog_read.rows(super::native_models::Rows::All) {
+        Ok(rows) => rows,
+        Err(error) if super::native_models::stock_catalog_boundary_error(&error) => return Err(error),
+        Err(_) => return Ok(false),
+    };
     let rows = catalog.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut overlay = diff(&upstream, &rows, &Overlay::default(), false);
     overlay.migrated_from = Some(path.to_string_lossy().into_owned());
@@ -615,18 +631,30 @@ thread_local! {
 // The source overlay is written first. Until the final pointer+marker commit the
 // legacy Profile override still yields the same numbers, so a retry is safe.
 pub fn ensure_context_migrated(account: &StoredAccount) -> anyhow::Result<bool> {
-    if !crate::profiles::model_variants::context_supported(account) { return Ok(false); }
+    ensure_context_migrated_with_catalog(account, super::native_models::StockCatalogRead::Direct)
+}
+
+fn ensure_context_migrated_with_catalog(
+    account: &StoredAccount,
+    catalog: super::native_models::StockCatalogRead<'_>,
+) -> anyhow::Result<bool> {
+    if !catalog.context_supported(account)? { return Ok(false); }
     let _guard = lock(account)?;
     // B does not turn an unknown-origin snapshot diff into proof of an owner edit.
     let _profile_guard = crate::profiles::lifecycle::lock();
-    migrate_context_locked(account)
+    migrate_context_locked(account, catalog)
 }
 
-fn migrate_context_locked(account: &StoredAccount) -> anyhow::Result<bool> {
+fn migrate_context_locked(
+    account: &StoredAccount,
+    catalog: super::native_models::StockCatalogRead<'_>,
+) -> anyhow::Result<bool> {
     let state=catalog_api::load(account)?;
     if state.snapshot.model_context_settings_v1 {return Ok(false);}
     let stored=if uses_overlay(account) {load(account)?}else{None};
-    let upstream=if uses_overlay(account)&&(stored.is_some()||state.catalog.is_none()){Some(upstream_rows(account)?)}else{None};
+    let upstream=if uses_overlay(account)&&(stored.is_some()||state.catalog.is_none()){
+        Some(catalog.rows(super::native_models::Rows::All)?)
+    }else{None};
     let previous=stored.unwrap_or_default();
     let catalog=if let Some(upstream)=&upstream {
         ensure!(resolve(upstream,&previous).unavailable.is_empty(),"restore unavailable models before migrating their effective limits");
@@ -767,21 +795,36 @@ pub fn remove_unavailable(account: &StoredAccount, id: &str) -> anyhow::Result<b
 /// effort: on failure the previously selected file stays, and the launch
 /// review digests whatever file the profile names.
 pub fn refresh_for_launch(profile: &str) {
+    let _ = refresh_for_stock_launch(profile, super::native_models::StockCatalogRead::Direct);
+}
+
+pub(crate) fn refresh_for_stock_launch(
+    profile: &str,
+    catalog: super::native_models::StockCatalogRead<'_>,
+) -> anyhow::Result<()> {
     let result = (|| -> anyhow::Result<()> {
         let store = settings_api::load_store()?;
         let Some(account) = settings_api::find(&store, profile) else { return Ok(()) };
-        ensure_context_migrated(account)?;
+        ensure_context_migrated_with_catalog(account, catalog)?;
         if !uses_overlay(account) { return Ok(()); }
         let _guard = lock(account)?;
-        migrate_locked(account)?;
+        migrate_locked_with_catalog(account, catalog)?;
         let Some(overlay) = load(account)? else { return Ok(()) };
-        let upstream = if overlay.entries.is_empty() { Vec::new() } else { upstream_rows(account)? };
+        let upstream = if overlay.entries.is_empty() {
+            Vec::new()
+        } else {
+            catalog.rows(super::native_models::Rows::All)?
+        };
         materialize(account, &overlay, &upstream)?;
         Ok(())
     })();
     if let Err(error) = result {
+        if super::native_models::stock_catalog_boundary_error(&error) {
+            return Err(error);
+        }
         eprintln!("cutex-catalog-overlay: refresh for {profile} skipped: {error:#}");
     }
+    Ok(())
 }
 
 #[cfg(test)]

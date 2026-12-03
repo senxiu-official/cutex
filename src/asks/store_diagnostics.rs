@@ -1083,26 +1083,10 @@ mod tests {
             store.queue_repository()?.sync_asks(&before, &state)?;
             state.revision += 1;
             let changes = ask_state_changes(&before, &state)?;
-            let prior_rows = {
-                let mut cache = ASK_STATE_CACHE
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache
-                    .as_mut()
-                    .filter(|(path, cached_generation, _, _)| {
-                        path == &store.database_path() && *cached_generation == generation
-                    })
-                    .and_then(|(_, _, _, rows)| rows.take())
-            };
-            // Reuse the exact bytes committed by hot_store. On a failed commit
-            // discard the companion; the last published parsed state is untouched.
-            let rows = prior_rows.and_then(|rows| row_reuse::changed(rows, &changes));
-            let next = crate::management::v2::hot_store::commit(
-                &store.database_path(),
-                "asks",
-                generation,
-                changes,
+            let position = crate::management::v2::hot_store::commit_asks(
+                &store.database_path(), generation, changes,
             )?;
+            let next = position.generation;
             let replaced = ASK_STATE_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1110,7 +1094,7 @@ mod tests {
                     store.database_path(),
                     next,
                     std::sync::Arc::new(state),
-                    rows,
+                    Some(position),
                 ));
             drop(replaced);
         }

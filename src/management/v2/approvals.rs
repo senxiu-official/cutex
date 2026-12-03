@@ -330,6 +330,24 @@ fn parse_decision_body(body: &[u8]) -> Result<DecisionBody, String> {
     }
     let value: Value =
         serde_json::from_slice(body).map_err(|error| format!("JSON object body required: {error}"))?;
+    parse_decision_fields(&value)
+}
+
+fn parse_project_creation_decision(
+    body: &[u8],
+) -> Result<(DecisionBody, crate::personal_assistants::project_admin::creation::OwnerSelection), String> {
+    let mut value: Value =
+        serde_json::from_slice(body).map_err(|error| format!("JSON object body required: {error}"))?;
+    let choice = value.as_object_mut().ok_or("JSON object body required")?
+        .remove("projectCreation").ok_or("projectCreation decision required")?;
+    let common = parse_decision_fields(&value)?;
+    let choice: crate::personal_assistants::project_admin::creation::OwnerSelection =
+        serde_json::from_value(choice).map_err(|error| error.to_string())?;
+    choice.validate().map_err(|error| error.to_string())?;
+    Ok((common, choice))
+}
+
+fn parse_decision_fields(value: &Value) -> Result<DecisionBody, String> {
     let object = value.as_object().ok_or("JSON object body required")?;
     if let Some(key) = object.keys().find(|key| *key != "note" && *key != "client") {
         return Err(format!("unsupported field: {key}"));
@@ -385,7 +403,26 @@ fn decider(client: BTreeMap<String, String>) -> crate::approvals::ApprovalDecide
     }
 }
 
-pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Result<()> {
+fn complete_pa_reset(stream: &mut TcpStream, card: &ApprovalRecord) -> anyhow::Result<()> {
+    match crate::personal_assistants::profile_access::consume_approved(card) {
+        Ok(result) => {
+            queue_decision_notice(card);
+            write_json_response(stream,200,"OK",&json!({"approval":card,"resetCreditResult":result}))
+        }
+        Err(error) => {
+            let (status, code) = crate::personal_assistants::error_status(&error);
+            super::server::write_v2_error(stream,status,super::server::http_reason_for(status),code,
+                crate::personal_assistants::error_message(code),
+                matches!(code, "reset_credit_consume_in_progress" | "reset_credit_consume_unverified"),json!({"approvalId":card.approval_id}))
+        }
+    }
+}
+
+pub fn handle(
+    stream: &mut TcpStream,
+    request: &SimpleHttpRequest,
+    context: crate::management::server::ManagementRequestContext,
+) -> anyhow::Result<()> {
     let path = request.path.split('?').next().unwrap_or(&request.path);
     let store = match ApprovalStore::open_default() {
         Ok(store) => store,
@@ -437,6 +474,53 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
             }
         }
         ("POST", Some(Route::Decide(id, decision))) => {
+            let mut standalone = None;
+            if let Some(card)=store.get(&id,now)? {
+                use crate::approvals::ApprovalKind;
+                if card.kind == ApprovalKind::PersonalAssistantResetCredit {
+                    if !crate::management::users::caller_is_explicit_owner() {
+                        return super::server::write_v2_error(stream,403,"Forbidden","owner_required",
+                            "Only the owner can decide this reset credit.",false,json!({}));
+                    }
+                    crate::personal_assistants::profile_access::ResetPlan::from_card(&card)?;
+                    if decision == Decision::Approve && card.state == ApprovalState::Approved {
+                        if let Err(message) = parse_decision_body(&request.body) {
+                            return super::server::write_v2_error(stream,400,"Bad Request","invalid_request",&message,false,json!({}));
+                        }
+                        return complete_pa_reset(stream, &card);
+                    }
+                }
+                if card.kind == ApprovalKind::PersonalAssistantProjectCreation {
+                    return decide_pa_project_creation(stream, request, &store, &card, decision, now, context.plan_pa_project_director);
+                }
+                if card.kind == ApprovalKind::PersonalAssistantStandaloneBatch {
+                    if !crate::management::users::caller_is_explicit_owner() {
+                        return super::server::write_v2_error(stream,403,"Forbidden","owner_required",
+                            "Only the owner can decide this standalone agent batch.",false,json!({}));
+                    }
+                    let plan = crate::personal_assistants::standalone::BatchPlan::from_card(&card)?;
+                    standalone = Some((card.clone(), plan));
+                }
+                if matches!(card.kind, ApprovalKind::PersonalAssistantDirectorRuntime | ApprovalKind::PersonalAssistantProjectRoles)
+                    && !crate::management::users::caller_is_explicit_owner()
+                {
+                    let message = if card.kind == ApprovalKind::PersonalAssistantProjectRoles {
+                        "Only the owner can decide this Personal Assistant project action."
+                    } else {
+                        "Only the owner can decide this Director runtime action."
+                    };
+                    return super::server::write_v2_error(stream,403,"Forbidden","owner_required",
+                        message,false,json!({}));
+                }
+                if card.kind==ApprovalKind::PersonalAssistantSelfExpansion {
+                    if !crate::management::users::caller_is_owner() {
+                        return super::server::write_v2_error(stream,403,"Forbidden","owner_required","Only the owner can decide this Personal Assistant settings change.",false,json!({}));
+                    }
+                    if decision==Decision::Approve && matches!(card.state,ApprovalState::Approved|ApprovalState::Consumed) {
+                        return admit_pa_card(stream,&store,&id,now);
+                    }
+                }
+            }
             let body = match parse_decision_body(&request.body) {
                 Ok(body) => body,
                 Err(message) => {
@@ -451,6 +535,22 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                     )
                 }
             };
+            if let Some((card, plan)) = standalone.as_ref() {
+                if decision == Decision::Approve {
+                    if let Some(phrase) = plan.confirmation_phrase() {
+                        if body.note.as_deref() != Some(phrase.as_str()) {
+                            return super::server::write_v2_error(stream,400,"Bad Request","confirmation_required",
+                                "The owner must type the frozen deletion confirmation.",false,json!({"confirmationPhrase":phrase}));
+                        }
+                        if card.state == ApprovalState::Approved {
+                            let card = card.clone();
+                            let (_, plan) = standalone.take().expect("checked standalone approval");
+                            let result = super::archive::batch::delete_standalone_for_owner(context, &card, plan)?;
+                            return write_json_response(stream,200,"OK",&json!({"approval":card,"standaloneResult":result}));
+                        }
+                    }
+                }
+            }
             let decided_by = decider(body.client);
             eprintln!(
                 "cutex-approval-decided {}",
@@ -462,6 +562,19 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                         &record,
                         if decision == Decision::Approve { "approved" } else { "denied" },
                     );
+                    if record.kind==crate::approvals::ApprovalKind::PersonalAssistantSelfExpansion && decision==Decision::Approve {
+                        return admit_pa_card(stream,&store,&id,now);
+                    }
+                    if record.kind == crate::approvals::ApprovalKind::PersonalAssistantResetCredit && decision == Decision::Approve {
+                        return complete_pa_reset(stream, &record);
+                    }
+                    if let Some((_, plan)) = standalone {
+                        if decision == Decision::Approve && plan.confirmation_phrase().is_some() {
+                            let result = super::archive::batch::delete_standalone_for_owner(context, &record, plan)?;
+                            queue_decision_notice(&record);
+                            return write_json_response(stream,200,"OK",&json!({"approval":record,"standaloneResult":result}));
+                        }
+                    }
                     // A call holding for this decision gets it as its tool
                     // result (approval-wait): no notice. If the hold ends
                     // without delivering it, the Agent Bus queues the notice.
@@ -488,6 +601,9 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                     false,
                     json!({ "approvalId": id, "state": state }),
                 ),
+                Err(error @ (DecideError::ProjectCreationDecisionRequired | DecideError::ProjectCreationProposalChanged)) =>
+                    super::server::write_v2_error(stream, 409, "Conflict", "project_creation_approval_changed",
+                        &error.to_string(), false, json!({"approvalId":id})),
                 Err(DecideError::Store(error)) => super::server::write_v2_error(
                     stream,
                     503,
@@ -508,6 +624,85 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
             false,
             json!({}),
         ),
+    }
+}
+
+fn decide_pa_project_creation(
+    stream: &mut TcpStream,
+    request: &SimpleHttpRequest,
+    approvals: &ApprovalStore,
+    card: &ApprovalRecord,
+    decision: Decision,
+    now: chrono::DateTime<chrono::Utc>,
+    planner: crate::personal_assistants::project_admin::ProjectDirectorPlanner,
+) -> anyhow::Result<()> {
+    use crate::personal_assistants::{self as pa, project_admin::creation};
+
+    if !crate::management::users::caller_is_explicit_owner() {
+        return super::server::write_v2_error(stream, 403, "Forbidden", "owner_required",
+            "Only the owner can decide this project creation.", false, json!({}));
+    }
+    let parsed = if decision == Decision::Approve {
+        parse_project_creation_decision(&request.body).map(|(common, selection)| (common, Some(selection)))
+    } else {
+        parse_decision_body(&request.body).map(|common| (common, None))
+    };
+    let (body, selection) = match parsed {
+        Ok(value) => value,
+        Err(error) => return super::server::write_v2_error(stream, 400, "Bad Request", "invalid_request",
+            &error, false, json!({"approvalId":card.approval_id})),
+    };
+    let record = (|| -> anyhow::Result<ApprovalRecord> {
+        let pa_store = pa::Store::open_default()?;
+        let proposal = creation::find_for_approval(&pa_store, &card.approval_id)?;
+        pa::require(proposal.card_digest()? == card.request_sha256, "project_creation_approval_changed")?;
+        let plan = match selection.as_ref() {
+            Some(selection) if matches!(card.state, ApprovalState::Approved | ApprovalState::Consumed) => {
+                pa::require(card.details.get("ownerSelection") == Some(&serde_json::to_value(selection)?),
+                    "project_creation_approval_changed")?;
+                return Ok(card.clone());
+            }
+            Some(selection) if card.state == ApprovalState::Pending => Some(proposal.plan_owner_decision(&pa_store, selection, planner)?),
+            Some(_) => return Err(pa::fault("project_creation_approval_changed")),
+            None => None,
+        };
+        approvals.decide_pa_project_creation(&proposal, plan.as_ref(), selection.as_ref(), body.note, decider(body.client), now)
+            .map_err(|error| match error {
+                DecideError::Store(_) => anyhow::Error::new(error),
+                _ => pa::fault("project_creation_approval_changed"),
+            })
+    })();
+    match record {
+        Ok(record) => {
+            if card.state == ApprovalState::Pending {
+                publish_changed(&record, if decision == Decision::Approve { "approved" } else { "denied" });
+            }
+            write_json_response(stream, 200, "OK", &json!({"approval": record}))
+        }
+        Err(error) => {
+            let (status, code) = pa::error_status(&error);
+            super::server::write_v2_error(stream, status, match status {
+                400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", _ => "Service Unavailable",
+            }, code, &error.to_string(), status == 503, json!({"approvalId":card.approval_id}))
+        }
+    }
+}
+
+fn admit_pa_card(stream:&mut TcpStream,approvals:&ApprovalStore,id:&str,now:chrono::DateTime<chrono::Utc>)->anyhow::Result<()> {
+    let result=(|| {
+        let pa=crate::personal_assistants::Store::open_default()?;
+        let owner=crate::management::control_plane::HumanManagementPrincipal::authenticated();
+        crate::personal_assistants::self_confirmation::admit_approved(&pa,approvals,&owner,id,now)
+    })();
+    match result {
+        Ok((approval,outcome))=>{
+            publish_changed(&approval,"consumed");
+            write_json_response(stream,200,"OK",&json!({"approval":approval,"selfAction":outcome}))
+        },
+        Err(error)=>{
+            let (status,code)=crate::personal_assistants::error_status(&error);
+            super::server::write_v2_error(stream,status,"Personal Assistant settings refused",code,&crate::personal_assistants::error_message(code),status>=500,json!({"approvalId":id}))
+        }
     }
 }
 
@@ -725,6 +920,40 @@ mod tests {
         assert!(note(br#"{"note":1}"#).is_err());
         let long = format!(r#"{{"note":"{}"}}"#, "x".repeat(MAX_NOTE_CHARS + 1));
         assert!(note(long.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn only_project_creation_decisions_accept_owner_edits() {
+        let edited = json!({
+            "client": {"app": "cutex-desktop"},
+            "projectCreation": {
+                "expectedProposalDigest": "a".repeat(64),
+                "projectName": "Revised project",
+                "workspace": {"kind": "new", "directoryName": "notes"},
+                "director": {"profile": "standard", "reasoning": "high"},
+                "firstTask": "Line one\nLine two"
+            }
+        });
+        let bytes = serde_json::to_vec(&edited).unwrap();
+        assert!(parse_decision_body(&bytes).is_err());
+        let (common, choice) = parse_project_creation_decision(&bytes).unwrap();
+        assert_eq!(common.client["app"], "cutex-desktop");
+        assert_eq!(choice.first_task.as_deref(), Some("Line one\nLine two"));
+        for (input, expected) in [(None, None), (Some(Value::Null), Some("")), (Some(json!("")), Some(""))] {
+            let mut decision = edited.clone();
+            let selection = decision["projectCreation"].as_object_mut().unwrap();
+            if let Some(input) = input {
+                selection.insert("firstTask".into(), input);
+            } else {
+                selection.remove("firstTask");
+            }
+            let (_, choice) = parse_project_creation_decision(&serde_json::to_vec(&decision).unwrap()).unwrap();
+            assert_eq!(choice.first_task.as_deref(), expected);
+            assert_eq!(serde_json::to_value(choice).unwrap()["firstTask"], json!(expected));
+        }
+        let mut invalid = edited;
+        invalid["projectCreation"]["workspace"]["directoryName"] = json!("../outside");
+        assert!(parse_project_creation_decision(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
 
     #[test]

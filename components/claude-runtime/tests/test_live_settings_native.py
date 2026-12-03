@@ -97,13 +97,13 @@ async def test_mid_turn_model_and_effort_change_applies_to_the_next_step(tmp_pat
         assert owner.native_connection_generation == generation, 'no new Claude Code child'
         first, after = requests[0], next(r for r in requests if r['after_tool'])
         assert (first['model'], first['effort']) == ('claude-opus-5-5', 'high')
-        # On 2.1.330 the model switches immediately and effort waits for a new
+        # On 2.1.330 and 2.1.331 the model switches immediately and effort waits for a new
         # turn on these cache-compatible models. The reported model/default
         # behavior is related: https://github.com/anthropics/claude-code/issues/108311.
         # See also https://code.claude.com/docs/en/agent-sdk/typescript#applyflagsettings.
         version = await h.server.model_catalog.probe.read(cli)
         assert version, 'could not determine the selected CLI version'
-        same_turn_effort = 'high' if version == '2.1.330' else 'low'
+        same_turn_effort = 'high' if version in {'2.1.330', '2.1.331'} else 'low'
         assert (after['model'], after['effort']) == ('claude-sonnet-5-5', same_turn_effort), requests
         await h.turn(tid, 'Run one new turn after the effort update.')
         await h.drain()

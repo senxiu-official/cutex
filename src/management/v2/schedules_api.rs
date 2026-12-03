@@ -105,6 +105,9 @@ fn dispatch(method: &str, path: &str, body: &[u8]) -> anyhow::Result<(u16, Value
         return Err(invalid("invalid schedule ID"));
     }
     let id = parts[0];
+    if method != "GET" && crate::personal_assistants::lifecycle::holds_session(&store.get(id)?.target_session_id)? {
+        return Err(Error::Conflict("assistant_lifecycle_locked".into()).into());
+    }
     if parts.len() == 2 && parts[1] == "runs" && method == "GET" {
         let before = cursor
             .map(|s| s.parse::<u64>().map_err(invalid))

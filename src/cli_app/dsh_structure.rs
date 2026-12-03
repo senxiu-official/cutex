@@ -63,13 +63,14 @@ impl std::error::Error for OpsRefusal {}
 
 /// Whether the session's pinned DSH runtime ships the structural operations.
 pub(crate) fn ops_supported(session: &DshSession) -> bool {
-    !session.spike && session.adapter.with_file_name(OPS_FILE).is_file()
+    !session.spike && session.flavor != AcpFlavor::Antigravity && session.adapter.with_file_name(OPS_FILE).is_file()
 }
 
 fn sessions_root(session: &DshSession) -> PathBuf {
     match session.flavor {
         AcpFlavor::Dsh => session.state_dir.join("home").join("sessions"),
         AcpFlavor::Kimi => cutex::runtime::kimi::sessions_root(session),
+        AcpFlavor::Antigravity => cutex::runtime::antigravity::gemini_directory(session),
     }
 }
 
@@ -674,6 +675,7 @@ fn fork_record(source: &CutexSessionRecord, id: &str, name: &str, thread: &str, 
         patch: match binding.flavor {
             AcpFlavor::Dsh => state_dir.join("profile.patch.yml"),
             AcpFlavor::Kimi => state_dir.join("home").join("kimi").join("config.toml"),
+            AcpFlavor::Antigravity => anyhow::bail!("Antigravity does not support structural operations"),
         },
         ..binding.clone()
     });
@@ -691,11 +693,12 @@ fn fork_record(source: &CutexSessionRecord, id: &str, name: &str, thread: &str, 
     Ok(record)
 }
 
-/// `cutex/session/fork` for a DSH source (facts for `session_fork::fork_result`).
+/// `cutex/session/fork` for a DSH or Kimi source.
 pub(crate) fn fork(
     principal: &HumanManagementPrincipal,
     source: &CutexSessionRecord,
     request: &SessionForkRequest,
+    source_operation: cutex::management::v2::session_coordination::OperationReservation<'_>,
 ) -> Result<Value, UserInputExecutionError> {
     let unsupported = |message: &str| error_with("session_fork_unsupported", message.into(), false);
     if source.is_retired() {
@@ -719,7 +722,7 @@ pub(crate) fn fork(
         }
     }
     let mut created_dir: Option<PathBuf> = None;
-    let mut run = || -> anyhow::Result<Value> {
+    let run = || -> anyhow::Result<Value> {
         let path = cutex::session::store::cutex_sessions_path()?;
         let store = cutex::session::store::load_cutex_session_store()?;
         let taken = |name: &str| store.sessions.values().any(|r| {
@@ -751,6 +754,7 @@ pub(crate) fn fork(
                 "targetSessionsRoot": match session.flavor {
                     AcpFlavor::Dsh => child_home.join("sessions"),
                     AcpFlavor::Kimi => child_home.join("kimi").join("sessions"),
+                    AcpFlavor::Antigravity => anyhow::bail!("Antigravity does not support structural operations"),
                 }, "newSessionId": native,
                 "targetDatabase": state_dir.join("timeline.sqlite"), "installRoot": session.install_root,
             }))?,
@@ -785,6 +789,9 @@ pub(crate) fn fork(
             rows.commit().map(drop)
         })?;
         created_dir = None;
+        // The child has its own durable identity and history. Roster import
+        // acquires the host authority fence and must run outside the source lane.
+        drop(source_operation);
         if source.agent_enabled {
             super::claude_structure::import_and_assign(principal, source, &id, &name)
                 .with_context(|| format!("fork {id} exists; roster import or project assignment incomplete"))?;

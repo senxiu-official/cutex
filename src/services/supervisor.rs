@@ -474,16 +474,16 @@ impl Supervisor {
             match self.store.get(&slug) {
                 Ok(record) if record.runtime.supervised() && !record.stopped => {
                     if let Ok(logs) = self.ring(&slug) {
-                        logs.note("restart requested by the owning agent");
+                        logs.note("restart requested by an agent");
                     }
                     if record.stopped_idle_at.is_some() {
                         let supervisor = self.clone();
                         let _ = std::thread::Builder::new().name(format!("service-wake-{slug}")).spawn(move || {
-                            if let Err(error) = supervisor.restart_service(&slug) { eprintln!("services: idle restart of {slug} failed: {error}"); }
+                            if let Err(error) = supervisor.restart_service_inner(&slug, None) { eprintln!("services: idle restart of {slug} failed: {error}"); }
                         });
                         continue;
                     }
-                    if let Err(error) = self.restart_service(&slug) {
+                    if let Err(error) = self.restart_service_inner(&slug, None) {
                         eprintln!("services: agent restart of {slug} failed: {error}");
                     }
                 }
@@ -1238,6 +1238,16 @@ impl Supervisor {
 
     /// `POST /v2/services/{slug}/start`.
     pub fn start_service(self: &Arc<Self>, slug: &str) -> ServicesResult<Value> {
+        self.start_service_with_reason(slug, None)
+    }
+
+    pub fn start_service_with_reason(self: &Arc<Self>, slug: &str, reason: Option<&str>) -> ServicesResult<Value> {
+        self.start_service_inner(slug, Some((super::change_notice::Action::Start, reason)), false)
+    }
+
+    fn start_service_inner(self: &Arc<Self>, slug: &str,
+        notice: Option<(super::change_notice::Action, Option<&str>)>, preserve_owner_stop: bool) -> ServicesResult<Value> {
+        super::change_notice::validate_reason(notice.and_then(|(_, reason)| reason))?;
         let record = self.require_supervised(slug)?;
         if record.stopped_idle_at.is_some() && !record.stopped {
             self.store.mutate(|registry| {
@@ -1247,10 +1257,14 @@ impl Supervisor {
                 Ok(())
             })?;
             if let Some(entry) = self.inner.lock().expect("services supervisor").entries.get_mut(slug) { entry.idle_wake_failed = false; }
-            self.ready_for_proxy(slug)?;
+            let wake_notice = notice.map(|(action, reason)| {
+                let wake = if action == super::change_notice::Action::Restart { action } else { super::change_notice::Action::Wake };
+                (wake, reason)
+            });
+            self.ready_for_proxy_with_notice(slug, wake_notice)?;
             return self.view(slug);
         }
-        self.store.set_stopped(slug, false)?;
+        self.store.set_stopped_with_notice(slug, false, notice, preserve_owner_stop)?;
         {
             let mut inner = self.inner.lock().expect("services supervisor");
             let mut events = Vec::new();
@@ -1274,8 +1288,12 @@ impl Supervisor {
 
     /// `POST /v2/services/{slug}/stop`.
     pub fn stop_service(self: &Arc<Self>, slug: &str) -> ServicesResult<Value> {
+        self.stop_service_with_reason(slug, None)
+    }
+
+    pub fn stop_service_with_reason(self: &Arc<Self>, slug: &str, reason: Option<&str>) -> ServicesResult<Value> {
         self.require_supervised(slug)?;
-        self.store.set_stopped(slug, true)?;
+        self.store.set_stopped_with_notice(slug, true, Some((super::change_notice::Action::Stop, reason)), false)?;
         {
             let mut inner = self.inner.lock().expect("services supervisor");
             let mut events = Vec::new();
@@ -1293,8 +1311,21 @@ impl Supervisor {
 
     /// `POST /v2/services/{slug}/restart`: kill (if running) and start again.
     pub fn restart_service(self: &Arc<Self>, slug: &str) -> ServicesResult<Value> {
+        self.restart_service_with_reason(slug, None)
+    }
+
+    pub fn restart_service_with_reason(self: &Arc<Self>, slug: &str, reason: Option<&str>) -> ServicesResult<Value> {
+        super::change_notice::validate_reason(reason)?;
+        self.restart_service_inner(slug, Some((super::change_notice::Action::Restart, reason)))
+    }
+
+    fn restart_service_inner(self: &Arc<Self>, slug: &str,
+        notice: Option<(super::change_notice::Action, Option<&str>)>) -> ServicesResult<Value> {
         let record = self.require_supervised(slug)?;
-        if record.stopped_idle_at.is_some() && !record.stopped { return self.start_service(slug); }
+        if notice.is_none() && record.stopped {
+            return Err(ServicesError::new(409, "service_stopped", "Service was stopped by the owner."));
+        }
+        if record.stopped_idle_at.is_some() && !record.stopped { return self.start_service_inner(slug, notice, notice.is_none()); }
         let killed = {
             let mut inner = self.inner.lock().expect("services supervisor");
             inner.entries.get_mut(slug).is_some_and(|entry| {
@@ -1313,7 +1344,7 @@ impl Supervisor {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        self.start_service(slug)
+        self.start_service_inner(slug, notice, notice.is_none())
     }
 
     /// `POST /v2/services/{slug}/open`: start a stopped (or not yet running)
@@ -1337,6 +1368,19 @@ impl Supervisor {
     }
 
     pub fn open_service(self: &Arc<Self>, slug: &str) -> ServicesResult<Value> {
+        self.open_service_with_reason(slug, None)
+    }
+
+    pub fn open_service_with_reason(self: &Arc<Self>, slug: &str, reason: Option<&str>) -> ServicesResult<Value> {
+        super::change_notice::validate_reason(reason)?;
+        self.open_service_inner(slug, true, reason)
+    }
+
+    pub fn open_for_view_ticket(self: &Arc<Self>, slug: &str) -> ServicesResult<Value> {
+        self.open_service_inner(slug, false, None)
+    }
+
+    fn open_service_inner(self: &Arc<Self>, slug: &str, notify_owner: bool, reason: Option<&str>) -> ServicesResult<Value> {
         let record = self.store.get(slug)?;
         record.require_view()?;
         if super::idle::eligible(&record) && record.stopped {
@@ -1358,10 +1402,10 @@ impl Supervisor {
                     .is_some_and(|entry| entry.running.is_some())
             };
             if record.stopped_idle_at.is_some() && !record.stopped {
-                self.ready_for_proxy(slug)?;
+                self.ready_for_proxy_with_notice(slug, notify_owner.then_some((super::change_notice::Action::Wake, reason)))?;
             } else {
                 if record.stopped || !running {
-                    self.start_service(slug)?;
+                    self.start_service_inner(slug, notify_owner.then_some((super::change_notice::Action::Start, reason)), false)?;
                 }
                 let deadline = Instant::now() + OPEN_READY_TIMEOUT;
                 let ready = loop {
@@ -2486,6 +2530,7 @@ mod tests {
         assert!(reachable(&supervisor), "reachable again after the restart");
         let second_pid = supervisor.snapshots()["own"].pid.unwrap();
         assert_ne!(first_pid, second_pid, "a new process runs");
+        assert!(store.load().unwrap().pending_service_notices.is_empty(), "the registrant's restart stays silent");
         // The same request is not replayed by later passes.
         supervisor.tick();
         supervisor.tick();
@@ -2493,10 +2538,44 @@ mod tests {
         assert!(supervisor.logs("own", 200).unwrap()["text"]
             .as_str()
             .unwrap()
-            .contains("restart requested by the owning agent"));
+            .contains("restart requested by an agent"));
+
+        let director_id = "cutex.00000000-0000-0000-0000-0000000000d1";
+        let project = "service-notice-test";
+        store.update("own", crate::services::UpdateRequest {
+            project_id: Some(Some(project.into())), owner_scope: Some("project".into()), ..Default::default()
+        }, &Caller::Owner).unwrap();
+        // Isolate the restart group from the preceding owner scope change.
+        store.mutate(|registry| {
+            registry.pending_service_notices.clear();
+            Ok(())
+        }).unwrap();
+        let mut authority = crate::agent_management::AgentManagementSnapshot::empty();
+        authority.projects.insert(crate::agent_management::ProjectId::new(project).unwrap(),
+            serde_json::from_value(serde_json::json!({"project_id":project,"authorized_director_session":director_id,
+                "authority_epoch":1,"updated_at":"2026-11-29T00:00:00Z"})).unwrap());
+        crate::director_address::with_authority_snapshot(&authority, || {
+            store.request_restart_with_reason("own", &Caller::Agent {
+                cutex_session_id: director_id.into(), project_id: Some(project.into())
+            }, Some("refresh fixture")).unwrap();
+        });
+        supervisor.tick();
+        assert!(reachable(&supervisor));
+        assert_ne!(supervisor.snapshots()["own"].pid, Some(second_pid));
+        supervisor.tick();
+        let notices = store.load().unwrap().pending_service_notices;
+        assert_eq!(notices.len(), 1);
+        let notice = notices[0].payload();
+        assert_eq!(notice["actor"]["kind"], "agent");
+        assert_eq!(notice["actor"]["id"], director_id);
+        assert_eq!(notice["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(notice["changes"][0]["reason"], "refresh fixture");
 
         // Stopped by the owner after the request: it stays down.
-        store.request_restart("own", &agent).unwrap();
+        store.request_restart("own", &Caller::Agent {
+            cutex_session_id: match agent { Caller::Agent { cutex_session_id, .. } => cutex_session_id, _ => unreachable!() },
+            project_id: Some(project.into()),
+        }).unwrap();
         store.set_stopped("own", true).unwrap();
         supervisor.tick();
         assert!(wait_until(Duration::from_secs(10), || {

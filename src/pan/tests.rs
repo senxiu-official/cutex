@@ -339,9 +339,15 @@ fn in_flight_download_rechecks_target_before_publication() {
         // an earlier refusal of the attack, not permission to skip its effects.
         let completed = f.wait(&task.id, &["completed", "failed"]);
         assert_eq!(completed.state, "completed", "{:?}", completed.error);
-        assert_eq!(std::fs::read(&task.target_path).unwrap(), vec![42u8; 131072]);
+        assert_eq!(
+            std::fs::read(&task.target_path).unwrap(),
+            vec![42u8; 131072]
+        );
         assert!(!outside.join("test.dat").exists());
-        assert_eq!(std::fs::read(outside.join(&part_name)).unwrap(), b"outside-existing");
+        assert_eq!(
+            std::fs::read(outside.join(&part_name)).unwrap(),
+            b"outside-existing"
+        );
         return;
     }
     directory_link(&outside, &f.dir.join("out"));
@@ -563,7 +569,9 @@ impl Fixture {
                             .map(|(k, v)| (k.into_owned(), v.into_owned()))
                             .collect();
                         let method = q.get("method").map(String::as_str).unwrap_or("");
-                        let file = json!({"fs_id":18446744073709551610u64,"path":"/old-data/test.dat","server_filename":"test.dat","size":128*1024,"server_mtime":123,"isdir":0,"dlink":format!("{origin}/bytes")});
+                        let file = json!({"fs_id":18446744073709551610u64,"path":"/old-data/test.dat","server_filename":"test.dat","size":128*1024,"server_mtime":123,"isdir":0});
+                        let param = |key: &str| q.get(key).map(String::as_str);
+                        let mut status = "200 OK";
                         let v = match (url.path(), method) {
                             ("/oauth/2.0/device/code", _) => {
                                 json!({"device_code":"device-secret","user_code":"abcd1234","verification_url":format!("{origin}/device"),"expires_in":300,"interval":5})
@@ -587,14 +595,56 @@ impl Fixture {
                                     json!({"errno":0,"uk":123456,"baidu_name":"Owner","vip_type":2})
                                 }
                             }
-                            (_, "list" | "search") => json!({"errno":0,"list":[file],"has_more":0}),
-                            (_, "meta") => {
-                                if q.get("path").map(String::as_str) == Some("/denied") {
-                                    json!({"errno":20013,"message":"secret must not escape"})
-                                } else if q.get("path").map(String::as_str) == Some("/revoked") {
-                                    json!({"errno":20017})
-                                } else {
-                                    json!({"errno":0,"info":[file]})
+                            ("/rest/2.0/xpan/file", "search") => {
+                                json!({"errno":0,"list":[file],"has_more":0})
+                            }
+                            ("/rest/2.0/xpan/file", "list")
+                                if q.len() == 5 && param("limit") == Some("100") =>
+                            {
+                                match (param("dir"), param("start")) {
+                                    (Some("/old-data"), Some("0")) => {
+                                        json!({"errno":0,"list":[file]})
+                                    }
+                                    (Some("/"), Some("0")) => json!({"errno":0,"list":[
+                                        {"fs_id":1,"path":"/denied"}, {"fs_id":2,"path":"/revoked"}
+                                    ]}),
+                                    (Some("/paged"), Some("0")) => {
+                                        let list: Vec<_> = (0..100).map(|index| {
+                                            json!({"fs_id":index+10,"path":format!("/paged/Target-{index}")})
+                                        }).collect();
+                                        json!({"errno":0,"list":list})
+                                    }
+                                    (Some("/paged"), Some("100")) => json!({"errno":0,"list":[
+                                        {"fs_id":18446744073709551611u64,"path":"/paged/target-0","size":16}
+                                    ]}),
+                                    (Some("/restricted"), Some("0")) => {
+                                        status = "403 Forbidden";
+                                        json!({"errno":"31066","request_id":"18446744073709551613","message":"private provider error"})
+                                    }
+                                    _ => json!({"errno":31034}),
+                                }
+                            }
+                            ("/rest/2.0/xpan/multimedia", "filemetas")
+                                if (q.len() == 3 && param("dlink").is_none())
+                                    || (q.len() == 4 && param("dlink") == Some("1")) =>
+                            {
+                                match param("fsids") {
+                                    Some("[18446744073709551610]") => {
+                                        let mut file = file;
+                                        if param("dlink") == Some("1") {
+                                            file["dlink"] = json!(format!("{origin}/bytes"));
+                                        }
+                                        json!({"errno":0,"list":[file]})
+                                    }
+                                    Some("[18446744073709551611]") if param("dlink").is_none() => {
+                                        json!({"errno":0,"list":[{"fs_id":"18446744073709551611","path":"/paged/target-0","size":16}]})
+                                    }
+                                    Some("[1]") => {
+                                        json!({"errno":20013,"request_id":18446744073709551612u64,
+                                        "dlink":"secret download URL","message":"secret must not escape"})
+                                    }
+                                    Some("[2]") => json!({"errno":20017}),
+                                    _ => json!({"errno":31034}),
                                 }
                             }
                             ("/bytes", _) => {
@@ -630,7 +680,7 @@ impl Fixture {
                             }
                         };
                         let data = serde_json::to_vec(&v).unwrap();
-                        let _=write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len());
+                        let _=write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len());
                         let _ = socket.write_all(&data);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -785,7 +835,44 @@ fn old_application_queries_and_secrets_stay_in_daemon() {
     }
     let e = f.service.meta("/denied").unwrap_err();
     assert_eq!(e.code, "pan_permission_denied");
-    assert!(!e.message.contains("secret"));
+    let error = serde_json::to_value(e).unwrap();
+    assert_eq!(
+        error["details"],
+        json!({
+            "stage":"fileMetadata","errno":20013,"requestId":"18446744073709551612"
+        })
+    );
+    assert!(!error.to_string().contains("secret"));
+}
+#[test]
+fn file_metadata_resolves_exact_path_on_second_page_with_full_integer_id() {
+    let f = Fixture::new();
+    f.connect();
+    f.requests.lock().unwrap().clear();
+
+    let file = f.service.meta("/paged/target-0").unwrap();
+    assert_eq!(file.id, "18446744073709551611");
+    assert_eq!(file.size, 16);
+    let requests = f.requests.lock().unwrap();
+    assert_eq!(*requests, [
+        "/rest/2.0/xpan/file?method=list&dir=%2Fpaged&start=0&limit=100&access_token=new-access-secret",
+        "/rest/2.0/xpan/file?method=list&dir=%2Fpaged&start=100&limit=100&access_token=new-access-secret",
+        "/rest/2.0/xpan/multimedia?method=filemetas&fsids=%5B18446744073709551611%5D&access_token=new-access-secret",
+    ]);
+}
+#[test]
+fn path_lookup_retains_only_safe_details_from_http_errors() {
+    let f = Fixture::new();
+    f.connect();
+
+    let error = f.service.meta("/restricted/item").unwrap_err();
+    assert_eq!(error.code, "pan_provider_error");
+    let error = serde_json::to_value(error).unwrap();
+    assert_eq!(
+        error["details"],
+        json!({"stage":"resolvePath","errno":31066,"requestId":"18446744073709551613"})
+    );
+    assert!(!error.to_string().contains("private provider error"));
 }
 #[test]
 fn device_auth_and_rotating_refresh_are_serialized() {
@@ -864,6 +951,18 @@ fn download_idempotency_audit_no_overwrite_and_restart_read() {
         std::fs::read(&done.target_path).unwrap(),
         vec![42; 128 * 1024]
     );
+    let metadata_requests: Vec<_> = f
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.starts_with("/rest/2.0/xpan/multimedia?"))
+        .cloned()
+        .collect();
+    assert_eq!(metadata_requests, [
+        "/rest/2.0/xpan/multimedia?method=filemetas&fsids=%5B18446744073709551610%5D&access_token=new-access-secret",
+        "/rest/2.0/xpan/multimedia?method=filemetas&fsids=%5B18446744073709551610%5D&dlink=1&access_token=new-access-secret",
+    ]);
     let reopened =
         Service::open(f.service.root.clone(), provider::Provider::fixture(&f.base)).unwrap();
     assert_eq!(reopened.task(&d.id).unwrap().state, "completed");

@@ -254,22 +254,25 @@ pub static MANIFEST: &[StoreSpec] = &[
         JsonDir { path: "runtime/archive-migration/locations" }, SmallConfig, &domain::OWN_FILE).config(64 * 1024),
     base("archive-location", &["src/management/v2/archive_location.rs", "src/management/v2/archive_inventory.rs"],
         Json { path: "archive-location-v1.json" }, SmallConfig, &domain::OWN_FILE).config(64 * 1024),
-    base("personal-assistants", &["src/personal_assistants/store.rs", "src/personal_assistants/inbox.rs", "src/personal_assistants/owner_views.rs"],
-        Sqlite { file: "runtime/personal-assistants/assistants-v1.sqlite3", tables: &["pa_assistants","pa_actions","pa_audit","pa_requests","pa_memory","pa_notices","pa_reminder_cancellations","pa_calendar_sources","pa_calendar_events"] },
+    base("personal-assistants", &["src/personal_assistants/store.rs", "src/personal_assistants/communications.rs", "src/personal_assistants/communications_peer.rs", "src/personal_assistants/profile_access.rs", "src/personal_assistants/project_contacts.rs", "src/personal_assistants/standalone.rs", "src/personal_assistants/owner_rule_edits.rs", "src/personal_assistants/crosshost_outbox.rs", "src/personal_assistants/crosshost_requests.rs", "src/personal_assistants/creation_rules.rs", "src/personal_assistants/inbox.rs", "src/personal_assistants/request_confirmation.rs", "src/personal_assistants/resource_access.rs", "src/personal_assistants/request_notice.rs", "src/personal_assistants/request_stop.rs", "src/personal_assistants/request_followup.rs", "src/personal_assistants/brief_submission.rs", "src/personal_assistants/recurring_health.rs", "src/personal_assistants/owner_views.rs", "src/personal_assistants/owner_settings.rs", "src/personal_assistants/owner_instruction.rs", "src/personal_assistants/own_schedule.rs", "src/personal_assistants/self_actions.rs", "src/personal_assistants/self_local.rs", "src/personal_assistants/self_host.rs", "src/personal_assistants/self_profile.rs", "src/personal_assistants/self_profile_settlement.rs", "src/personal_assistants/self_supersession.rs", "src/personal_assistants/self_runtime.rs", "src/personal_assistants/self_runtime_settlement.rs", "src/personal_assistants/self_settlement.rs", "src/personal_assistants/self_rollback.rs", "src/personal_assistants/self_confirmation.rs", "src/personal_assistants/default_target.rs", "src/personal_assistants/recurring_source.rs", "src/personal_assistants/phase1.rs", "src/personal_assistants/project_scope.rs", "src/personal_assistants/project_rules.rs", "src/personal_assistants/project_admin.rs", "src/personal_assistants/project_admin/creation.rs", "src/personal_assistants/project_admin/roles.rs", "src/personal_assistants/lifecycle.rs", "src/personal_assistants/naming.rs", "src/personal_assistants/naming_host.rs", "src/personal_assistants/rollback.rs", "src/personal_assistants/boundaries.rs"],
+        Sqlite { file: "runtime/personal-assistants/assistants-v1.sqlite3", tables: &["pa_assistants","pa_actions","pa_audit","pa_requests","pa_memory","pa_notices","pa_reminder_cancellations","pa_calendar_sources","pa_calendar_events","pa_calendar_subscriptions","pa_project_scope_state","pa_project_scope_actions","pa_lifecycle","pa_lifecycle_actions","pa_pending_renames","pa_name_sync","pa_owner_settings","pa_owner_sources","pa_self_actions","pa_recurring_sources","pa_self_profile_stops","pa_self_runtime_stops","pa_self_settlements","pa_creation_approval_rules","pa_request_confirmation_windows","pa_request_owner_confirmations","pa_recurring_health","pa_recurring_health_notices","pa_recurring_brief_runs","pa_crosshost_rule_edits", "pa_project_creation", "pa_project_creation_ready", "pa_project_creation_delivery", "pa_communication_policy", "pa_communication_grants", "pa_communication_messages", "pa_communication_director_sources", "pa_communication_threads", "pa_communication_contacts", "pa_project_contact_requests"] },
         MutableState, &domain::PERSONAL_ASSISTANTS)
-        .key("id", &[K::Host,K::Session]).indexes(&["pa_audit_by_assistant","pa_requests_by_source","pa_requests_by_director","pa_requests_due","pa_calendar_agenda","pa_requests_source_state","pa_requests_project_history","pa_requests_project_state","pa_requests_director_history","pa_requests_director_state","pa_requests_seat_history","pa_closed_schedule"]),
+        .key("id", &[K::Host,K::Session]).indexes(&["pa_audit_by_assistant","pa_requests_by_source","pa_requests_by_director","pa_requests_due","pa_calendar_agenda","pa_calendar_subscription_due","pa_requests_source_state","pa_requests_project_history","pa_requests_project_state","pa_requests_director_history","pa_requests_director_state","pa_requests_seat_history","pa_closed_schedule","pa_requests_passive_pending","pa_requests_stop_recipient","pa_requests_stop_unassigned","pa_recurring_health_pending","pa_recurring_brief_recent","pa_recurring_brief_submitted","pa_owner_sources_recent","pa_owner_sources_hot","pa_owner_sources_retained","pa_self_actions_state","pa_self_actions_actor","pa_self_actions_effect","pa_self_settlements_latest","pa_creation_approval_rules_pending","pa_crosshost_rule_edits_pending", "pa_project_creation_due", "pa_project_creation_delivery_due", "pa_project_creation_owner_page", "pa_communication_source", "pa_communication_target", "pa_project_contact_recipient"]),
+    base("pa-calendar-subscription-credentials", &["src/personal_assistants/calendar_subscription.rs"],
+        Dir { path: crate::personal_assistants::calendar_subscription::CREDENTIAL_TREE }, SmallConfig, &domain::OWN_FILE)
+        .key("credential generation", &[K::Host]).config(4096),
     // r290 P12: standalone SQLite user_version=2, migrates v1 outbox metadata.
     base("profile-quota-notes", &["src/profile_quota_agents/alerts.rs"],
         Sqlite { file: "runtime/profile-quota-notes/quota-notes-v1.sqlite3", tables: &["quota_notes", "quota_note_windows"] }, MutableState, &domain::PROFILE_QUOTA_NOTES)
         .key("id", &[K::Host, K::Recipient]).indexes(&["quota_notes_pending", "quota_notes_cycle", "quota_notes_expiry", "quota_note_windows_cycle"]),
     // r290 P5 schedules: standalone versioned SQLite, keyed and bounded.
-    base("schedules", &["src/schedules/store.rs"],
-        Sqlite { file: "runtime/schedules/schedules-v1.sqlite3", tables: &["schedules", "schedule_runs", "schedule_actions","schedule_template_events","schedule_template_reviews"] },
+    base("schedules", &["src/schedules/store.rs", "src/schedules/store/pa_own.rs", "src/personal_assistants/recurring_source.rs", "src/personal_assistants/recurring_health.rs"],
+        Sqlite { file: "runtime/schedules/schedules-v1.sqlite3", tables: &["schedules", "schedule_runs", "schedule_actions","schedule_template_events","schedule_template_reviews","pa_recurring_sources","pa_recurring_health","pa_recurring_health_notices"] },
         MutableState, &domain::SCHEDULES)
         .key("schedule_id / occurrence_id / action_id", &[K::Host, K::Session])
-        .indexes(&["schedules_due", "schedules_active", "schedules_target", "schedule_runs_history", "schedule_runs_due", "schedule_one_open_run","schedules_by_assistant","schedule_template_history","schedule_reviews_pending","schedule_template_maintenance","schedule_retention_summary"]), // v2 on first confirmed assistant template
+        .indexes(&["schedules_due", "schedules_active", "schedules_target", "schedule_runs_history", "schedule_runs_due", "schedule_one_open_run","schedules_by_assistant","schedule_template_history","schedule_reviews_pending","schedule_template_maintenance","schedule_retention_summary","pa_recurring_health_pending"]), // v2 on first confirmed assistant template
     // --- management-state.sqlite3 (hot_store) ---------------------------------
-    base("asks", &["src/asks/store.rs", "src/asks/store_diagnostics.rs", "src/asks/receipt_uncertainty/read_context/observer.rs", "src/asks/short_id_lookup.rs"],
+    base("asks", &["src/asks/store.rs", "src/asks/store_diagnostics.rs", "src/asks/receipt_uncertainty/read_context/observer.rs", "src/asks/short_id_lookup.rs", "src/management/v2/ask_changes.rs"],
         HotStore { logical: "asks" }, MutableState, &domain::MANAGEMENT_STATE)
         .key("ask_id", &[K::Host, K::Recipient, K::Session])
         .indexes(&["requester", "target", "deadline", "asks_short_id_hot_prefix", "asks_short_id_hot_suffix"])
@@ -324,6 +327,7 @@ pub static MANIFEST: &[StoreSpec] = &[
             "src/session/store/sqlite/indexed_repository.rs",
             "src/session/store/sqlite/name_ledger.rs",
             "src/session/store/bench.rs",
+            "src/session/pa_self_effects.rs",
         ],
         Sqlite { file: "cutex-sessions.sqlite3", tables: &["meta", "sessions", "receipts",
                 "session_query_head",
@@ -385,6 +389,12 @@ pub static MANIFEST: &[StoreSpec] = &[
         .key("session,input_id", &[K::Host, K::Session])
         .indexes(&["PRIMARY KEY(session,input_id)", "submitted_checkpoint(singleton)"])
         .grows(0, 0, "one advisory fingerprint per submitted input and one journal checkpoint; rebuildable from retained journal; contains no input content"),
+    base("member-settings-index", &["src/management/v2/member_settings_history.rs"],
+        Sqlite { file: "runtime/management-v2/member-settings-index.sqlite3", tables: &["member_settings_events", "member_settings_checkpoint"] },
+        Cache, &domain::MEMBER_SETTINGS_INDEX)
+        .key("session,event_id", &[K::Host, K::Session])
+        .indexes(&["PRIMARY KEY(session,event_id)", "member_settings_page(session,seq)", "member_settings_cursor(session,cursor)", "member_settings_retention(seq)", "member_settings_reverts(session,reverts) WHERE reverts IS NOT NULL"])
+        .grows(0, 0, "one projected audit envelope per retained event and one journal checkpoint; journal remains authoritative"),
     base("request-idempotency", &["src/management/v2/request_idempotency.rs"],
         Sqlite { file: "runtime/management-v2/request-idempotency.sqlite3", tables: &["requests"] },
         MutableState, &domain::REQUEST_IDEMPOTENCY)
@@ -408,6 +418,24 @@ pub static MANIFEST: &[StoreSpec] = &[
     base("launch-credential-custody", &["src/management/v2/launch_credentials.rs"],
         Json { path: "runtime/credential-custody.json" }, SmallConfig, &domain::OWN_FILE)
         .key("launch source", &[K::Host]).config(SMALL),
+    base("mention-grants", &[
+            "src/management/v2/mention_grant_recovery.rs",
+            "src/management/v2/mention_grants.rs",
+            "src/mention_grants/agent.rs",
+            "src/mention_grants/delivery.rs",
+            "src/mention_grants/mod.rs",
+            "src/mention_grants/peer.rs",
+            "src/mention_grants/peer_child.rs",
+            "src/mention_grants/peer_child_use.rs",
+            "src/mention_grants/peer_contact.rs",
+            "src/mention_grants/peer_revoke.rs",
+            "src/mention_grants/peer_use.rs",
+            "src/mention_grants/reshare.rs",
+            "src/mention_grants/views.rs"
+        ],
+        Sqlite { file: "runtime/mention-grants/mention-grants-v1.sqlite3", tables: &["submissions", "grants", "revoke_receipts", "submission_delivery", "reshare_authority", "managed_recipients", "child_issuance", "authority_receipts", "peer_preparations", "pending_peer_uses", "peer_grants", "peer_revocations", "peer_commit_receipts", "peer_compensations", "outgoing_peer_preparations", "peer_contact_operations", "peer_contact_checks", "peer_managed_recipients", "peer_child_decisions", "peer_child_uses", "peer_child_revocations"] },
+        MutableState, &domain::MENTION_GRANTS)
+        .key("recipient, message, grant and peer operation", &[K::Host, K::Session]),
     base("name-target-pins", &["src/name_target_pins.rs"],
         Sqlite {file:"runtime/name-target-pins.sqlite3",tables:&["name_target_pins"]},
         MutableState,&domain::NAME_TARGET_PINS)
@@ -441,10 +469,11 @@ pub static MANIFEST: &[StoreSpec] = &[
         Sqlite { file: "archive/index-v1.sqlite3", tables: &["records"] },
         AppendLog, &domain::ARCHIVE)
         .key("record_id", &[K::Host]).grows(0, 0, "archived records"),
-    base("summary", &["src/management/v2/summary.rs"],
-        Sqlite { file: "summary/summary.sqlite3", tables: &["agents", "events", "meta"] },
+    base("summary", &["src/management/v2/summary.rs", "src/management/v2/attention.rs"],
+        Sqlite { file: "summary/summary.sqlite3", tables: &["agents", "events", "meta",
+            "attention_session", "attention_turn", "attention_read", "attention_dismiss"] },
         Cache, &domain::SUMMARY)
-        .key("session", &[K::Host, K::Session]).slice("S8"),
+        .key("session", &[K::Host, K::Session]).slice("S8").indexes(&["attention_turn_agent"]),
     base("notes", &["src/notes/store.rs", "src/notes/mod.rs"],
         Sqlite { file: "notes/notes.sqlite3", tables: &["notes", "note_pins", "note_nonces"] },
         MutableState, &domain::NOTES)
@@ -538,6 +567,11 @@ pub static MANIFEST: &[StoreSpec] = &[
         Jsonl { path: "runtime/service-logs/management-errors.jsonl" }, AppendLog, &domain::OWN_FILE).append(),
     base("event-blobs", &["src/management/v2/event_blobs.rs"],
         JsonDir { path: "runtime/management-v2/event-blobs" }, Blob, &domain::OWN_FILE).key("grant", &[K::Host]),
+    // SHA-256-addressed avatar images use private atomic file replacement under
+    // the directory lock. The sweep also takes the session writer lock while
+    // checking durable references, including archived sessions.
+    base("session-avatar-images", &["src/management/v2/session_avatars.rs"],
+        Dir { path: crate::management::v2::session_avatars::DIR }, Blob, &domain::OWN_FILE).key("sha256", &[K::Host]),
     base("attachments", &["src/management/v2/attachments.rs"],
         Dir { path: "runtime/attachments" }, Blob, &domain::OWN_FILE).key("session,file", &[K::Session]),
     base("skills-archive", &["src/management/v2/skills_archive.rs"],
@@ -570,7 +604,10 @@ pub static MANIFEST: &[StoreSpec] = &[
     // export target. Writes still go through the whole-state `with_state`
     // callback (typed diff -> changed rows) until the call sites move to row
     // mutations, hence WholeState until then.
-    base("agent-management", &["src/agent_management/store.rs", "src/agent_management/roster_sql.rs", "src/agent_management/create_abandon.rs"],
+    // PA helper admission changes one roster_extra witness; completion changes
+    // that witness and its keyed public receipt atomically. The persistent-map
+    // adapter commits only these changed rows, without a history scan.
+    base("agent-management", &["src/agent_management/store.rs", "src/agent_management/roster_sql.rs", "src/agent_management/create_abandon.rs", "src/agent_management/projects/personal_assistant.rs", "src/agent_management/provider/project_helper.rs"],
         Sqlite { file: "runtime/agent-management/v1/roster.sqlite3", tables: &["roster_meta", "roster_agents", "roster_projects", "roster_project_states", "roster_project_tombstones", "roster_presentations", "roster_memberships", "roster_grants", "roster_grant_revisions", "roster_actions", "roster_receipts", "roster_events", "roster_extra", "roster_changes", "roster_audit_outbox"] },
         MutableState, &domain::ROSTER)
         .key("agent_id / project_id / action_id", &[K::Host, K::Project])
@@ -600,11 +637,11 @@ pub static MANIFEST: &[StoreSpec] = &[
         Json { path: "runtime/director-address/management-v1.json" }, MutableState, &domain::OWN_FILE)
         .key("project", &[K::Project]).whole("S12").rollback(Rollback::R1, Some("S12 exporter")),
     base("owner-notify", &["src/owner_notify/store.rs", "src/owner_notify/sql.rs"],
-        Sqlite { file: "runtime/owner-notify/owner-notify.sqlite3", tables: &["notifications", "notification_actions", "notification_meta", "notification_count", "notification_outbox_count", "notification_template_reviews", "store_outbox"] }, MutableState, &domain::OWNER_NOTIFY)
+        Sqlite { file: "runtime/owner-notify/owner-notify.sqlite3", tables: &["notifications", "notification_actions", "notification_meta", "notification_count", "notification_outbox_count", "notification_template_reviews", "notification_recurring_health", "store_outbox"] }, MutableState, &domain::OWNER_NOTIFY)
         .key("notification_id", &[K::Host]).grows(75_671, 0, "owner notifications")
         .fixture("owner_notify").layer(1).slice("S10").indexes(&["pending/time", "agent/time", "state/agent", "safety", "action_id"]).rollback(Rollback::R1, Some("storage notification-store --rollback --daemon-stopped")),
     base("approvals", &["src/approvals.rs", "src/approvals_sql.rs", "src/approval_rules.rs"],
-        Sqlite { file: "runtime/approvals/approvals.sqlite3", tables: &["approval_rows", "approval_rules", "approval_audit", "approval_nonces", "approval_overrides", "approval_meta", "approval_count", "approval_rule_count", "approval_audit_count", "approval_orphan_seen", "store_outbox"] }, MutableState, &domain::APPROVALS)
+        Sqlite { file: "runtime/approvals/approvals.sqlite3", tables: &["approval_rows", "approval_rules", "approval_audit", "approval_nonces", "approval_overrides", "approval_meta", "approval_count", "approval_rule_count", "approval_audit_count", "approval_orphan_seen", "approval_pa_creation_receipts", "store_outbox"] }, MutableState, &domain::APPROVALS)
         .key("approval_id / rule_id / nonce", &[K::Host]).layer(1).slice("S10").indexes(&["state/time", "requester/digest", "rule subject", "nonce", "wait deadline"]).rollback(Rollback::R1, Some("storage approval-store --rollback --daemon-stopped")),
     base("notify-config", &["src/notify/session.rs"],
         JsonDir { path: "notifications" }, SmallConfig, &domain::OWN_FILE).config(SMALL),
@@ -629,8 +666,18 @@ pub static MANIFEST: &[StoreSpec] = &[
         .indexes(&["notices_slug_seq", "notices_slug_at", "notices_at"])
         .grows(0, 0, "one configuration per service and up to 2,000 retained notice rows per host"),
     // --- users / profiles / small config ----------------------------------------
+    base("browser-identities", &["src/browser_identities/store.rs"],
+        Sqlite { file: domain::BROWSER_IDENTITIES.path,
+            tables: &["directory", "identities", "desktop_mutations", "peer_receipts"] },
+        MutableState, &domain::BROWSER_IDENTITIES)
+        .key("identity ID, mutation ID or peer instance ID", &[K::Host])
+        .indexes(&["identities(id)", "desktop_mutations(id)", "peer_receipts(instance_id)"])
+        .grows(0, 0, "local creates capped at 128 active and 2048 total; grows with paired directory rows and permanent deletion records; 4096 desktop mutation receipts"),
     base("feature-profiles", &["src/management/v2/feature_profiles.rs"],
         JsonDir { path: "feature-profiles" }, SmallConfig, &domain::OWN_FILE).config(16 * 1024),
+    base("text-rewrite-templates", &["src/management/v2/text_rewrite/templates.rs"],
+        Json { path: "text-rewrite-templates.json" }, SmallConfig, &domain::OWN_FILE).config(1024 * 1024)
+        .rollback(Rollback::R1, Some("cutex storage rollback-export --target r297 --daemon-stopped")),
     base("users", &["src/management/users.rs", "src/management/persons.rs", "src/management/user_home.rs"],
         Json { path: "runtime/users/users-v1.json" }, SmallConfig, &domain::OWN_FILE).config(SMALL),
     // 056 user layout: one JSON document per user/device key under the users dir (r275 merge).
@@ -676,7 +723,7 @@ pub static MANIFEST: &[StoreSpec] = &[
         Json { path: "runtime/runtime-intent/online.json" }, SmallConfig, &domain::OWN_FILE).config(SMALL),
     base("prompt-cache-key", &["src/launch/prompt_cache_key.rs"],
         Json { path: "runtime/prompt-cache-key.json" }, SmallConfig, &domain::OWN_FILE).config(SMALL),
-    base("memory", &["src/memory/store.rs"],
+    base("memory", &["src/memory/store.rs", "src/memory/index.rs"],
         Markdown { path: "projects/<key>/memory" }, MutableState, &domain::OWN_FILE).key("project,file", &[K::Project]),
     base("files-revert-journal", &["src/files_revert/journal.rs"],
         Dir { path: "<journal dir>" }, MutableState, &domain::OWN_FILE).key("action", &[K::Session]),
@@ -797,6 +844,28 @@ pub fn validate(repo_root: Option<&std::path::Path>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_r1_store_has_an_explicit_r297_path() {
+        use super::{MANIFEST, Rollback};
+        use std::collections::BTreeSet;
+        // These representations were already understood by r297. Any new
+        // R1 entry needs a reader-compatibility test or an exporter below.
+        const IN_PLACE: &[&str] = &[
+            "user-input", "session-activity", "session-projection",
+            "server-requests", "owner-held", "quota-continue", "model-overload-retry",
+            "owner-rotation", "agent-management", "alarms", "director-address",
+            "director-management", "owner-notify", "approvals", "services",
+        ];
+        const EXPORTED: &[&str] = &["text-rewrite-templates"];
+        let actual: BTreeSet<_> = MANIFEST.iter().filter(|entry| entry.rollback == Rollback::R1)
+            .map(|entry| entry.id).collect();
+        let covered: BTreeSet<_> = IN_PLACE.iter().chain(EXPORTED).copied().collect();
+        assert_eq!(actual, covered);
+        for id in EXPORTED {
+            assert!(super::spec(id).previous_exporter.unwrap().contains("--target r297"));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -808,6 +877,17 @@ mod tests {
         assert!(matches!(entry.canonical, Canonical::Sqlite { file, tables }
             if file == entry.domain.path && tables == ["metadata", "configuration", "notices"]));
         assert_eq!(entry.access, Access::Keyed);
+        assert!(crate::upgrade::backup::STATE_DIRS.iter().any(|root|
+            entry.domain.path.starts_with(&format!("{root}/"))));
+    }
+
+    #[test]
+    fn browser_identity_directory_has_its_own_backup_domain() {
+        let entry = spec("browser-identities");
+        assert_eq!(entry.owner, &["src/browser_identities/store.rs"]);
+        assert_eq!(entry.domain.kind, domain::DomainKind::Sqlite);
+        assert!(matches!(entry.canonical, Canonical::Sqlite { file, .. }
+            if file == entry.domain.path && file == "runtime/browser-identities/directory.sqlite3"));
         assert!(crate::upgrade::backup::STATE_DIRS.iter().any(|root|
             entry.domain.path.starts_with(&format!("{root}/"))));
     }

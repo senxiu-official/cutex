@@ -4,6 +4,7 @@
 //! launch, management projection, and agent-bus policy live in their existing
 //! subsystems.
 
+mod acp_retry;
 pub mod activity_bridge;
 pub mod bus_bridge;
 pub mod background_work;

@@ -35,6 +35,7 @@ const DB_FILE: &str = "owner-pins.sqlite3";
 const SCHEMA_VERSION: i64 = 1;
 /// Idempotency receipts of agent calls (not owner data) are kept this long.
 const ACTION_RETENTION_DAYS: i64 = 7;
+const OWNER_CREATE_HISTORY: i64 = 512;
 const COLUMNS: &str = "pin_id, pin_key, author, agent_id, agent_name, kind, title, detail, links, turn_id, state, resolved_by, resolution, created_at, updated_at, resolved_at, revision";
 
 /// What an agent asked for (already validated by the tool).
@@ -77,6 +78,23 @@ fn stamp(at: DateTime<Utc>) -> String {
 }
 
 impl OwnerPinsStore {
+    pub(crate) fn export_r298(home:&Path,displaced:&Path)->anyhow::Result<bool> {
+        let root=home.join("runtime/owner-pins");
+        if !root.join(DB_FILE).try_exists()? {return Ok(false)}
+        let store=Self::open(root).map_err(|e|anyhow::anyhow!("{}",e.code().1))?;
+        let mut conn=store.connection().map_err(|e|anyhow::anyhow!("{}",e.code().1))?;
+        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let originals={let mut q=tx.prepare(&format!("SELECT {COLUMNS} FROM pins WHERE author='owner' AND agent_id<>'owner' ORDER BY pin_id"))?;
+            let rows=q.query_map([],read_pin)?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+        if originals.is_empty(){return Ok(false)}
+        let snapshot=displaced.join("older-stores/r299-owner-notes.json");
+        if snapshot.try_exists()? {anyhow::ensure!(serde_json::from_slice::<Vec<OwnerPin>>(&std::fs::read(&snapshot)?)?==originals,"owner note snapshot differs");}
+        else{crate::config::atomic::write_private_pretty_json_atomic(&snapshot,&originals,"r299 owner note addressing snapshot")?;}
+        // r298 does not distinguish author in its agent mutation predicate.
+        // Keep notes visible to the owner, addressed to the unassigned sentinel.
+        for pin in &originals {tx.execute("UPDATE pins SET agent_id='owner',agent_name=NULL,revision=revision+1 WHERE pin_id=?1",[&pin.pin_id])?;}
+        tx.commit()?;Ok(true)
+    }
     pub fn open_default() -> PinResult<Self> {
         Self::open(crate::config::paths::runtime_dir()?.join("owner-pins"))
     }
@@ -112,6 +130,8 @@ impl OwnerPinsStore {
             )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        transaction.execute_batch("CREATE TABLE IF NOT EXISTS owner_create_actions (action_id TEXT PRIMARY KEY,digest TEXT NOT NULL,result TEXT NOT NULL);")?;
+        transaction.execute_batch("CREATE INDEX IF NOT EXISTS pins_owner_notes ON pins(agent_id,author,state,pin_id);")?;
         transaction.commit()?;
         Ok(store)
     }
@@ -140,9 +160,70 @@ impl OwnerPinsStore {
         Ok(())
     }
 
+    /// Only the authenticated Management owner path calls this method.
+    pub fn owner_create_note(&self, action:&str, title:&str, detail:Option<&str>, agent:Option<&str>, now:DateTime<Utc>) -> PinResult<OwnerPin> {
+        let _=text(action,"actionId",160,false)?;
+        let checked_title=text(title,"title",MAX_TITLE_CHARS,false)?;
+        let checked_detail=detail.map(|d|text(d,"detail",MAX_DETAIL_CHARS,true)).transpose()?;
+        if agent.is_some_and(|id|!crate::agent_bus::routing::is_full_durable_cutex_session_id(id)) {return Err(invalid("agentId must be a full Cutex session id"));}
+        let digest=crate::approvals::request_digest(&json!([title,detail,agent]));
+        let mut conn=self.connection()?; let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((old,result))=tx.query_row("SELECT digest,result FROM owner_create_actions WHERE action_id=?1",[action],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
+            if old!=digest {return Err(PinError::IdempotencyConflict)}
+            return Ok(serde_json::from_str(&result)?);
+        }
+        let count:i64=tx.query_row("SELECT COUNT(*) FROM pins WHERE state='open'",[],|r|r.get(0))?;
+        if count>=MAX_OPEN_PER_HOST as i64 {return Err(PinError::HostFull)}
+        let at=stamp(now);
+        let pin=OwnerPin {pin_id:format!("pin-{}",uuid::Uuid::new_v4()),key:None,author:"owner".into(),agent_id:agent.unwrap_or("owner").into(),agent_name:None,kind:Kind::Note,title:checked_title,detail:checked_detail,links:vec![],turn_id:None,state:State::Open,resolved_by:None,resolution:None,created_at:at.clone(),updated_at:at,resolved_at:None,revision:1};
+        insert_pin(&tx,&pin)?;
+        tx.execute("INSERT INTO owner_create_actions(action_id,digest,result) VALUES(?1,?2,?3)",params![action,digest,serde_json::to_string(&pin)?])?;
+        tx.execute("DELETE FROM owner_create_actions WHERE rowid IN (SELECT rowid FROM owner_create_actions ORDER BY rowid DESC LIMIT -1 OFFSET ?1)",[OWNER_CREATE_HISTORY])?;
+        tx.commit()?;Ok(pin)
+    }
     /// `owner_pin`: create, update (by pin id or key) or resolve one of the
     /// caller's pins. Returns the tool result and the changed pin (to publish).
     pub fn agent_write(&self, caller: &AgentCaller, request: AgentRequest, action_id: &str, digest: &str, now: DateTime<Utc>) -> PinResult<(Value, Option<OwnerPin>)> {
+        self.agent_write_with_origin(caller,request,action_id,digest,now,None)
+    }
+
+    pub(crate) fn pa_self_memo_receipt(intent:&crate::personal_assistants::self_actions::EffectIntent)->anyhow::Result<Option<Value>> {
+        use crate::personal_assistants::{self_actions::Operation,Fault};
+        anyhow::ensure!(matches!(intent.operation()?,Operation::WriteMemo{..}),Fault("invalid_arguments"));
+        let path=crate::config::paths::runtime_dir()?.join("owner-pins").join(DB_FILE);
+        if !path.try_exists()? {return Ok(None);}
+        let db=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::ZERO)?;
+        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_actions')",[],|r|r.get(0))?;
+        if !exists {return Ok(None);}
+        let prior:Option<(String,String)>=db.query_row("SELECT digest,result FROM pin_actions WHERE agent_id=?1 AND action_id=?2",params![intent.target().actor_session(),intent.effect_action_id()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        prior.map(|(digest,result)| {
+            anyhow::ensure!(digest==intent.digest(),Fault("action_conflict"));
+            Ok(serde_json::from_str(&result)?)
+        }).transpose()
+    }
+
+    pub(crate) fn pa_self_memo(&self,pa:&crate::personal_assistants::Store,intent:&crate::personal_assistants::self_actions::EffectIntent)->anyhow::Result<Value> {
+        let actor=intent.target().actor_session();
+        let db=self.connection().map_err(|e|anyhow::anyhow!("{}",e.code().1))?;
+        let prior:Option<(String,String)>=db.query_row("SELECT digest,result FROM pin_actions WHERE agent_id=?1 AND action_id=?2",params![actor,intent.effect_action_id()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((digest,result))=prior {
+            anyhow::ensure!(digest==intent.digest(),"PA memo action conflict");
+            return Ok(serde_json::from_str(&result)?);
+        }
+        let crate::personal_assistants::self_actions::Operation::WriteMemo{key,title,detail}=intent.operation()? else {anyhow::bail!("PA memo operation required");};
+        let request=super::tool::request(json!({"kind":"note","key":key,"title":title,"detail":detail})).map_err(|e|anyhow::anyhow!("{}",e.code().1))?;
+        let origin=json!({"origin":"ownerInstruction","source":intent.source()});
+        let (reply,changed)=crate::personal_assistants::self_actions::with_verified_effect(pa,intent,|row| {
+            let caller=AgentCaller{agent_id:actor.into(),agent_name:Some(row.config.name.clone()),turn_id:intent.source().turn_id().map(str::to_owned)};
+            self.agent_write_with_origin(&caller,request,intent.effect_action_id(),intent.digest(),Utc::now(),Some(&origin))
+                .map_err(|e|anyhow::anyhow!("{}",e.code().1))
+        })?;
+        if let Some(pin)=changed {super::publish_pin(&pin);}
+        Ok(reply)
+    }
+
+    fn agent_write_with_origin(&self, caller:&AgentCaller,request:AgentRequest,action_id:&str,digest:&str,now:DateTime<Utc>,origin:Option<&Value>)->PinResult<(Value,Option<OwnerPin>)> {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let agent = caller.agent_id.as_str();
@@ -165,7 +246,7 @@ impl OwnerPinsStore {
         let addressed = match (&request.pin_id, &request.key) {
             (Some(id), _) => Some(get_own(&tx, agent, id)?.ok_or(PinError::NotFound)?),
             (None, Some(key)) => tx
-                .query_row(&format!("SELECT {COLUMNS} FROM pins WHERE agent_id=?1 AND pin_key=?2 AND state='open'"), params![agent, key], read_pin)
+                .query_row(&format!("SELECT {COLUMNS} FROM pins WHERE agent_id=?1 AND author='agent' AND pin_key=?2 AND state='open'"), params![agent, key], read_pin)
                 .optional()?,
             (None, None) => None,
         };
@@ -217,10 +298,11 @@ impl OwnerPinsStore {
             };
             // The same open title from the same agent is the same pin.
             if let Some(existing) = tx
-                .query_row(&format!("SELECT {COLUMNS} FROM pins WHERE agent_id=?1 AND state='open' AND title=?2 LIMIT 1"), params![agent, title], read_pin)
+                .query_row(&format!("SELECT {COLUMNS} FROM pins WHERE agent_id=?1 AND author='agent' AND state='open' AND title=?2 LIMIT 1"), params![agent, title], read_pin)
                 .optional()?
             {
-                let result = tool_result(&existing, false);
+                let mut result = tool_result(&existing, false);
+                if let Some(origin)=origin {result["origin"]=origin["origin"].clone();result["source"]=origin["source"].clone();}
                 remember(&tx, agent, action_id, digest, &result, &at)?;
                 tx.commit()?;
                 return Ok((result, None));
@@ -255,9 +337,10 @@ impl OwnerPinsStore {
             insert_pin(&tx, &pin)?;
             (pin, true)
         };
-        let result = tool_result(&pin, created);
+        let mut result = tool_result(&pin, created);
+        if let Some(origin)=origin {result["origin"]=origin["origin"].clone();result["source"]=origin["source"].clone();}
         remember(&tx, agent, action_id, digest, &result, &at)?;
-        tx.execute("DELETE FROM pin_actions WHERE agent_id=?1 AND at<?2", params![agent, stamp(now - ChronoDuration::days(ACTION_RETENTION_DAYS))])?;
+        tx.execute("DELETE FROM pin_actions WHERE agent_id=?1 AND at<?2 AND action_id NOT LIKE 'pa-self-%'", params![agent, stamp(now - ChronoDuration::days(ACTION_RETENTION_DAYS))])?;
         tx.commit()?;
         Ok((result, Some(pin)))
     }
@@ -273,6 +356,15 @@ impl OwnerPinsStore {
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params![agent_id, AGENT_LIST_LIMIT as i64], read_pin)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn owner_notes_for_agent(&self,agent:&str,after:&str,limit:usize)->PinResult<(Vec<OwnerPin>,Option<String>)> {
+        if after.len()>80 || !(1..=100).contains(&limit) {return Err(invalid("invalid note cursor or limit"))}
+        let conn=self.connection()?;
+        let mut q=conn.prepare(&format!("SELECT {COLUMNS} FROM pins WHERE agent_id=?1 AND author='owner' AND state='open' AND pin_id>?2 ORDER BY pin_id LIMIT ?3"))?;
+        let mut notes=q.query_map(params![agent,after,(limit+1) as i64],read_pin)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more=notes.len()>limit;notes.truncate(limit);
+        let next=more.then(||notes.last().unwrap().pin_id.clone());Ok((notes,next))
     }
 
     /// The owner's view: every open pin (bounded by the host cap), plus up to
@@ -315,7 +407,7 @@ impl OwnerPinsStore {
         }
         if state == State::Open && pin.key.is_some() {
             // Keys are unique among open pins: a reopened pin whose key is taken drops its key.
-            let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pins WHERE agent_id=?1 AND pin_key=?2 AND state='open')", params![pin.agent_id, pin.key], |row| row.get(0))?;
+            let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pins WHERE agent_id=?1 AND author='agent' AND pin_key=?2 AND state='open')", params![pin.agent_id, pin.key], |row| row.get(0))?;
             if taken {
                 pin.key = None;
             }
@@ -348,7 +440,7 @@ impl OwnerPinsStore {
 
 fn get_own(tx: &Connection, agent: &str, pin_id: &str) -> PinResult<Option<OwnerPin>> {
     Ok(tx
-        .query_row(&format!("SELECT {COLUMNS} FROM pins WHERE pin_id=?1 AND agent_id=?2"), params![pin_id, agent], read_pin)
+        .query_row(&format!("SELECT {COLUMNS} FROM pins WHERE pin_id=?1 AND agent_id=?2 AND author='agent'"), params![pin_id, agent], read_pin)
         .optional()?)
 }
 
@@ -472,6 +564,29 @@ mod tests {
     }
     fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-11-10T08:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn owner_create_receipts_are_bounded_without_deleting_notes_and_recent_retries_replay() {
+        let (s,dir) = store();
+        let old = s.owner_create_note("old","Retained note",None,None,now()).unwrap();
+        {
+            let mut conn = s.connection().unwrap();
+            let tx = conn.transaction().unwrap();
+            for n in 1..OWNER_CREATE_HISTORY {
+                tx.execute("INSERT INTO owner_create_actions(action_id,digest,result) VALUES(?1,'fixture','{}')",[format!("seed-{n}")]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let newest = s.owner_create_note("new","Recent note",Some("detail"),None,now()).unwrap();
+        let conn = s.connection().unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM owner_create_actions",[],|r|r.get::<_,i64>(0)).unwrap(),OWNER_CREATE_HISTORY);
+        assert_eq!(conn.query_row("SELECT count(*) FROM owner_create_actions WHERE action_id='old'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT title FROM pins WHERE pin_id=?1",[old.pin_id],|r|r.get::<_,String>(0)).unwrap(),"Retained note");
+        assert_eq!(s.owner_create_note("new","Recent note",Some("detail"),None,now()).unwrap(),newest);
+        assert!(matches!(s.owner_create_note("new","Changed note",None,None,now()),Err(PinError::IdempotencyConflict)));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -7,7 +7,7 @@ fn pause(state: &mut AskState, project: &str, members: &[&str], mode: p::Mode) -
     let context = RoutingContext { project_id: project.into(), authority_epoch: 0,
         current_director: None, actor: RoutingActor::Owner, operator_may_route: false };
     p::pause(state, &context, &p::PauseRequest { action_id: format!("pause-{project}"),
-        expected_epoch: 0, mode, scope: p::Scope::Members }, &p::Membership {
+        expected_epoch: 0, mode, scope: p::Scope::Members, note: None }, &p::Membership {
         revision: 1, members: members.iter().map(|x| x.to_string()).collect(), excluded: Default::default(),
     }, "test-host", Utc::now()).unwrap()["runControl"]["pauseId"].as_str().unwrap().to_owned()
 }
@@ -192,4 +192,23 @@ fn fresh_preflight_sees_join_without_installing_reason_and_final_claim_rechecks(
     assert!(!with_state_in(&store,&roster,|s,_|!crate::asks::agent_pause::is_paused(s,"cutex.new")).unwrap());
     assert!(store.inspect(|s|p::is_paused(s,"cutex.new")).unwrap());
     let _=std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_project_after_turn_leaves_an_active_tell_gap_open() {
+    let session = "cutex.member";
+    let mut roster = AgentManagementSnapshot::empty();
+    let mut state = AskState::default();
+    pause(&mut state, "p", &[], p::Mode::AfterTurn);
+    join(&mut roster, session, "p");
+
+    assert!(is_paused_in(&state, &roster, session), "turn-start admission remains held");
+    assert!(!passive_tell_held_in(&state, &roster, session));
+
+    let mut combined = state.clone();
+    crate::asks::control::owner_stop(&mut combined, session, Utc::now());
+    assert!(passive_tell_held_in(&combined, &roster, session));
+
+    pause(&mut state, "other", &[session], p::Mode::Interrupt);
+    assert!(passive_tell_held_in(&state, &roster, session));
 }

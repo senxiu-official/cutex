@@ -82,6 +82,10 @@ impl RelayError {
             "service_unavailable" => "service_unavailable",
             "service_auth_failed" => "service_auth_failed",
             "browser_identity_unavailable" => "browser_identity_unavailable",
+            "identity_not_allowed" => "identity_not_allowed",
+            "identity_unknown" => "identity_unknown",
+            "identity_ambiguous" => "identity_ambiguous",
+            "no_matching_tab" => "no_matching_tab",
             "message_too_large" => "message_too_large",
             _ => "invalid_result",
         })
@@ -111,6 +115,8 @@ pub fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
     serde_json::from_slice(body).map_err(|_| RelayError::new("invalid_request"))
 }
 
+pub const IDENTITIES_V1: &str = "browser-identities-v1";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Registration {
@@ -118,6 +124,8 @@ pub struct Registration {
     pub host_id: String,
     pub provider_id: String,
     pub executor: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 impl Registration {
     pub fn validate(&self) -> Result<()> {
@@ -127,11 +135,32 @@ impl Registration {
         if !identifier(&self.device_id)
             || !identifier(&self.host_id)
             || !matches!(self.executor.as_str(), "inApp" | "extension")
+            || self.capabilities.len() > 16
+            || self.capabilities.iter().enumerate().any(|(index, value)| {
+                let mut bytes = value.bytes();
+                let word = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+                value.len() > 64
+                    || !bytes.next().is_some_and(word)
+                    || !bytes.all(|byte| word(byte) || matches!(byte, b'.' | b'-'))
+                    || self.capabilities[..index].contains(value)
+            })
         {
             return Err(RelayError::new("invalid_request"));
         }
         Ok(())
     }
+
+    pub fn identities_v1(&self) -> bool {
+        self.capabilities.iter().any(|value| value == IDENTITIES_V1)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Actor {
+    Assistant { assistant_id: String },
+    Director { project_id: String },
+    Agent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +180,10 @@ pub enum GrantSource {
         approval_id: String,
     },
     AgentOpen {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
+    AgentClaim {
         #[serde(rename = "requestId")]
         request_id: String,
     },

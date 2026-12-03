@@ -63,7 +63,8 @@ mod tests {
         let new = "cutex.00000000-0000-0000-0000-000000000003";
         let caller = |id: &str| Caller::Agent { cutex_session_id: id.into(), project_id: Some("proj".into()) };
         services.register(serde_json::from_value::<RegisterRequest>(serde_json::json!({
-            "slug":"board", "projectId":"proj", "ownerScope":"project", "ownerCutexSessionId":registrant
+            "slug":"board", "projectId":"proj", "ownerScope":"project", "ownerCutexSessionId":registrant,
+            "runtime":"managed", "command":"fixture"
         })).unwrap(), &Caller::Owner).unwrap();
         let set_director = |director: &str| {
             let _fence = roster.lock_mutations().unwrap();
@@ -88,5 +89,12 @@ mod tests {
             .unwrap_err().code, "not_service_owner");
         commit_in(&roster, &caller(new), |fresh| services.update("board", rename("new director"), fresh)).unwrap();
         assert_eq!(services.get("board").unwrap().display_name, "new director");
+        let notices = services.load().unwrap().pending_service_notices;
+        assert_eq!(notices.len(), 2);
+        for (notice, actor) in notices.iter().zip([old, new]) {
+            assert_eq!(notice.recipient, registrant);
+            assert_eq!(notice.payload()["actor"]["id"], actor);
+            assert_eq!(notice.payload()["actor"]["kind"], "agent");
+        }
     }
 }

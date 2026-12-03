@@ -1,7 +1,7 @@
 {
   "schema": "cutex/external-runtime/v1",
   "name": "dsh-runtime",
-  "version": "dsh-r3",
+  "version": "dsh-r6",
   "payload": "adapter-v1",
   "externalRoot": {
     "kind": "npm-prefix",

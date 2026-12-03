@@ -455,6 +455,7 @@ mod tests {
         };
         apply_durable_notification(&mut record, 7, &notification, "t").unwrap();
         assert_eq!(record.permission_defaults.as_deref(), Some(":workspace"));
+        assert!(record.sandbox_mode.is_none());
         assert_eq!(record.sandbox_network_access, Some(true));
         assert_eq!(
             cutex::runtime::args::effective_runtime_permission_defaults(&record).0.as_deref(),

@@ -22,6 +22,60 @@ const SENDING: i64 = 1;
 const ABORTING: i64 = 2;
 const RECONCILING: i64 = 3;
 
+// Receipt status may repair adapter state, so it stays under the operation
+// lane. One failing binding backs off across all of its durable batches.
+#[derive(Default)]
+struct ReceiptBackoff {
+    failures: u8,
+    retry_at: Option<DateTime<Utc>>,
+}
+
+impl ReceiptBackoff {
+    fn failed(&mut self, now: DateTime<Utc>) {
+        self.failures = self.failures.saturating_add(1).min(3);
+        self.retry_at = Some(now + chrono::Duration::seconds(1 << self.failures));
+    }
+}
+
+type ReceiptBinding = (std::path::PathBuf, String, String, u64);
+
+fn receipt_backoffs() -> &'static std::sync::Mutex<std::collections::HashMap<ReceiptBinding, ReceiptBackoff>> {
+    static BACKOFFS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<ReceiptBinding, ReceiptBackoff>>> =
+        std::sync::OnceLock::new();
+    BACKOFFS.get_or_init(Default::default)
+}
+
+fn receipt_ready(binding: &ReceiptBinding, now: DateTime<Utc>) -> bool {
+    let backoffs = receipt_backoffs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    backoffs.get(binding).and_then(|backoff| backoff.retry_at).is_none_or(|retry_at| retry_at <= now)
+}
+
+fn record_receipt_probe(binding: &ReceiptBinding, now: DateTime<Utc>, success: bool) {
+    let mut backoffs = receipt_backoffs().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if success {
+        backoffs.remove(binding);
+    } else {
+        let stale = now - chrono::Duration::minutes(1);
+        backoffs.retain(|_, backoff| backoff.retry_at.is_some_and(|at| at >= stale));
+        backoffs.entry(binding.clone()).or_default().failed(now);
+    }
+}
+
+fn probe_receipt(
+    binding: &ReceiptBinding,
+    batch: &Batch,
+    now: DateTime<Utc>,
+    request: &mut impl FnMut(&str, Value) -> anyhow::Result<Value>,
+) -> anyhow::Result<Vec<Status>> {
+    let started = std::time::Instant::now();
+    let result = request(STATUS_METHOD, batch.status_params())
+        .and_then(|reply| batch.validate_status(reply));
+    let finished = now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+    record_receipt_probe(binding, finished, result.is_ok());
+    result
+}
+
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Origin {
     Result(PreparedResult),
@@ -119,6 +173,15 @@ impl Publication {
         )?;
         batch.with_notes_at_start(self.notes_at_start)
     }
+
+    fn waits_for_independent_boundary(&self, statuses: &[Status]) -> bool {
+        self.trigger.is_none() && statuses.iter().all(|status| {
+            status.processing.state != ProcessingState::Held && matches!(
+                status.delivery_state,
+                DeliveryState::Pending | DeliveryState::ContextPersisted
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +238,7 @@ impl AutomaticInputQueue {
             wait,
             active,
             takes_soon,
+            false,
             now,
             startup,
             passive,
@@ -191,6 +255,7 @@ impl AutomaticInputQueue {
         wait: Option<std::time::Duration>,
         active: bool,
         takes_soon: bool,
+        pausing_tells: bool,
         now: DateTime<Utc>,
         startup: Option<crate::app_server::pre_turn_notes::Budget>,
         mut passive: crate::app_server::pre_turn_notes::Budget,
@@ -204,7 +269,9 @@ impl AutomaticInputQueue {
             return Ok(None);
         }
         let window = self.window(session, candidates, wait)?;
-        if active && (!takes_soon || window.readiness(true, now, false) == super::Readiness::Wait) {
+        if active
+            && (!takes_soon || (!pausing_tells && window.readiness(true, now, false) == super::Readiness::Wait))
+        {
             return Ok(None);
         }
         let mut trigger = None;
@@ -225,6 +292,9 @@ impl AutomaticInputQueue {
                 std::ops::ControlFlow::Continue(None) => continue,
                 std::ops::ControlFlow::Break(()) => break,
             };
+            // An image waits for the next turn. Leave it pending while
+            // ordinary text can still arrive at a busy step.
+            if active && !member.envelope.message.images.is_empty() {continue;}
             let wakes = startup.is_none() && trigger.is_none() && candidate.may_wake;
             member.envelope.message.delivery = match (wakes, active) {
                 (true, true) => Delivery::Soon,
@@ -497,6 +567,7 @@ impl AutomaticInputQueue {
         store: &AskStore,
         bus: &AgentBusMessageRepository,
         plan: &Publication,
+        binding: &ReceiptBinding,
         now: DateTime<Utc>,
         request: &mut impl FnMut(&str, Value) -> anyhow::Result<Value>,
     ) -> anyhow::Result<()> {
@@ -514,9 +585,29 @@ impl AutomaticInputQueue {
         )?;
         drop(db);
         let batch = plan.batch()?;
-        let statuses = batch.validate_status(request(STATUS_METHOD, batch.status_params())?)?;
-        if self.settle(store, bus, plan, statuses, now)? {
+        let statuses = probe_receipt(binding, &batch, now, request)?;
+        self.observe_waiting_notes(bus, plan, &statuses)?;
+        if self.settle(store, bus, plan, &statuses, now)? {
             self.finish_publication(plan, RECONCILING)?;
+        }
+        Ok(())
+    }
+
+    fn observe_waiting_notes(
+        &self,
+        bus: &AgentBusMessageRepository,
+        plan: &Publication,
+        statuses: &[Status],
+    ) -> anyhow::Result<()> {
+        // A trigger's companions are reserved to that trigger in the runtime.
+        // Only a standalone passive batch can ride an independent owner turn.
+        if plan.trigger.is_none() {
+            let batch_accepted = plan.waits_for_independent_boundary(statuses);
+            for (member, status) in plan.members.iter().zip(statuses) {
+                if matches!(&member.origin, Origin::Bus { .. }) && status.receipt.is_none() {
+                    bus.observe_ordered_note(&plan.id, &member.envelope, status, batch_accepted)?;
+                }
+            }
         }
         Ok(())
     }
@@ -542,6 +633,7 @@ impl AutomaticInputQueue {
             generation,
             now,
             false,
+            || Ok(false),
             || Ok(None),
             request,
         )
@@ -556,6 +648,7 @@ impl AutomaticInputQueue {
         generation: u64,
         now: DateTime<Utc>,
         start_only: bool,
+        active_turn_in_binding: impl FnOnce() -> anyhow::Result<bool>,
         select: impl FnOnce() -> anyhow::Result<Option<Publication>>,
         mut request: impl FnMut(&str, Value) -> anyhow::Result<Value>,
     ) -> anyhow::Result<Outcome> {
@@ -569,19 +662,20 @@ impl AutomaticInputQueue {
             Ok(g) => g,
             Err(_) => return Ok(Outcome::Held),
         };
+        let receipt_binding = (self.database.clone(), session.to_owned(), thread.to_owned(), generation);
         if !start_only {
             self.retire_old_reconciliation(store, bus, session, thread, generation, now)?;
         }
         let (plan, phase) = if let Some(staged) = self.staged(session)? {
             staged
         } else {
-            let recovery = if start_only {
+            let recovery = if start_only || !receipt_ready(&receipt_binding, now) {
                 None
             } else {
                 self.next_reconciliation(session, thread, generation, now)?
             };
             if let Some(plan) = recovery {
-                if let Err(error) = self.reconcile_one(store, bus, &plan, now, &mut request) {
+                if let Err(error) = self.reconcile_one(store, bus, &plan, &receipt_binding, now, &mut request) {
                     eprintln!(
                         "automatic input receipt recovery for {session}/{}: {error:#}",
                         plan.id
@@ -622,8 +716,32 @@ impl AutomaticInputQueue {
             return Ok(Outcome::Held);
         }
         let statuses = if phase == PLANNED {
-            if crate::asks::pause_admission::is_held(store, session)? {
-                return Ok(Outcome::Held);
+            use crate::asks::pause_admission::{self, Gate};
+            let gate = pause_admission::gate(store, session)?;
+            if gate != Gate::Open {
+                if gate != Gate::Paused || start_only
+                    || pause_admission::delivery_gate(store, session, true)? != Gate::Open
+                    || !active_turn_in_binding()?
+                {
+                    return Ok(Outcome::Held);
+                }
+                let mut only_tells = plan.trigger.is_none() && !plan.notes_at_start && !plan.rides_start;
+                for member in &plan.members {
+                    if !only_tells || !matches!(&member.origin, Origin::Bus { .. })
+                        || !crate::agent_bus::delivery::is_passive_tell(&bus.canonical_message(&member.envelope.message.id)?)
+                    {
+                        only_tells = false;
+                        break;
+                    }
+                }
+                if !only_tells {
+                    // A PLANNED record has never made an RPC. Release it so
+                    // its blocked wake does not occupy the only publication slot.
+                    if self.change_phase(&plan, PLANNED, ABORTING)? {
+                        self.release_unsent(store, bus, &plan, now)?;
+                    }
+                    return Ok(Outcome::Held);
+                }
             }
             let results = plan
                 .members
@@ -692,9 +810,10 @@ impl AutomaticInputQueue {
                 self.finish_publication(&plan, SENDING)?;
                 return Ok(Outcome::Settled);
             }
-            match request(STATUS_METHOD, batch.status_params())
-                .and_then(|reply| batch.validate_status(reply))
-            {
+            if !receipt_ready(&receipt_binding, now) {
+                return Ok(Outcome::Held);
+            }
+            match probe_receipt(&receipt_binding, &batch, now, &mut request) {
                 Ok(statuses) => statuses,
                 Err(error) => {
                     self.detach(&plan)?;
@@ -702,13 +821,7 @@ impl AutomaticInputQueue {
                 }
             }
         };
-        let waiting_for_start = plan.notes_at_start
-            && statuses.iter().all(|status| {
-                matches!(
-                    status.delivery_state,
-                    DeliveryState::Pending | DeliveryState::ContextPersisted
-                )
-            });
+        let waiting_for_boundary = plan.waits_for_independent_boundary(&statuses);
         let statuses_unconfirmed = statuses.iter().any(|status| {
             status.processing.state == ProcessingState::Held
                 || !matches!(
@@ -716,7 +829,7 @@ impl AutomaticInputQueue {
                     DeliveryState::Pending | DeliveryState::ContextPersisted
                 )
         }) || self.disposed(&plan)?;
-        let settled = match self.settle(store, bus, &plan, statuses, now) {
+        let settled = match self.settle(store, bus, &plan, &statuses, now) {
             Ok(settled) => settled,
             Err(error) => {
                 self.detach(&plan)?;
@@ -726,9 +839,11 @@ impl AutomaticInputQueue {
         if settled {
             self.finish_publication(&plan, SENDING)?;
             Ok(Outcome::Settled)
-        } else if waiting_for_start {
-            self.detach(&plan)?;
-            Ok(Outcome::WaitingForStart)
+        } else if waiting_for_boundary {
+            if self.detach(&plan)? {
+                self.observe_waiting_notes(bus, &plan, &statuses)?;
+            }
+            Ok(if plan.notes_at_start { Outcome::WaitingForStart } else { Outcome::Pending })
         } else {
             if statuses_unconfirmed {
                 self.detach(&plan)?;
@@ -822,7 +937,7 @@ impl AutomaticInputQueue {
         store: &AskStore,
         bus: &AgentBusMessageRepository,
         plan: &Publication,
-        statuses: Vec<Status>,
+        statuses: &[Status],
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool> {
         let mut complete = true;
@@ -940,7 +1055,7 @@ mod tests {
             owner_id: REQUESTER.into(),
             thread_id: "thread".into(),
             runtime_generation: 7,
-            message: Message {
+            message: Message { images:vec![],
                 id: id.into(),
                 source: Source {
                     kind: SourceKind::Agent,
@@ -992,6 +1107,35 @@ mod tests {
             })).unwrap(),
         }).unwrap();
         digest
+    }
+
+    #[test]
+    fn busy_batch_leaves_image_queued_and_idle_batch_delivers_it_after_turn() {
+        use crate::app_server::external_input::{ExternalImage,ExternalImageOrigin};
+        let root=std::env::temp_dir().join(format!("cutex-image-batch-{}",uuid::Uuid::new_v4()));
+        let queue=AutomaticInputQueue::at_management_root(&root);
+        let now=Utc::now();
+        let candidates:Vec<_>=["image","text"].into_iter().map(|id|super::super::Candidate {
+            id:id.into(),source:super::super::Source::Bus,may_wake:true,received_at:now,
+        }).collect();
+        let build=|c:&super::super::Candidate| {
+            let mut e=envelope(&c.id,Delivery::AfterTurn);
+            if c.id=="image" {
+                e.version=3;
+                e.message.images.push(ExternalImage{attachment_ref:"cutex:attachment/11111111-1111-4111-8111-111111111111".into(),
+                    mime:"image/png".into(),size:12,sha256:"a".repeat(64),local_path:root.join("image.png"),
+                    origin:ExternalImageOrigin{kind:"owner".into(),session_id:TARGET.into(),message_id:"m".into()}});
+                e.semantic_sha256=e.digest();
+            }
+            Ok(Some(Member{envelope:e,origin:Origin::Bus{canonical_digest:"a".repeat(64)}}))
+        };
+        let busy=queue.plan(REQUESTER,&candidates,Some(std::time::Duration::ZERO),true,true,now,build).unwrap().unwrap();
+        assert_eq!(busy.members.len(),1);
+        assert_eq!(busy.members[0].envelope.message.id,"text");
+        let idle=queue.plan(REQUESTER,&candidates,None,false,true,now,build).unwrap().unwrap();
+        assert_eq!(idle.members[0].envelope.message.id,"image");
+        assert_eq!(idle.members[0].envelope.message.delivery,Delivery::AfterTurn);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1253,7 +1397,7 @@ mod tests {
                 Outcome::Pending
             );
             assert!(bus
-                .read_now_notes(REQUESTER)
+                .read_now_notes(REQUESTER, Some(("thread", 7)))
                 .unwrap()
                 .1
                 .contains(&"note".into()));
@@ -1375,7 +1519,262 @@ mod tests {
     }
 
     #[test]
+    fn busy_results_use_receive_order_and_leave_next_up_on_their_own_receipts() {
+        use crate::asks::ledger::{apply_job, store_jobs};
+        use crate::asks::store::ask_state_changes;
+        use crate::management::v2::input_ledger::{InputLedger, Surface};
+
+        let root = std::env::temp_dir().join(format!("cutex-auto-results-{}", uuid::Uuid::new_v4()));
+        let management = root.join("management-v2");
+        let store = AskStore::at_runtime(&root);
+        let bus = AgentBusMessageRepository::open(&management).unwrap();
+        let queue = AutomaticInputQueue::at_management_root(&management);
+        let ledger = InputLedger::open(management.join("result-ledger.db"));
+        let now = Utc::now();
+        let initial = store.shared().unwrap();
+        // Give both results the same timestamp to exercise the durable receive ordinal.
+        let ids = ["first", "second"].map(|label| store.with_state(|state| {
+            let (ask, _) = state.create_ask(new_ask(label, label), now).unwrap();
+            delivery::record_answer_delivery(state, &ask, label, now).unwrap()
+        }).unwrap());
+        let (pending, candidates) = queue.coherent_pending(REQUESTER, &store, &bus, false, false)
+            .unwrap().unwrap();
+        assert_eq!(candidates.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let apply = |before: &AskState, after: &AskState| {
+            for job in store_jobs(before, after, &ask_state_changes(before, after).unwrap()) {
+                apply_job(&ledger, &job);
+            }
+        };
+        let surfaces = || ids.clone().map(|id|
+            ledger.get(REQUESTER, &[id]).unwrap().records.into_iter().next().unwrap().surface);
+        apply(&initial, &pending);
+        assert_eq!(surfaces(), [Surface::NextUp; 2]);
+
+        let plan = queue.plan(REQUESTER, &candidates, Some(std::time::Duration::ZERO), true, true, now, |candidate| {
+            let id = candidate.id.clone();
+            let artifact_id = store.put_artifact(id.as_bytes(), "text/plain", &[], None, now)?;
+            Ok(Some(Member {
+                envelope: envelope(&id, Delivery::Passive),
+                origin: Origin::Result(PreparedResult {
+                    source: pending.deliveries[&id].clone(),
+                    native_message_id: id.clone(),
+                    artifact_id,
+                    view: json!({"id": id}),
+                }),
+            }))
+        }).unwrap().unwrap();
+        let mut before = pending;
+        queue.stage(&plan).unwrap();
+        for proved in 0..=2 {
+            queue.publish(&store, &bus, REQUESTER, "thread", 7, now, |method, params| {
+                if proved == 0 {
+                    assert_eq!(method, SUBMIT_METHOD);
+                    assert_eq!(params["triggerId"], ids[0]);
+                    assert_eq!(params["messages"][0]["message"]["id"], ids[0]);
+                    assert_eq!(params["messages"][1]["message"]["id"], ids[1]);
+                } else {
+                    assert_eq!(method, STATUS_METHOD);
+                }
+                let mut reply = response(&plan, proved);
+                for status in &mut reply["statuses"].as_array_mut().unwrap()[proved..] {
+                    status["deliveryState"] = json!("pending");
+                    status["processing"]["state"] = json!("pending");
+                }
+                Ok(reply)
+            }).unwrap();
+            let after = store.shared().unwrap();
+            apply(&before, &after);
+            assert_eq!(surfaces(), std::array::from_fn(|index| {
+                if index < proved { Surface::Timeline } else { Surface::NextUp }
+            }));
+            before = after;
+        }
+        assert!(queue.staged(REQUESTER).unwrap().is_none());
+        drop(ledger);
+        drop(bus);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slow_receipts_back_off_across_batches_without_blocking_the_next_binding() {
+        let root = std::env::temp_dir().join(format!("cutex-probe-backoff-{}", uuid::Uuid::new_v4()));
+        let management = root.join("management-v2");
+        let store = AskStore::at_runtime(&root);
+        let bus = AgentBusMessageRepository::open(&management).unwrap();
+        let queue = AutomaticInputQueue::at_management_root(&management);
+        let now = Utc::now();
+        let plans = ["first", "second"].map(|label| Publication {
+            id: format!("ordered-auto-{label}"),
+            session: REQUESTER.into(),
+            window_id: i64::from(label == "second") + 1,
+            members: vec![Member {
+                envelope: envelope(label, Delivery::Passive),
+                origin: Origin::Bus { canonical_digest: queue_note(&bus, label, now) },
+            }],
+            trigger: None,
+            notes_at_start: false,
+            rides_start: false,
+            result_budget: None,
+        });
+        for plan in &plans {
+            queue.stage(plan).unwrap();
+            assert!(queue.publish(&store, &bus, REQUESTER, "thread", 7, now, |method, _| {
+                assert_eq!(method, SUBMIT_METHOD);
+                anyhow::bail!("submit response lost")
+            }).is_err());
+        }
+        let mut timeouts = 0;
+        let mut slow = |method: &str, _: Value| {
+            assert_eq!(method, STATUS_METHOD);
+            timeouts += 1;
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            anyhow::bail!("status response timed out")
+        };
+        queue.publish(&store, &bus, REQUESTER, "thread", 7, now, &mut slow).unwrap();
+        queue.publish(&store, &bus, REQUESTER, "thread", 7,
+            now + chrono::Duration::milliseconds(500), &mut slow).unwrap();
+        assert_eq!(timeouts, 1, "a second batch may not bypass the binding cooldown");
+        let current = (queue.database.clone(), REQUESTER.to_owned(), "thread".to_owned(), 7);
+        let replacement = (queue.database.clone(), REQUESTER.to_owned(), "thread".to_owned(), 8);
+        assert!(receipt_ready(&replacement, now));
+        assert!(!receipt_ready(&current, now + chrono::Duration::seconds(1)));
+        assert!(receipt_ready(&current, now + chrono::Duration::seconds(3)));
+        record_receipt_probe(&current, now + chrono::Duration::seconds(3), true);
+        assert!(receipt_ready(&current, now + chrono::Duration::seconds(3)));
+        drop(bus);
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_now_waits_for_validated_pending_note_status_after_lost_submit() {
+        let root = std::env::temp_dir().join(format!("cutex-auto-recovery-{}", uuid::Uuid::new_v4()));
+        let management = root.join("management-v2");
+        let store = AskStore::at_runtime(&root);
+        let bus = AgentBusMessageRepository::open(&management).unwrap();
+        let queue = AutomaticInputQueue::at_management_root(&management);
+        let now = Utc::now();
+        let plan = Publication {
+            id: "ordered-auto-recovery".into(),
+            session: REQUESTER.into(),
+            window_id: 1,
+            members: ["note", "other-note"].into_iter().map(|id| Member {
+                envelope: envelope(id, Delivery::Passive),
+                origin: Origin::Bus { canonical_digest: queue_note(&bus, id, now) },
+            }).collect(),
+            trigger: None,
+            notes_at_start: false, // Submitted in a busy gap, later read by a new turn.
+            rides_start: false,
+            result_budget: None,
+        };
+        queue.stage(&plan).unwrap();
+        assert!(queue.publish(&store, &bus, REQUESTER, "thread", 7, now, |method, _| {
+            assert_eq!(method, SUBMIT_METHOD);
+            anyhow::bail!("submit reply lost")
+        }).is_err());
+        let selection = || bus.read_now_notes(REQUESTER, Some(("thread", 7))).unwrap();
+        let diagnostic = || bus.input_ledger_backfill_items(None, 1).unwrap().0[0]
+            .facts.delivery_diagnostics.as_ref().unwrap()["readNowDisabledReason"].clone();
+        let (ready, blocked) = selection();
+        assert!(ready.is_empty());
+        assert_eq!(blocked.len(), 2);
+        assert_eq!(diagnostic(), "orderedBatchPending");
+
+        for (i, (companion_pending, processing, reason, accepted)) in [
+            (false, "pending", Value::Null, false),
+            (true, "pending", Value::Null, true),
+            (true, "held", json!("request_uncertain"), false),
+        ].into_iter().enumerate() {
+            queue.publish(&store, &bus, REQUESTER, "thread", 7,
+                now + chrono::Duration::seconds(2 * i as i64), |method, _| {
+                    assert_eq!(method, STATUS_METHOD);
+                    let mut reply = response(&plan, 0);
+                    reply["statuses"][0]["deliveryState"] = json!("pending");
+                    reply["statuses"][0]["processing"] = json!({
+                        "state": processing,
+                        "attemptId": (processing == "held").then(|| uuid::Uuid::new_v4().to_string()),
+                        "reason": reason,
+                    });
+                    if companion_pending {
+                        reply["statuses"][1]["deliveryState"] = json!("pending");
+                        reply["statuses"][1]["processing"]["state"] = json!("pending");
+                    }
+                    Ok(reply)
+                }).unwrap();
+            let (ready, blocked) = selection();
+            assert_eq!(ready.len(), 2 * usize::from(accepted));
+            assert_eq!(blocked.len(), 2 * usize::from(!accepted));
+            assert_eq!(diagnostic(), if accepted { Value::Null } else { json!("orderedBatchPending") });
+        }
+        queue.retire_replaced_bindings(&store, &bus, REQUESTER, "thread", 8, now).unwrap();
+        assert_eq!(diagnostic(), "orderedBindingReplaced");
+        drop(bus);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_after_turn_allows_only_active_passive_tell_publication() {
+        use crate::asks::{
+            project_control::{self, Membership, Mode, PauseRequest, Scope},
+            routing_policy::{RoutingActor, RoutingContext},
+        };
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let (store, root) = crate::asks::store::tests::temp_store("auto-pausing-tell");
+        let management = root.join("management-v2");
+        let bus = AgentBusMessageRepository::open(&management).unwrap();
+        let queue = AutomaticInputQueue::at_management_root(&management);
+        let now = Utc::now();
+        store.with_state(|state| project_control::pause(
+            state,
+            &RoutingContext {
+                project_id: "pausing-project".into(), authority_epoch: 0, current_director: None,
+                actor: RoutingActor::Owner, operator_may_route: false,
+            },
+            &PauseRequest { action_id: "pause".into(), expected_epoch: 0,
+                mode: Mode::AfterTurn, scope: Scope::Members, note: None },
+            &Membership { revision: 1, members: [REQUESTER.to_owned()].into(), excluded: Default::default() },
+            "private-host",
+            now,
+        )).unwrap().unwrap();
+
+        let plan = |id: &str, delivery: Delivery| Publication {
+            id: format!("ordered-auto-{id}"), session: REQUESTER.into(), window_id: 1,
+            members: vec![Member {
+                envelope: envelope(id, delivery.clone()),
+                origin: Origin::Bus { canonical_digest: queue_note(&bus, id, now) },
+            }],
+            trigger: (delivery != Delivery::Passive).then(|| id.to_owned()),
+            notes_at_start: false, rides_start: false, result_budget: None,
+        };
+        let publish = |plan: &Publication, active: bool, expect_submit: bool| {
+            queue.publish_with(
+                &store, &bus, REQUESTER, "thread", 7, now, false, || Ok(active),
+                || Ok(Some(plan.clone())),
+                |method, input| {
+                    assert!(expect_submit, "paused wake or idle note made runtime IO");
+                    assert_eq!(method, SUBMIT_METHOD);
+                    assert!(input.get("triggerId").is_none_or(Value::is_null));
+                    Ok(response(plan, 1))
+                },
+            ).unwrap()
+        };
+        let wake = plan("fake-wake", Delivery::AfterTurn);
+        assert_eq!(publish(&wake, true, false), Outcome::Held);
+        assert!(queue.staged(REQUESTER).unwrap().is_none());
+
+        let tell = plan("directors-tell", Delivery::Passive);
+        assert_eq!(publish(&tell, false, false), Outcome::Held);
+        assert_eq!(publish(&tell, true, true), Outcome::Settled);
+        assert!(queue.staged(REQUESTER).unwrap().is_none());
+        assert!(store.inspect(|state| project_control::is_paused(state, REQUESTER)).unwrap());
+    }
+
+    #[test]
     fn accepted_idle_note_does_not_hold_the_next_publication() {
+        use crate::management::v2::{agent_bus_wake, input_ledger, server::ValidatedCutexRequest};
         let root = std::env::temp_dir().join(format!("cutex-auto-idle-{}", uuid::Uuid::new_v4()));
         let management = root.join("management-v2");
         let store = AskStore::at_runtime(&root);
@@ -1411,8 +1810,12 @@ mod tests {
                     |method, payload| {
                         assert_eq!(method, SUBMIT_METHOD);
                         assert_eq!(payload["notesAtStart"], true);
+                        let (available, blocked) = bus.read_now_notes(REQUESTER, Some(("thread", 7)))?;
+                        assert!(available.is_empty());
+                        assert_eq!(blocked, ["old-note"]);
                         let mut accepted = response(&older, 0);
                         accepted["statuses"][0]["deliveryState"] = json!("pending");
+                        accepted["statuses"][0]["processing"]["state"] = json!("pending");
                         Ok(accepted)
                     }
                 )
@@ -1420,6 +1823,55 @@ mod tests {
             Outcome::WaitingForStart
         );
         assert_eq!(bus.message_state("old-note").unwrap().unwrap().0, "pending");
+        assert!(bus.unsubmitted_note_ids(REQUESTER).unwrap().is_empty());
+        let (_, facts, _) = bus.input_ledger_view("old-note").unwrap().unwrap();
+        let diagnostics = facts.delivery_diagnostics.unwrap();
+        assert_eq!(diagnostics["readNowRequiresBinding"], true);
+        for (binding, reason) in [
+            (Some(("thread", 7)), Value::Null),
+            (Some(("thread", 8)), json!("orderedBindingReplaced")),
+            (Some(("new-thread", 7)), json!("orderedBindingReplaced")),
+            (None, json!("orderedBindingRechecking")),
+        ] {
+            let mut view = diagnostics.clone();
+            crate::management::v2::agent_bus_state::project_read_now_binding(&mut view, binding);
+            assert_eq!(view["readNowDisabledReason"], reason);
+        }
+        for (thread, generation) in [("new-thread", 7), ("thread", 8)] {
+            let (available, blocked) = bus.read_now_notes(REQUESTER, Some((thread, generation))).unwrap();
+            assert!(available.is_empty());
+            assert_eq!(blocked, ["old-note"]);
+            assert!(bus.reserve_note_carries(REQUESTER, "owner", thread, generation, &["old-note".into()],
+                |_, _| panic!("a replacement runtime must not receive this note")).is_err());
+        }
+
+        // The actual wake owner-input path captures the accepted note's identity
+        // without including its envelope on the new turn.
+        let ledger = input_ledger::InputLedger::open(management.join("wake-ledger.db"));
+        let wake = ValidatedCutexRequest {
+            request_id: "idle-wake".into(),
+            method: agent_bus_wake::METHOD.into(),
+            params: json!({"inputIds": ["old-note"]}),
+        };
+        let (available, blocked) = bus.read_now_notes(REQUESTER, Some(("thread", 7))).unwrap();
+        let mut wake_turns = 0;
+        let result = agent_bus_wake::dispatch_with(true, &json!({}), &wake, || {
+            agent_bus_wake::check_ordered_reservations(wake.params.get("inputIds"), &available, &blocked)?;
+            Ok(available.len())
+        }, |submit| {
+            let ids = agent_bus_wake::capture_read_set(&ledger, REQUESTER, submit, wake.params.get("inputIds"), &available).unwrap();
+            assert_eq!(ids, ["old-note"]);
+            let owner = submit.params["clientUserMessageId"].as_str().unwrap();
+            let carries = bus.reserve_note_carries(REQUESTER, owner, "thread", 7, &ids,
+                |_, _| panic!("the runtime already accepted this note")).unwrap();
+            assert!(carries.is_empty());
+            assert!(bus.reserved_for_automatic_batch(REQUESTER, "old-note").unwrap());
+            wake_turns += 1;
+            Ok(json!({"disposition": "started", "turnId": "real-turn", "selectedNotes": ids.len()}))
+        }).unwrap();
+        assert_eq!(result["started"], true);
+        assert_eq!(result["pendingNotes"], 1);
+        assert_eq!(wake_turns, 1);
 
         let mut newer = plan("new-note", 2);
         newer.rides_start = true;
@@ -1435,6 +1887,7 @@ mod tests {
                     7,
                     now,
                     true,
+                    || Ok(false),
                     || Ok(Some(newer.clone())),
                     |method, _| {
                         assert_eq!(method, SUBMIT_METHOD);
@@ -1458,6 +1911,9 @@ mod tests {
             bus.message_state("old-note").unwrap().unwrap().0,
             "delivered"
         );
+        assert_eq!(bus.snapshot_by_message_id("old-note").unwrap().unwrap()
+            .external_input_last_observed.unwrap().receipt.unwrap().turn_id, "real-turn");
+        assert!(!bus.reserved_for_automatic_batch(REQUESTER, "old-note").unwrap());
         assert!(queue
             .next_reconciliation(REQUESTER, "thread", 7, now)
             .unwrap()
@@ -1502,6 +1958,7 @@ mod tests {
             .is_none());
         drop(bus);
         drop(store);
+        drop(ledger);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -119,7 +119,7 @@ pub fn error_response(stream: &mut TcpStream, e: &Error) -> anyhow::Result<()> {
         stream,
         status,
         "Pan Error",
-        &json!({"error":{"code":e.code,"message":e.message,"retryable":e.retryable,"details":{}}}),
+        &json!({"error":{"code":e.code,"message":e.message,"retryable":e.retryable,"details":e.details}}),
     )
 }
 pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Result<()> {

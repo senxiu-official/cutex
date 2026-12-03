@@ -85,6 +85,11 @@ impl Supervisor {
     /// Only an authenticated proxy request may implicitly wake an idle stop.
     /// Manual stops and failed attempts require an explicit owner start/restart.
     pub fn ready_for_proxy(self: &Arc<Self>, slug: &str) -> ServicesResult<ServiceRecord> {
+        self.ready_for_proxy_with_notice(slug, None)
+    }
+
+    pub(in crate::services) fn ready_for_proxy_with_notice(self: &Arc<Self>, slug: &str,
+        notice: Option<(super::super::change_notice::Action, Option<&str>)>) -> ServicesResult<ServiceRecord> {
         let deadline = Instant::now() + OPEN_READY_TIMEOUT;
         let gate = self.idle_gate(slug);
         let _gate = loop {
@@ -171,7 +176,7 @@ impl Supervisor {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        self.finish_idle_wake(&record, generation, ready)?;
+        self.finish_idle_wake(&record, generation, ready, notice)?;
         if !ready {
             return Err(ServicesError::new(
                 503,
@@ -187,6 +192,7 @@ impl Supervisor {
         record: &ServiceRecord,
         generation: u64,
         ready: bool,
+        notice: Option<(super::super::change_notice::Action, Option<&str>)>,
     ) -> ServicesResult<()> {
         let mut inner = self.inner.lock().expect("services supervisor");
         let result = self.store.mutate(|registry| {
@@ -206,11 +212,20 @@ impl Supervisor {
                     "Service changed while starting; open it again.",
                 ));
             }
+            let before = current.clone();
             if ready {
                 current.stopped_idle_at = None;
                 current.idle_wake_failed_at = None;
             } else {
                 current.idle_wake_failed_at = Some(now_rfc3339());
+            }
+            if let Some((action, reason)) = notice.filter(|_| ready) {
+                use super::super::{change_notice, store::Caller};
+                if change_notice::eligible(&before, &Caller::Owner) {
+                    let after = current.clone();
+                    change_notice::record(registry, &before, Some(&after), &change_notice::Actor::for_caller(&Caller::Owner),
+                        action, reason, chrono::Utc::now());
+                }
             }
             Ok(())
         });
@@ -417,6 +432,47 @@ mod tests {
         assert_eq!(status, 200);
         assert!(ticket.get("ticket").and_then(Value::as_str).is_some());
         assert_eq!(starts.load(Ordering::SeqCst), 1);
+        shut_down(&supervisor, record.port);
+    }
+
+    #[test]
+    fn owner_wake_notifies_the_registrant_and_idle_sleep_and_probes_do_not() {
+        let (_root, store, record, supervisor, starts, _) = setup(server(), "persistent");
+        let registrant = "cutex.018e0000-0000-7000-8000-0000a0000aaa";
+        let record = store.update(&record.slug, crate::services::UpdateRequest {
+            owner_cutex_session_id: Some(Some(registrant.into())), ..Default::default()
+        }, &crate::services::store::Caller::Owner).unwrap();
+        make_sleeping(&store, &record);
+        supervisor.start().unwrap();
+        supervisor.probe_all();
+        assert!(store.load().unwrap().pending_service_notices.is_empty());
+        supervisor.start_service_with_reason(&record.slug, Some("open again")).unwrap();
+        let notices = store.load().unwrap().pending_service_notices;
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].recipient, registrant);
+        assert!(!notices[0].wake());
+        let payload = notices[0].payload();
+        assert_eq!(payload["changes"][0]["action"], "wake");
+        assert_eq!(payload["changes"][0]["before"]["state"], "stoppedIdle");
+        assert_eq!(payload["changes"][0]["after"]["state"], "enabled");
+        assert_eq!(payload["changes"][0]["reason"], "open again");
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        shut_down(&supervisor, record.port);
+    }
+
+    #[test]
+    fn browsing_wake_is_quiet_even_for_a_service_with_a_registrant() {
+        let (_root, store, record, supervisor, starts, _) = setup(server(), "persistent");
+        let record = store.update(&record.slug, crate::services::UpdateRequest {
+            owner_cutex_session_id: Some(Some("cutex.018e0000-0000-7000-8000-0000a0000aaa".into())),
+            ..Default::default()
+        }, &crate::services::store::Caller::Owner).unwrap();
+        make_sleeping(&store, &record);
+        supervisor.start().unwrap();
+        supervisor.open_for_view_ticket(&record.slug).unwrap();
+        supervisor.ready_for_proxy(&record.slug).unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(store.load().unwrap().pending_service_notices.is_empty());
         shut_down(&supervisor, record.port);
     }
 

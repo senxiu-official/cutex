@@ -14,7 +14,7 @@
     { "$ref": "#/$defs/launchBinding" }
   ],
   "$defs": {
-    "runtime": { "enum": ["codex", "claude", "dsh", "kimi"] },
+    "runtime": { "enum": ["codex", "claude", "dsh", "kimi", "antigravity"] },
     "variantId": { "type": "string", "pattern": "^[a-z0-9-]{1,32}$" },
     "nullableString": { "type": ["string", "null"] },
     "defaults": {
@@ -24,7 +24,7 @@
     "providerInterface": {
       "type": "object", "required": ["kind", "baseUrl"],
       "properties": {
-        "kind": { "type": "string", "description": "openaiCompatible | deepseekNative | anthropicCompatible | chatgptLogin | claudeSubscription | kimiNative | kimiAccount (open set)." },
+        "kind": { "type": "string", "description": "openaiCompatible | deepseekNative | anthropicCompatible | chatgptLogin | claudeSubscription | kimiNative | kimiAccount | antigravitySubscription (open set)." },
         "baseUrl": { "$ref": "#/$defs/nullableString" }
       }
     },
@@ -32,7 +32,7 @@
       "type": "object", "required": ["source", "present", "envName", "claudeAccountId", "version", "writable"],
       "description": "Never the value. present: stored key file / auth key exists, env variable set on the host now, ChatGPT login present; null for Claude subscription accounts (use /v2/claude/accounts status).",
       "properties": {
-        "source": { "type": "string", "description": "stored | env | chatgptLogin | claudeAccount | kimiAccount | none (open set)." },
+        "source": { "type": "string", "description": "stored | env | chatgptLogin | claudeAccount | kimiAccount | antigravitySubscription | none (open set)." },
         "present": { "type": ["boolean", "null"] },
         "envName": { "$ref": "#/$defs/nullableString" },
         "claudeAccountId": { "$ref": "#/$defs/nullableString" },

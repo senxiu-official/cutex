@@ -157,7 +157,7 @@ function callOf(call) {
 
 /** context is reconstructed by TimelineStore from transactionally saved facts. */
 export function projectNativeEvent({ sessionId, event, updates }, { turn, toolCall, items = [], inputs } = {}) {
-  if (!['turn/start', 'user/message', 'assistant/message', 'tool/call', 'tool/result', 'todo/write', 'turn/end'].includes(event.type)) return [];
+  if (!['turn/start', 'user/message', 'assistant/message', 'tool/call', 'tool/result', 'todo/write', 'llm/retry', 'turn/end'].includes(event.type)) return [];
   // Facts outside any committed turn (e.g. an inherited fork seed) stay raw in
   // native_events; projecting them would need an invented turn.
   if (!validTurn(turn)) return [];
@@ -167,6 +167,11 @@ export function projectNativeEvent({ sessionId, event, updates }, { turn, toolCa
   if (event.type === 'turn/start') return [{ method: 'turn/started', params: {
     threadId: sessionId, turn: { id: base.turnId, status: 'inProgress', items: [] },
   } }];
+  if (event.type === 'llm/retry') {
+    const status = data.failure?.status;
+    if (!Number.isInteger(status) || (status !== 429 && !(status >= 500 && status <= 599))) return [];
+    return [{ method: 'cutex/acp/modelRetry', params: { ...base, attempt: data.retry, max: data.maxRetries, status } }];
+  }
   if (event.type === 'user/message') {
     if (typeof data.id !== 'string') return [];
     // DSH-injected context (runtime-context snapshot, model-selection note,

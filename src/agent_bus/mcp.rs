@@ -9,6 +9,8 @@ pub(crate) mod list;
 mod management;
 #[path = "mcp_services.rs"]
 mod services;
+#[path = "mcp_result.rs"]
+mod result_projection;
 #[path = "action_receipts.rs"]
 pub mod action_receipts;
 #[path = "archive_mcp.rs"]
@@ -171,7 +173,7 @@ fn listed_tools(port: u16, token: &str, runtime: &RuntimeAgentId) -> Value {
     super::mcp_browser::filter_listing(&mut list, None);
     crate::agent_bus::tool_policy::retain_tools_except(&mut list, crate::personal_assistants::tools::ASSISTANT);
     crate::agent_bus::tool_policy::retain_tools_except(&mut list, crate::personal_assistants::tools::DIRECTOR);
-    crate::agent_bus::tool_policy::retain_tools_except(&mut list, &[super::web_search::TOOL]);
+    crate::agent_bus::tool_policy::retain_tools_except(&mut list, &[super::web_search::TOOL, crate::launch::scoped_mcp::registered::AGENT_TOOL]);
     list
 }
 
@@ -187,6 +189,7 @@ pub fn tools() -> Value {
     tools.extend(crate::schedules::runtime::agent_tools()); // r290 P5.
     tools.extend(management::tools().into_iter().filter(|t| t["name"] != "agent_archive"));
     tools.extend(archive_mcp::definitions());
+    tools.push(crate::management::v2::member_settings::tool());
     tools.extend(services::tools());
     // Delegations (委托): agent_list / agent_delegate / delegation_* (asks design §6).
     tools.extend(crate::asks::tools::definitions());
@@ -597,6 +600,18 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     archive_mcp::invoke(name,args,|body| crate::agent_bus::client::submit_mcp_control(
                         port,&token,&runtime,&fence,archive_mcp::PATH,body))
+                } else if name == crate::management::v2::member_settings::TOOL {
+                    let action_id = args["action_id"].as_str().map(str::to_owned).unwrap_or_else(||
+                        derive_action_id(&message["params"], &rpc_call_key(&process, id), &runtime, generation, &fence.thread_id, name, &args));
+                    if let Some(object) = args.as_object_mut() {
+                        if object.get("action_id").is_none_or(Value::is_null) {
+                            object.insert("action_id".into(), json!(action_id));
+                        }
+                    }
+                    action_reply(&action_id, crate::agent_bus::client::submit_mcp_control(
+                        port, &token, &runtime, &fence,
+                        crate::management::v2::member_settings::BUS_PATH, &args,
+                    ))
                 } else if management::is_tool(name) {
                     // action_id is optional: the same call in the same turn
                     // derives the same id (exact replay); a model-supplied one wins.
@@ -678,12 +693,13 @@ pub fn run() -> anyhow::Result<()> {
                         crate::short_ids::render_value(&mut result,&index,crate::short_ids::settings());
                     }
                 }
+                result_projection::slim(name, &mut result);
                 Ok(normalize_bus_rejection(result))
             })()
             .or_else(|error| Ok(if message["params"]["name"].as_str().is_some_and(super::mcp_browser::is_tool) {
                 super::mcp_browser::failure("permission_denied")
             } else { call_failure(&error) }))
-            .map(|result: Value| {
+            .map(|mut result: Value| {
                 if message["params"]["name"].as_str().is_some_and(super::mcp_browser::is_tool) {
                     return super::mcp_browser::validate_result(result).unwrap_or_else(|_| super::mcp_browser::failure("invalid_result"));
                 }
@@ -696,6 +712,17 @@ pub fn run() -> anyhow::Result<()> {
                         Some("no_write" | "conflict" | "response_uncertain" | "approval_required" | "failed" | "unknown")
                     )
                     || result["ok"] == false;
+                if message["params"]["name"] == "pa_file_write_check" && !failed && result["ok"] == true {
+                    result = result["result"].clone();
+                }
+                if matches!(message["params"]["name"].as_str(),Some("pa_communication_read"|"director_request_image_read")) && !failed {
+                    let images=result.as_object_mut().and_then(|r|r.remove("paImageBlocks"));
+                    let mut response=result_with_name_notes(result,false,&resolution_notes);
+                    if let (Some(Value::Array(blocks)),Some(content))=(images,response["content"].as_array_mut()) {
+                        content.extend(blocks);
+                    }
+                    return response;
+                }
                 result_with_name_notes(result,failed,&resolution_notes)
             }),
             _ => Err(anyhow::Error::new(UnsupportedMethod)),

@@ -3,6 +3,11 @@
   "$id": "urn:cutex:management-v2:artifacts",
   "title": "Artifact store",
   "description": "Capability artifacts (cutex-desktop docs/research/artifacts-api-v1.md): GET/POST /v2/artifact-store, GET/PATCH/DELETE /v2/artifact-store/{artifactId}, GET .../versions/{n|latest}/content, GET .../diff, POST /v2/artifact-store/resolve, GET /v2/artifact-store/usage (root). Host events cutex/artifact/published and cutex/artifact/updated; with capability artifact-show also cutex/artifact/showRequested (an agent published with show: true). Refs af-…@<n> / af-…@latest; links cutex:artifact/<ref>.",
+  "x-audience": {
+    "capability": "artifact-audience",
+    "listFilters": {"view": ["forOwner", "all"], "audience": {"$ref": "#/$defs/audience"}, "purpose": {"anyOf": [{"$ref": "#/$defs/purpose"}, {"const": "unset"}]}, "fileKind": {"$ref": "#/$defs/fileKind"}},
+    "description": "forOwner includes explicit owner audience and owner-starred artifacts. Default view all."
+  },
   "x-rawDownload": {
     "capability": "artifact-raw-download",
     "routes": ["GET /v2/artifact-store/{artifactId}/versions/{n|latest}/raw", "HEAD /v2/artifact-store/{artifactId}/versions/{n|latest}/raw"],
@@ -41,6 +46,9 @@
         "X-Cutex-Error": { "type": "string", "description": "artifact_range_not_satisfiable for 416; HEAD failures carry the normal error code without a body." }
       }
     },
+    "audience": { "enum": ["owner", "team"] },
+    "purpose": { "enum": ["report", "deliverable", "preview", "evidence"] },
+    "fileKind": { "enum": ["page", "slides", "image", "document", "data", "archive", "other"] },
     "artifactId": { "type": "string", "pattern": "^af-[0-9a-f]{32}$" },
     "timestamp": { "type": "string", "format": "date-time" },
     "kind": { "enum": ["report", "figure", "table", "data", "plan", "handoff", "other"] },
@@ -112,12 +120,15 @@
     "artifactSummary": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["artifactId", "scope", "name", "kind", "latestVersion", "revision", "starred", "archivedAt", "createdAt", "updatedAt", "latest"],
+      "required": ["artifactId", "scope", "name", "kind", "audience", "purpose", "fileKind", "latestVersion", "revision", "starred", "archivedAt", "createdAt", "updatedAt", "latest"],
       "properties": {
         "artifactId": { "$ref": "#/$defs/artifactId" },
         "scope": { "$ref": "#/$defs/scope" },
         "name": { "type": "string", "minLength": 1 },
         "kind": { "$ref": "#/$defs/kind" },
+        "audience": { "$ref": "#/$defs/audience" },
+        "purpose": { "anyOf": [{ "$ref": "#/$defs/purpose" }, { "type": "null" }] },
+        "fileKind": { "$ref": "#/$defs/fileKind" },
         "latestVersion": { "type": "integer", "minimum": 1 },
         "revision": { "type": "integer", "minimum": 1, "description": "CAS for PATCH." },
         "starred": { "type": "boolean" },
@@ -231,6 +242,8 @@
         "path": { "type": "string", "minLength": 1, "description": "Absolute, or relative to the scope's workspace root (project) or the session's cwd." },
         "name": { "type": "string", "minLength": 1, "maxLength": 300 },
         "kind": { "$ref": "#/$defs/kind" },
+        "audience": { "$ref": "#/$defs/audience" },
+        "purpose": { "$ref": "#/$defs/purpose" },
         "note": { "type": "string", "maxLength": 2000 }
       }
     },

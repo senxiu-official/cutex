@@ -12,6 +12,8 @@ pub enum SideError {
     Unsupported,
     /// No adapter runs for this agent.
     Offline,
+    /// The recorded runtime is live but setup for the Side RPC failed.
+    Unreachable,
     /// The adapter refused: `data.code` is the cutex Side error code.
     Refused { rpc_code: i64, code: String, message: String, data: Value },
     Failed(anyhow::Error),
@@ -28,10 +30,37 @@ pub fn side_gate(record: &CutexSessionRecord) -> Result<&ClaudeSession, SideErro
     if !supports_side(session) {
         return Err(SideError::Unsupported);
     }
-    if crate::agent_management::agent_execution_blocked(&record) || record.runtime_pid.is_none() {
+    if record.is_retired() || record.runtime_pid.is_none() {
         return Err(SideError::Offline);
     }
-    Ok(session)
+    use crate::agent_management::{ensure_agent_not_permanently_retired, AgentManagementError};
+    match ensure_agent_not_permanently_retired(record) {
+        Ok(()) => Ok(session),
+        Err(AgentManagementError::Conflict("permanent_retirement_is_not_runnable")) =>
+            Err(SideError::Offline),
+        Err(_) => Err(SideError::Unreachable),
+    }
+}
+
+fn connect_side(session: &ClaudeSession) -> Result<AppServerClient, SideError> {
+    const CONNECT_TIMEOUT: Duration = Duration::from_millis(650);
+    const SETUP_BUDGET: Duration = Duration::from_millis(850);
+    let try_connect = || {
+        let deadline = std::time::Instant::now() + SETUP_BUDGET;
+        crate::app_server::client::with_rpc_deadline(deadline, || {
+            connect_with_timeouts(session, false, Duration::from_secs(60), CONNECT_TIMEOUT)
+        })
+    };
+    let client = match try_connect() {
+        Ok(connected) => connected,
+        Err(_) => {
+            // A restart can replace server.json or the token between reads.
+            // Reread both before retrying setup. The Side action is sent once.
+            std::thread::sleep(Duration::from_millis(75));
+            try_connect().map_err(|_| SideError::Unreachable)?
+        }
+    };
+    Ok(client.0)
 }
 
 /// `claude/side/<action>` on the agent's running adapter, for its main thread.
@@ -40,9 +69,15 @@ pub fn side_request(id: &str, action: &str, mut params: Value) -> Result<Value, 
         .map_err(SideError::Failed)?
         .ok_or(SideError::Unsupported)?;
     let session = side_gate(&current)?;
-    // A remote session's adapter is not reachable from here.
-    record(id).map_err(|_| SideError::Offline)?;
-    let (client, _) = connect(session).map_err(|_| SideError::Offline)?;
+    if current.runtime_backend != CutexSessionRuntimeBackend::ClaudeSubscription {
+        return Err(SideError::Unsupported);
+    }
+    if !crate::runtime::lifecycle::cutex_session_host_is_local(
+        &current.host_id, &crate::platform::host::current_host_name(),
+    ) {
+        return Err(SideError::Unreachable);
+    }
+    let client = connect_side(session)?;
     params["threadId"] = json!(session.thread_id);
     match client.handle().request(&format!("claude/side/{action}"), params) {
         Ok(result) => Ok(result),
@@ -108,6 +143,7 @@ mod tests {
         assert!(matches!(side_gate(&offline), Err(SideError::Offline)));
         let online = record(&roots[3], Some(json!({"sideChat": true})), Some(42));
         assert_eq!(side_gate(&online).unwrap().thread_id, online.claude_session.as_ref().unwrap().thread_id);
+        assert!(matches!(connect_side(side_gate(&online).unwrap()), Err(SideError::Unreachable)));
         let mut codex = online.clone();
         codex.claude_session = None;
         assert!(matches!(side_gate(&codex), Err(SideError::Unsupported)));

@@ -22,13 +22,17 @@ thread_local! {static CURRENT:RefCell<Option<Context>>=const {RefCell::new(None)
 pub struct Scope(bool);
 impl Scope {
     pub fn enter(duration: Duration, cancel: Arc<AtomicBool>) -> Self {
+        Self::until(Instant::now() + duration, cancel)
+    }
+
+    pub fn until(deadline: Instant, cancel: Arc<AtomicBool>) -> Self {
         let own = CURRENT.with(|c| {
             let mut c = c.borrow_mut();
             if c.is_some() {
                 false
             } else {
                 *c = Some(Context {
-                    deadline: Instant::now() + duration,
+                    deadline,
                     cancel,
                     paths: HashMap::new(),
                     json: HashMap::new(),
@@ -52,13 +56,23 @@ impl Drop for Scope {
         }
     }
 }
+#[derive(Debug)]
+pub struct DeadlineExceeded;
+
+impl std::fmt::Display for DeadlineExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("runtime inspection deadline or cancellation")
+    }
+}
+impl std::error::Error for DeadlineExceeded {}
+
 pub fn check() -> anyhow::Result<()> {
     anyhow::ensure!(
         CURRENT.with(|c| c
             .borrow()
             .as_ref()
             .is_none_or(|c| Instant::now() < c.deadline && !c.cancel.load(Ordering::Acquire))),
-        "runtime inspection deadline or cancellation"
+        DeadlineExceeded
     );
     Ok(())
 }

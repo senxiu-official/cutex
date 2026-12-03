@@ -21,7 +21,7 @@ const CLIENT_ID: &str = "cutex-agent-bus-wake";
 /// Private retry-payload metadata, never forwarded as user/native input.
 pub const READ_NOTES_FIELD: &str = "_cutexReadNotes";
 
-fn check_ordered_reservations(explicit: Option<&Value>, available: &[String], reserved: &[String]) -> Result<(), UserInputExecutionError> {
+pub(super) fn check_ordered_reservations(explicit: Option<&Value>, available: &[String], reserved: &[String]) -> Result<(), UserInputExecutionError> {
     let blocked = explicit.and_then(Value::as_array).map_or(available.is_empty() && !reserved.is_empty(), |values|
         values.iter().filter_map(Value::as_str).any(|id| reserved.iter().any(|item| item == id)));
     if blocked {
@@ -47,7 +47,7 @@ pub fn selected_note_ids(ledger: &super::input_ledger::InputLedger, session: &st
 
 /// The first request freezes the set. Replay cannot absorb later notes or
 /// change the set after its owner request may already have reached native.
-fn capture_read_set(
+pub(super) fn capture_read_set(
     ledger: &super::input_ledger::InputLedger, session: &str, input: &ValidatedCutexRequest,
     explicit: Option<&Value>, pending: &[String],
 ) -> anyhow::Result<Vec<String>> {
@@ -81,10 +81,13 @@ pub(super) fn dispatch(
     session: &Value,
     request: &ValidatedCutexRequest,
 ) -> Result<Value, UserInputExecutionError> {
-    let selected = std::cell::RefCell::new(Vec::new());
+    let selected = std::cell::RefCell::new((Vec::new(), Vec::new()));
+    let explicit = request.params.get("inputIds");
+    let binding = session.pointer("/native/threadId").and_then(Value::as_str)
+        .zip(session.pointer("/runtime/runtimeGeneration").and_then(Value::as_u64));
     let pending = || {
         super::agent_bus_state::agent_bus_message_repository()
-            .and_then(|repository| repository.read_now_notes(cutex_session_id))
+            .and_then(|repository| repository.read_now_notes(cutex_session_id, binding))
             .map_err(|error| UserInputExecutionError {
                 stage: "route".into(),
                 code: "event_persistence_unavailable".into(),
@@ -93,20 +96,29 @@ pub(super) fn dispatch(
                 details: json!({}),
                 outcome_unknown: false,
             }).and_then(|(ids, reserved)| {
-                check_ordered_reservations(request.params.get("inputIds"), &ids, &reserved)?;
                 let count = ids.len();
-                *selected.borrow_mut() = ids;
+                *selected.borrow_mut() = (ids, reserved);
                 Ok(count)
             })
     };
     dispatch_with(owner.is_some(), session, request, pending, |submit| {
+        let (ids, reserved) = &*selected.borrow();
         let count = if super::input_ledger::enabled() {
-            Some(capture_read_set(super::input_ledger::default_ledger().map_err(|error|
-                super::input_ledger::route_error("event_persistence_unavailable", error.to_string(), true))?,
-                cutex_session_id, submit, request.params.get("inputIds"), &selected.borrow())
+            let ledger = super::input_ledger::default_ledger().map_err(|error|
+                super::input_ledger::route_error("event_persistence_unavailable", error.to_string(), true))?;
+            let owner_id = submit.params["clientUserMessageId"].as_str().expect("wake owner id");
+            // Once captured, the logical owner submit owns replay. A runtime
+            // may already have claimed its notes since the first request.
+            if selected_note_ids(ledger, cutex_session_id, owner_id)
+                .map_err(|error| super::input_ledger::route_error("read_notes_unavailable", error.to_string(), false))?
+                .is_none() {
+                check_ordered_reservations(explicit, ids, reserved)?;
+            }
+            Some(capture_read_set(ledger, cutex_session_id, submit, explicit, ids)
                 .map_err(|error| super::input_ledger::route_error("read_notes_unavailable", error.to_string(), false))?.len())
         } else {
-            if request.params.get("inputIds").is_some() {
+            check_ordered_reservations(explicit, ids, reserved)?;
+            if explicit.is_some() {
                 return Err(super::input_ledger::route_error("read_notes_unsupported", "selected note reads require the input ledger".into(), false));
             }
             None

@@ -270,9 +270,7 @@ fn tree_limits_only_the_selected_project_root_and_visible_rows() {
         assert_eq!(result["coverage"], "complete");
     }
     // Same project but invisible unrelated history is also outside this view.
-    for ask in state.asks.values_mut() {
-        ask.project_id = Some("selected".into());
-    }
+    state.asks.for_each_value_mut(|_, ask| ask.project_id = Some("selected".into()));
     selected.resources.retain(|reference, _| reference == &root);
     assert_eq!(
         page(&state, &selected, None)["nodes"]

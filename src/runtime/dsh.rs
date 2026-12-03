@@ -8,6 +8,7 @@ pub fn acp_native_schema(session: &DshSession) -> serde_json::Value {
     match session.flavor {
         AcpFlavor::Dsh => native_schema(),
         AcpFlavor::Kimi => crate::runtime::kimi::native_schema(),
+        AcpFlavor::Antigravity => crate::runtime::antigravity::native_schema(),
     }
 }
 /// The revert swap intent a crash may leave in a DSH state directory
@@ -22,7 +23,7 @@ pub fn credential_for_redaction(record: &CutexSessionRecord) -> Option<String> {
     if session.flavor == AcpFlavor::Kimi {
         return crate::runtime::kimi::credential::for_redaction(record);
     }
-    if session.spike {
+    if session.spike || session.flavor == AcpFlavor::Antigravity {
         return None;
     }
     credential::secret_env(record, session).ok().map(|(_, value)| value).filter(|value| !value.trim().is_empty())
@@ -33,7 +34,7 @@ pub fn credential_for_redaction(record: &CutexSessionRecord) -> Option<String> {
 /// was current must stay redacted when projected again after a rotation.
 pub fn retired_credentials_for_redaction(record: &CutexSessionRecord) -> Vec<String> {
     match (&record.dsh_session, &record.profile_binding) {
-        (Some(session), Some(binding)) if !session.spike => crate::profiles::stored_keys::retired_values(&binding.profile_id),
+        (Some(session), Some(binding)) if !session.spike && session.flavor != AcpFlavor::Antigravity => crate::profiles::stored_keys::retired_values(&binding.profile_id),
         _ => Vec::new(),
     }
 }
@@ -104,15 +105,16 @@ pub enum AcpFlavor {
     #[default]
     Dsh,
     Kimi,
+    Antigravity,
 }
 impl AcpFlavor {
     pub fn is_dsh(&self) -> bool { *self == AcpFlavor::Dsh }
     /// The runtime name cutex shows (`agentParty.runtime`, summaries, Bus).
-    pub fn runtime_name(self) -> &'static str { match self { AcpFlavor::Dsh => "dsh", AcpFlavor::Kimi => "kimi" } }
+    pub fn runtime_name(self) -> &'static str { match self { AcpFlavor::Dsh => "dsh", AcpFlavor::Kimi => "kimi", AcpFlavor::Antigravity => "antigravity" } }
     /// `runtime/<root>/<cutex id>` holds a session's private state.
     pub fn state_root(self) -> &'static str { self.runtime_name() }
-    pub fn backend(self) -> CutexSessionRuntimeBackend { match self { AcpFlavor::Dsh => CutexSessionRuntimeBackend::Dsh, AcpFlavor::Kimi => CutexSessionRuntimeBackend::Kimi } }
-    pub fn display(self) -> &'static str { match self { AcpFlavor::Dsh => "DSH", AcpFlavor::Kimi => "Kimi Code" } }
+    pub fn backend(self) -> CutexSessionRuntimeBackend { match self { AcpFlavor::Dsh => CutexSessionRuntimeBackend::Dsh, AcpFlavor::Kimi => CutexSessionRuntimeBackend::Kimi, AcpFlavor::Antigravity => CutexSessionRuntimeBackend::Antigravity } }
+    pub fn display(self) -> &'static str { match self { AcpFlavor::Dsh => "DSH", AcpFlavor::Kimi => "Kimi Code", AcpFlavor::Antigravity => "Google Antigravity" } }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +333,7 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
     match flavor {
         AcpFlavor::Dsh => require_session(&record)?,
         AcpFlavor::Kimi => crate::runtime::kimi::require_session(&record)?,
+        AcpFlavor::Antigravity => crate::runtime::antigravity::require_session(&record)?,
     }
     let startup_wait = startup_wait()?;
     let lock_file = std::fs::OpenOptions::new()
@@ -349,12 +352,13 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
         "DSH record changed before lifecycle lock; retry after resync"
     );
     let kimi = match flavor {
-        AcpFlavor::Dsh => None,
+        AcpFlavor::Dsh | AcpFlavor::Antigravity => None,
         AcpFlavor::Kimi => Some(crate::runtime::kimi::write_home(&record)?),
     };
-    let instruction_sources = match &kimi {
-        None => product::write_patch(&record)?,
-        Some(kimi) => kimi.instruction_sources.clone(),
+    let (antigravity_instructions, instruction_sources) = match flavor {
+        AcpFlavor::Dsh => (None, product::write_patch(&record)?),
+        AcpFlavor::Kimi => (None, kimi.as_ref().unwrap().instruction_sources.clone()),
+        AcpFlavor::Antigravity => product::instructions(&record),
     };
     ensure!(
         record
@@ -399,7 +403,11 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
     ] {
         env.insert(key.into(), value.to_string_lossy().into_owned());
     }
-    let sessions_root = match &kimi {
+    let sessions_root = if flavor == AcpFlavor::Antigravity {
+        env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+        env.insert("CUTEX_ACP_NODE_ROOT".into(), session.install_root.to_string_lossy().into_owned());
+        crate::runtime::antigravity::gemini_directory(session)
+    } else { match &kimi {
         None => {
             for (key, value) in [
                 ("DSH_HOME", home.join("dsh")),
@@ -437,15 +445,15 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
             }
             crate::runtime::kimi::sessions_root(session)
         }
-    };
+    }};
     // r265 (C3): stored profile key or explicit env variable, per the frozen binding.
     let secret = match &kimi {
         Some(kimi) => kimi.secret_env.clone(),
-        None if session.spike => None,
+        None if session.spike || flavor == AcpFlavor::Antigravity => None,
         None => Some(credential::secret_env(&record, session)?),
     };
     // profile-relay-runtimes (B4): the profile's DSH address, relays included.
-    if kimi.is_none() && !session.spike {
+    if flavor == AcpFlavor::Dsh && !session.spike {
         env.extend(credential::endpoint_env(&record)?);
     }
     let config = crate::config::store::load_codez_config_checked()?;
@@ -485,6 +493,9 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
     let mut arguments = match flavor {
         AcpFlavor::Dsh => vec![session.dsh_cli.to_string_lossy().into_owned(), "--profile".into(), "acp".into(), "--patch".into(), session.patch.to_string_lossy().into_owned()],
         AcpFlavor::Kimi => vec![session.dsh_cli.to_string_lossy().into_owned(), "acp".into()],
+        AcpFlavor::Antigravity => vec!["acp".into(), "--stdio".into(), "--disable-telemetry".into(),
+            "--gemini-dir".into(), sessions_root.to_string_lossy().into_owned(),
+            "--log-file".into(), session.state_dir.join("agy.log").to_string_lossy().into_owned()],
     };
     // Explicit offline fixtures only: release builds never honor this overlay.
     if flavor == AcpFlavor::Dsh && !session.spike && cfg!(debug_assertions) {
@@ -501,7 +512,16 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
         "mcpServers":[{"name":"cutex","command":mcp,"args":[],"env":mcp_env}],
         "readyFile":ready_file,"token":token,"runtimeId":runtime_id,"sessionsRoot":sessions_root
     });
-    if let Some(kimi) = &kimi {
+    if flavor == AcpFlavor::Antigravity {
+        launch["command"] = json!(session.dsh_cli);
+        launch["threadId"] = json!(session.thread_id);
+        launch["nativeSessionId"] = json!(session.native_session_id);
+        launch["model"] = json!((!session.model.is_empty()).then_some(&session.model));
+        launch["reasoningEffort"] = json!(session.reasoning_effort);
+        launch["mode"] = json!("default");
+        launch["instructions"] = json!(antigravity_instructions);
+        launch["instructionSources"] = json!(instruction_sources);
+    } else if let Some(kimi) = &kimi {
         launch["threadId"] = json!(session.thread_id);
         launch["nativeSessionId"] = json!(session.native_session_id);
         launch["model"] = json!(kimi.model);
@@ -647,10 +667,11 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
             .join("diagnostics.jsonl")
             .to_string_lossy()
             .into_owned(),
-        schema_version: match flavor { AcpFlavor::Dsh => "dsh-acp-v1".into(), AcpFlavor::Kimi => "kimi-acp-v1".into() },
+        schema_version: match flavor { AcpFlavor::Dsh => "dsh-acp-v1".into(), AcpFlavor::Kimi => "kimi-acp-v1".into(), AcpFlavor::Antigravity => "antigravity-acp-v1".into() },
         schema_sha256: match flavor {
             AcpFlavor::Dsh => format!("{:x}", sha2::Sha256::digest(include_bytes!("dsh-contract.json"))),
             AcpFlavor::Kimi => crate::runtime::kimi::contract_sha256(),
+            AcpFlavor::Antigravity => crate::runtime::antigravity::contract_sha256(),
         },
         started_at,
     };
@@ -690,6 +711,7 @@ pub fn close(id: &str, expected_generation: u64) -> anyhow::Result<()> {
     let record = store.sessions.get(id).context("DSH session missing")?;
     match record.dsh_session.as_ref().map(|session| session.flavor) {
         Some(AcpFlavor::Kimi) => crate::runtime::kimi::require_control(record)?,
+        Some(AcpFlavor::Antigravity) => crate::runtime::antigravity::require_control(record)?,
         _ => require_control(record)?,
     }
     ensure!(

@@ -30,6 +30,14 @@ pub fn with_directory<T>(read: impl FnOnce(&AgentManagementSnapshot) -> Result<T
     read(&snapshot)
 }
 
+/// Owner views use a coherent committed snapshot; admissions use the fenced
+/// variant above and recheck the current seat while committing their action.
+pub fn read_directory<T>(read:impl FnOnce(&AgentManagementSnapshot)->Result<T>)->Result<T> {
+    let directory=AgentManagementStore::open_default()?;
+    let snapshot=directory.directory_snapshot_shared()?;
+    read(&snapshot)
+}
+
 pub fn validate_scope(config: &Config, roster: &AgentManagementSnapshot) -> Result<()> {
     require(
         config.home_instance_id == crate::management::instance::instance_id(),
@@ -46,13 +54,48 @@ pub(super) fn project_view(roster: &AgentManagementSnapshot, project: &str) -> R
     let id = ProjectId::new(project)?;
     let (_, state) = crate::agent_management::project_entry(roster, &id)
         .ok_or_else(|| fault("project_not_found"))?;
-    Ok(
-        json!({"projectId":project,"director":director,"revision":state.revision,"lifecycle":state.lifecycle}),
-    )
+    Ok(json!({"projectId":project,"director":director,"revision":state.revision,"lifecycle":state.lifecycle}))
+}
+
+pub(super) fn directory_project_view(roster:&AgentManagementSnapshot,project:&str)->Result<Value> {
+    let mut base=project_view(roster,project)?;
+    let id=ProjectId::new(project)?;
+    let (_,state)=crate::agent_management::project_entry(roster,&id).ok_or_else(||fault("project_not_found"))?;
+    let record = base["director"]["sessionId"].as_str().map(crate::session::store::shared_session_row).transpose()?.flatten();
+    let mut director_view = base["director"].clone();
+    director_view["name"] = json!(record.as_ref().and_then(|s| s.formal_agent_name.as_ref()));
+    director_view["cwd"] = json!(record.as_ref().map(|s| &s.cwd));
+    let display_name = roster.project_presentations.get(&id).map_or(project, |p| p.display_name.as_str());
+    base["displayName"]=json!(display_name);
+    base["workspaceRoot"]=json!(state.workspace_root);
+    base["cwd"]=json!(state.workspace_root);
+    base["director"]=director_view;
+    base["operatorGrantRevision"] = json!(roster.operator_grant_revisions.get(&id).copied().unwrap_or(0));
+    base["operatorSessionIds"] = json!(roster.operator_grants.get(&id)
+        .into_iter().flat_map(|grants| grants.keys()).collect::<Vec<_>>());
+    Ok(base)
 }
 
 fn creation_id(row: &Assistant) -> String {
     format!("personal-assistant-{}", row.id)
+}
+
+/// New-registry preflight runs only for a fresh creation action. The final
+/// creator still checks the ordinary ledger, including late collisions.
+pub fn preflight_registry_name(config:&Config)->Result<()> {
+    super::naming::derive_names(&config.name,|candidate| {
+        let catalog=crate::session::store::session_catalog(false)?;
+        let normalized=crate::agent_names::normalized_name(candidate);
+        let holders:Vec<_>=catalog.sessions.values().filter(|r|r.is_active()
+            && r.formal_agent_name.as_deref().is_some_and(|n|crate::agent_names::normalized_name(n)==normalized)).collect();
+        if !holders.is_empty() {
+            let mut error=crate::agent_names::NameError::new("assistant_name_collision","An existing agent already holds this Personal Assistant name.");
+            error.details=json!({"name":candidate,"holders":holders.iter().map(|r|json!({"cutexSessionId":r.cutex_session_id,"name":r.formal_agent_name})).collect::<Vec<_>>(),"holderSessionIds":holders.iter().map(|r|&r.cutex_session_id).collect::<Vec<_>>()});
+            return Err(error.into());
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 pub fn provision(
@@ -67,12 +110,39 @@ pub fn provision(
     if row.session_id.is_some() {
         return Ok(row);
     }
+    // A retry must recover the original creation, even if its profile was
+    // subsequently removed/changed or was a selector accepted by r298.
+    // Revalidate only before the first project/session effect; never replace
+    // an existing action-correlated session with a newly selected runtime.
+    let project = ProjectId::new(row.coordination_project_id.as_str())?;
+    let project_exists =
+        with_directory(|dir| Ok(crate::agent_management::project_entry(dir, &project).is_some()))?;
+    let action = creation_id(&row);
+    let bound_action = format!("human-agent:{action}");
+    let active = crate::session::store::session_catalog(false)?;
+    let retired = crate::session::store::session_catalog(true)?;
+    let bound = crate::session::creation_identity::bound_record(
+        active.sessions.values().chain(retired.sessions.values()),
+        &bound_action,
+    )?;
+    let names=if bound.is_none() {Some(super::naming_host::preflight_create_locked(&row)?)}else{None};
+    if !project_exists && bound.is_none() {
+        if row.runtime_policy.is_some() {super::readiness::validate_profile(&row.config.profile)?;}
+        else{super::readiness::validate_legacy_profile(&row.config.profile)?;}
+    }
     let workspace = crate::config::paths::config_dir()?
         .join("personal-assistant-workspaces")
         .join(&row.id);
     crate::management::client_tokens::ensure_private_dir(&workspace)?;
+    if row.runtime_policy.is_some() {
+        use std::io::Write;
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(workspace.join("TODO.md")) {
+            Ok(mut file)=>file.write_all(b"# Long-term todo\n\n")?,
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e.into()),
+        }
+    }
     let workspace = workspace.to_string_lossy().into_owned();
-    let project = ProjectId::new(row.coordination_project_id.as_str())?;
     let req = HumanManagementProjectMutationRequest {
         schema: HumanManagementProjectMutationSchema::V1,
         action_id: crate::agent_management::AgentActionId::new(format!("{}-project", row.id))?,
@@ -91,15 +161,7 @@ pub fn provision(
             director_cutex_session_id: None,
         },
     };
-    (context.execute_management_project_mutation)(principal, &req)?;
-    let action = creation_id(&row);
-    let bound_action = format!("human-agent:{action}");
-    let active = crate::session::store::session_catalog(false)?;
-    let retired = crate::session::store::session_catalog(true)?;
-    let bound = crate::session::creation_identity::bound_record(
-        active.sessions.values().chain(retired.sessions.values()),
-        &bound_action,
-    )?;
+    if !project_exists {(context.execute_management_project_mutation)(principal, &req)?;}
     let session = if let Some(record) = bound {
         require(
             record.is_active() && record.retired_at.is_none(),
@@ -109,21 +171,31 @@ pub fn provision(
     } else {
         let req = crate::management::v2::human_agents::HumanCreateAgentRequest {
             request_id: action,
-            // Formal names are unique on a host. The assistant's owner-facing
-            // name is editable independently and may match another assistant.
-            name: row.id.clone(),
+            name: names.as_ref().expect("unbound creation preflight").session_name.clone(),
             project_id: Some(row.coordination_project_id.clone()),
             cwd: Some(workspace),
             profile: Some(row.config.profile.clone()),
             variant_id: None,
             start: false,
-            memory_injection: false,
-            launch: None,
+            memory_injection: row.runtime_policy.is_some(),
+            avatar_mode: None,
+            launch: row.runtime_policy.as_ref().map(|policy| {
+                let claude = crate::profiles::store::account_by_key(&row.config.profile)
+                    .ok().flatten().is_some_and(|p|p.cli_kind == crate::profiles::model::CliKind::Claude);
+                policy.launch(claude)
+            }),
         };
         req.validate()
             .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
-        (context.create_human_agent)(principal, &req)
-            .map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?
+        match (context.create_human_agent)(principal, &req) {
+            Ok(id)=>id,
+            Err(e)=>{
+                if !e.outcome_unknown && matches!(e.code.as_str(),"human_agent_validation"|"agent_name_conflict"|"agent_name_reserved") {
+                    super::naming_host::preflight_create_locked(&row)?;
+                }
+                return Err(anyhow::anyhow!("{}: {}",e.code,e.message));
+            }
+        }
     };
     let record = crate::session::store::shared_session_row(&session)?
         .ok_or_else(|| fault("creation_binding_incomplete"))?;
@@ -155,7 +227,9 @@ pub fn provision(
         };
         (context.execute_management_project_mutation)(principal, &join)?;
     }
-    // A creation receipt is evidence only after project membership is durable.
+    super::creation_rules::apply(store,&row.id,&session,principal)?;
+    // A creation receipt is evidence only after project membership and the
+    // owner's initial approval rules are durable.
     with_directory(|directory| {
         require(
             crate::memory::project_for_session(directory, &session)
@@ -214,13 +288,17 @@ pub(crate) fn self_reminders_disabled(session: &str) -> Result<bool> {
 /// Profile defaults cannot enable execution tools on a coordinator. Older
 /// runtime pins remain readable and are refused at launch.
 pub fn check_start(record: &crate::session::model::CutexSessionRecord) -> Result<()> {
+    require(!super::lifecycle::holds_session(&record.cutex_session_id)?, "assistant_lifecycle_locked")?;
     if !is_assistant(record) {
         return Ok(());
     }
-    Store::open_default()?
-        .for_session(&record.cutex_session_id)?
-        .require_active()?;
-    require(runtime_supported(record), "assistant_runtime_unsupported")
+    let row = super::runtime_policy::for_record(record)?;
+    if row.runtime_policy.is_some() {
+        super::runtime_policy::validate_record(&row,record)
+    } else {
+        row.require_active()?;
+        require(runtime_supported(record), "assistant_runtime_unsupported")
+    }
 }
 
 pub fn runtime_supported(record: &crate::session::model::CutexSessionRecord) -> bool {
@@ -257,8 +335,11 @@ pub fn deliver_pending_notices(cached: &mut Option<Store>) {
         if let Err(e) = store.retry_reminder_cancellations() {
             eprintln!("Personal Assistant reminder cleanup deferred: {e:#}");
         }
-        store.deliver_notices(|id, to, text| {
-            crate::agent_bus::alarms::set_system_notice(NOTICE_OWNER, id, to, text)?;
+        store.deliver_notices_with_data(|id, to, text, data| {
+            if !super::request_notice::current_creation_notice(store, text, to)? {
+                return Ok(());
+            }
+            crate::agent_bus::alarms::set_system_notice_with_data(NOTICE_OWNER, id, to, text, data)?;
             Ok(())
         })
     })();

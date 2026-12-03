@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
 
-**0.2.6 — Beautiful World** 新增个人助理与定期任务、项目控制和投递恢复改进，提供 Native 0.172.0-r70 与 Claude claude-r59（适配器 0.8.18、Agent SDK 0.2.187、内置 CLI 2.1.330），复用原始 Job Service 0.1.3。已有智能体保留运行时选择。**0.2.6 启动后，不支持退回 0.2.5。** 请保留升级前完整且一致的离线备份和升级程序备份；旧版 0.2.5 的内建备份不包含个人助理与任务日程存储，新增数据须另留这两份存储的一致快照。详见[更新日志](CHANGELOG.md)和[已知问题](docs/KNOWN-ISSUES.md)。
+**0.2.7 Beautiful World** — 版本说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 > **当前限制：**
 > - **手机推送 / 配对手机**：还没有公开的手机应用。

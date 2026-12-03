@@ -27,6 +27,9 @@ pub const MANAGED_MCP_PATH: &str = "/v2/codex/managed-mcp";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopedMcpRoute {
     ManagedMcp,
+    RegisteredMcp,
+    RegisteredService(String),
+    RegisteredSession(String),
     Project(String),
     Session(String),
     SessionEffective(String),
@@ -51,6 +54,12 @@ fn percent_decode(encoded: &str) -> Option<String> {
 }
 
 pub fn parse_path(path: &str) -> Option<ScopedMcpRoute> {
+    if path == "/v2/codex/registered-mcp" {
+        return Some(ScopedMcpRoute::RegisteredMcp);
+    }
+    if let Some(encoded) = path.strip_prefix("/v2/codex/registered-mcp/") {
+        return percent_decode(encoded).map(ScopedMcpRoute::RegisteredService);
+    }
     if path == MANAGED_MCP_PATH {
         return Some(ScopedMcpRoute::ManagedMcp);
     }
@@ -62,6 +71,9 @@ pub fn parse_path(path: &str) -> Option<ScopedMcpRoute> {
         return percent_decode(encoded).map(ScopedMcpRoute::Project);
     }
     let rest = path.strip_prefix("/v2/sessions/")?;
+    if let Some(encoded) = rest.strip_suffix("/mcp/registered") {
+        return percent_decode(encoded).map(ScopedMcpRoute::RegisteredSession);
+    }
     if let Some(encoded) = rest.strip_suffix("/mcp/effective") {
         if encoded.contains('/') {
             return None;
@@ -193,6 +205,150 @@ fn store_unavailable(stream: &mut TcpStream, error: &anyhow::Error) -> anyhow::R
     )
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisterBody {
+    id: String,
+    definition: core::registered::Definition,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteRegisteredBody {
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisteredGrantsBody {
+    grants: Vec<core::registered::Grant>,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RegisteredToggleBody {
+    pub service_id: String,
+    pub definition_sha256: String,
+    pub enabled: bool,
+    pub expected_revision: u64,
+}
+
+pub(crate) fn registered_global_servers() -> Result<BTreeMap<String, Value>, core::UpdateError> {
+    let (_, _, home) = selected_runtime();
+    home.map(|path| core::global_servers(&path)).transpose()
+        .map(|servers| servers.unwrap_or_default()).map_err(core::UpdateError::Store)
+}
+
+pub(crate) fn apply_registered_toggle(
+    target: &str,
+    actor: Option<&str>,
+    action_id: Option<&str>,
+    body: RegisteredToggleBody,
+    global: &BTreeMap<String, Value>,
+) -> Result<Value, core::UpdateError> {
+    let record = crate::session::store::shared_session_row(target)
+        .map_err(core::UpdateError::Store)?
+        .ok_or_else(|| core::UpdateError::Invalid("session_not_found".into()))?;
+    use crate::session::model::CutexSessionRuntimeBackend as Backend;
+    if record.retired_at.is_some() {
+        return Err(core::UpdateError::Invalid("target_retired".into()));
+    }
+    if !matches!(record.runtime_backend, Backend::Host | Backend::HostForeground | Backend::ClaudeSubscription) {
+        return Err(core::UpdateError::Invalid("runtime_not_supported".into()));
+    }
+    let project = core::session_project_id(target).map_err(core::UpdateError::Store)?;
+
+    let result = core::toggle_registered(core::registered::Toggle {
+        actor_session_id: actor,
+        action_id,
+        target_session_id: target,
+        service_id: &body.service_id,
+        definition_sha256: &body.definition_sha256,
+        enabled: body.enabled,
+        expected_revision: body.expected_revision,
+    }, global, project.as_deref())?;
+    Ok(json!({
+        "configSource": "registered",
+        "effectiveLayer": "agent",
+        "effective": "pendingLaunch",
+        "targetSessionId": target,
+        "serviceId": body.service_id,
+        "definitionSha256": body.definition_sha256,
+        "enabled": body.enabled,
+        "revision": result.revision,
+        "changed": result.changed,
+        "replayed": result.replayed,
+        "appliesOn": "nextLaunch",
+        "restartRequired": record.app_server_runtime.is_some() || record.runtime_pid.is_some()
+    }))
+}
+
+fn registered_result(stream: &mut TcpStream, result: Result<Value, core::UpdateError>) -> anyhow::Result<()> {
+    match result {
+        Ok(view) => write_json_response(stream, 200, "OK", &view),
+        Err(core::UpdateError::Invalid(reason)) => super::server::write_v2_error(
+            stream, 400, "Bad Request", "registered_mcp_refused", &reason, false,
+            json!({"refusalCode": reason}),
+        ),
+        Err(core::UpdateError::RevisionConflict { expected, actual }) => super::server::write_v2_error(
+            stream, 409, "Conflict", "revision_conflict", "Reload before changing MCP configuration.", false,
+            json!({"expectedRevision": expected, "currentRevision": actual}),
+        ),
+        Err(core::UpdateError::Store(_)) => super::server::write_v2_error(
+            stream, 503, "Service Unavailable", "scoped_mcp_store_unavailable",
+            "MCP configuration store is unavailable.", true, json!({}),
+        ),
+    }
+}
+
+fn decode_registered<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, core::UpdateError> {
+    if body.len() > 128 * 1024 {
+        return Err(core::UpdateError::Invalid("body_too_large".into()));
+    }
+    serde_json::from_slice(body).map_err(|_| core::UpdateError::Invalid("invalid_mcp_arguments".into()))
+}
+
+fn registered_audit(path: &str) -> Result<Value, core::UpdateError> {
+    let query = path.split_once('?').map_or("", |(_, query)| query);
+    let invalid = || core::UpdateError::Invalid("invalid_audit_pagination".into());
+    let mut cursor = None;
+    let mut limit = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "cursor" if cursor.is_none() => {
+                cursor = Some(value.parse::<u64>().ok().filter(|value| *value > 0).ok_or_else(invalid)?);
+            }
+            "limit" if limit.is_none() => {
+                limit = Some(value.parse::<usize>().ok().filter(|value| (1..=100).contains(value)).ok_or_else(invalid)?);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    let store = core::load_store().map_err(core::UpdateError::Store)?;
+    Ok(store.registered.audit_page(cursor, limit.unwrap_or(50)))
+}
+
+fn delete_registered(
+    stream: &mut TcpStream,
+    id: &str,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    use core::registered::DeleteResult;
+    let result = decode_registered::<DeleteRegisteredBody>(body)
+        .and_then(|body| core::delete_registered_service(id, body.expected_revision));
+    match result {
+        Ok(DeleteResult::Deleted { revision }) => registered_result(stream, Ok(json!({"revision":revision}))),
+        Ok(DeleteResult::Attached { target_session_ids }) => super::server::write_v2_error(
+            stream, 409, "Conflict", "registered_mcp_service_attached",
+            "Detach this service from the listed sessions before deleting it.", false,
+            json!({"targetSessionIds":target_session_ids}),
+        ),
+        Err(error) => registered_result(stream, Err(error)),
+    }
+}
+
 pub(super) fn handle(
     stream: &mut TcpStream,
     request: &SimpleHttpRequest,
@@ -211,6 +367,43 @@ pub(super) fn handle(
         )
     };
     match route {
+        ScopedMcpRoute::RegisteredMcp => match method {
+            "GET" => registered_result(stream, core::load_store().map_err(core::UpdateError::Store).map(|store| {
+                let items = store.registered.services.iter().map(|(id, service)| service.view(id)).collect::<Vec<_>>();
+                json!({"contractVersion": 1, "revision": store.registered.revision, "items": items})
+            })),
+            "PUT" => registered_result(stream, decode_registered::<RegisterBody>(&request.body).and_then(|body| {
+                core::register_service(&body.id, body.definition, body.expected_revision)
+                    .map(|service| service.view(&body.id))
+            })),
+            _ => method_not_allowed(stream, "GET or PUT"),
+        },
+        ScopedMcpRoute::RegisteredService(id) if method == "DELETE" =>
+            delete_registered(stream, &id, &request.body),
+        ScopedMcpRoute::RegisteredService(id) if id == "audit" => {
+            if method != "GET" {
+                return method_not_allowed(stream, "GET or DELETE");
+            }
+            registered_result(stream, registered_audit(&request.path))
+        }
+        ScopedMcpRoute::RegisteredService(id) if id == "grants" => match method {
+            "GET" => registered_result(stream, core::load_store().map_err(core::UpdateError::Store).map(|store| {
+                json!({"revision": store.registered.revision, "items": store.registered.grants})
+            })),
+            "PUT" => registered_result(stream, decode_registered::<RegisteredGrantsBody>(&request.body).and_then(|body| {
+                core::replace_registered_grants(body.grants, body.expected_revision)
+                    .map(|revision| json!({"revision": revision}))
+            })),
+            _ => method_not_allowed(stream, "GET, PUT or DELETE"),
+        },
+        ScopedMcpRoute::RegisteredService(_) => method_not_allowed(stream, "DELETE"),
+        ScopedMcpRoute::RegisteredSession(target) => {
+            if method != "PUT" {
+                return method_not_allowed(stream, "PUT");
+            }
+            registered_result(stream, decode_registered::<RegisteredToggleBody>(&request.body)
+                .and_then(|body| apply_registered_toggle(&target, None, None, body, &registered_global_servers()?)))
+        }
         ScopedMcpRoute::ManagedMcp => {
             if method != "GET" {
                 return method_not_allowed(stream, "GET");
@@ -289,6 +482,10 @@ pub(super) fn handle(
                     "codexHome": home.as_deref().map(display_path),
                     "appliesOn": "next launch",
                     "servers": servers,
+                    "registered": core::registered::attachments(&store, &session_id),
+                    "registeredRefusals": core::registered::launch_collisions(
+                        &store, &session_id, &global, project_id.as_ref().and_then(|project| store.projects.get(project)),
+                    ).into_iter().map(|id| json!({"serviceId":id,"refusalCode":"registered_mcp_name_collision"})).collect::<Vec<_>>(),
                 }))
             })();
             match result {
@@ -382,6 +579,26 @@ fn scope_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_mcp_routes_require_owner_management() {
+        use crate::management::v2::access::{classify, Class};
+        for (method, path) in [
+            ("GET", "/v2/codex/registered-mcp"),
+            ("PUT", "/v2/codex/registered-mcp"),
+            ("GET", "/v2/codex/registered-mcp/grants"),
+            ("PUT", "/v2/codex/registered-mcp/grants"),
+            ("DELETE", "/v2/codex/registered-mcp/example"),
+            ("GET", "/v2/codex/registered-mcp/audit"),
+            ("PUT", "/v2/sessions/cutex.fixture/mcp/registered"),
+        ] {
+            assert!(parse_path(path).is_some());
+            assert!(matches!(classify(method, path), Some(Class::OwnerOnly)));
+        }
+        assert!(parse_path("/v2/sessions/cutex.a%2Fb/mcp/registered").is_none());
+        assert!(parse_path("/v2/codex/registered-mcp/a%2Fb").is_none());
+    }
+
 
     #[test]
     fn paths_parse_and_reject_traversal() {

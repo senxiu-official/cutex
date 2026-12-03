@@ -34,6 +34,7 @@ pub mod routing_policy;
 pub mod receipt_uncertainty;
 pub mod operations;
 pub mod project_control;
+mod project_pause_notice;
 pub mod pause_admission;
 pub mod lineage;
 pub mod lease_reconcile;

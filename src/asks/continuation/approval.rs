@@ -1,4 +1,4 @@
-//! Owner/Director decision on a yielded continuation whose segment expired.
+//! Owner/Director decision on a yielded continuation paused for stall or quota.
 use super::{Actor, Authority, LimitReason, Phase, ResetRequest, Submission};
 use crate::asks::{
     delivery,
@@ -56,7 +56,7 @@ fn eligible(ask: &AskRecord) -> bool {
             .current
             .as_ref()
             .is_some_and(|record| {
-                record.state == Phase::Limited
+                record.state == Phase::Paused
                     && record
                         .limit_notice
                         .as_ref()
@@ -84,7 +84,7 @@ fn in_scope(ask: &AskRecord, ctx: Option<&RoutingContext>) -> bool {
     ask.project_id.as_deref() == ctx.map(|c| c.project_id.as_str())
 }
 
-fn pending(ask: &AskRecord) -> Option<&Approval> {
+pub(crate) fn pending(ask: &AskRecord) -> Option<&Approval> {
     if !eligible(ask) {
         return None;
     }
@@ -118,7 +118,7 @@ fn refreshed(ask: &AskRecord, approval: &Approval, ctx: Option<&RoutingContext>)
     approval
 }
 
-fn approval_event(state: &mut AskState, ask: &AskRecord, approval: &Approval) {
+pub(super) fn approval_event(state: &mut AskState, ask: &AskRecord, approval: &Approval) {
     let mut recipients = vec![crate::management::v2::services::HOST_EVENT_SESSION_ID.into()];
     recipients.extend(approval.director_session_id.iter().cloned());
     state.notice(
@@ -189,7 +189,7 @@ pub(crate) fn sync_one(
     let ask = state.asks[id].clone();
     approval_event(state, &ask, &approval);
     if first {
-        delivery::record_state_delivery(state, &ask, "continuationExpired", now);
+        delivery::record_state_delivery(state, &ask, "continuationPaused", now);
     }
 }
 
@@ -312,7 +312,7 @@ pub fn can_decide(ask: &AskRecord, ctx: Option<&RoutingContext>) -> bool {
 pub fn action_card(ask: &AskRecord, ctx: Option<&RoutingContext>) -> Option<Value> {
     if !can_decide(ask, ctx) { return None; }
     let card = refreshed(ask, pending(ask)?, ctx);
-    Some(json!({"id":card.id,"revision":card.revision,"digest":card.digest,
+    Some(json!({"id":card.id,"revision":card.revision,"digest":card.digest,"reason":card.reason,
         "authorityEpoch":card.authority_epoch,"allowedActions":{"approve":true,"deny":true}}))
 }
 
@@ -490,7 +490,9 @@ pub fn decide(
             let result = json!({"accepted":true,"continuation":super::runtime::projection_record(&receipt.continuation),
                 "replayed":receipt.replayed});
             let ask = state.asks[id].clone();
-            delivery::record_state_delivery(state, &ask, "continuationApproved", now);
+            if let Some(delivery_id) = delivery::record_state_delivery(state, &ask, "continuationApproved", now) {
+                state.deliveries.get_mut(&delivery_id).unwrap().decided_by = approval.decided_by.clone();
+            }
             result
         }
         RoutingDecision::Deny => {

@@ -4,10 +4,12 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 
+use cutex::agent_bus::model::AgentBusMessage;
 use cutex::app_server::external_input::size::ReceiverLimit;
 use cutex::app_server::external_input::Envelope;
 use cutex::asks::store::AskStore;
 use cutex::launch::stock::ExternalInputBinding;
+use cutex::management::v2::agent_bus_state::{AgentBusMessageMeta, AgentBusMessageRepository};
 use cutex::management::v2::input_ledger::{self as il, Expect, InputState, Next};
 
 #[derive(Debug)]
@@ -27,6 +29,23 @@ pub(crate) struct OwnerCarries {
     pub envelopes: Vec<Envelope>,
     ids: Vec<String>,
     had_results: bool,
+}
+
+fn contact_for_carry(
+    bus: &AgentBusMessageRepository,
+    session: &str,
+    message: &AgentBusMessage,
+    meta: Option<&AgentBusMessageMeta>,
+) -> Result<bool> {
+    match cutex::agent_bus::contact_delivery::admit(message, meta) {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            if !cutex::app_server::bus_bridge::quarantine_terminal_external_input(session, message, &error)? {
+                bus.record_projection_failure(session, &message.id, Some(&error.to_string()))?;
+            }
+            Ok(false)
+        }
+    }
 }
 
 fn returned_details(details: &Value) -> Value {
@@ -222,11 +241,37 @@ impl OwnerCarries {
                 runtime_generation: generation,
                 canonical_byte_limit: canonical_policy(session, &record, generation)?,
             };
+            let supports_images=std::cell::OnceCell::new();
+            let resolve_images=||*supports_images.get_or_init(||{
+                if record.claude_session.is_some(){
+                    super::asks_claude::adapter_capabilities(session,generation).is_some_and(|c|c["externalInputImagesV1"]==true)
+                } else {
+                    let model=super::asks_runtime::image_model_for_occurrence(session,thread,generation);
+                    let Ok(path)=cutex::session::store::cutex_sessions_path() else{return false};
+                    cutex::app_server::external_input::ExternalInputClient::connect_rpc_only(&path,session,generation)
+                        .is_ok_and(|client|client.model_accepts_images(model.as_deref()))
+                }
+            });
             if let Some(ids) = cutex::management::v2::agent_bus_wake::selected_note_ids(il::default_ledger()?, session, owner)? {
                 let bus = cutex::management::v2::agent_bus_state::agent_bus_message_repository()?;
+                let mut authorized = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let message = bus.canonical_message(&id)?;
+                    let meta = bus.message_meta(&id)?;
+                    if cutex::agent_bus::contact_delivery::requires_check(&message, meta.as_ref()) {
+                        let snapshot = bus.snapshot_by_message_id(&id)?.context("selected note absent")?;
+                        if snapshot.state == "pending" && !snapshot.may_have_reached_runtime()
+                            && snapshot.external_input_last_observed.is_none()
+                            && !contact_for_carry(bus, session, &message, meta.as_ref())? {
+                            continue;
+                        }
+                    }
+                    if meta.as_ref().is_some_and(|m|!m.facts.owner_image_refs.is_empty()){resolve_images();}
+                    authorized.push(id);
+                }
                 let mut bytes = 0usize;
-                bundle.envelopes = bus.reserve_note_carries(session, owner, thread, generation, &ids, |message, meta| {
-                    let envelope = cutex::app_server::bus_bridge::owner_carry_envelope(message, &binding, meta, None)?;
+                bundle.envelopes = bus.reserve_note_carries(session, owner, thread, generation, &authorized, |message, meta| {
+                    let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta,None,supports_images.get().copied().unwrap_or(false))?;
                     bytes = bytes.saturating_add(serde_json::to_vec(&envelope)?.len());
                     anyhow::ensure!(bytes <= 1024 * 1024, "selected notes exceed owner transport budget");
                     Ok(envelope)
@@ -275,7 +320,12 @@ impl OwnerCarries {
             {
                 if metadata.len() == available { break; }
                 if ordered_start && bus.is_ordinary_automatic_input(session, &candidate.id)? { continue; }
-                metadata.insert(candidate.id.clone(), bus.message_meta(&candidate.id)?);
+                let meta = bus.message_meta(&candidate.id)?;
+                let message = bus.canonical_message(&candidate.id)?;
+                if contact_for_carry(bus, session, &message, meta.as_ref())? {
+                    if meta.as_ref().is_some_and(|m|!m.facts.owner_image_refs.is_empty()){resolve_images();}
+                    metadata.insert(candidate.id, meta);
+                }
             }
             let mut bytes = bundle
                 .envelopes
@@ -288,12 +338,7 @@ impl OwnerCarries {
                 let meta = metadata
                     .get(&message.id)
                     .context("message arrived after owner carry capture")?;
-                let envelope = cutex::app_server::bus_bridge::owner_carry_envelope(
-                    message,
-                    &binding,
-                    meta.as_ref(),
-                    None,
-                )?;
+                let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta.as_ref(),None,supports_images.get().copied().unwrap_or(false))?;
                 let size = serde_json::to_vec(&envelope)?.len();
                 anyhow::ensure!(
                     bytes.saturating_add(size) <= 1024 * 1024,

@@ -1,0 +1,1451 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::agent_management::{
+    AgentManagementInvocation, AgentManagementSnapshot, AgentManagementStore, ProjectId,
+    ProjectLifecycle, current_project_id, project_entry,
+};
+use crate::app_server::manager::AppServerManagedRuntimeStatus;
+use crate::management::server::{ManagementNativeForwardError, ManagementRequestContext};
+use crate::role_revision::CutexSessionId;
+use crate::session::model::CutexSessionRecord;
+
+use super::model::{CutexMessage, EventCorrelation, EventSource, PendingEvent};
+use super::repository::EventRepository;
+use super::server::{
+    ValidatedCutexRequest, cutex_request_lock, dispatch_session_defaults_update,
+    owner_session_resource,
+};
+use super::user_input::UserInputExecutionError;
+
+pub const TOOL: &str = "member_settings";
+pub const BUS_PATH: &str = "/api/agent-management/v1/member-settings";
+pub const DIRECTOR_PATH: &str = "/v2/agent-management/member-settings/internal";
+pub const EVENT: &str = "cutex/session/memberSettingsChanged";
+pub const UNKNOWN_EVENT: &str = "cutex/session/memberSettingsOutcomeUnknown";
+const UNKNOWN: &str = "member_settings_outcome_unknown";
+pub const REVERT: &str = "cutex/session/memberSettings/revert";
+
+pub fn tool() -> Value {
+    json!({
+        "name": TOOL,
+        "description": "Change the model, reasoning effort or speed of a current member of a project you direct. Changes apply to subsequent turns or at next start. The member's Profile and runtime must offer the selection. Ultrafast requires the owner's project policy. Retry only the exact original call with the same action_id.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["target"],
+            "anyOf": [{"required":["model"]},{"required":["reasoning"]},{"required":["serviceTier"]}],
+            "properties": {
+                "target":{"type":"string","description":"Session ID or exact formal name in your own project."},
+                "project_id":{"type":"string","description":"Required if you direct more than one project."},
+                "model":{"type":"string"},
+                "reasoning":{"type":"string"},
+                "serviceTier":{"type":"string","enum":["default","standard","priority","fast","ultrafast"]},
+                "action_id":{"type":"string"}
+            }
+        }
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Args {
+    pub action_id: crate::agent_management::AgentActionId,
+    pub project_id: Option<ProjectId>,
+    pub target: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    #[serde(rename = "serviceTier")]
+    pub service_tier: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forward {
+    pub invocation: AgentManagementInvocation,
+    pub args: Args,
+}
+
+fn canonical_tier(input: &str) -> Option<&str> {
+    match input {
+        "default" | "standard" => Some("default"),
+        "priority" | "fast" => Some("priority"),
+        "ultrafast" => Some("ultrafast"),
+        _ => None,
+    }
+}
+
+/// Catalog selection comes from the same pinned runtime that will apply the change.
+/// Older runtimes already advertise Fast independently of optional feature reports.
+pub fn annotate_available_tiers(
+    response: &mut Value,
+    requirements: Option<&Value>,
+    features: Option<&Value>,
+    claude: bool,
+) {
+    let policy = requirements.and_then(|r| r.pointer("/requirements/featureRequirements"));
+    let enabled = |name: &str| {
+        features
+            .and_then(|f| f["data"].as_array())
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["name"] == name)
+                    .and_then(|row| row["enabled"].as_bool())
+            })
+    };
+    let fast = enabled("fast_mode") != Some(false)
+        && policy.and_then(|p| p["fast_mode"].as_bool()) != Some(false);
+    let ultrafast = !claude
+        && enabled("ultrafast_mode") == Some(true)
+        && requirements.is_some_and(|r| r["supportsIndependentSpeedModes"] == true || fast)
+        && policy.and_then(|p| p["ultrafast_mode"].as_bool()) != Some(false);
+    let Some(rows) = response
+        .pointer_mut("/result/data")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for row in rows {
+        let mut allowed = row["serviceTiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tier| match tier["id"].as_str().and_then(canonical_tier) {
+                Some("priority") => fast,
+                Some("ultrafast") => ultrafast,
+                _ => false,
+            })
+            .filter_map(|tier| {
+                Some(json!({
+                    "id": canonical_tier(tier["id"].as_str()?)?,
+                    "name": tier["name"].as_str()?,
+                    "description": tier["description"].as_str().unwrap_or_default()
+                }))
+            })
+            .collect::<Vec<_>>();
+        if fast
+            && !allowed.iter().any(|tier| tier["id"] == "priority")
+            && row["additionalSpeedTiers"]
+                .as_array()
+                .is_some_and(|options| options.iter().any(|choice| choice == "fast"))
+        {
+            allowed.push(json!({"id":"priority","name":"Fast","description":""}));
+        }
+        row["availableServiceTiers"] = Value::Array(allowed);
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    service_tier: Option<String>,
+}
+
+impl Settings {
+    fn current(
+        session: &Value,
+        live: Option<&AppServerManagedRuntimeStatus>,
+    ) -> Result<Self, &'static str> {
+        let settings = match live {
+            Some(runtime) => runtime
+                .thread_settings
+                .as_ref()
+                .filter(|settings| {
+                    settings["model"].is_string() && runtime.thread_settings_complete
+                })
+                .ok_or("settings_unavailable")?,
+            None => &session["runtimeDefaults"],
+        };
+        let string = |key: &str| settings[key].as_str().map(str::to_owned);
+        Ok(Self {
+            model: string("model"),
+            reasoning_effort: string(if live.is_some() {
+                "effort"
+            } else {
+                "reasoningEffort"
+            }),
+            service_tier: string("serviceTier")
+                .map(|tier| canonical_tier(&tier).map(str::to_owned).unwrap_or(tier)),
+        })
+    }
+
+    fn changes(&self, after: &Self) -> Map<String, Value> {
+        let mut changes = Map::new();
+        for (key, before, after) in [
+            ("model", &self.model, &after.model),
+            (
+                "reasoningEffort",
+                &self.reasoning_effort,
+                &after.reasoning_effort,
+            ),
+            ("serviceTier", &self.service_tier, &after.service_tier),
+        ] {
+            if before != after {
+                changes.insert(key.to_string(), json!({"before":before,"after":after}));
+            }
+        }
+        changes
+    }
+
+    fn patch(&self, after: &Self, live: bool) -> Value {
+        Value::Object(
+            self.changes(after)
+                .into_iter()
+                .map(|(key, change)| {
+                    let key = if live && key == "reasoningEffort" {
+                        "effort".into()
+                    } else {
+                        key
+                    };
+                    (key, change["after"].clone())
+                })
+                .collect(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Authority {
+    project: ProjectId,
+    epoch: u64,
+    target: CutexSessionId,
+    ultrafast: bool,
+}
+
+fn record(id: &CutexSessionId) -> Result<std::sync::Arc<CutexSessionRecord>, &'static str> {
+    crate::session::store::shared_session_row(id.as_str())
+        .map_err(|_| "settings_unavailable")?
+        .filter(|row| {
+            row.archive_state == crate::session::model::CutexSessionArchiveState::Active
+                && row.retired_at.is_none()
+        })
+        .ok_or("member_not_found")
+}
+
+fn authorize(
+    snapshot: &AgentManagementSnapshot,
+    request: &Forward,
+) -> Result<Authority, &'static str> {
+    authorize_with(snapshot, request, record)
+}
+
+fn authorize_with(
+    snapshot: &AgentManagementSnapshot,
+    request: &Forward,
+    load_record: impl Fn(&CutexSessionId) -> Result<std::sync::Arc<CutexSessionRecord>, &'static str>,
+) -> Result<Authority, &'static str> {
+    let caller =
+        load_record(&request.invocation.caller_cutex_session).map_err(|_| "director_required")?;
+    if caller.current_runtime_agent_id.as_deref()
+        != Some(request.invocation.caller_runtime_agent_id.as_str())
+    {
+        return Err("director_occurrence_changed");
+    }
+    let mut projects = snapshot.projects.values().filter(|authority| {
+        authority.authorized_director_session == request.invocation.caller_cutex_session
+            && request
+                .args
+                .project_id
+                .as_ref()
+                .is_none_or(|project| project == &authority.project_id)
+    });
+    let authority = projects.next().ok_or("director_required")?;
+    if projects.next().is_some() {
+        return Err("project_selection_required");
+    }
+    let (_, project) =
+        project_entry(snapshot, &authority.project_id).ok_or("project_unavailable")?;
+    if project.lifecycle != ProjectLifecycle::Active {
+        return Err("project_archived");
+    }
+    let target = request.args.target.trim();
+    let mut matches = snapshot
+        .agents
+        .values()
+        .filter(|member| {
+            member.cutex_session_id != request.invocation.caller_cutex_session
+                && member.retired_at.is_none()
+                && snapshot
+                    .reversible_archive_projection
+                    .get(&member.cutex_session_id)
+                    != Some(&true)
+                && current_project_id(snapshot, member).as_ref() == Some(&authority.project_id)
+        })
+        .filter_map(|member| {
+            let row = load_record(&member.cutex_session_id).ok()?;
+            (row.host_id
+                .eq_ignore_ascii_case(&crate::platform::host::current_host_name())
+                && (member.cutex_session_id.as_str() == target
+                    || row.formal_agent_name.as_deref() == Some(target)))
+            .then_some(member.cutex_session_id.clone())
+        });
+    let target = matches.next().ok_or("member_not_found")?;
+    if matches.next().is_some() {
+        return Err("member_ambiguous");
+    }
+    Ok(Authority {
+        project: authority.project_id.clone(),
+        epoch: authority.authority_epoch,
+        target,
+        ultrafast: project.allow_director_ultrafast,
+    })
+}
+
+struct View {
+    session: Value,
+    runtime: Option<AppServerManagedRuntimeStatus>,
+    profile: String,
+    kind: crate::session::model::CutexSessionRuntimeBackend,
+    settings: Settings,
+}
+
+fn load(
+    context: ManagementRequestContext,
+    repository: &EventRepository,
+    id: &str,
+) -> Result<View, &'static str> {
+    let registry = (context.load_registry)().map_err(|_| "settings_unavailable")?;
+    let session =
+        owner_session_resource(id, &registry, context.load_runtime_status, repository, true)
+            .map_err(|_| "settings_unavailable")?
+            .ok_or("member_not_found")?;
+    let id = CutexSessionId::new(id).map_err(|_| "member_not_found")?;
+    let row = record(&id)?;
+    let runtime = (context.load_runtime_status)(id.as_str())
+        .map_err(|_| "settings_unavailable")?
+        .filter(|runtime| {
+            runtime.connected && runtime.runtime_generation == row.runtime_generation
+        });
+    if runtime.is_none() && row.runtime_pid.is_some() {
+        return Err("runtime_unavailable");
+    }
+    let profile = row.profile.clone().ok_or("profile_unavailable")?;
+    if runtime.is_some()
+        && session["launchedProfile"]
+            .as_str()
+            .is_some_and(|launched| launched != profile)
+    {
+        return Err("profile_switch_pending");
+    }
+    let settings = Settings::current(&session, runtime.as_ref())?;
+    Ok(View {
+        session,
+        runtime,
+        profile,
+        kind: row.runtime_backend,
+        settings,
+    })
+}
+
+fn native(
+    context: ManagementRequestContext,
+    id: &str,
+    generation: u64,
+    rpc_id: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, ManagementNativeForwardError> {
+    (context.forward_native_request)(
+        id,
+        json!({
+            "id": rpc_id, "method": method, "params":params,
+            "_cutexMemberSettingsGeneration":generation,
+        }),
+    )
+}
+
+fn catalog_row(
+    context: ManagementRequestContext,
+    id: &str,
+    view: &View,
+    model: &str,
+) -> Result<(Value, Value), &'static str> {
+    let accounts =
+        crate::profiles::settings_api::load_store().map_err(|_| "profile_unavailable")?;
+    let account = crate::profiles::settings_api::find(&accounts, &view.profile)
+        .ok_or("profile_unavailable")?;
+    let profile = crate::profiles::catalog_api::models_resource(account)
+        .map_err(|_| "catalog_unavailable")?;
+    let models = profile["models"]
+        .as_array()
+        .filter(|models| !models.is_empty())
+        .ok_or("catalog_unavailable")?;
+    let profile_model = models
+        .iter()
+        .find(|row| row["id"] == model || row["requestModel"] == model)
+        .cloned()
+        .ok_or("invalid_model")?;
+    let Some(runtime) = view.runtime.as_ref() else {
+        return Ok((profile_model, Value::Null));
+    };
+    let mut cursor = Value::Null;
+    for _ in 0..32 {
+        let response = native(
+            context,
+            id,
+            runtime.runtime_generation,
+            &Uuid::new_v4().to_string(),
+            "model/list",
+            json!({"limit":100,"includeHidden":true,"cursor":cursor}),
+        )
+        .map_err(|_| "catalog_unavailable")?;
+        let rows = response
+            .pointer("/result/data")
+            .and_then(Value::as_array)
+            .ok_or("catalog_unavailable")?;
+        if let Some(row) = rows.iter().find(|row| {
+            let matches = |value: &Value| {
+                value.as_str().is_some_and(|candidate| {
+                    candidate == model
+                        || profile_model["id"] == candidate
+                        || profile_model["requestModel"] == candidate
+                })
+            };
+            matches(&row["id"]) || matches(&row["model"])
+        }) {
+            return Ok((profile_model, row.clone()));
+        }
+        cursor = response["result"]["nextCursor"].clone();
+        if cursor.is_null() || rows.is_empty() {
+            return Err("runtime_lacks_model");
+        }
+    }
+    Err("catalog_unavailable")
+}
+
+fn selected(
+    context: ManagementRequestContext,
+    id: &str,
+    view: &View,
+    args: &Args,
+    policy: bool,
+) -> Result<Settings, &'static str> {
+    use crate::session::model::CutexSessionRuntimeBackend::ClaudeSubscription;
+    if view.kind.is_acp() {
+        let features = &view.session["native"]["schema"]["capabilities"]["features"];
+        let changes_live = features["threadSettingsUpdate"]
+            .as_bool()
+            .unwrap_or(features["textInputOnly"] == false);
+        if view.runtime.is_none() || !changes_live {
+            return Err("runtime_settings_fixed");
+        }
+        if args.service_tier.is_some() {
+            return Err("service_tier_unavailable");
+        }
+    }
+    if view.runtime.is_none() && view.kind == ClaudeSubscription {
+        return Err("runtime_settings_offline");
+    }
+    let model = args
+        .model
+        .as_deref()
+        .or(view.settings.model.as_deref())
+        .or_else(|| {
+            view.session
+                .pointer("/effectiveNextLaunch/model")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            view.session
+                .pointer("/launchBinding/model")
+                .and_then(Value::as_str)
+        })
+        .ok_or("settings_unavailable")?;
+    let (profile_row, runtime_row) = catalog_row(context, id, view, model)?;
+    resolve_selection(view, args, policy, model, &profile_row, &runtime_row)
+}
+
+fn resolve_selection(
+    view: &View,
+    args: &Args,
+    policy: bool,
+    model: &str,
+    profile_row: &Value,
+    runtime_row: &Value,
+) -> Result<Settings, &'static str> {
+    let live = view.runtime.is_some();
+    if !policy
+        && args.service_tier.as_deref() == Some("ultrafast")
+        && view.settings.service_tier.as_deref() != Some("ultrafast")
+    {
+        return Err("director_ultrafast_disabled");
+    }
+    let model = runtime_row["model"]
+        .as_str()
+        .or_else(|| profile_row["requestModel"].as_str())
+        .unwrap_or(model);
+    let model_changed = args.model.is_some() && view.settings.model.as_deref() != Some(model);
+    let mut after = view.settings.clone();
+    if args.model.is_some() {
+        after.model = Some(model.to_owned());
+    }
+
+    let offers_effort = |effort: &str| {
+        if live {
+            runtime_row["supportedReasoningEfforts"]
+                .as_array()
+                .is_some_and(|levels| {
+                    levels
+                        .iter()
+                        .any(|level| level["reasoningEffort"] == effort)
+                })
+        } else {
+            profile_row["supportedReasoningEfforts"]
+                .as_array()
+                .is_some_and(|levels| levels.iter().any(|level| level == effort))
+        }
+    };
+    if let Some(effort) = args.reasoning.as_deref() {
+        if !offers_effort(effort) {
+            return Err("invalid_reasoning_effort");
+        }
+        after.reasoning_effort = Some(effort.to_owned());
+    } else if model_changed
+        && after
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(|level| !offers_effort(level))
+    {
+        let row = if live { runtime_row } else { profile_row };
+        after.reasoning_effort = row["defaultReasoningEffort"]
+            .as_str()
+            .filter(|level| offers_effort(level))
+            .map(str::to_owned);
+    }
+
+    let offers_tier = |tier: &str| {
+        tier == "default"
+            || (live
+                && runtime_row["availableServiceTiers"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["id"] == tier)))
+            || (!live
+                && tier == "priority"
+                && profile_row["serviceTiers"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row["id"].as_str().and_then(canonical_tier) == Some(tier))
+                }))
+    };
+    if let Some(tier) = args.service_tier.as_deref() {
+        let tier = canonical_tier(tier).ok_or("invalid_service_tier")?;
+        if !offers_tier(tier) {
+            return Err("service_tier_unavailable");
+        }
+        after.service_tier = Some(tier.to_owned());
+    } else if model_changed
+        && after
+            .service_tier
+            .as_deref()
+            .is_some_and(|tier| !offers_tier(tier))
+    {
+        after.service_tier = Some("default".into());
+    }
+    if !policy
+        && model_changed
+        && after.service_tier.is_none()
+        && (runtime_row["defaultServiceTier"] == "ultrafast"
+            || profile_row["defaultServiceTier"] == "ultrafast")
+    {
+        return Err("director_ultrafast_disabled");
+    }
+    if !policy
+        && after.service_tier.as_deref() == Some("ultrafast")
+        && (model_changed || view.settings.service_tier != after.service_tier)
+    {
+        return Err("director_ultrafast_disabled");
+    }
+    Ok(after)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Receipt {
+    request_sha: String,
+    target_session_id: String,
+    project_id: ProjectId,
+    actor: Value,
+    action_id: String,
+    effective_when: String,
+    before: Settings,
+    expected: Settings,
+    observed_after: Option<Settings>,
+    on_generation: Option<u64>,
+    thread_id: Option<String>,
+    before_observed_at: Option<String>,
+    before_revision: Option<u64>,
+    #[serde(default)]
+    allow_reasoning_normalization: bool,
+    #[serde(default)]
+    terminal_unknown: bool,
+    #[serde(default)]
+    unknown_audit_published: bool,
+    acknowledged: bool,
+    changed_at: String,
+    reverts_event_id: Option<String>,
+    published: bool,
+    refusal: Option<String>,
+}
+
+fn receipt_id(namespace: &str, action: &str) -> Uuid {
+    let digest = Sha256::digest(format!("member-settings:{namespace}\0{action}"));
+    Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix is 16 bytes"))
+}
+
+fn receipt_path(id: Uuid) -> anyhow::Result<PathBuf> {
+    Ok(crate::config::paths::config_dir()?
+        .join("runtime")
+        .join("member-settings")
+        .join(format!("{id}.json")))
+}
+
+fn read_receipt(id: Uuid) -> anyhow::Result<Option<Receipt>> {
+    match std::fs::read(receipt_path(id)?) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_receipt(id: Uuid, receipt: &Receipt) -> anyhow::Result<()> {
+    crate::config::atomic::write_private_pretty_json_atomic(
+        &receipt_path(id)?,
+        receipt,
+        "member settings receipt",
+    )
+}
+
+fn refused(code: &str) -> Value {
+    json!({"ok":false,"code":code})
+}
+
+fn pending(id: Uuid, receipt: &Receipt) -> Value {
+    json!({"ok":true,"state":"pending","code":"member_settings_outcome_pending",
+        "actionId":receipt.action_id,"targetSessionId":receipt.target_session_id,"receiptId":id.to_string()})
+}
+
+fn publish(id: Uuid, mut receipt: Receipt, repository: &EventRepository) -> anyhow::Result<Value> {
+    if let Some(ref refusal) = receipt.refusal {
+        return Ok(refused(refusal));
+    }
+    let Some(after) = receipt.observed_after.as_ref() else {
+        return Ok(pending(id, &receipt));
+    };
+    let changes = receipt.before.changes(after);
+    if changes.is_empty() {
+        return Ok(
+            json!({"ok":true,"state":"unchanged","actionId":receipt.action_id,
+            "targetSessionId":receipt.target_session_id,"effectiveWhen":receipt.effective_when}),
+        );
+    }
+    if !receipt.published {
+        append_audit(repository, id, &receipt, EVENT, changes)?;
+        receipt.published = true;
+        save_receipt(id, &receipt)?;
+    }
+    Ok(
+        json!({"ok":true,"state":"applied","actionId":receipt.action_id,"targetSessionId":receipt.target_session_id,
+        "effectiveWhen":receipt.effective_when,"auditEventId":id.to_string()}),
+    )
+}
+
+fn append_audit(
+    repository: &EventRepository,
+    event_id: Uuid,
+    receipt: &Receipt,
+    method: &str,
+    changes: Map<String, Value>,
+) -> anyhow::Result<()> {
+    let mut params = json!({
+        "actionId":receipt.action_id,"projectId":receipt.project_id,"targetSessionId":receipt.target_session_id,
+        "actor":receipt.actor,"changedAt":receipt.changed_at,"effectiveWhen":receipt.effective_when,
+    });
+    if method == UNKNOWN_EVENT {
+        params["code"] = json!(UNKNOWN);
+        params["requestedChanges"] = Value::Object(changes);
+    } else {
+        params["changes"] = Value::Object(changes);
+    }
+    if let Some(ref original) = receipt.reverts_event_id {
+        params["revertsEventId"] = json!(original);
+    }
+    repository.append(PendingEvent {
+        cutex_session_id: receipt.target_session_id.clone(),
+        host_id: crate::platform::host::current_host_name(),
+        source: EventSource::Cutex,
+        schema: None,
+        correlation: EventCorrelation {
+            management_request_id: Some(format!("member-settings-outbox:{event_id}")),
+            ..Default::default()
+        },
+        native: None,
+        cutex: Some(CutexMessage {
+            method: method.into(),
+            params,
+        }),
+    })?;
+    Ok(())
+}
+
+fn publish_unknown(
+    id: Uuid,
+    mut receipt: Receipt,
+    repository: &EventRepository,
+    same_call: bool,
+) -> anyhow::Result<Value> {
+    let audit_id = receipt_id("unknown-audit", &id.to_string());
+    if !receipt.unknown_audit_published {
+        append_audit(
+            repository,
+            audit_id,
+            &receipt,
+            UNKNOWN_EVENT,
+            receipt.before.changes(&receipt.expected),
+        )?;
+        receipt.unknown_audit_published = true;
+        save_receipt(id, &receipt)?;
+    }
+    if same_call {
+        return Ok(pending(id, &receipt));
+    }
+    if !receipt.terminal_unknown {
+        receipt.terminal_unknown = true;
+        save_receipt(id, &receipt)?;
+    }
+    Ok(json!({"ok":false,"state":"unknown","code":UNKNOWN,
+        "actionId":receipt.action_id,"targetSessionId":receipt.target_session_id,
+        "receiptId":id.to_string(),"auditEventId":audit_id.to_string()}))
+}
+
+fn settings_observation(
+    receipt: &Receipt,
+    context: ManagementRequestContext,
+) -> Option<(Settings, bool)> {
+    if let Some(generation) = receipt.on_generation {
+        let runtime = (context.load_runtime_status)(&receipt.target_session_id).ok()??;
+        if !runtime.connected
+            || runtime.runtime_generation != generation
+            || receipt.thread_id.as_deref() != Some(runtime.thread_id.as_str())
+        {
+            return None;
+        }
+        let from_update = runtime.thread_settings_source.as_deref()
+            == Some("thread/settings/updated")
+            && runtime.thread_settings_observed_at.is_some()
+            && runtime.thread_settings_observed_at != receipt.before_observed_at;
+        return Settings::current(&Value::Null, Some(&runtime))
+            .ok()
+            .map(|settings| (settings, from_update));
+    }
+    let id = CutexSessionId::new(receipt.target_session_id.as_str()).ok()?;
+    let row = record(&id).ok()?;
+    let value = json!({"runtimeDefaults":{
+        "model":row.model_defaults,"reasoningEffort":row.reasoning_defaults,"serviceTier":row.service_tier
+    }});
+    let next_revision = receipt
+        .before_revision
+        .and_then(|revision| revision.checked_add(1));
+    Settings::current(&value, None)
+        .ok()
+        .map(|settings| (settings, next_revision == Some(row.revision)))
+}
+
+fn settle(
+    id: Uuid,
+    receipt: Receipt,
+    context: ManagementRequestContext,
+    repository: &EventRepository,
+    same_call: bool,
+) -> anyhow::Result<Value> {
+    settle_observed(id, receipt, repository, same_call, |r| {
+        settings_observation(r, context)
+    })
+}
+
+fn settle_observed(
+    id: Uuid,
+    mut receipt: Receipt,
+    repository: &EventRepository,
+    same_call: bool,
+    observe: impl Fn(&Receipt) -> Option<(Settings, bool)>,
+) -> anyhow::Result<Value> {
+    if receipt.terminal_unknown {
+        return publish_unknown(id, receipt, repository, false);
+    }
+    if receipt.observed_after.is_some() || receipt.refusal.is_some() {
+        return publish(id, receipt, repository);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(if same_call { 750 } else { 0 });
+    loop {
+        if let Some((settings, fresh)) = observe(&receipt) {
+            // Acknowledged model changes can normalize implicit reasoning. Learn
+            // it only while the original write still holds the session lane.
+            let normalized = same_call
+                && receipt.acknowledged
+                && receipt.on_generation.is_some()
+                && receipt.allow_reasoning_normalization
+                && settings.model == receipt.expected.model
+                && settings.service_tier == receipt.expected.service_tier;
+            let exact = settings == receipt.expected;
+            if (fresh && (exact || normalized))
+                || (receipt.on_generation.is_none() && receipt.acknowledged && exact)
+            {
+                receipt.observed_after = Some(settings);
+                receipt.changed_at = chrono::Utc::now().to_rfc3339();
+                save_receipt(id, &receipt)?;
+                return publish(id, receipt, repository);
+            }
+        }
+        if Instant::now() >= deadline {
+            return publish_unknown(id, receipt, repository, same_call);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn apply(
+    id: Uuid,
+    mut receipt: Receipt,
+    view: View,
+    context: ManagementRequestContext,
+    repository: &EventRepository,
+) -> anyhow::Result<Value> {
+    if receipt.before == receipt.expected {
+        receipt.observed_after = Some(receipt.expected.clone());
+        save_receipt(id, &receipt)?;
+        return publish(id, receipt, repository);
+    }
+
+    // The durable intent precedes both effects. If the process stops after the
+    // send but before acknowledgement, exact replay never re-sends the write.
+    save_receipt(id, &receipt)?;
+    let mut patch = receipt
+        .before
+        .patch(&receipt.expected, view.runtime.is_some());
+    if let Some(runtime) = view.runtime {
+        patch["threadId"] = json!(runtime.thread_id);
+        match native(
+            context,
+            &receipt.target_session_id,
+            runtime.runtime_generation,
+            &id.to_string(),
+            "thread/settings/update",
+            patch,
+        ) {
+            Ok(response) if response.get("result").is_some() => receipt.acknowledged = true,
+            Ok(_) => receipt.refusal = Some("runtime_settings_refused".into()),
+            Err(ManagementNativeForwardError::BeforeForward(_)) => {
+                receipt.refusal = Some("runtime_settings_not_forwarded".into())
+            }
+            Err(_) => {}
+        }
+    } else {
+        let request = ValidatedCutexRequest {
+            request_id: id.to_string(),
+            method: "cutex/session/defaults/update".into(),
+            params: json!({"patch":patch,"expectedRevision":view.session["revision"]}),
+        };
+        match dispatch_session_defaults_update(
+            repository,
+            context.mutate_session,
+            &receipt.target_session_id,
+            &view.session,
+            &request,
+        ) {
+            Ok(_) => receipt.acknowledged = true,
+            Err(error) if !error.outcome_unknown => receipt.refusal = Some(error.code),
+            Err(_) => {}
+        }
+    }
+    save_receipt(id, &receipt)?;
+    settle(id, receipt, context, repository, true)
+}
+
+pub(super) fn invoke(
+    request: Forward,
+    context: ManagementRequestContext,
+    repository: &EventRepository,
+) -> anyhow::Result<Value> {
+    let args = &request.args;
+    let id = receipt_id(
+        request.invocation.caller_cutex_session.as_str(),
+        args.action_id.as_str(),
+    );
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(args)?));
+    if let Some(receipt) = read_receipt(id)? {
+        if receipt.request_sha != digest {
+            return Ok(refused("action_id_payload_conflict"));
+        }
+        let lane = cutex_request_lock(&receipt.target_session_id)?;
+        let _session = lane.reserve()?;
+        return settle(
+            id,
+            read_receipt(id)?.unwrap_or(receipt),
+            context,
+            repository,
+            false,
+        );
+    }
+    if !args.model.as_deref().is_none_or(valid_argument)
+        || !args.reasoning.as_deref().is_none_or(valid_argument)
+        || !valid_argument(&args.target)
+        || (args.model.is_none() && args.reasoning.is_none() && args.service_tier.is_none())
+    {
+        return Ok(refused("invalid_arguments"));
+    }
+
+    let roster = AgentManagementStore::open_default()?;
+    let snapshot = roster.directory_snapshot_shared()?;
+    let authority = match authorize(&snapshot, &request) {
+        Ok(authority) => authority,
+        Err(code) => return Ok(refused(code)),
+    };
+    let target = authority.target.as_str();
+    let view = match load(context, repository, target) {
+        Ok(view) => view,
+        Err(code) => return Ok(refused(code)),
+    };
+    let expected = match selected(context, target, &view, args, authority.ultrafast) {
+        Ok(expected) => expected,
+        Err(code) => return Ok(refused(code)),
+    };
+
+    // Host authority precedes the session lane (the same order used by
+    // lifecycle). Catalog reads can wait on Native, so they run outside both.
+    let _authority_fence = roster.lock_mutations()?;
+    let lane = cutex_request_lock(target)?;
+    let _session = match lane.try_lock() {
+        Ok(reservation) => reservation,
+        Err(super::session_coordination::ReservationError::WouldBlock) => {
+            return Ok(refused("member_busy"));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(receipt) = read_receipt(id)? {
+        if receipt.request_sha != digest {
+            return Ok(refused("action_id_payload_conflict"));
+        }
+        return settle(id, receipt, context, repository, false);
+    }
+    let snapshot = roster.directory_snapshot_shared()?;
+    if authorize(&snapshot, &request).ok().as_ref() != Some(&authority) {
+        return Ok(refused("director_authority_changed"));
+    }
+    let fresh = match load(context, repository, target) {
+        Ok(fresh) => fresh,
+        Err(code) => return Ok(refused(code)),
+    };
+    let occurrence = |view: &View| {
+        view.runtime
+            .as_ref()
+            .map(|runtime| (runtime.thread_id.clone(), runtime.runtime_generation))
+    };
+    if view.profile != fresh.profile
+        || view.kind != fresh.kind
+        || view.settings != fresh.settings
+        || view.session["revision"] != fresh.session["revision"]
+        || occurrence(&view) != occurrence(&fresh)
+    {
+        return Ok(refused("member_settings_changed"));
+    }
+    let actor = record(&request.invocation.caller_cutex_session)
+        .ok()
+        .and_then(|row| row.formal_agent_name.clone());
+    let mut actor_json =
+        json!({"kind":"director","sessionId":request.invocation.caller_cutex_session});
+    if let Some(name) = actor {
+        actor_json["displayName"] = json!(name);
+    }
+    let generation = view
+        .runtime
+        .as_ref()
+        .map(|runtime| runtime.runtime_generation);
+    apply(
+        id,
+        Receipt {
+            request_sha: digest,
+            target_session_id: target.to_owned(),
+            project_id: authority.project.clone(),
+            actor: actor_json,
+            action_id: args.action_id.as_str().to_owned(),
+            effective_when: if generation.is_some() {
+                "nextTurn"
+            } else {
+                "nextStart"
+            }
+            .into(),
+            allow_reasoning_normalization: args.reasoning.is_none()
+                && view.settings.model != expected.model,
+            before: view.settings,
+            expected,
+            observed_after: None,
+            on_generation: generation,
+            thread_id: view
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.thread_id.clone()),
+            before_observed_at: view
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.thread_settings_observed_at.clone()),
+            before_revision: view.session["revision"].as_u64(),
+            terminal_unknown: false,
+            unknown_audit_published: false,
+            acknowledged: false,
+            changed_at: chrono::Utc::now().to_rfc3339(),
+            reverts_event_id: None,
+            published: false,
+            refusal: None,
+        },
+        fresh,
+        context,
+        repository,
+    )
+}
+
+fn valid_argument(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+fn operation_error(code: &str) -> UserInputExecutionError {
+    UserInputExecutionError {
+        stage: "member_settings".into(),
+        code: code.into(),
+        message: code.into(),
+        retryable: false,
+        details: json!({}),
+        outcome_unknown: false,
+    }
+}
+
+pub(super) fn revert(
+    context: ManagementRequestContext,
+    repository: &EventRepository,
+    target: &str,
+    request: &ValidatedCutexRequest,
+    owner: bool,
+) -> Result<Value, UserInputExecutionError> {
+    if !owner {
+        return Err(operation_error("owner_required"));
+    }
+    let persist = |_: anyhow::Error| operation_error("member_settings_audit_unavailable");
+    let original_id = request.params["eventId"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| operation_error("invalid_arguments"))?;
+    let lane = cutex_request_lock(target).map_err(persist)?;
+    let _session = lane
+        .reserve()
+        .map_err(|_| operation_error("settings_unavailable"))?;
+    let original = read_receipt(original_id)
+        .map_err(persist)?
+        .filter(|r| r.target_session_id == target && r.published)
+        .ok_or_else(|| operation_error("member_settings_event_not_found"))?;
+    let applied = original
+        .observed_after
+        .ok_or_else(|| operation_error("member_settings_event_not_found"))?;
+    let id = receipt_id(&format!("owner:{target}"), &request.request_id);
+    if let Some(receipt) = read_receipt(id).map_err(persist)? {
+        if receipt.reverts_event_id.as_deref() != Some(original_id.to_string().as_str()) {
+            return Err(operation_error("action_id_payload_conflict"));
+        }
+        return owner_result(settle(id, receipt, context, repository, false).map_err(persist)?);
+    }
+    let view = load(context, repository, target).map_err(operation_error)?;
+    let mut expected = view.settings.clone();
+    let mut inverse = Args {
+        action_id: crate::agent_management::AgentActionId::new(&id.to_string())
+            .map_err(|_| operation_error("invalid_arguments"))?,
+        project_id: None,
+        target: target.into(),
+        model: None,
+        reasoning: None,
+        service_tier: None,
+    };
+    for (name, before, after, current, desired, param) in [
+        (
+            "model",
+            &original.before.model,
+            &applied.model,
+            &view.settings.model,
+            &mut expected.model,
+            &mut inverse.model,
+        ),
+        (
+            "reasoningEffort",
+            &original.before.reasoning_effort,
+            &applied.reasoning_effort,
+            &view.settings.reasoning_effort,
+            &mut expected.reasoning_effort,
+            &mut inverse.reasoning,
+        ),
+        (
+            "serviceTier",
+            &original.before.service_tier,
+            &applied.service_tier,
+            &view.settings.service_tier,
+            &mut expected.service_tier,
+            &mut inverse.service_tier,
+        ),
+    ] {
+        if before == after {
+            continue;
+        }
+        if current != after {
+            return Err(operation_error("member_settings_revert_conflict"));
+        }
+        if view.runtime.is_some() && before.is_none() && name != "serviceTier" {
+            return Err(operation_error(
+                "member_settings_previous_value_unavailable",
+            ));
+        }
+        *desired = before.clone();
+        *param = before.clone();
+    }
+    selected(context, target, &view, &inverse, true).map_err(operation_error)?;
+    let generation = view
+        .runtime
+        .as_ref()
+        .map(|runtime| runtime.runtime_generation);
+    owner_result(
+        apply(
+            id,
+            Receipt {
+                request_sha: original_id.to_string(),
+                target_session_id: target.into(),
+                project_id: original.project_id,
+                actor: json!({"kind":"owner"}),
+                action_id: request.request_id.clone(),
+                effective_when: if generation.is_some() {
+                    "nextTurn"
+                } else {
+                    "nextStart"
+                }
+                .into(),
+                before: view.settings.clone(),
+                expected,
+                observed_after: None,
+                on_generation: generation,
+                thread_id: view
+                    .runtime
+                    .as_ref()
+                    .map(|runtime| runtime.thread_id.clone()),
+                before_observed_at: view
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.thread_settings_observed_at.clone()),
+                before_revision: view.session["revision"].as_u64(),
+                terminal_unknown: false,
+                unknown_audit_published: false,
+                allow_reasoning_normalization: false,
+                acknowledged: false,
+                changed_at: chrono::Utc::now().to_rfc3339(),
+                reverts_event_id: Some(original_id.to_string()),
+                published: false,
+                refusal: None,
+            },
+            view,
+            context,
+            repository,
+        )
+        .map_err(persist)?,
+    )
+}
+
+fn owner_result(result: Value) -> Result<Value, UserInputExecutionError> {
+    if let Some(code) = result["code"].as_str().filter(|_| result["ok"] == false) {
+        let mut error = operation_error(code);
+        if code == UNKNOWN {
+            error.outcome_unknown = true;
+            error.details =
+                json!({"receiptId":result["receiptId"],"auditEventId":result["auditEventId"]});
+        }
+        return Err(error);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model_response() -> Value {
+        json!({"result":{"data":[{"id":"model","serviceTiers":[
+            {"id":"priority","name":"Fast","description":"Fast mode","extra":true},
+            {"id":"ultrafast","name":"Ultrafast","description":"Ultrafast mode"},
+            {"id":"flex","name":"Flex","description":"Flex mode"}
+        ]}]}})
+    }
+
+    #[test]
+    fn available_tiers_are_projected_from_runtime_policy() {
+        let mut response = model_response();
+        let features = json!({"data":[{"name":"fast_mode","enabled":false},
+            {"name":"ultrafast_mode","enabled":true}]});
+        let independent = json!({"supportsIndependentSpeedModes":true,"requirements":null});
+        annotate_available_tiers(&mut response, Some(&independent), Some(&features), false);
+        assert_eq!(
+            response["result"]["data"][0]["availableServiceTiers"],
+            json!([{"id":"ultrafast","name":"Ultrafast","description":"Ultrafast mode"}])
+        );
+        assert_eq!(
+            response["result"]["data"][0]["serviceTiers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        annotate_available_tiers(
+            &mut response,
+            Some(&json!({"requirements":null})),
+            Some(&features),
+            false,
+        );
+        assert_eq!(
+            response["result"]["data"][0]["availableServiceTiers"],
+            json!([])
+        );
+        let managed = json!({"supportsIndependentSpeedModes":true,
+            "requirements":{"featureRequirements":{"ultrafast_mode":false}}});
+        annotate_available_tiers(&mut response, Some(&managed), Some(&features), false);
+        assert_eq!(
+            response["result"]["data"][0]["availableServiceTiers"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn old_catalog_preserves_fast_but_cannot_enable_ultrafast() {
+        let mut response = model_response();
+        annotate_available_tiers(&mut response, None, None, false);
+        assert_eq!(
+            response["result"]["data"][0]["availableServiceTiers"],
+            json!([{"id":"priority","name":"Fast","description":"Fast mode"}])
+        );
+        let mut legacy = json!({"result":{"data":[{"additionalSpeedTiers":["fast"]}]}});
+        annotate_available_tiers(&mut legacy, None, None, false);
+        assert_eq!(
+            legacy["result"]["data"][0]["availableServiceTiers"][0]["id"],
+            "priority"
+        );
+    }
+
+    fn offline() -> View {
+        View {
+            session: Value::Null,
+            runtime: None,
+            profile: "Codex".into(),
+            kind: crate::session::model::CutexSessionRuntimeBackend::Host,
+            settings: Settings {
+                model: Some("first".into()),
+                reasoning_effort: Some("high".into()),
+                service_tier: Some("priority".into()),
+            },
+        }
+    }
+
+    #[test]
+    fn unlisted_effort_and_unknown_offline_tier_are_refused() {
+        let view = offline();
+        let mut args: Args = serde_json::from_value(json!({"action_id":"demo","target":"member",
+            "model":"second","reasoning":"max","serviceTier":"ultrafast"}))
+        .unwrap();
+        let row = json!({"supportedReasoningEfforts":["low"],"defaultReasoningEffort":"low"});
+        assert_eq!(
+            resolve_selection(&view, &args, false, "second", &row, &Value::Null),
+            Err("director_ultrafast_disabled")
+        );
+        assert_eq!(
+            resolve_selection(&view, &args, true, "second", &row, &Value::Null),
+            Err("invalid_reasoning_effort")
+        );
+        args.reasoning = Some("low".into());
+        assert_eq!(
+            resolve_selection(&view, &args, true, "second", &row, &Value::Null),
+            Err("service_tier_unavailable")
+        );
+        args.reasoning = None;
+        args.service_tier = None;
+        let settings =
+            resolve_selection(&view, &args, false, "second", &row, &Value::Null).unwrap();
+        assert_eq!(settings.model.as_deref(), Some("second"));
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(settings.service_tier.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn stale_occurrence_or_former_director_cannot_change_members() {
+        use crate::agent_management::ProjectAuthority;
+        use crate::role_revision::Rfc3339;
+        let director = CutexSessionId::new("cutex.director").unwrap();
+        let project = ProjectId::new("team").unwrap();
+        let mut snapshot = AgentManagementSnapshot::empty();
+        snapshot.projects.insert(
+            project.clone(),
+            ProjectAuthority {
+                project_id: project.clone(),
+                authorized_director_session: director.clone(),
+                authority_epoch: 1,
+                updated_at: Rfc3339::new("2026-12-02T00:00:00Z").unwrap(),
+            },
+        );
+        let mut caller = CutexSessionRecord::new(
+            director.as_str().into(),
+            None,
+            crate::platform::host::current_host_name(),
+            std::env::temp_dir().display().to_string(),
+            None,
+        )
+        .unwrap();
+        caller.current_runtime_agent_id = Some("current-runtime".into());
+        let caller = std::sync::Arc::new(caller);
+        let load = |_: &CutexSessionId| Ok(std::sync::Arc::clone(&caller));
+        let mut request = Forward {
+            invocation: AgentManagementInvocation {
+                caller_cutex_session: director,
+                caller_runtime_agent_id: "current-runtime".into(),
+            },
+            args: serde_json::from_value(
+                json!({"action_id":"demo","target":"Worker","serviceTier":"priority"}),
+            )
+            .unwrap(),
+        };
+        assert_eq!(
+            authorize_with(&snapshot, &request, load),
+            Err("member_not_found")
+        );
+        request.invocation.caller_runtime_agent_id = "stale-runtime".into();
+        assert_eq!(
+            authorize_with(&snapshot, &request, load),
+            Err("director_occurrence_changed")
+        );
+        request.invocation.caller_runtime_agent_id = "current-runtime".into();
+        snapshot
+            .projects
+            .get_mut(&project)
+            .unwrap()
+            .authorized_director_session = CutexSessionId::new("cutex.new-director").unwrap();
+        assert_eq!(
+            authorize_with(&snapshot, &request, load),
+            Err("director_required")
+        );
+    }
+
+    fn uncertain_receipt(live: bool) -> Receipt {
+        Receipt {
+            request_sha: "test".into(),
+            target_session_id: "cutex.member".into(),
+            project_id: ProjectId::new("team").unwrap(),
+            actor: json!({"kind":"director","sessionId":"cutex.director"}),
+            action_id: "test".into(),
+            effective_when: if live { "nextTurn" } else { "nextStart" }.into(),
+            before: Settings::default(),
+            expected: Settings {
+                service_tier: Some("priority".into()),
+                ..Settings::default()
+            },
+            observed_after: None,
+            on_generation: live.then_some(8),
+            thread_id: live.then(|| "thread-member".to_string()),
+            before_observed_at: live.then(|| "2026-12-02T00:00:00Z".to_string()),
+            before_revision: Some(4),
+            allow_reasoning_normalization: false,
+            terminal_unknown: false,
+            unknown_audit_published: false,
+            acknowledged: false,
+            changed_at: "2026-12-02T00:00:00Z".into(),
+            reverts_event_id: None,
+            published: false,
+            refusal: None,
+        }
+    }
+
+    fn assert_uncertain_write_is_audited(live: bool) {
+        let id = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("member-settings-{id}"));
+        let repo =
+            EventRepository::open(&root, crate::platform::host::current_host_name()).unwrap();
+        let receipt = uncertain_receipt(live);
+        let applied = settle_observed(id, receipt, &repo, false, |r| {
+            assert!(!r.acknowledged);
+            Some((r.expected.clone(), true))
+        })
+        .unwrap();
+        assert_eq!(applied["state"], "applied");
+        assert_eq!(applied["auditEventId"], id.to_string());
+        let replay = settle_observed(id, read_receipt(id).unwrap().unwrap(), &repo, false, |_| {
+            panic!("settled receipts require no new observation")
+        })
+        .unwrap();
+        assert_eq!(replay, applied);
+        let events = repo.page(Default::default()).unwrap().events;
+        assert_eq!(events.len(), 1);
+        let audit = events[0].cutex.as_ref().unwrap();
+        assert_eq!(audit.method, EVENT);
+        assert_eq!(audit.params["changes"]["serviceTier"]["after"], "priority");
+    }
+
+    #[test]
+    fn unacknowledged_native_timeout_recovers_a_confirmed_change() {
+        assert_uncertain_write_is_audited(true);
+    }
+
+    #[test]
+    fn unacknowledged_offline_write_recovers_a_confirmed_change() {
+        assert_uncertain_write_is_audited(false);
+    }
+
+    #[test]
+    fn stale_observation_produces_one_terminal_unknown_audit() {
+        let id = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("member-settings-{id}"));
+        let repo =
+            EventRepository::open(&root, crate::platform::host::current_host_name()).unwrap();
+        let attempted = settle_observed(id, uncertain_receipt(true), &repo, false, |r| {
+            Some((r.expected.clone(), false))
+        })
+        .unwrap();
+        assert_eq!(attempted["code"], UNKNOWN);
+        let replay = settle_observed(id, read_receipt(id).unwrap().unwrap(), &repo, false, |_| {
+            panic!("terminal outcome cannot settle again")
+        })
+        .unwrap();
+        assert_eq!(replay, attempted);
+        let events = repo.page(Default::default()).unwrap().events;
+        assert_eq!(events.len(), 1);
+        let audit = events[0].cutex.as_ref().unwrap();
+        assert_eq!(audit.method, UNKNOWN_EVENT);
+        assert_eq!(audit.params["code"], UNKNOWN);
+        assert_eq!(
+            audit.params["requestedChanges"]["serviceTier"]["after"],
+            "priority"
+        );
+        assert!(audit.params.get("changes").is_none());
+    }
+
+    #[test]
+    fn audit_and_revert_registry_validate_strict_fields() {
+        let event = json!({"method":EVENT,"params":{
+            "actionId":"apply-1","projectId":"team","targetSessionId":"cutex.member",
+            "actor":{"kind":"director","sessionId":"cutex.director"},
+            "changedAt":"2026-12-02T00:00:00Z","effectiveWhen":"nextTurn",
+            "changes":{"serviceTier":{"before":null,"after":"priority"}}
+        }});
+        assert!(super::super::contract_validation::validate_cutex_event_message(&event).is_ok());
+        let mut forged = event;
+        forged["params"]["changes"]["permissions"] = json!({"before":null,"after":"danger"});
+        assert!(super::super::contract_validation::validate_cutex_event_message(&forged).is_err());
+        let result = super::super::contract_validation::validate_cutex_request(&json!({
+            "requestId":"rewind-1","method":REVERT,"params":{"eventId":Uuid::new_v4().to_string()}
+        }));
+        assert!(result.is_ok(), "{result:?}");
+    }
+}

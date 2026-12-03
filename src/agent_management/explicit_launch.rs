@@ -1,5 +1,6 @@
 //! Human-only execution selection. No removal or implicit backend fallback.
 use super::*;
+use anyhow::Context;
 use crate::management::control_plane::HumanManagementPrincipal;
 use crate::role_revision::{CutexSessionId, Sha256};
 use crate::session::model::CutexSessionRecord;
@@ -67,6 +68,8 @@ pub const DIGEST_MEMO_MIN_BYTES: u64 = 1024 * 1024;
 /// A memoized digest is recomputed after this long even if metadata is unchanged.
 pub const DIGEST_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
+pub(crate) use digest_memo::{stamp as launch_file_stamp, Stamp as LaunchFileStamp};
+
 mod digest_memo {
     use super::{Sha256, DIGEST_MEMO_MIN_BYTES, DIGEST_MEMO_TTL};
     use std::collections::HashMap;
@@ -74,8 +77,8 @@ mod digest_memo {
     use std::sync::Mutex;
     use std::time::{Instant, SystemTime};
 
-    #[derive(Clone, PartialEq, Eq)]
-    struct Stamp {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Stamp {
         len: u64,
         modified: Option<SystemTime>,
         created: Option<SystemTime>,
@@ -104,12 +107,12 @@ mod digest_memo {
 
     static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
 
-    fn stamp(path: &Path) -> Option<Stamp> {
+    pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
         // Identity and timestamps come from one short-lived handle. If identity
         // cannot be established, callers hash without reusing any cached digest.
         let file = std::fs::File::open(path).ok()?;
         let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() < DIGEST_MEMO_MIN_BYTES { return None; }
+        if !metadata.is_file() { return None; }
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]
@@ -146,7 +149,7 @@ mod digest_memo {
         path: &Path,
         compute: impl Fn(&Path) -> anyhow::Result<Sha256>,
     ) -> anyhow::Result<Sha256> {
-        let Some(before) = stamp(path) else {
+        let Some(before) = stamp(path).filter(|stamp| stamp.len >= DIGEST_MEMO_MIN_BYTES) else {
             return compute(path);
         };
         if let Ok(memo) = MEMO.lock() {
@@ -296,10 +299,9 @@ mod digest_memo {
 }
 
 fn file_sha256_uncached(path: &Path) -> anyhow::Result<Sha256> {
-    use sha2::Digest;
     use std::io::Read;
     let mut input = std::fs::File::open(path)?;
-    let mut hash = sha2::Sha256::new();
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8; 65536];
     loop {
         let n = input.read(&mut buf)?;
@@ -308,7 +310,17 @@ fn file_sha256_uncached(path: &Path) -> anyhow::Result<Sha256> {
         }
         hash.update(&buf[..n]);
     }
-    Sha256::new(format!("{:x}", hash.finalize())).map_err(|_| anyhow::anyhow!("invalid digest"))
+    let hex: String = hash.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    Sha256::new(hex).map_err(|_| anyhow::anyhow!("invalid digest"))
+}
+
+#[test]
+fn file_sha256_crosses_read_buffer_boundary() {
+    let file = std::env::temp_dir().join(format!("pa-digest-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&file, vec![b'a'; 65537]).unwrap();
+    let digest = file_sha256_uncached(&file).unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(digest.as_str(), "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430");
 }
 
 /// Explain unsupported legacy startup before launching a process or reading old logs.
@@ -524,7 +536,7 @@ impl AgentManagementProvider {
             } => {
                 // r219: refuses a removed `director_rotate` before any review.
                 request.validate()?;
-                let _mutation = self.store().lock_mutations()?;
+                let _locks = self.fence_locks("bootstrap review")?.register(self.store());
                 let state = self.store().snapshot()?;
                 let project = request
                     .project_id
@@ -537,6 +549,8 @@ impl AgentManagementProvider {
                 let spec = request.operation.bootstrap_spec().ok_or_else(|| {
                     anyhow::anyhow!("bootstrap intent requires create/replace")
                 })?;
+                let prepared = self.prepare_bootstrap_catalog(spec)?;
+                let catalog = crate::profiles::native_models::StockCatalogRead::Locked(prepared.as_ref());
                 let review = BootstrapIntentReview {
                     version: if matches!(
                         &request.operation,
@@ -557,7 +571,7 @@ impl AgentManagementProvider {
                     native_home: native_home.clone(),
                     bundle_manifest: bundle_manifest.clone(),
                     bundle_sha256: bundle_sha256.clone(),
-                    configuration: crate::launch::stock::bootstrap_configuration(spec)?,
+                    configuration: crate::launch::stock::bootstrap_configuration_with_catalog(spec, catalog)?,
                     runtime_groups: crate::agent_bus::groups::normalize_registered_agent_groups(
                         spec.groups.clone(),
                         None,
@@ -576,7 +590,7 @@ impl AgentManagementProvider {
                         })
                         .transpose()?,
                 };
-                review.validate_evidence()?;
+                review.validate_evidence(catalog)?;
                 anyhow::ensure!(
                     *expires_at_unix > chrono::Utc::now().timestamp(),
                     "bootstrap intent expired"
@@ -641,7 +655,7 @@ impl AgentManagementProvider {
                     "migration requires dedicated Human maintenance entry"
                 );
                 // r271.1: only tries the fence when the caller holds a lane.
-                let _locks = self.fence_locks("launch review")?;
+                let _locks = self.fence_locks("launch review")?.register(self.store());
                 {
                     let state = self.store().snapshot()?;
                     let current_project_id = super::archive::guard(&state, cutex_session_id)
@@ -654,9 +668,18 @@ impl AgentManagementProvider {
                         .get(cutex_session_id.as_str())
                         .ok_or_else(|| anyhow::anyhow!("explicit launch durable record missing"))?;
                     validate_activation(record, contract)?;
+                    let prepared = self.prepare_stock_catalog(path, cutex_session_id, record)?;
+                    let catalog = crate::profiles::native_models::StockCatalogRead::Locked(prepared.as_ref());
+                    let sessions = if prepared.is_some() {
+                        crate::session::store::load_cutex_session_store_from_path(path)?
+                    } else {
+                        sessions
+                    };
+                    let record = sessions.sessions.get(cutex_session_id.as_str())
+                        .ok_or_else(|| anyhow::anyhow!("explicit launch durable record missing"))?;
                     crate::launch::stock::StockBundle::load(contract)?;
-                    crate::launch::stock::validate_native(record, &sessions, contract)?;
-                    let configuration = crate::launch::stock::current_configuration(record)?;
+                    crate::launch::stock::validate_native_with_catalog(record, &sessions, contract, catalog)?;
+                    let configuration = crate::launch::stock::current_configuration_with_catalog(record, catalog)?;
                     let formal_name = record
                         .formal_agent_name
                         .clone()
@@ -697,8 +720,17 @@ impl AgentManagementProvider {
                 );
                 // r271 (051 §2): fence-first when the owner route opted in.
                 let lane = super::fence_first::fence_first_session_lane(Some(review.subject.cutex_session_id.as_str()))?;
-                let _locks = self.entry_locks(lane.as_deref(), true, "activation")?;
+                let _locks = self.entry_locks(lane.as_deref(), true, "activation")?.register(self.store());
                 {
+                    let id = &review.subject.cutex_session_id;
+                    let initial = crate::session::store::load_cutex_session_store_from_path(path)?;
+                    let prepared = if crate::session::receipt_retention::explicit_launch_receipt(&initial, action_id.as_str())?.is_some() {
+                        None
+                    } else {
+                        let record = initial.sessions.get(id.as_str()).context("durable record missing")?;
+                        self.prepare_stock_catalog(path, id, record)?
+                    };
+                    let catalog = crate::profiles::native_models::StockCatalogRead::Locked(prepared.as_ref());
                     crate::session::store::with_locked_session_store(path, |sessions| {
                         if let Some(receipt) =
                             crate::session::receipt_retention::explicit_launch_receipt(
@@ -728,9 +760,9 @@ impl AgentManagementProvider {
                             .sessions
                             .get(id.as_str())
                             .ok_or_else(|| anyhow::anyhow!("durable record missing"))?;
-                        crate::launch::stock::validate_native(record, sessions, &review.contract)?;
+                        crate::launch::stock::validate_native_with_catalog(record, sessions, &review.contract, catalog)?;
                         anyhow::ensure!(
-                            crate::launch::stock::current_configuration(record)?
+                            crate::launch::stock::current_configuration_with_catalog(record, catalog)?
                                 == review.configuration,
                             "explicit_launch_configuration_stale"
                         );

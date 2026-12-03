@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:personal-assistant-project-rules",
+  "title": "Personal Assistant project rules",
+  "$defs": {
+    "ProjectRef": {"type":"object","additionalProperties":false,"required":["instanceId","projectId"],"properties":{
+      "instanceId":{"type":"string"},"projectId":{"type":"string"}
+    }},
+    "ProjectRole": {"enum":["observe","coordinate","confirmForYou"]},
+    "ProjectRuleScope": {"oneOf":[
+      {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"all"}}},
+      {"type":"object","additionalProperties":false,"required":["kind","instanceId"],"properties":{"kind":{"const":"host"},"instanceId":{"type":"string"}}},
+      {"type":"object","additionalProperties":false,"required":["kind","groupId"],"properties":{"kind":{"const":"folder"},"groupId":{"type":"string"}}},
+      {"type":"object","additionalProperties":false,"required":["kind","ref"],"properties":{"kind":{"const":"project"},"ref":{"$ref":"#/$defs/ProjectRef"}}}
+    ]},
+    "ProjectRule": {"type":"object","additionalProperties":false,"required":["id","scope","effect","role"],"properties":{
+      "id":{"type":"string"},"scope":{"$ref":"#/$defs/ProjectRuleScope"},"effect":{"enum":["include","exclude"]},
+      "role":{"oneOf":[{"$ref":"#/$defs/ProjectRole"},{"type":"null"}]},"note":{"type":["string","null"]}
+    },"if":{"properties":{"effect":{"const":"include"}}},"then":{"properties":{"role":{"$ref":"#/$defs/ProjectRole"}}},
+      "else":{"properties":{"role":{"type":"null"}}}},
+    "RulesSnapshot": {"type":"object","required":["revision","mode","catalogInstanceId","directoryRevision","catalogRevision","ready","unresolvedGroups","localOnly"],"properties":{
+      "revision":{"type":"integer","minimum":0},"mode":{"enum":["unified","reviewRequired"]},"catalogInstanceId":{"type":"string"},
+      "directoryRevision":{"type":"integer","minimum":0},"catalogRevision":{"type":"string"},
+      "ready":{"type":"boolean"},"unresolvedGroups":{"type":"array","items":{"type":"string"}},"localOnly":{"const":true},
+      "scopeRefreshPending":{"type":"boolean"}
+    }},
+    "ProjectRulesView": {"allOf":[{"$ref":"#/$defs/RulesSnapshot"},{"type":"object","required":["rules"],"properties":{
+      "rules":{"type":"array","items":{"$ref":"#/$defs/ProjectRule"}}
+    }}]},
+    "ProjectRulesWrite": {"type":"object","additionalProperties":false,"required":["actionId","expectedRevision","expectedDirectoryRevision","expectedCatalogRevision","rules"],"properties":{
+      "actionId":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"expectedDirectoryRevision":{"type":"integer","minimum":0},
+      "expectedCatalogRevision":{"type":"string"},"rules":{"type":"array","maxItems":8320,"items":{"$ref":"#/$defs/ProjectRule"}},"migrationDigest":{"type":["string","null"]}
+    }},
+    "ProjectRulesRestore": {"type":"object","additionalProperties":false,"required":["actionId","expectedRevision","expectedDirectoryRevision","expectedCatalogRevision"],"properties":{
+      "actionId":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"expectedDirectoryRevision":{"type":"integer","minimum":0},
+      "expectedCatalogRevision":{"type":"string"},"rollbackDigest":{"type":["string","null"]}
+    }},
+    "ProjectRulesRestoreResult": {"allOf":[{"$ref":"#/$defs/ProjectRulesView"},{"type":"object","properties":{
+      "retiredProjectRulesActions":{"type":"integer","minimum":0,"description":"Absent on receipts recorded before this field was added."}
+    }}]},
+    "ProjectRulesRestorePreview": {"type":"object","required":["revision","directoryRevision","catalogRevision","rollbackDigest","requiresReview","unresolvedGroups","differences","currentRules","legacyPolicy","retiredProjectRulesActions"],"properties":{
+      "revision":{"type":"integer","minimum":1},"directoryRevision":{"type":"integer","minimum":0},"catalogRevision":{"type":"string"},
+      "rollbackDigest":{"type":"string"},"requiresReview":{"type":"boolean"},"unresolvedGroups":{"type":"array","items":{"type":"string"}},
+      "differences":{"type":"array","items":{"type":"object","required":["ref","before","after","effectiveBefore","effectiveAfter"],"properties":{
+        "ref":{"$ref":"#/$defs/ProjectRef"},"before":{"$ref":"#/$defs/NullableProjectRole"},"after":{"$ref":"#/$defs/NullableProjectRole"},
+        "effectiveBefore":{"$ref":"#/$defs/NullableProjectRole"},"effectiveAfter":{"$ref":"#/$defs/NullableProjectRole"}
+      }}},
+      "currentRules":{"type":"array","items":{"$ref":"#/$defs/ProjectRule"}},
+      "retiredProjectRulesActions":{"type":"integer","minimum":0},
+      "legacyPolicy":{"type":"object","required":["selection","roles","projectIds"],"properties":{
+        "selection":{"type":["object","null"]},"roles":{"type":["object","null"]},"projectIds":{"type":"array","items":{"type":"string"}}
+      }}
+    }},
+    "NullableProjectRole":{"oneOf":[{"$ref":"#/$defs/ProjectRole"},{"type":"null"}]},
+    "ProjectRuleDecision": {"type":"object","required":["included","role","winningRuleId","decisiveRuleIds","reason"],"properties":{
+      "included":{"type":"boolean"},"role":{"oneOf":[{"$ref":"#/$defs/ProjectRole"},{"type":"null"}]},"winningRuleId":{"type":["string","null"]},
+      "decisiveRuleIds":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}
+    }},
+    "ProjectRuleResolutionItem": {"type":"object","required":["ref","status","effective","ruleDecision"],"properties":{
+      "ref":{"$ref":"#/$defs/ProjectRef"},"status":{"enum":["active","archived","unknown"]},"effective":{"$ref":"#/$defs/ProjectRuleDecision"},
+      "ruleDecision":{"$ref":"#/$defs/ProjectRuleDecision"},"legacy":{"type":"object","required":["ruleDecision","roleRuleId","wasActive","directoryRevision"],"properties":{
+        "ruleDecision":{"$ref":"#/$defs/ProjectRuleDecision"},"roleRuleId":{"type":["string","null"]},"wasActive":{"type":"boolean"},"directoryRevision":{"type":"integer"}
+      }}
+    }},
+    "ProjectRuleResolutionPage": {"allOf":[{"$ref":"#/$defs/RulesSnapshot"},{"type":"object","required":["items","nextCursor","destinationInstanceId","appliedRuleRevision"],"properties":{
+      "items":{"type":"array","items":{"$ref":"#/$defs/ProjectRuleResolutionItem"}},"nextCursor":{"type":["string","null"]},"destinationInstanceId":{"type":"string"},"appliedRuleRevision":{"type":["integer","null"]}
+    }}]},
+    "ProjectRulePreviewDifference": {"oneOf":[
+      {"type":"object","required":["ref","before","after"],"properties":{
+        "ref":{"$ref":"#/$defs/ProjectRef"},"before":{"$ref":"#/$defs/ProjectRuleDecision"},"after":{"$ref":"#/$defs/ProjectRuleDecision"}
+      }},
+      {"type":"object","required":["ref","before","after","reason","winningRuleId","legacyRoleRuleId","legacyScopeRuleId"],"properties":{
+        "ref":{"$ref":"#/$defs/ProjectRef"},"before":{"$ref":"#/$defs/NullableProjectRole"},"after":{"$ref":"#/$defs/NullableProjectRole"},
+        "reason":{"enum":["unresolvedFolder","inactiveLegacyReference","currentPermissionChanged","whenProjectBecomesActive"]},
+        "winningRuleId":{"type":["string","null"]},"legacyRoleRuleId":{"type":["string","null"]},"legacyScopeRuleId":{"type":["string","null"]}
+      }}
+    ]},
+    "ProjectRuleFutureDifference": {"oneOf":[
+      {"type":"object","required":["reason","before","after"],"properties":{
+        "reason":{"const":"newProjectRoleChanged"},"before":{"$ref":"#/$defs/ProjectRole"},"after":{"$ref":"#/$defs/ProjectRole"}
+      }},
+      {"type":"object","required":["reason","ref","beforeWhenIncluded","afterWhenIncluded","choices"],"properties":{
+        "reason":{"const":"roleDependsOnFolderMembership"},"ref":{"$ref":"#/$defs/ProjectRef"},
+        "beforeWhenIncluded":{"$ref":"#/$defs/ProjectRole"},"afterWhenIncluded":{"$ref":"#/$defs/NullableProjectRole"},
+        "choices":{"type":"object","required":["preserveDynamic","pinCurrent"],"properties":{
+          "preserveDynamic":{"type":"object","required":["roleWhenIncluded"],"properties":{"roleWhenIncluded":{"$ref":"#/$defs/NullableProjectRole"}}},
+          "pinCurrent":{"type":"object","required":["rule","includedAfterMoving"],"properties":{"rule":{"$ref":"#/$defs/ProjectRule"},"includedAfterMoving":{"type":"boolean"}}}
+        }}
+      }},
+      {"type":"object","required":["reason"],"properties":{"reason":{"const":"editedBroadRuleMayChangeFutureProjects"}}},
+      {"type":"object","required":["reason","ref","winningRuleId","previousRoleWhenIncluded","includedAfterMoving"],"properties":{
+        "reason":{"const":"selectedRulePinsMembership"},"ref":{"$ref":"#/$defs/ProjectRef"},"winningRuleId":{"type":"string"},
+        "previousRoleWhenIncluded":{"$ref":"#/$defs/ProjectRole"},"includedAfterMoving":{"type":"boolean"}
+      }}
+    ]},
+    "ProjectRulesPreview": {"allOf":[{"$ref":"#/$defs/ProjectRulesView"},{"type":"object","required":["differences","futureDifferences","automatic"],"properties":{
+      "differences":{"type":"array","items":{"$ref":"#/$defs/ProjectRulePreviewDifference"}},
+      "futureDifferences":{"type":"array","items":{"$ref":"#/$defs/ProjectRuleFutureDifference"}},
+      "automatic":{"type":"boolean"},"migrationDigest":{"type":"string"}
+    }}]},
+    "ProjectFoldersPreview": {"type":"object","required":["directoryRevision","catalogRevision","removedFolderIds","affectedAssistants"],"properties":{
+      "directoryRevision":{"type":"integer"},"catalogRevision":{"type":"string"},"removedFolderIds":{"type":"array","items":{"type":"string"}},
+      "affectedAssistants":{"type":"array","items":{"type":"object","required":["assistantId","name","removedFolderIds","unresolvedGroups","ready","differences"],"properties":{
+        "assistantId":{"type":"string"},"name":{"type":"string"},"removedFolderIds":{"type":"array","items":{"type":"string"}},
+        "unresolvedGroups":{"type":"array","items":{"type":"string"}},"ready":{"type":"boolean"},"differences":{"type":"array","items":{"type":"object"}}
+      }}}
+    }}
+  }
+}

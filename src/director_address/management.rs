@@ -2650,6 +2650,7 @@ pub(crate) mod tests {
                 updated_at: ts(),
                 archived_at: None,
                 workspace_root: None,
+                allow_director_ultrafast: false,
                 last_director_epoch: Some(cleared_epoch),
             },
         );

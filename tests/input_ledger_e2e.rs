@@ -16,6 +16,8 @@
 mod daemon;
 #[path = "input_ledger_e2e/crosshost_receipts.rs"]
 mod crosshost_receipts;
+#[path = "input_ledger_e2e/browser_identity_sync.rs"]
+mod browser_identity_sync;
 #[path = "input_ledger_e2e/fake_runtime.rs"]
 mod fake_runtime;
 #[path = "input_ledger_e2e/trace.rs"]
@@ -98,7 +100,7 @@ fn quick_chat_promote_runtime_reconnect_registers_persistent_bus_and_mcp_tools()
     let runtime_agent_id = format!("promote-runtime-{}", uuid::Uuid::new_v4());
     let spec = SeededAgentSpec { kind: Kind::Codex, runtime_agent_id: runtime_agent_id.clone(),
         thread_name: Some("Original quick chat".into()), persistent: false, profile: None };
-    let sid = seed_sessions(&home, &[(&spec, &fake, &sleeper)]).remove(0);
+    let sid = seed_sessions(&home, &[(&spec, &fake, &sleeper)], None).remove(0);
     let path = home.config_dir.join("cutex-sessions.json");
     // Seed the chat offline. Restore this exact endpoint only after promotion,
     // while Management is stopped; no live store edits or real-home access.
@@ -3277,7 +3279,7 @@ fn r276_previous_notice_delivery(kind: Kind) {
         let envelopes=repository.reserve_owner_carries(&sid,"r276-unsubmitted-owner",8,|message| {
             anyhow::ensure!(message.id==carried,"not this source reservation");
             let mut envelope=Envelope {version:1,owner_id:sid.clone(),thread_id:thread.clone(),runtime_generation:1,
-                message:Message {id:message.id.clone(),source:Source{kind:SourceKind::Agent,id:sender.clone()},
+                message:Message { images:vec![],id:message.id.clone(),source:Source{kind:SourceKind::Agent,id:sender.clone()},
                     event_type:"message".into(),delivery:Delivery::AfterTurn,text:message.content.clone()},
                 view:None,semantic_sha256:String::new()};
             envelope.semantic_sha256=envelope.digest();envelope.validate()?;Ok(envelope)

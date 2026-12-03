@@ -85,14 +85,18 @@ const browser = Object.freeze({
   docs: topic => call("docs", topic === undefined ? {} : { topic }),
   status: requestId => call("status", { requestId }),
   list: options => call("list", { title: options?.title ?? activeRun?.title }),
+  identities: () => call("identities", {}),
   open: async (url, options) => {
-    const result = await call("open", { title: options?.title ?? activeRun?.title, url, ...(options?.snapshot ? { snapshot: true } : {}) });
+    const result = await call("open", { title: options?.title ?? activeRun?.title, url,
+      ...(options?.identity === undefined ? {} : { identity: options.identity }),
+      ...(options?.snapshot ? { snapshot: true } : {}) });
     const guestId = result?.tab?.guestId ?? result?.[0]?.tab?.guestId;
     return Object.assign(new Tab(guestId, options?.title), { opened: result });
   },
   claim: async (reason, options) => {
     const result = await call("claim", { title: options?.title ?? activeRun?.title, reason, ...(options?.urlHint ? { urlHint: options.urlHint } : {}) });
-    return result?.claimed ? Object.assign(new Tab(result.guestId, options?.title), { claimed: result }) : result;
+    const guestId = result?.kind === "tabs.claim" ? result.tab?.guestId : (result?.claimed ? result.guestId : undefined);
+    return guestId ? Object.assign(new Tab(guestId, options?.title), { claimed: result }) : result;
   },
   tab: (guestId, options) => new Tab(guestId, options?.title),
 });

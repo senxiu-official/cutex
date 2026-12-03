@@ -189,6 +189,7 @@ pub(super) fn dispatch(
     validate_receipt(&result, cutex_session_id)?;
     super::session_cache_lifecycle::forget(cutex_session_id);
     super::attachments::remove_session_attachments(cutex_session_id);
+    super::owner_images::remove_session(cutex_session_id).map_err(post_operation_persistence_error)?;
     append_deleted_event(event_repository, cutex_session_id, session, request, &result, false)?;
     Ok(result)
 }
@@ -227,6 +228,7 @@ pub(super) fn dispatch_retire(
                 validate_receipt(&result, cutex_session_id)?;
                 super::session_cache_lifecycle::forget(cutex_session_id);
                 super::attachments::remove_session_attachments(cutex_session_id);
+                super::owner_images::remove_session(cutex_session_id).map_err(post_operation_persistence_error)?;
                 append_deleted_event(event_repository, cutex_session_id, session, request, &result, true)?;
                 return Ok(result);
             }

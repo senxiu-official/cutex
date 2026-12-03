@@ -152,6 +152,22 @@ pub fn bind(key: &Key<'_>, binding: &Binding) -> Result<Binding> {
     let root = crate::config::paths::runtime_dir().map_err(|_| PinError::Unavailable)?;
     bind_at(&root, key, binding)
 }
+/// An existing outbox already owns its immutable destination. A private preview
+/// may have retained its contact restriction only on the original target pin.
+pub(crate) fn pinned_delegate_grant(caller: &str, action: &str, peer: &str, target: &str) -> Result<Option<String>> {
+    let root = crate::config::paths::runtime_dir().map_err(|_| PinError::Unavailable)?;
+    let Some(db) = open(&root,false)? else {return Ok(None)};
+    let encoded: Option<String> = sql(db.query_row("SELECT binding_json FROM name_target_pins WHERE caller=?1 AND tool='agent_delegate' AND action=?2",
+        params![caller,action],|row|row.get(0)).optional())?;
+    let Some(encoded)=encoded else {return Ok(None)};
+    let binding: Binding=serde_json::from_str(&encoded).map_err(|_|PinError::Corrupt)?;
+    let Some(grant)=binding.detail.get("mentionGrantId") else {return Ok(None)};
+    if binding.peer_id.as_deref()!=Some(peer) || binding.cutex_session_id!=target {
+        return Err(PinError::Conflict);
+    }
+    Ok(Some(grant.as_str().filter(|id|!id.is_empty()).ok_or(PinError::Corrupt)?.to_owned()))
+}
+
 pub fn lookup_at(root: &Path, key: &Key<'_>) -> Result<Option<Binding>> {
     if !key_valid(key) {
         return Err(PinError::Invalid);

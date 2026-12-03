@@ -47,7 +47,7 @@ fn visit_keys(
 // revision-checked edits, preparing and creating have no revision to prevent
 // an old client retry from creating a second object. Create and bind each
 // occupy at most one permanent receipt per assistant.
-fn trim_history(tx: &Transaction<'_>, assistant: &str, owner_action: bool) -> Result<()> {
+pub(super) fn trim_history(tx: &Transaction<'_>, assistant: &str, owner_action: bool) -> Result<()> {
     let cutoff: Option<i64> = tx
         .query_row(
             "SELECT seq FROM pa_audit WHERE assistant=?1 AND owner_action=?2 ORDER BY seq DESC LIMIT 1 OFFSET ?3",
@@ -65,14 +65,20 @@ fn trim_history(tx: &Transaction<'_>, assistant: &str, owner_action: bool) -> Re
              AND pa_requests.id=json_extract(a.detail,'$.requestId')",
         params![assistant, cutoff, owner_action],
     )?;
+    // The runtime settlement path must retain the canonical configuration
+    // receipt and its before image for as long as this transition owns the row.
     tx.execute(
         "DELETE FROM pa_actions WHERE (actor,action) IN
              (SELECT actor,action FROM pa_audit WHERE assistant=?1 AND seq<=?2
-                 AND owner_action=?3 AND verb NOT IN ('create','bind'))",
+                 AND owner_action=?3 AND verb NOT IN ('create','bind','runtimeComplete')
+                 AND NOT (verb='configure' AND action IS
+                     (SELECT json_extract(body,'$.runtimeTransition.action') FROM pa_assistants WHERE id=?1)))",
         params![assistant, cutoff, owner_action],
     )?;
     tx.execute(
-        "DELETE FROM pa_audit WHERE assistant=?1 AND seq<=?2 AND owner_action=?3",
+        "DELETE FROM pa_audit WHERE assistant=?1 AND seq<=?2 AND owner_action=?3
+         AND NOT (verb='configure' AND action IS
+             (SELECT json_extract(body,'$.runtimeTransition.action') FROM pa_assistants WHERE id=?1))",
         params![assistant, cutoff, owner_action],
     )?;
     Ok(())
@@ -84,6 +90,13 @@ pub struct Store {
     publish_host_events: bool,
 }
 impl Store {
+    pub(super) fn root(&self) -> &Path { &self.root }
+    pub(crate) fn publish_events(&self) -> bool { self.publish_host_events }
+    pub(super) fn publish_brief_changed(&self, id: &str) {
+        if self.publish_host_events {
+            crate::management::v2::documents::publish_host_event(super::CHANGED_EVENT, json!({"assistantId":id,"areas":["brief"]}));
+        }
+    }
     pub fn default_root() -> Result<PathBuf> {
         Ok(crate::config::paths::runtime_dir()?.join("personal-assistants"))
     }
@@ -99,7 +112,29 @@ impl Store {
             publish_host_events: false,
         };
         let mut conn = store.connection()?;
+        conn.execute_batch(super::project_scope::SCHEMA)?;
+        conn.execute_batch(super::project_contacts::SCHEMA)?;
+        conn.execute_batch(super::communications::SCHEMA)?;
+        conn.execute_batch(super::owner_rule_edits::SCHEMA)?;
+        conn.execute_batch(super::crosshost_outbox::SCHEMA)?;
+        conn.execute_batch(super::crosshost_requests::SCHEMA)?;
+        super::lifecycle::install_schema(&conn)?;
+        super::owner_settings::install_schema(&conn)?;
+        super::owner_instruction::install_schema(&conn)?;
+        super::project_admin::creation::install_schema(&conn)?;
+        conn.execute_batch(super::recurring_health::SCHEMA)?;
+        conn.execute_batch(super::brief_submission::SCHEMA)?;
+        conn.execute_batch(super::calendar_subscription::SCHEMA)?;
+        if !conn.table_exists(None, "pa_notice_data")? {
+            conn.execute_batch(super::request_notice::NOTICE_DATA_SCHEMA)?;
+        }
         if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 4 {
+            if conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('pa_requests_stop_recipient','pa_requests_stop_unassigned')",[],|r|r.get::<_,i64>(0))? != 2 {
+                conn.execute_batch(super::request_stop::INDEX)?;
+            }
+            if !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pa_requests_passive_pending')", [], |r|r.get::<_,bool>(0))? {
+                conn.execute_batch(super::request_staleness::INDEX)?;
+            }
             if !conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pa_closed_schedule')",
                 [],
@@ -137,6 +172,8 @@ impl Store {
             tx.execute_batch(include_str!("schema-v4.sql"))?;
         }
         tx.execute_batch(CLOSED_SCHEDULE_INDEX)?;
+        tx.execute_batch(super::request_staleness::INDEX)?;
+        tx.execute_batch(super::request_stop::INDEX)?;
         tx.commit()?;
         Ok(store)
     }
@@ -175,9 +212,12 @@ impl Store {
         }
         Ok(count)
     }
-    fn read_only(root: &Path) -> Result<Connection> {
+    pub(super) fn read_only(root: &Path) -> Result<Connection> {
         let conn =
-            Connection::open_with_flags(root.join(DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Connection::open_with_flags(
+                root.join(DB),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )?;
         conn.busy_timeout(std::time::Duration::ZERO)?;
         Ok(conn)
     }
@@ -282,6 +322,12 @@ impl Store {
             return Ok(serde_json::from_value(value)?);
         }
         let (assistant, reply, details) = change(&tx)?;
+        // This gate is in the same transaction as every owner mutation. Work
+        // already accepted by a Director and explicit cancellations may finish.
+        // Project-rule rollback checks for Active or Archived inside its transaction.
+        if !matches!(verb, "create" | "directorResponse" | "cancel" | "requestStopReceipt" | "projectRulesRollback") {
+            super::lifecycle::ensure_configurable(&tx, &assistant)?;
+        }
         tx.execute(
             "INSERT INTO pa_actions(actor,action,digest,reply) VALUES (?1,?2,?3,?4)",
             params![actor, action, digest, serde_json::to_string(&reply)?],
@@ -296,14 +342,30 @@ impl Store {
         if self.publish_host_events {
             // Only new commits invalidate owner views. Event replay carries identifiers only.
             let area = match verb {
-                "create" | "bind" | "configure" => "assistant",
+                "create" | "bind" | "configure" | "runtimeComplete" => "assistant",
                 "memoryWrite" => "notes",
+                "scopeRules" => "assistant",
+                "briefSchedule" | "briefWrite" => "brief",
+                "reminderCreate" => "agenda",
+                "projectScope" => "projectScope",
+                "projectRules" | "projectRulesRollback" => "projectRules",
                 "calendarSnapshot" => "calendar",
+                "communication_policy" | "communication_send" | "communication_respond" | "director_contact" => "communications",
                 _ => "requests",
             };
             let mut event = json!({"assistantId":assistant, "areas":[area,"audit"]});
+            if verb == "projectRulesRollback" {
+                event["areas"] = json!([area,"assistant","requests","agenda","audit","selfActions"]);
+            } else if matches!(verb, "projectScope" | "projectRules" | "configure" | "scopeRules") {
+                event["areas"] = if area=="assistant" {json!(["assistant","nameSync","requests","agenda","audit"])}else{json!([area,"assistant","requests","agenda","audit"])};
+            } else if matches!(verb, "calendarSnapshot" | "briefSchedule") {
+                event["areas"] = json!([area,"agenda","audit"]);
+            }
             if let Some(request) = details.get("requestId") {
                 event["requestId"] = request.clone();
+                if let Ok(revision) = super::communications::revision(&conn,&assistant) {
+                    super::communications::event(self,&assistant,revision);
+                }
             }
             crate::management::v2::documents::publish_host_event(super::CHANGED_EVENT, event);
         }
@@ -318,13 +380,58 @@ impl Store {
             .ok_or_else(|| fault("assistant_not_found"))?;
         Ok(serde_json::from_str(&data)?)
     }
-    fn save(tx: &Transaction<'_>, row: &Assistant) -> Result<()> {
+    pub(super) fn save(tx: &Transaction<'_>, row: &Assistant) -> Result<()> {
         tx.execute(
             "INSERT INTO pa_assistants(id,session,body) VALUES(?1,?2,?3)
             ON CONFLICT(id) DO UPDATE SET session=excluded.session, body=excluded.body",
             params![row.id, row.session_id, serde_json::to_string(row)?],
         )?;
         Ok(())
+    }
+
+    pub(super) fn runtime_configuration_audit(
+        tx: &Transaction<'_>,
+        assistant: &str,
+        actor: &str,
+        action: &str,
+        revision: u64,
+        policy: &super::runtime_policy::AgentRuntime,
+    ) -> Result<(Assistant, Assistant)> {
+        let (digest, reply, detail): (String, String, String) = tx
+            .query_row(
+                "SELECT p.digest,p.reply,a.detail FROM pa_actions p JOIN pa_audit a ON (a.actor,a.action)=(p.actor,p.action) WHERE p.actor=?1 AND p.action=?2 AND a.assistant=?3 AND a.verb='configure'",
+                params![actor, action, assistant],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| fault("action_conflict"))?;
+        let change = Update::Runtime { policy: policy.clone() };
+        let expected = crate::approvals::request_digest(
+            &json!(["configure", (assistant, revision, change)]),
+        );
+        let detail: Value = serde_json::from_str(&detail)?;
+        let after: Value = serde_json::from_str(&reply)?;
+        require(
+            digest == expected && after == detail["after"],
+            "action_conflict",
+        )?;
+        Ok((
+            serde_json::from_value(detail["before"].clone())?,
+            serde_json::from_value(after)?,
+        ))
+    }
+
+    pub(super) fn audit_owner_runtime_cancellation(
+        tx: &Transaction<'_>,
+        assistant: &str,
+        action: &str,
+        detail: &Value,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO pa_audit(assistant,actor,action,verb,at,detail) VALUES (?1,'owner',?2,'cancel',?3,?4)",
+            params![assistant, action, crate::management::instance::now_utc(), serde_json::to_string(detail)?],
+        )?;
+        trim_history(tx, assistant, true)
     }
     pub fn get(&self, id: &str) -> Result<Assistant> {
         Self::read(&self.connection()?, id)
@@ -347,6 +454,18 @@ impl Store {
             .optional()?
             .ok_or_else(|| fault("assistant_required"))?;
         Self::read(conn, &id)
+    }
+    pub fn for_coordination_project(&self, project: &str) -> Result<Option<Assistant>> {
+        let conn=self.connection()?;
+        let mut query=conn.prepare("SELECT body FROM pa_assistants WHERE json_extract(body,'$.coordinationProjectId')=?1 LIMIT 2")?;
+        let rows=query.query_map([project],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        require(rows.len()<=1,"binding_conflict")?;
+        rows.first().map(|s|serde_json::from_str(s).map_err(Into::into)).transpose()
+    }
+    /// Tool discovery reads the existing binding without running store migrations.
+    pub(crate) fn bound_session_for_listing(session: &str) -> Result<Assistant> {
+        let conn = Self::read_only(&Self::default_root()?)?;
+        Self::by_session(&conn, session)
     }
     pub fn for_session(&self, session: &str) -> Result<Assistant> {
         Self::by_session(&self.connection()?, session)
@@ -372,13 +491,45 @@ impl Store {
         cfg: Config,
         validate: impl FnOnce(&Config) -> Result<()>,
     ) -> Result<Assistant> {
+        self.begin_runtime(actor, action, cfg, None, None, None, validate)
+    }
+    pub fn begin_agent(
+        &self, actor: &str, action: &str, cfg: Config,
+        mode: Option<super::runtime_policy::PermissionMode>,
+        validate: impl FnOnce(&Config) -> Result<()>,
+    ) -> Result<Assistant> {
+        self.begin_agent_with_rules(actor,action,cfg,mode,None,validate)
+    }
+    pub fn begin_agent_with_rules(
+        &self, actor:&str, action:&str, cfg:Config,
+        mode:Option<super::runtime_policy::PermissionMode>,
+        approval_rules:Option<super::creation_rules::Choices>,
+        validate:impl FnOnce(&Config)->Result<()>,
+    )->Result<Assistant> {
+        self.begin_runtime(actor, action, cfg,
+            Some(super::runtime_policy::AgentRuntime::new(mode.unwrap_or_default())), mode, approval_rules, validate)
+    }
+    fn begin_runtime(
+        &self, actor: &str, action: &str, cfg: Config,
+        runtime_policy: Option<super::runtime_policy::AgentRuntime>,
+        requested_mode: Option<super::runtime_policy::PermissionMode>,
+        requested_rules: Option<super::creation_rules::Choices>,
+        validate: impl FnOnce(&Config) -> Result<()>,
+    ) -> Result<Assistant> {
         cfg.validate()?;
         // Stable r295 creation digest. The qualified local IDs are derived from these fields.
-        let original = json!({"name":cfg.name,"profile":cfg.profile,"homeInstanceId":cfg.home_instance_id,"projectIds":cfg.project_ids});
+        let mut original = json!({"name":cfg.name,"profile":cfg.profile,"homeInstanceId":cfg.home_instance_id,"projectIds":cfg.project_ids});
+        // Omitted mode preserves the historical action digest. A replay of an
+        // old receipt stays legacy; only a new owner creation opts into Agent.
+        if let Some(mode) = requested_mode { original["permissionMode"] = json!(mode); }
+        if let Some(rules)=&requested_rules { original["approvalRules"]=json!(rules); }
+        let choices=super::creation_rules::resolved(requested_rules.as_ref())?;
         self.action(actor, action, "create", &original, |tx| {
             validate(&cfg)?;
+            let mut cfg=cfg.clone();cfg.name=cfg.name.trim().into();
             let id = id("pa");
             let coordination_project_id = format!("{id}-home");
+            let scope_rules=runtime_policy.as_ref().map(|_|super::creation_rules::initial_roles());
             let row = Assistant {
                 coordination_project_ref: Some(cfg.project_ref(&coordination_project_id)),
                 coordination_project_id,
@@ -389,9 +540,21 @@ impl Store {
                 scope_revisions: Vec::new(),
                 session_id: None,
                 enabled: true,
+                runtime_policy,
+                runtime_transition: None,
+                scope_rules,
+                brief: None,
+                project_scope: None,
+                project_rules: None,
+                project_creation: None,
+                auto_confirm_project_role_changes: false,
+                standalone_agents: None,
+                profile_access: None,
             };
             Self::save(tx, &row)?;
-            Ok((id, row, json!({"state":"provisioning"})))
+            if row.runtime_policy.is_some() {super::creation_rules::save_plan(tx,&id,&choices)?;}
+            let detail=json!({"state":"provisioning","defaultProjectRole":row.scope_rules.as_ref().map(|_|super::phase1::Role::Coordinate)});
+            Ok((id, row, detail))
         })
     }
     pub fn bind(&self, id: &str, session: &str) -> Result<Assistant> {
@@ -413,6 +576,7 @@ impl Store {
                 row.session_id = Some(session.into());
                 row.revision += 1;
                 Self::save(tx, &row)?;
+                super::creation_rules::forget_plan(tx,id)?;
                 Ok((id.into(), row, json!({"sessionId":session})))
             },
         )?;
@@ -447,35 +611,15 @@ impl Store {
         change: &Update,
         validate: impl FnOnce(&Config) -> Result<()>,
     ) -> Result<Assistant> {
-        if matches!(change, Update::Grants { grants } if grants.full_owner) {
-            return Err(fault("full_owner_native_confirmation_required"));
-        }
-        let row = self.action(actor, action, "configure", &(id, revision, change), |tx| {
-            let mut row = Self::read(tx, id)?;
-            require(row.revision == revision, "revision_conflict")?;
-            require(
-                row.session_id.is_some() || matches!(change, Update::Enabled { .. }),
-                "provisioning_in_progress",
-            )?;
-            let prior = row.clone();
-            change.apply(&mut row)?;
-            row.config.validate()?;
-            validate(&row.config)?;
-            if let Some(session) = row.session_id.as_deref() {
-                if prior.enabled && !row.enabled {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO pa_reminder_cancellations(session) VALUES(?1)",
-                        [session],
-                    )?;
-                } else if !prior.enabled && row.enabled {
-                    Self::finish_reminder_cancellation(tx, session)?;
-                }
-            }
-            row.revision += 1;
-            row.track_scope_change(&prior);
-            Self::save(tx, &row)?;
-            Ok((id.into(), row.clone(), json!({"before":prior,"after":row})))
-        })?;
+        self.configure_named(actor,id,action,revision,change,None,validate)
+    }
+
+    pub(crate) fn configure_named(
+        &self,actor:&str,id:&str,action:&str,revision:u64,change:&Update,
+        intent:Option<&super::naming::RenameIntent>,
+        validate:impl FnOnce(&Config)->Result<()>,
+    )->Result<Assistant> {
+        let row = self.prepare_configuration(actor, id, action, revision, change, intent, validate, |_| Ok(()))?;
         if matches!(change, Update::Enabled { enabled: false }) {
             if let Some(session) = row.session_id.as_deref() {
                 // Disable is durable even if the alarm file is busy. The worker
@@ -487,7 +631,92 @@ impl Store {
                 }
             }
         }
+        if let Update::Runtime {policy}=change {
+            let pending_action=row.runtime_transition.as_ref().map_or(action,|t|t.action.as_str());
+            return self.complete_runtime_with(actor,id,pending_action,policy,super::runtime_policy::apply_owner_settings);
+        }
         Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_configuration(
+        &self, actor: &str, id: &str, action: &str, revision: u64, change: &Update,
+        intent: Option<&super::naming::RenameIntent>, validate: impl FnOnce(&Config) -> Result<()>,
+        authorize_first: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    ) -> Result<Assistant> {
+        if matches!(change, Update::Grants { grants } if grants.full_owner) {
+            return Err(fault("full_owner_native_confirmation_required"));
+        }
+        self.action(actor, action, "configure", &(id, revision, change), |tx| {
+            authorize_first(tx)?;
+            super::lifecycle::ensure_configurable(tx,id)?;
+            let mut row = Self::read(tx, id)?;
+            require(row.revision == revision, "revision_conflict")?;
+            require(
+                row.session_id.is_some() || matches!(change, Update::Enabled { .. }),
+                "provisioning_in_progress",
+            )?;
+            let prior = row.clone();
+            if let Some(transition)=&prior.runtime_transition {
+                if matches!(change,Update::Runtime{policy} if prior.runtime_policy.as_ref()==Some(policy)) {
+                    return Ok((id.into(),prior.clone(),json!({"resumesRuntimeAction":transition.action})));
+                }
+                require(matches!(change,Update::Enabled{enabled:false}),"assistant_runtime_migration_pending")?;
+            }
+            change.apply(&mut row)?;
+            if prior.project_rules.is_some() {
+                require(row.config.project_ids == prior.config.project_ids, "project_rules_upgrade_required")?;
+            }
+            if prior.project_scope.is_some() {
+                require(row.config.project_ids==prior.config.project_ids,"project_scope_rules_required")?;
+                let mut checked=row.config.clone();checked.project_ids.clear();checked.validate()?;
+            } else {row.config.validate()?;}
+            validate(&row.config)?;
+            if let Update::Runtime { policy } = change {
+                policy.validate()?;
+                super::runtime_policy::validate_owner_settings(&prior)?;
+                row.runtime_transition=Some(super::runtime_policy::RuntimeTransition{action:action.into(),from_legacy:prior.runtime_policy.is_none()});
+            }
+            if let Some(session) = row.session_id.as_deref() {
+                if prior.enabled && !row.enabled {
+                    if let Some(brief)=row.brief.as_mut() {brief.pending=None;}
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pa_reminder_cancellations(session) VALUES(?1)",
+                        [session],
+                    )?;
+                } else if !prior.enabled && row.enabled {
+                    Self::finish_reminder_cancellation(tx, session)?;
+                }
+            }
+            row.revision += 1;
+            row.track_scope_change(&prior);
+            Self::save(tx, &row)?;
+            if let Some(intent)=intent {super::naming_host::save_prepared(tx,intent)?;}
+            Ok((id.into(), row.clone(), json!({"before":prior,"after":row})))
+        })
+    }
+
+    pub(super) fn complete_runtime_with(&self,actor:&str,id:&str,action:&str,policy:&super::runtime_policy::AgentRuntime,apply:impl FnOnce(&Assistant,&super::runtime_policy::AgentRuntime)->Result<()>) -> Result<Assistant> {
+        self.complete_runtime_with_tx(actor, id, action, policy, |tx, row, policy| {
+            require(!super::self_runtime::owns_transition(tx, action)?, "assistant_runtime_migration_pending")?;
+            apply(row, policy)
+        })
+    }
+
+    pub(super) fn complete_runtime_with_tx(
+        &self, actor: &str, id: &str, action: &str, policy: &super::runtime_policy::AgentRuntime,
+        apply: impl FnOnce(&Transaction<'_>, &Assistant, &super::runtime_policy::AgentRuntime) -> Result<()>,
+    ) -> Result<Assistant> {
+        let completion=format!("runtime-complete-{}",crate::approvals::request_digest(&json!([actor,action])));
+        self.action(actor,&completion,"runtimeComplete",&(id,action,policy),|tx| {
+            super::lifecycle::ensure_configurable(tx,id)?;
+            let mut row=Self::read(tx,id)?;
+            require(row.runtime_policy.as_ref()==Some(policy) && row.runtime_transition.as_ref().is_some_and(|t|t.action==action),"assistant_runtime_migration_pending")?;
+            apply(tx,&row,policy)?;
+            row.runtime_transition=None;
+            Self::save(tx,&row)?;
+            Ok((id.into(),row,json!({"configurationAction":action})))
+        })
     }
 
     fn finish_reminder_cancellation(tx: &Transaction<'_>, session: &str) -> Result<()> {
@@ -528,27 +757,8 @@ impl Store {
             s.validate()?;
         }
         self.action("owner", action, "calendarSnapshot", &(id, revision, snapshot), |tx| {
-            Self::read(tx, id)?;
             let prior = calendar_info(tx, id)?;
-            require(prior["revision"] == revision, "revision_conflict")?;
-            let next = revision.checked_add(1).ok_or_else(|| fault("revision_conflict"))?;
-            tx.execute(
-                "INSERT INTO pa_calendar_sources(assistant,revision,source,observed_at) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(assistant) DO UPDATE SET revision=excluded.revision,
-                    source=excluded.source,observed_at=excluded.observed_at",
-                params![id, i64::try_from(next)?, snapshot.map(|s| &s.source), snapshot.map(|s| s.observed_at.to_rfc3339())],
-            )?;
-            tx.execute("DELETE FROM pa_calendar_events WHERE assistant=?1", [id])?;
-            if let Some(snapshot) = snapshot {
-                let mut insert = tx.prepare(
-                    "INSERT INTO pa_calendar_events(assistant,event_id,start_ms,end_ms,body) VALUES(?1,?2,?3,?4,?5)",
-                )?;
-                for event in &snapshot.events {
-                    insert.execute(params![id, event.id, event.starts_at.timestamp_millis(),
-                        event.ends_at.timestamp_millis(), serde_json::to_string(event)?])?;
-                }
-            }
-            let current = calendar_info(tx, id)?;
+            let current = super::self_local::calendar_in(tx, id, revision, snapshot)?;
             let audit = json!({"before":prior,"after":current,"eventCount":snapshot.map_or(0,|s|s.events.len())});
             Ok((id.into(), current, audit))
         })
@@ -632,6 +842,17 @@ impl Store {
             |r| { let project=r.get::<_,String>(2)?; Ok(json!({"assistantId":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"projectId":project,"projectRef":row.config.project_ref(&project)})) })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+    pub(super) fn completed_director_runtime(&self, actor: &str, action: &str) -> Result<Option<Value>> {
+        let prior: Option<String> = self.connection()?.query_row(
+            "SELECT p.reply
+             FROM pa_actions p JOIN pa_audit a USING(actor,action)
+             WHERE p.actor=?1 AND p.action=?2 AND a.verb='directorRuntimeResult'",
+            params![actor, action],
+            |row| row.get(0),
+        ).optional()?;
+        prior.map(|reply| serde_json::from_str(&reply).map_err(Into::into)).transpose()
+    }
+
     pub fn audit(&self, id: &str, before: i64, limit: usize) -> Result<Vec<Value>> {
         require((1..=100).contains(&limit), "invalid_limit")?;
         let conn = self.connection()?;
@@ -662,20 +883,44 @@ impl Store {
         now: i64,
         mut send: impl FnMut(&str, &str, &str) -> Result<()>,
     ) -> Result<()> {
+        self.deliver_notices_with_data_at(now, |id, to, message, _| send(id, to, message))
+    }
+
+    pub(super) fn deliver_notices_with_data(
+        &self,
+        send: impl FnMut(&str, &str, &str, Option<&Value>) -> Result<()>,
+    ) -> Result<()> {
+        self.deliver_notices_with_data_at(chrono::Utc::now().timestamp(), send)
+    }
+
+    fn deliver_notices_with_data_at(
+        &self,
+        now: i64,
+        mut send: impl FnMut(&str, &str, &str, Option<&Value>) -> Result<()>,
+    ) -> Result<()> {
         let conn = self.connection()?;
         let rows = {
-            let mut query =
-                conn.prepare("SELECT id,recipient,message,attempts FROM pa_notices WHERE retry_at<=?1 ORDER BY retry_at,seq LIMIT 32")?;
+            let mut query = conn.prepare(
+                "SELECT n.id,n.recipient,n.message,n.attempts,d.body
+                 FROM pa_notices n LEFT JOIN pa_notice_data d ON d.notice=n.id
+                 WHERE n.retry_at<=?1 ORDER BY n.retry_at,n.seq LIMIT 32",
+            )?;
             let mut rows = query.query([now])?;
-            let mut page = Vec::<(String, String, String, u32)>::new();
+            let mut page = Vec::<(String, String, String, u32, Option<String>)>::new();
             while let Some(r) = rows.next()? {
-                page.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+                page.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
             }
             page
         };
-        for (id, recipient, message, attempts) in rows {
+        for (id, recipient, message, attempts, data) in rows {
             // set_system_notice deduplicates by this durable transition id, including after a crash.
-            match send(&id, &recipient, &message) {
+            match data.as_deref().map(serde_json::from_str).transpose().map_err(anyhow::Error::from)
+                .and_then(|data: Option<Value>| {
+                    if super::request_notice::still_deliverable(self, &id, &recipient, &message)? {
+                        send(&id, &recipient, &message, data.as_ref())?;
+                    }
+                    Ok(())
+                }) {
                 Ok(()) => {
                     conn.execute("DELETE FROM pa_notices WHERE id=?1", [id])?;
                 }
@@ -703,7 +948,7 @@ impl Store {
     }
 }
 
-fn calendar_info(conn: &Connection, id: &str) -> Result<Value> {
+pub(super) fn calendar_info(conn: &Connection, id: &str) -> Result<Value> {
     let (rev, source, at) = conn
         .query_row(
             "SELECT revision,source,observed_at FROM pa_calendar_sources WHERE assistant=?1",
@@ -726,6 +971,8 @@ fn calendar_info(conn: &Connection, id: &str) -> Result<Value> {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Update {
+    Name { name: String },
+    Runtime { policy: super::runtime_policy::AgentRuntime },
     Settings {
         name: String,
         #[serde(rename = "projectIds")]
@@ -739,6 +986,19 @@ pub enum Update {
     Grants {
         grants: Grants,
     },
+    ProjectCreation {
+        policy: super::project_admin::ProjectCreationPolicyInput,
+    },
+    ProjectRoles {
+        #[serde(rename = "autoConfirm")]
+        auto_confirm: bool,
+    },
+    StandaloneAgents {
+        policy: super::standalone::Policy,
+    },
+    ProfileAccess {
+        policy: super::profile_access::PolicyInput,
+    },
     Enabled {
         enabled: bool,
     },
@@ -746,8 +1006,10 @@ pub enum Update {
 impl Update {
     fn apply(&self, row: &mut Assistant) -> Result<()> {
         match self {
+            Self::Runtime { policy } => row.runtime_policy = Some(policy.clone()),
+            Self::Name {name} => row.config.name=name.trim().into(),
             Self::Settings { name, project_ids } => {
-                row.config.name.clone_from(name);
+                row.config.name=name.trim().into();
                 row.config.project_ids.clone_from(project_ids);
             }
             Self::ScopedSettings { name, project_refs } => {
@@ -757,11 +1019,18 @@ impl Update {
                         .all(|r| r.instance_id == row.config.home_instance_id),
                     "destination_scope_required",
                 )?;
-                row.config.name.clone_from(name);
+                row.config.name=name.trim().into();
                 row.config.project_ids =
                     project_refs.iter().map(|r| r.project_id.clone()).collect();
             }
             Self::Grants { grants } => row.grants.clone_from(grants),
+            Self::ProjectCreation { policy } => row.project_creation = Some(policy.canonicalized()?),
+            Self::ProjectRoles { auto_confirm } => row.auto_confirm_project_role_changes = *auto_confirm,
+            Self::StandaloneAgents { policy } => {
+                policy.validate()?;
+                row.standalone_agents = Some(policy.clone());
+            }
+            Self::ProfileAccess { policy } => row.profile_access = Some(policy.snapshot()?),
             Self::Enabled { enabled } => row.enabled = *enabled,
         }
         Ok(())

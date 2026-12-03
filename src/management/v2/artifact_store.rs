@@ -291,6 +291,10 @@ fn list_restricted(host: &dyn ArtifactHost, store: &ArtifactStore, params: &Hash
             (None, restrict) => restrict,
         },
         q: non_empty(params, "q"),
+        view: non_empty(params, "view"),
+        audience: non_empty(params, "audience"),
+        purpose: non_empty(params, "purpose"),
+        file_kind: non_empty(params, "fileKind"),
         kind,
         producer: non_empty(params, "producer"),
         publisher: non_empty(params, "publisher"),
@@ -351,7 +355,7 @@ fn content(store: &ArtifactStore, id: &str, which: Which, params: &HashMap<Strin
         super::host_files::refuse_root_credential_file(&path)
             .map_err(|denied|error(denied.status,denied.code,denied.message))?;
     }
-    let (bytes, total) = crate::artifacts::read::window(&path, offset, max_bytes).map_err(|read_error| unavailable(read_error))?;
+    let (bytes, total) = crate::artifacts::read::window_for_version(&path, offset, max_bytes, &version).map_err(|read_error| unavailable(read_error))?;
     let more = offset + (bytes.len() as u64) < total;
     value["totalBytes"] = json!(total);
     let text = crate::artifacts::paths::is_text_media(&version.media_type)
@@ -462,6 +466,8 @@ fn publish(host: &dyn ArtifactHost, store: &ArtifactStore, body: &[u8], now: Dat
         name: Option<String>,
         #[serde(default)]
         kind: Option<String>,
+        audience: Option<String>,
+        purpose: Option<String>,
         #[serde(default)]
         note: Option<String>,
     }
@@ -493,7 +499,21 @@ fn publish(host: &dyn ArtifactHost, store: &ArtifactStore, body: &[u8], now: Dat
     }
     let digest = crate::approvals::request_digest(&fingerprint);
     match store.replay(OWNER, request_id, &digest).map_err(unavailable_any)? {
-        Ok(Some(result)) => return Ok(result),
+        Ok(Some(mut result)) => {
+            // Old receipts retain the result at publish time even after deletion or later edits.
+            let summary = &mut result["artifact"];
+            if summary.get("audience").is_none() {
+                let latest = &summary["latest"];
+                let format = crate::artifacts::paths::file_kind(
+                    latest["mediaType"].as_str().unwrap_or_default(),
+                    latest["sourcePath"].as_str().unwrap_or_default(),
+                );
+                summary["audience"] = json!("team");
+                summary["purpose"] = Value::Null;
+                summary["fileKind"] = json!(format);
+            }
+            return Ok(result);
+        }
         Err(()) => return Err(error(409, "idempotency_conflict", "this requestId was used for a different request")),
         Ok(None) => {}
     }
@@ -502,9 +522,12 @@ fn publish(host: &dyn ArtifactHost, store: &ArtifactStore, body: &[u8], now: Dat
         path: body.path,
         base: Some(base.clone()),
         roots,
+        pa_workspace: None,
         name_bases: vec![base],
         name: body.name,
         kind: body.kind,
+        audience: body.audience,
+        purpose: body.purpose,
         note: body.note,
         producer: Producer::owner(),
     };
@@ -685,7 +708,7 @@ mod tests {
         host.projects.borrow_mut().insert("cutex.member".into(), "proj-a".into());
 
         // Owner publish (201), replay, conflict.
-        let request = json!({"requestId": "r-1", "project": "proj-a", "path": "reports/r.md", "note": "first"});
+        let request = json!({"requestId": "r-1", "project": "proj-a", "path": "reports/r.md", "note": "first", "purpose":"report"});
         assert_valid("artifacts", "publishRequest", &request);
         let (status, published) = call(&host, "POST", PATH, request.clone()).unwrap();
         assert_eq!(status, 201);
@@ -695,6 +718,19 @@ mod tests {
         assert_eq!(published["newVersion"], true);
         let id = published["artifact"]["artifactId"].as_str().unwrap().to_string();
         assert_eq!(published["markdown"], format!("[r.md v1](cutex:artifact/{id}@1)"));
+        assert_eq!(published["artifact"]["audience"], "owner");
+        assert_eq!(published["artifact"]["purpose"], "report");
+        assert_eq!(published["artifact"]["fileKind"], "document");
+        let mut old_receipt = published.clone();
+        for field in ["audience", "purpose", "fileKind"] {
+            old_receipt["artifact"].as_object_mut().unwrap().remove(field);
+        }
+        let old_payload = json!({"project":"proj-a","path":"reports/r.md"});
+        host.store().unwrap().remember(OWNER, "legacy-r", &crate::approvals::request_digest(&old_payload), &old_receipt, Utc::now()).unwrap();
+        let legacy = ok(&host, "POST", PATH, json!({"requestId":"legacy-r","project":"proj-a","path":"reports/r.md"}));
+        assert_valid("artifacts", "publishResponse", &legacy);
+        assert_eq!(legacy["artifact"]["audience"], "team");
+        assert_eq!(legacy["artifact"]["fileKind"], "document");
         assert_eq!(ok(&host, "POST", PATH, request.clone())["version"], published["version"], "replay");
         assert_eq!(fails(&host, "POST", PATH, json!({"requestId": "r-1", "project": "proj-a", "path": "fig.png"})).code, "idempotency_conflict");
         assert_eq!(host.methods(), vec![crate::artifacts::EVENT_PUBLISHED]);
@@ -737,7 +773,7 @@ mod tests {
         assert_eq!(fails(&host, "GET", &format!("{PATH}?project=a&session=b"), Value::Null).status, 400);
         assert_eq!(fails(&host, "GET", &format!("{PATH}?limit=0"), Value::Null).status, 400);
         assert_eq!(fails(&host, "GET", &format!("{PATH}?archived=maybe"), Value::Null).status, 400);
-        for query in ["sort=wrong", "order=wrong", "source=wrong"] {
+        for query in ["sort=wrong", "order=wrong", "source=wrong", "view=wrong", "audience=wrong", "fileKind=wrong", "purpose=wrong"] {
             assert_eq!(fails(&host, "GET", &format!("{PATH}?{query}"), Value::Null).status, 400);
         }
         let owner = ok(&host, "GET", &format!("{PATH}?publisher=owner&source=published&sort=name&order=asc"), Value::Null);

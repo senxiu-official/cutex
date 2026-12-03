@@ -3,7 +3,7 @@
 //! provenance, the store write, the quota notice and the events.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -23,10 +23,14 @@ pub struct PublishRequest {
     pub base: Option<PathBuf>,
     /// The file must be inside one of these.
     pub roots: Vec<PathBuf>,
+    /// Narrow PA-only workspace exception, supplied by the authenticated host.
+    pub pa_workspace: Option<paths::PrivateWorkspace>,
     /// Default names are relative to the first of these containing the file.
     pub name_bases: Vec<PathBuf>,
     pub name: Option<String>,
     pub kind: Option<String>,
+    pub audience: Option<String>,
+    pub purpose: Option<String>,
     pub note: Option<String>,
     pub producer: Producer,
 }
@@ -54,6 +58,7 @@ impl From<PathError> for PublishError {
         match error {
             PathError::Invalid(message) => Self::Invalid(message),
             PathError::Forbidden(message) => Self::Forbidden(message),
+            PathError::Busy(message) => Self::Store(anyhow::anyhow!(message)),
         }
     }
 }
@@ -70,8 +75,11 @@ impl From<StoreError> for PublishError {
 
 /// Stream a file's sha256.
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
+    hash_reader(&mut std::fs::File::open(path)?)
+}
+
+fn hash_reader(file: &mut std::fs::File) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
-    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
@@ -112,6 +120,47 @@ pub fn read_content(resolved: &Resolved, settings: &ArtifactSettings, hash_exter
         let _ = file.take(8192).read_to_end(&mut sample);
     }
     let after = std::fs::File::open(&resolved.path).and_then(|file| super::raw::SourceStamp::of(&file)).map_err(cannot)?;
+    if after != source_stamp || after.bytes != resolved.bytes || Some((after.modified_ns / 1_000_000) as i64) != resolved.mtime_ms {
+        return Err(PublishError::Invalid("the external source changed while publishing; retry".into()));
+    }
+    Ok((Content::External { sha256, bytes: resolved.bytes, source_stamp: Some(source_stamp) }, sample))
+}
+
+fn read_content_with_workspace(resolved: &Resolved, settings: &ArtifactSettings, hash_external: bool, workspace: Option<&paths::PrivateWorkspace>) -> Result<(Content, Vec<u8>), PublishError> {
+    let Some(workspace) = workspace.filter(|workspace| workspace.contains(&resolved.path)) else {
+        return read_content(resolved, settings, hash_external);
+    };
+    let cannot = |error: std::io::Error| PublishError::Invalid(format!("cannot read {}: {error}", resolved.display()));
+    let mut file = workspace.open_for_publish(&resolved.path)?;
+    let validate = |file: &std::fs::File| -> Result<(), PublishError> {
+        workspace.validate_file(file).map_err(|error| PublishError::Forbidden(error.to_string()))?;
+        Ok(())
+    };
+    let source_stamp = super::raw::SourceStamp::of(&file).map_err(cannot)?;
+    if resolved.bytes <= settings.max_blob_bytes {
+        let mut bytes = Vec::with_capacity(resolved.bytes as usize);
+        (&mut file)
+            .take(settings.max_blob_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(cannot)?;
+        if bytes.len() as u64 <= settings.max_blob_bytes {
+            validate(&file)?;
+            let sha256 = crate::asks::sha256_hex(&bytes);
+            let sample = bytes[..bytes.len().min(8192)].to_vec();
+            return Ok((Content::Blob { bytes, sha256 }, sample));
+        }
+    }
+    file.seek(SeekFrom::Start(0)).map_err(cannot)?;
+    let sha256 = if hash_external && resolved.bytes <= settings.hash_external_max_bytes {
+        Some(hash_reader(&mut file).map_err(cannot)?)
+    } else {
+        None
+    };
+    let mut sample = Vec::new();
+    file.seek(SeekFrom::Start(0)).map_err(cannot)?;
+    (&mut file).take(8192).read_to_end(&mut sample).map_err(cannot)?;
+    validate(&file)?;
+    let after = super::raw::SourceStamp::of(&file).map_err(cannot)?;
     if after != source_stamp || after.bytes != resolved.bytes || Some((after.modified_ns / 1_000_000) as i64) != resolved.mtime_ms {
         return Err(PublishError::Invalid("the external source changed while publishing; retry".into()));
     }
@@ -247,6 +296,11 @@ fn matches_head(root: &Path, file: &Path) -> bool {
 
 /// Validate and read a publish request into a [`NewVersion`].
 pub fn prepare(request: &PublishRequest, settings: &ArtifactSettings, git: &mut GitCache) -> Result<NewVersion, PublishError> {
+    for (label, value, allowed) in [("audience", &request.audience, super::AUDIENCES), ("purpose", &request.purpose, super::PURPOSES)] {
+        if value.as_deref().is_some_and(|v| !allowed.contains(&v)) {
+            return Err(PublishError::Invalid(format!("{label}: one of {}", allowed.join(", "))));
+        }
+    }
     if let Some(kind) = &request.kind {
         if !super::is_kind(kind) {
             return Err(PublishError::Invalid(format!("kind: one of {}", super::KINDS.join(", "))));
@@ -258,9 +312,12 @@ pub fn prepare(request: &PublishRequest, settings: &ArtifactSettings, git: &mut 
         ),
         None => None,
     };
-    let resolved = paths::resolve(&request.path, request.base.as_deref(), &request.roots)?;
+    if request.pa_workspace.as_ref().is_some_and(|workspace| !workspace.permits_producer(&request.producer)) {
+        return Err(PublishError::Forbidden("the private workspace belongs to a different producer".into()));
+    }
+    let resolved = paths::resolve_with_workspace(&request.path, request.base.as_deref(), &request.roots, request.pa_workspace.as_ref())?;
     let name = name.unwrap_or_else(|| paths::default_name(&resolved.path, &request.name_bases));
-    let (content, sample) = read_content(&resolved, settings, true)?;
+    let (content, sample) = read_content_with_workspace(&resolved, settings, true, request.pa_workspace.as_ref())?;
     let source_path = resolved.display();
     Ok(NewVersion {
         scope: request.scope.clone(),
@@ -268,6 +325,8 @@ pub fn prepare(request: &PublishRequest, settings: &ArtifactSettings, git: &mut 
         media_type: paths::media_type(&source_path, &name, &sample),
         name,
         kind: request.kind.clone(),
+        audience: request.audience.clone(),
+        purpose: request.purpose.clone(),
         content,
         source_path,
         source_mtime_ms: resolved.mtime_ms,
@@ -350,9 +409,12 @@ mod tests {
             path: path.into(),
             base: Some(workspace.to_path_buf()),
             roots: vec![workspace.to_path_buf()],
+            pa_workspace: None,
             name_bases: vec![workspace.to_path_buf()],
             name: None,
             kind: None,
+            audience: None,
+            purpose: None,
             note: Some(" first ".into()),
             producer: super::super::store::tests::agent("cutex.a"),
         }

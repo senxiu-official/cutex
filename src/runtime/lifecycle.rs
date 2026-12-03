@@ -240,7 +240,7 @@ pub fn finalize_session_online_launch(
                 resume_plan.codex_session_id
             )
         }
-        CutexSessionRuntimeBackend::Dsh | CutexSessionRuntimeBackend::Kimi | CutexSessionRuntimeBackend::ClaudeSubscription => {
+        CutexSessionRuntimeBackend::Dsh | CutexSessionRuntimeBackend::Kimi | CutexSessionRuntimeBackend::Antigravity | CutexSessionRuntimeBackend::ClaudeSubscription => {
             anyhow::bail!("Claude sessions use the Claude runtime controller, not Codex resume")
         }
         CutexSessionRuntimeBackend::Docker | CutexSessionRuntimeBackend::Future => {

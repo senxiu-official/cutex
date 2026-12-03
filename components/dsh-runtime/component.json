@@ -1,7 +1,7 @@
 {
   "schema": "cutex/component/v1",
   "name": "dsh-runtime",
-  "version": "dsh-r3",
+  "version": "dsh-r6",
   "platforms": [
     "linux-x64",
     "windows-x64"

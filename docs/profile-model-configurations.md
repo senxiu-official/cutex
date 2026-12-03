@@ -46,17 +46,17 @@ this profile's differences in `<profile dir>/model-overlay.json`
 
 - `overrides` hold only the editable `ModelInfo` keys (display_name, context
   and max context window, auto-compaction, effective context percent, input
-  modalities (vision), reasoning levels and default); `null` removes the key.
+  modalities (vision), reasoning levels and default, and visibility); `null`
+  removes the key.
   All other fields (instructions, tools, truncation, ...) follow upstream.
 - A named configuration is the live upstream base row plus its own overrides,
   so base metadata updates reach it.
 - `hidden`: an upstream entry this profile removed. Editing it shows it again.
 - Upstream = the complete native list, rows the native hides from pickers
   (`visibility: hide`) included. Visibility is a display property: a
-  configuration on a hidden base resolves and launches; `GET .../models` only
-  leaves hidden rows out of `models` (except the selected model), like the
-  native picker. Only a base that is really gone makes a configuration
-  unavailable.
+  configuration on a hidden base resolves and launches. `GET .../models`
+  includes these rows. The native picker excludes them by default.
+  Only a base that is really gone makes a configuration unavailable.
 - Effective list = upstream rows in upstream order with overrides applied and
   hidden entries left out, then the named configurations in overlay order. A
   model upstream adds appears without an edit.
@@ -86,8 +86,8 @@ this profile's differences in `<profile dir>/model-overlay.json`
   (`<profile dir>/model-overlay.lock`, cross-process: a standalone CLI launch
   next to the daemon waits for it) covers migration, reads, edits and pointer
   updates.
-- API-key custom profiles are unchanged: their discovered catalog is their own
-  (`models-<uuid>.json` per edit).
+- API-key custom profiles own their discovered catalog (`models-<uuid>.json`
+  per edit).
 
 Launches stay deterministic. The native reads one catalog file, so cutex
 writes the effective list to a content-addressed `models-<sha256>.json` (never
@@ -227,5 +227,47 @@ A `PATCH` that sets or clears `model` on a Claude profile also drops that
 profile's `newSessionDefaults` model when it differs (its `reasoning` stays;
 an entry left empty goes), so the value written is what new sessions get.
 Existing sessions keep their own model (a Claude session copies it at
-creation); older pinned adapters without validation pass the string to the SDK
+creation); pinned older adapters (claude-r5 …) pass the string to the SDK
 unchanged, ids and aliases alike.
+
+
+## Model visibility and discovery
+
+Desktop can gate on Management `features.profileModelVisibility` (feature
+`profile-model-visibility`). The Profile models resource reports
+`modelVisibilitySupported` for an editable model catalog. Every catalog row
+has `visibility` (`list` or `hide`), `visibilityOwnerSet` (boolean),
+`revision` (opaque string), and a nullable `modelSpecialty`.
+
+Send `{"visibility":"hide","expectedRevision":"…"}` to
+`PATCH /v2/profiles/{profile}/models/{modelId}`. Use `list` to show a
+model. The optional `expectedRevision` is copied from the row. A stale
+revision returns HTTP 409 `revision_conflict` with the current revision
+in `error.details.revision`. Both choices count as explicit owner edits,
+even if the setting already matches the default. Rediscovery preserves
+both choices, including a row that the provider temporarily omits.
+
+The Profile resource always includes hidden rows still present in the
+catalog. Native `model/list` excludes hidden rows by default and includes
+them with `{"includeHidden":true}`. Its rows expose `hidden` and
+`modelSpecialty`. Read `visibilityOwnerSet` from the Profile resource.
+When rendering a picker for a running runtime, prefer the current
+Profile's visibility for matching model IDs. The runtime may still have
+its startup catalog loaded. Hiding a row leaves its selection and request
+binding usable.
+
+Discovery imports display name, description and context length from the
+provider's existing model list. The endpoint and credential use are
+unchanged. It retains OpenRouter order and a relay's explicit
+`ordered: true` order. Otherwise, model IDs are sorted alphabetically.
+When available, output modalities, model type or supported methods
+determine the default. If those fields do not identify chat support
+(for example, `generateContent` also serves media endpoints), discovery
+uses a model ID token heuristic. Embeddings, media generation, speech
+and live audio default to hidden. Chat search and deep research stay
+visible and carry the respective specialty. Discovery imports only
+known presentation specialties and never takes instructions or tool
+settings from the provider's response.
+
+Metadata shapes are documented by [Gemini Models](https://aistudio.google.com/api-reference/models)
+and [OpenRouter Models](https://openrouter.ai/docs/api/api-reference/models/get-models).

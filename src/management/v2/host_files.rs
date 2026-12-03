@@ -130,6 +130,9 @@ pub(crate) fn credential_request() -> impl Drop { secret_path_cache::pin_credent
 fn refuse_credential_path(path: &std::path::Path, listing: bool) -> WorkspaceResult<()> {
     let _shares = owner_share_scope(); // r290 P10 (B4/A8)
     crate::artifacts::paths::validate_resolved_local_path(path).map_err(|_|WorkspaceError::new(403,"path_forbidden","network, device and alternate-stream paths are unavailable"))?;
+    if calendar_subscription_credential(path) {
+        return Err(WorkspaceError::new(403, "credential_read_denied", "calendar subscription credentials are write-only"));
+    }
     if narrowed_credential_read() {
         use secret_path_cache::CredentialDecision;
         match secret_path_cache::credential_decision(path, false) {
@@ -148,6 +151,20 @@ fn refuse_credential_path(path: &std::path::Path, listing: bool) -> WorkspaceRes
             "host control credentials require a full-scope owner-local connection"));
     }
     Ok(())
+}
+
+fn calendar_subscription_credential(path: &std::path::Path) -> bool {
+    use crate::config::instance::{comparable, is_within};
+    use crate::personal_assistants::calendar_subscription::{CREDENTIAL_DIR, CREDENTIAL_TREE};
+
+    if !path.iter().any(|part| part.to_str().is_some_and(|part| part.eq_ignore_ascii_case(CREDENTIAL_DIR))) {
+        return false;
+    }
+    crate::config::paths::config_dir().is_ok_and(|root| {
+        let private = comparable(&root.join(CREDENTIAL_TREE));
+        let candidate = comparable(path);
+        candidate == private || is_within(&candidate, &private)
+    })
 }
 
 pub(crate) fn is_narrowed_credential_file(path: &std::path::Path) -> bool {

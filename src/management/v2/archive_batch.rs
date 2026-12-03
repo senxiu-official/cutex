@@ -180,6 +180,40 @@ pub(in crate::management::v2) fn handle(
     )
 }
 
+pub(in crate::management::v2) fn delete_standalone_for_owner(
+    context: ManagementRequestContext,
+    card: &crate::approvals::ApprovalRecord,
+    plan: crate::personal_assistants::standalone::BatchPlan,
+) -> anyhow::Result<Value> {
+    plan.authorize_owner_delete(card)?;
+    let principal = HumanManagementPrincipal::authenticated();
+    let events = crate::management::v2::repository::management_v2_repository()?;
+    crate::management::v2::server::materialize_active_stream_reset(events, context)?;
+    let receipts = request_idempotency_repository()?;
+    let batch = Batch {
+        request_id: format!("pa-standalone-{}", &crate::approvals::request_digest(&card.details)[..40]),
+        action: Action::Delete, confirmation: card.note.clone(),
+        items: plan.items.iter().map(|item| Item {
+            session_id: item.target.session_id.as_str().into(), expected_revision: item.revision,
+        }).collect(),
+    };
+    let items: Vec<_> = batch.items.iter().zip(&plan.items).map(|(item, reviewed)| {
+        let response = execute_item(receipts, &batch, item, retired_session_resource, |session, request| {
+            plan.check_delete_target(reviewed).map_err(|_| failure("standalone_archive_authority_changed",
+                "the agent's standalone access or reviewed version changed", false))?;
+            session_delete::dispatch(events, context.delete_session, Some(&principal), &item.session_id,
+                session, request, &|| unreachable!("PA deletion cannot stop an active session"))
+        });
+        json!({"target":reviewed.target,"status":response["status"],"code":response["error"]["code"],
+            "deleted":response["result"]["deleted"].as_bool().unwrap_or(false)})
+    }).collect();
+    let pending = items.iter().any(|item| item["status"] == 202);
+    let result = json!({"actionId":plan.action_id,"approvalId":card.approval_id,"items":items,
+        "state":if pending {"inProgress"} else {"finished"}});
+    if pending { return Ok(result); }
+    plan.record_delete_result(result)
+}
+
 fn failure(code: &str, message: &str, retryable: bool) -> UserInputExecutionError {
     UserInputExecutionError {
         code: code.into(),

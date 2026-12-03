@@ -19,6 +19,7 @@ pub const TOOLS: &[&str] = &[
     "browser_screenshot",
     "browser_release",
     "browser_open",
+    "browser_identities",
     "browser_claim",
     VISIT,
 ];
@@ -35,6 +36,7 @@ pub const WIRE_TOOLS: &[&str] = &[
     "browser_screenshot",
     "browser_release",
     "browser_open",
+    "browser_identities",
     "browser_claim",
 ];
 /// Navigate one leased tab to each URL in turn and read it (design 033 (c)).
@@ -49,6 +51,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("status", ""),
     ("list", "browser_list"),
     ("open", "browser_open"),
+    ("identities", "browser_identities"),
     ("claim", "browser_claim"),
     ("read", "browser_read"),
     ("find", "browser_find"),
@@ -204,12 +207,17 @@ fn definitions_for(tools: &[&str], model: bool) -> Vec<Value> {
     tools.iter().map(|name| {
         let mut properties = json!({"title":{"type":"string","minLength":1,"maxLength":200,"pattern":"^[^\\x00-\\x1f\\x7f]+$"}});
         let mut optional = Vec::new();
-        if !matches!(*name, "browser_list"|"browser_open"|"browser_claim") { properties["guestId"] = identifier(); }
+        if !matches!(*name, "browser_list"|"browser_open"|"browser_claim"|"browser_identities") { properties["guestId"] = identifier(); }
         match *name {
             "browser_find" => properties["query"] = find_schema(),
             "browser_act" => properties["action"] = action_schema(),
             "browser_navigate"|"browser_open" => {
                 properties["url"] = url();
+                if *name == "browser_open" {
+                    properties["identity"] = text(1,64);
+                    properties["identity"]["description"] = json!("own (default), once, or an id or exact name from browser_identities");
+                    optional.push("identity");
+                }
                 if model {
                     properties["snapshot"] = json!({"type":"boolean"});
                     optional.push("snapshot");
@@ -219,6 +227,7 @@ fn definitions_for(tools: &[&str], model: bool) -> Vec<Value> {
                 properties["urls"] = json!({"type":"array","minItems":1,"maxItems":VISIT_MAX_URLS,"items":url()});
             }
             "browser_screenshot" => { properties["ref"] = identifier(); optional.push("ref"); }
+            "browser_identities" => properties = json!({}),
             "browser_claim" => {
                 properties["reason"] = text(1,1000);
                 properties["urlHint"] = url();
@@ -245,11 +254,12 @@ fn definitions_for(tools: &[&str], model: bool) -> Vec<Value> {
             VISIT => "Visit up to 10 URLs one after another in this leased tab: each is navigated (through the same network policy and approvals as browser_navigate) and read; returns each page's snapshot, split over a 128 KiB budget, and stops at the first failure. Only the last page's refs stay valid. Use it to read several known pages (list or detail pages) in one call instead of navigate + read per page.",
             "browser_screenshot" => "Return an inline image of the visible viewport or optional element ref.",
             "browser_release" => "Relinquish control without closing the owner's page.",
-            "browser_open" => "Open a page for you to inspect in the separate agent login pool (snapshot: true also returns its browser_read snapshot): loopback and cutex:service/<slug>/ URLs, and public websites while the owner allows websites in the desktop; LAN / tailnet addresses never (only the owner opens those). Configured owner approval is mechanical. To show the owner a result, publish it with artifact_publish show: true instead.",
-            _ => "Ask the owner to hand you one of their tabs; it shares that tab's login state. The desktop may hand over a local page by itself within a few seconds: the result then has claimed: true and the guestId. Otherwise it answers approval_required; after the owner approves, use browser_list.",
+            "browser_open" => "Open a page in your own persistent browser identity, a one-time identity, or an owner identity available through browser_identities. snapshot: true also returns a page snapshot. Loopback and cutex:service/<slug>/ URLs are allowed, as are public websites when the owner enables them in the desktop. LAN and tailnet addresses require owner navigation.",
+            "browser_identities" => "List the browser identities available to you, including whether common sends require the owner to confirm.",
+            _ => "Claim a matching owner tab in an identity the owner made available to you. An older desktop may request owner approval. If that happens, use browser_list after the owner approves.",
         };
         json!({"name":name,"description":format!("{purpose} {DISCIPLINE}"),"inputSchema":object(properties,&optional),
-            "annotations":{"readOnlyHint":matches!(*name,"browser_list"|"browser_read"|"browser_find"|"browser_screenshot")}})
+            "annotations":{"readOnlyHint":matches!(*name,"browser_list"|"browser_read"|"browser_find"|"browser_screenshot"|"browser_identities")}})
     }).collect()
 }
 /// Validate a wire command (Management's relay): [`WIRE_TOOLS`] only, no
@@ -278,13 +288,17 @@ fn validate_against(definitions: Vec<Value>, tool: &str, args: &Value) -> Result
     if !validator.is_valid(args) {
         return Err("invalid_request");
     }
-    if matches!(tool, COMMAND | SCRIPT | SCRIPT_RESET) {
+    if matches!(tool, COMMAND | SCRIPT | SCRIPT_RESET | "browser_identities") {
         // The command's own args are validated as the selected legacy tool's;
         // a script's steps are validated one by one as commands.
         return Ok(());
     }
     let title = args["title"].as_str().ok_or("invalid_request")?;
     if title.trim().is_empty() || title.chars().any(char::is_control) {
+        return Err("invalid_request");
+    }
+    if args.get("identity").and_then(Value::as_str)
+        .is_some_and(|value| value.chars().any(char::is_control)) {
         return Err("invalid_request");
     }
     let listed = args.get("urls").and_then(Value::as_array).into_iter().flatten();
@@ -394,6 +408,10 @@ pub fn failure(code: &str) -> Value {
         "owner_paused" => "The owner paused agent control of this tab; wait for the owner instead of retrying.",
         "browser_disabled" => "The owner turned agent browser control off.",
         "browser_unavailable" => "No desktop browser is connected right now; nothing ran. Try again later or tell the owner.",
+        "identity_not_allowed" => "The owner has not made that browser identity available to you. Use browser_identities to see your choices.",
+        "identity_unknown" => "That browser identity is unknown. Use browser_identities to check its id or name.",
+        "identity_ambiguous" => "More than one browser identity has that name. Use its exact id from browser_identities.",
+        "no_matching_tab" => "No matching tab is available to claim. Open the page in an available identity or ask the owner for the tab.",
         "unsupported_operation" | "scope_unsupported" => "The desktop does not support this operation on this page (for example inside an iframe).",
         "lease_limit" => "Too many tabs are under agent control; release one with browser_release first.",
         "request_result_not_retained" => "No record is kept for that request: it was refused definitely (nothing ran; correct it and send again), or it is not yours.",
@@ -446,6 +464,9 @@ fn http_failure(result: &Value) -> Value {
             // The desktop's own invalid_request is about the element, not an argument field.
             if safe == "invalid_request" && details.get("field").is_none() && details.get("reason").is_some() {
                 body["error"]["message"] = json!("The element cannot take this action now (details.reason: covered, outside_viewport, disabled_or_hidden, not_editable, …); nothing was done. Scroll it into view or read again, then act on a fresh ref.");
+            }
+            if safe == "approval_required" && details["reason"] == "send_confirmation" {
+                body["error"]["message"] = json!("The desktop asked the owner to confirm this send. Nothing ran. Retry the same action after the owner allows it.");
             }
             body["error"]["details"] = details;
             answer["content"][0]["text"] = json!(body.to_string());
@@ -861,9 +882,9 @@ fn docs(args: &Value) -> Value {
     let body = match topic {
         "overview" => json!({
             "topic": "overview",
-            "call": "{\"command\": <name>, \"args\": {...}}; every command except docs and status needs args.title, a short label (1-200 characters) the owner sees.",
+            "call": "{\"command\": <name>, \"args\": {...}}; commands except docs, status and identities need args.title, a short label (1-200 characters) the owner sees.",
             "commands": COMMANDS.iter().map(|(name, _)| json!({"command": name, "purpose": command_purpose(name)})).collect::<Vec<_>>(),
-            "start": "To use a page: open (a new page in the agent login pool) or claim (one of the owner's tabs), then read or find for fresh refs, then act on a ref and check the effect.",
+            "start": "To use a page, open in an available identity or claim a matching owner tab, then read or find for fresh refs, act on a ref and check the effect.",
             "control": "Your control of tabs ends when your turn ends (the pages stay open); claim again in a later turn. If the owner pauses a page, your turn is stopped.",
             "more": "docs topics: rules, errors, script, and each command name.",
         }),
@@ -873,8 +894,9 @@ fn docs(args: &Value) -> Value {
             "api": {
                 "browser.docs(topic?)": "this help; topics as for the browser command",
                 "browser.list()": "your active tabs",
-                "browser.open(url, {snapshot?, title?})": "a Tab for a new page in the agent login pool (tab.opened = the open result, with loadState)",
-                "browser.claim(reason, {urlHint?, title?})": "a Tab when the owner hands one over now, else the approval answer",
+                "browser.identities()": "the browser identities available to you",
+                "browser.open(url, {identity?, snapshot?, title?})": "a Tab for a new page in an available identity (default: own)",
+                "browser.claim(reason, {urlHint?, title?})": "a Tab matching the request in an available owner identity. Older desktops may ask the owner for approval.",
                 "browser.tab(guestId)": "a Tab for a guestId from list/open/claim",
                 "browser.status(requestId)": "final state of an earlier step",
                 "tab.read() / tab.find(query)": "snapshot / matches with fresh refs",
@@ -918,8 +940,9 @@ fn command_purpose(command: &str) -> &'static str {
         "docs" => "This help: overview, rules, errors, or one command's arguments.",
         "status" => "The final state of an earlier request, by the requestId its error returned.",
         "list" => "Your active tabs (guestId, title, URL); never the owner's other tabs.",
-        "open" => "Open a URL in a new tab of the agent login pool. Loopback and cutex:service/<slug>/ pages always; public websites while the owner allows them; never LAN or tailnet addresses. snapshot: true also returns the read result.",
-        "claim" => "Ask the owner to hand you one of their tabs; it keeps the owner's logins. Answers claimed: true with a guestId, or approval_required (then use list after the owner approves).",
+        "open" => "Open a URL in your own identity (default), a one-time identity, or an identity from identities. snapshot: true also returns the read result.",
+        "identities" => "List the browser identities you may use and whether sends need confirmation.",
+        "claim" => "Claim a matching owner tab in an identity available to you. Older desktops may request owner approval.",
         "read" => "A bounded structured snapshot of the page with fresh element refs.",
         "find" => "Elements by role/name or by text, with fresh refs.",
         "act" => "One action on a fresh ref (click, fill, press, select, check, scroll, wait, back, forward, reload, dialog). Real writes have consequences.",
@@ -1453,12 +1476,13 @@ mod tests {
         assert!(text(failure("lease_revoked"))["error"].get("hint").is_none());
     }
     #[test]
-    fn browser_nine_strict_tools_and_authority_rejection() {
-        // The nine wire commands (the model also sees the façade's browser_visit).
-        assert_eq!(wire_definitions().len(), 9);
+    fn browser_strict_tools_and_authority_rejection() {
+        // The model also sees the façade's browser_visit.
+        assert_eq!(wire_definitions().len(), 10);
         for tool in WIRE_TOOLS {
             let mut args = match *tool {
                 "browser_list" => json!({"title":"Observe"}),
+                "browser_identities" => json!({}),
                 "browser_claim" => json!({"title":"Request control","reason":"Test UI"}),
                 "browser_open" => json!({"title":"Open","url":"cutex:service/web"}),
                 _ => json!({"title":"Observe","guestId":"guest-1"}),
@@ -1482,6 +1506,7 @@ mod tests {
                 "deadline",
                 "generation",
                 "credential",
+                "actor",
             ] {
                 let mut bad = args.clone();
                 bad[field] = json!("spoof");

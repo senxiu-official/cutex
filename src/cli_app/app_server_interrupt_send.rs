@@ -196,6 +196,93 @@ fn step(ops: &dyn Ops, session: &str, id: &str, rev: u64, next: Next) -> Option<
     }
 }
 
+/// Stop has completed and the session lane is still held. The same bound
+/// history check used by interruptSend proves whether each accepted steer
+/// reached the stopped turn. This routine only parks; no native send follows.
+pub(super) fn park_stopped_steers(session: &str, thread: &str, turn: &str, generation: u64) {
+    if let Err(error) = park_stopped_steers_inner(session, thread, turn, generation) {
+        eprintln!("cutex/turn/stop: {session}: could not restore unread steers: {error:#}");
+    }
+}
+
+fn park_stopped_steers_inner(session: &str, thread: &str, turn: &str, generation: u64) -> anyhow::Result<()> {
+    let repository = user_input_repository()?;
+    let ops = Live { repository };
+    let ledger = if il::enabled() { Some(ops.ledger()?) } else { None };
+    park_stopped_steers_with(&ops, management_v2_repository()?, ledger, session, thread, turn, generation)
+}
+
+fn park_stopped_steers_with(
+    ops: &dyn Ops,
+    events: &cutex::management::v2::repository::EventRepository,
+    ledger: Option<&InputLedger>,
+    session: &str,
+    thread: &str,
+    turn: &str,
+    generation: u64,
+) -> anyhow::Result<()> {
+    let repository = ops.repository();
+    let mut candidates = repository.stopped_turn_steers(session, thread, turn)?;
+    if let Some(ledger) = ledger {
+        // Older daemons kept the original payload in the ledger alone.
+        let records = ledger.list(session, il::ListQuery::default())?.records;
+        for record in records.into_iter().filter(|record| {
+            record.kind == il::InputKind::Owner && record.state == InputState::Accepted
+                && record.turn_id.as_deref() == Some(turn) && !il::shown_to_agent(record)
+        }) {
+            let id = record.input_id;
+            if candidates.iter().any(|candidate| candidate.id == id) { continue }
+            let Some(delivery) = repository.delivery(session, &id)? else { continue };
+            if !matches!(&delivery, InputDelivery::Accepted { thread_id, turn_id: Some(found), .. }
+                if thread_id == thread && found == turn) { continue }
+            if let Some(payload) = ledger.payload(session, &id)? {
+                candidates.push(cutex::management::v2::user_input::StopSteerCandidate { id, delivery, payload });
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = candidates.iter().map(|candidate| candidate.id.clone()).collect();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let checks = cutex::app_server::client::with_rpc_deadline(deadline, || {
+        ops.turn_has_batch(session, thread, turn, &ids, generation)
+    });
+    for (candidate, check) in candidates.into_iter().zip(checks) {
+        let current = ledger.map(|ledger| ledger.get(session, std::slice::from_ref(&candidate.id)))
+            .transpose()?.and_then(|result| result.records.into_iter().next());
+        if check != TurnCheck::Absent || current.as_ref().is_some_and(|record| {
+            il::shown_to_agent(record) || record.state == InputState::InContext
+        }) {
+            // An item present in history or already shown stays delivered.
+            // Unavailable evidence leaves its original C-010 receipt intact.
+            continue;
+        }
+        let Some(mut params) = submit_params(&candidate.payload)
+            .filter(|params| params.client_user_message_id == candidate.id) else { continue };
+        params.strategy = UserInputStrategy::Queue;
+        params.expected_turn_id = None;
+        params.join_delegation = None;
+        params.interrupt_send = None;
+        let request = format!("stop-park-{}", Uuid::new_v4());
+        let item = repository.enqueue_unread_steer_after_stop(session, thread, &request, &params, &candidate.delivery)?;
+        let item = match item {
+            QueueEnqueueDecision::Queued(item) | QueueEnqueueDecision::Deduplicated(item) => item,
+            QueueEnqueueDecision::ClientMessageConflict => continue,
+        };
+        if let Some(current) = current.filter(|record| matches!(record.state, InputState::Accepted | InputState::Uncertain)) {
+            let mut next = Next::waiting("stopHold").surface(il::Surface::NextUp)
+                .details(json!({"stopUnreadProven":true}));
+            next.carries = Some(Vec::new());
+            step(ops, session, &candidate.id, current.rev, next);
+        }
+        let _ = cutex::management::v2::queue_pause::publish_parked_input(
+            events, session, thread, &request, &params, ops.claude(session), item,
+        ).map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
+    }
+    Ok(())
+}
+
 /// The runtime half (see the module docs). Errors only before any side
 /// effect; once the first transition is written, every failure is a
 /// record state (contract §5).

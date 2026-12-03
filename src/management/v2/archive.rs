@@ -14,7 +14,6 @@ use std::net::TcpStream;
 use serde_json::json;
 use serde_json::Value;
 
-use crate::http::server::write_json_response;
 use crate::http::server::SimpleHttpRequest;
 use crate::management::server::ManagementRequestContext;
 
@@ -145,7 +144,7 @@ pub(super) fn handle_session_collection_get(
             json!({}),
         );
     }
-    let resource = match query.lifecycle {
+    let mut resource = match query.lifecycle {
         SessionLifecycleQuery::Active => {
             let registry = (context.load_registry)()?;
             session_list_resource_with_hidden(
@@ -157,7 +156,8 @@ pub(super) fn handle_session_collection_get(
         }
         SessionLifecycleQuery::Retired => retired_session_list_resource_with_stats(query.include_archive_stats)?,
     };
-    write_json_response(stream, 200, "OK", &resource)
+    super::session_avatars::project_list(&mut resource, super::session_avatars::accepts_pictures(request));
+    super::session_avatars::write_resource(stream, &resource)
 }
 
 pub(super) fn dispatch_session_retire(

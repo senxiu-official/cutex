@@ -9,6 +9,14 @@ impl AgentManagementProvider {
         runtime: &mut dyn AgentArchiveRuntime,
         occurrence: Option<&ReviewedArchiveOccurrence>,
     ) -> Result<AgentArchiveReceipt, AgentManagementError> {
+        self.execute_agent_archive_locked_rechecked(path, request, runtime, occurrence, None, None)
+    }
+
+    pub(super) fn execute_agent_archive_locked_rechecked(
+        &self, path: &Path, request: &AgentArchiveRequest, runtime: &mut dyn AgentArchiveRuntime,
+        occurrence: Option<&ReviewedArchiveOccurrence>,
+        authorize: Option<&ArchiveRecheck<'_>>, commit_authorized: Option<&ArchiveCommit<'_>>,
+    ) -> Result<AgentArchiveReceipt, AgentManagementError> {
         let state = self.store().snapshot()?;
         let id = &request.review.cutex_session_id;
         let project = state.agents.get(id).and_then(|agent|super::super::current_project_id(&state,agent));
@@ -94,7 +102,9 @@ impl AgentManagementProvider {
                     before.runtime_generation,
                 )?;
             }
-            runtime.prepare(&before, restoring)?;
+            if let Some(check) = authorize {
+                check(ArchiveAuthorizationBoundary::Prepare,&self.store().snapshot()?,id,request.review.operation)?;
+            }
             let mut receipt = AgentArchiveReceipt {
                 request: request.clone(),
                 request_sha256: super::super::store::request_sha256(request)?,
@@ -105,7 +115,14 @@ impl AgentManagementProvider {
                 archive_kind: None,
                 restorable: None,
             };
-            if !finishing_permanent {
+            // A delegated witness without a canonical receipt must mean that
+            // no runtime or history preparation has started. Persist the intent
+            // before restore preparation can move any history files.
+            if authorize.is_some() {
+                self.save_agent_archive_receipt(&receipt)?;
+            }
+            runtime.prepare(&before, restoring)?;
+            if authorize.is_none() && !finishing_permanent {
                 self.save_agent_archive_receipt(&receipt)?;
             }
             if !restoring {
@@ -115,6 +132,9 @@ impl AgentManagementProvider {
                     let current = current.sessions.get(id.as_str())
                         .ok_or_else(|| anyhow::anyhow!("durable_agent_missing"))?;
                     occurrence.ok_or_else(|| anyhow::anyhow!("archive_confirmation_occurrence_missing"))?.validate(current)?;
+                }
+                if let Some(check) = authorize {
+                    check(ArchiveAuthorizationBoundary::Stop,&self.store().snapshot()?,id,request.review.operation)?;
                 }
                 if let Err(error) = runtime.stop_and_verify(&before) {
                     receipt.stage = AgentArchiveStage::Uncertain;
@@ -138,7 +158,10 @@ impl AgentManagementProvider {
                 self.save_agent_archive_receipt(&receipt)?;
                 return Ok(receipt);
             }
-            crate::session::store::with_locked_session_store(path, |sessions| {
+            if let Some(check) = authorize {
+                check(ArchiveAuthorizationBoundary::Commit,&self.store().snapshot()?,id,request.review.operation)?;
+            }
+            let mut commit_projection = || crate::session::store::with_locked_session_store(path, |sessions| {
                 let current = sessions
                     .sessions
                     .get(id.as_str())
@@ -239,8 +262,15 @@ impl AgentManagementProvider {
                     ));
                 }
                 self.save_agent_archive_receipt(&receipt)?;
-                Ok(receipt)
-            })
+                Ok(())
+            });
+            if let Some(commit) = commit_authorized {
+                commit(&self.store().snapshot()?, &mut commit_projection)?;
+            } else {
+                commit_projection()?;
+            }
+            drop(commit_projection);
+            Ok(receipt)
         })();
         outcome.map_err(|error| {
             if let Some(name_error) = error.downcast_ref::<crate::agent_names::NameError>() {

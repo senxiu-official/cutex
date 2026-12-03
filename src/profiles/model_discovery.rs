@@ -1,5 +1,5 @@
-//! OpenAI-compatible model discovery. Only model IDs come from /models;
-//! instructions and tool behavior are never imported from the response.
+//! Model discovery imports bounded catalog metadata. Instructions and tool behavior
+//! are never imported from the response.
 use crate::config::proxy_outbound::OutboundProxy;
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -16,9 +16,7 @@ pub struct ModelCatalog {
     pub source_url: String,
     pub fetched_at: String,
     pub models: Vec<String>,
-    /// Per-model metadata a provider's `/models` documents (OpenRouter only:
-    /// `context_length`, `architecture.input_modalities`,
-    /// `supported_parameters`). Absent in caches written before.
+    /// Per-model metadata from the provider, absent in older caches.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, DiscoveredModel>,
 }
@@ -29,6 +27,15 @@ pub struct ModelCatalog {
 pub struct DiscoveredModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether the provider advertises ordinary text responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specialty: Option<String>,
     /// Image input documented (`architecture.input_modalities` contains `image`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<bool>,
@@ -93,58 +100,191 @@ fn redact_strings(value: Value, secret: &str) -> Value {
     }
 }
 
-fn parse_models(value: Value) -> anyhow::Result<Vec<String>> {
-    if value["data"].as_array().is_none() {
-        if let Some(message) = provider_error_message(&value) {
-            anyhow::bail!("model discovery: the provider returned no model list ({message}); cached models retained");
+fn model_entries(value: &Value) -> anyhow::Result<(&[Value], bool)> {
+    if let Some(entries) = value["data"].as_array() {
+        return Ok((entries, false));
+    }
+    if let Some(entries) = value["models"].as_array() {
+        return Ok((entries, true));
+    }
+    if let Some(message) = provider_error_message(value) {
+        anyhow::bail!("model discovery: the provider returned no model list ({message}); cached models retained");
+    }
+    anyhow::bail!("model list must contain a data array or a models array; cached models retained")
+}
+
+fn normalized(value: &Value) -> Option<String> {
+    value.as_str().map(|text| text.chars().filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase()).collect())
+}
+
+fn chat_capability(entry: &Value) -> Option<bool> {
+    // A text-output modality is stronger evidence than the shape of an endpoint:
+    // Gemini TTS and image variants can also advertise generateContent.
+    for field in [&entry["architecture"]["output_modalities"], &entry["output_modalities"],
+        &entry["outputModalities"], &entry["supportedOutputTypes"]] {
+        if let Some(values) = field.as_array() {
+            let outputs: Vec<_> = values.iter().filter_map(normalized).filter(|s| !s.is_empty()).collect();
+            if !outputs.is_empty() {
+                return Some(outputs.iter().any(|m| matches!(m.as_str(), "text" | "textplain")));
+            }
         }
     }
-    let data = value["data"].as_array()
-        .context("model list must contain a data array; cached models retained")?;
-    let mut ids = BTreeSet::new();
-    for entry in data {
-        let id = entry["id"].as_str().context("model entry omitted its id")?;
+    for field in [&entry["type"], &entry["model_type"], &entry["task"]] {
+        match normalized(field).as_deref() {
+            Some("chat" | "textgeneration" | "chatcompletion" | "llm" | "text") => return Some(true),
+            Some("embedding" | "embeddings" | "featureextraction" | "image" | "imagegeneration" |
+                "video" | "videogeneration" | "music" | "musicgeneration" | "audio" |
+                "audiogeneration" | "texttospeech" | "tts" | "speech" | "realtime" |
+                "transcription" | "automaticasr") => return Some(false),
+            _ => {}
+        }
+    }
+    for field in [&entry["supportedGenerationMethods"], &entry["supported_generation_methods"],
+        &entry["supported_endpoints"], &entry["supportedEndpoints"]] {
+        if let Some(values) = field.as_array() {
+            let methods: Vec<_> = values.iter().filter_map(normalized).collect();
+            if methods.iter().any(|m| matches!(m.as_str(), "generatemessage" | "generateanswer" |
+                "chatcompletions" | "v1chatcompletions" | "responses" | "v1responses")) {
+                return Some(true);
+            }
+            if methods.iter().any(|m| matches!(m.as_str(), "generatecontent" | "streamgeneratecontent")) {
+                // generateContent also serves media-producing models. Infer from
+                // the ID when the provider has no unambiguous capability field.
+                return None;
+            }
+            if methods.iter().any(|m| matches!(m.as_str(), "embedcontent" | "batchembedcontents" |
+                "embedtext" | "embeddings" | "v1embeddings" | "predict" | "predictlongrunning" |
+                "bidigeneratecontent" | "realtime" | "audiospeech" | "imagesgenerations")) {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+fn bounded_text(value: &Value, limit: usize) -> Option<String> {
+    let text: String = value.as_str()?.chars().filter(|c| !c.is_control() || *c == '\n')
+        .take(limit).collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn id_tokens(id: &str) -> impl Iterator<Item = &str> {
+    id.rsplit('/').next().unwrap_or(id).split(|c: char| !c.is_ascii_alphanumeric())
+}
+
+fn non_chat_id(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    let mut tokens = id_tokens(&id);
+    tokens.any(|token| matches!(token, "embed" | "embedding" | "embeddings" |
+        "image" | "imagen" | "dalle" | "dall" | "video" | "veo" | "sora" |
+        "music" | "lyria" | "tts" | "speech" | "realtime" | "live" |
+        "whisper" | "transcribe" | "transcription"))
+}
+
+fn chat_specialty(entry: &Value, id: &str) -> Option<String> {
+    // Model specialty can affect Native behavior. Never pass arbitrary relay values.
+    let reported = [&entry["modelSpecialty"], &entry["model_specialty"], &entry["specialty"]]
+        .into_iter().find_map(normalized);
+    let id = id.to_ascii_lowercase();
+    let research = || id_tokens(&id).any(|word| word == "research");
+    let search = || id_tokens(&id).any(|word| word == "search");
+    match reported.as_deref() {
+        Some("research" | "deepresearch") => Some("deep-research".into()),
+        Some("search" | "websearch") => Some("search".into()),
+        _ if research() => Some("deep-research".into()),
+        _ if search() => Some("search".into()),
+        _ => None,
+    }
+}
+
+fn parse_listing(value: &Value, openrouter: bool) -> anyhow::Result<(Vec<String>, BTreeMap<String, DiscoveredModel>)> {
+    let (entries, google_shape) = model_entries(value)?;
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut metadata = BTreeMap::new();
+    for entry in entries {
+        let id = if google_shape {
+            entry["name"].as_str().and_then(|name| name.strip_prefix("models/"))
+        } else {
+            entry["id"].as_str()
+        }.context("model entry omitted its id")?;
         ensure!(!id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control), "invalid model id");
-        ids.insert(id.to_owned());
-    }
-    Ok(ids.into_iter().collect())
-}
-
-/// OpenRouter `/api/v1/models` metadata (openrouter.ai/docs/api-reference/models/get-models).
-fn parse_openrouter_metadata(value: &Value) -> BTreeMap<String, DiscoveredModel> {
-    let mut out = BTreeMap::new();
-    for entry in value["data"].as_array().into_iter().flatten() {
-        let Some(id) = entry["id"].as_str() else { continue };
-        let context_length = entry["context_length"].as_i64().filter(|n| *n > 0);
-        let image = entry["architecture"]["input_modalities"]
-            .as_array()
-            .map(|items| items.iter().any(|item| item.as_str() == Some("image")));
-        let reasoning = entry["supported_parameters"]
-            .as_array()
-            .map(|items| items.iter().any(|item| item.as_str() == Some("reasoning")));
-        let model = DiscoveredModel { context_length, image, reasoning };
+        if !seen.insert(id) { continue; }
+        ids.push(id.to_owned());
+        let context_length = ["context_length", "context_window", "contextWindow", "inputTokenLimit",
+            "input_token_limit", "max_model_len"].into_iter()
+            .filter_map(|key| entry[key].as_i64()).find(|n| (1..=100_000_000).contains(n));
+        let display_name = ["displayName", "display_name", "name"].into_iter()
+            .filter(|key| !google_shape || *key != "name")
+            .find_map(|key| bounded_text(&entry[key], 200));
+        let chat = chat_capability(entry);
+        let model = DiscoveredModel {
+            context_length, display_name, chat,
+            description: bounded_text(&entry["description"], 2000),
+            specialty: (chat != Some(false)).then(|| chat_specialty(entry, id)).flatten(),
+            image: entry["architecture"]["input_modalities"].as_array()
+                .map(|items| items.iter().any(|item| item.as_str() == Some("image"))),
+            reasoning: openrouter.then(|| entry["supported_parameters"].as_array()
+                .map(|items| items.iter().any(|item| item.as_str() == Some("reasoning")))).flatten(),
+        };
         if model != DiscoveredModel::default() {
-            out.insert(id.to_owned(), model);
+            metadata.insert(id.to_owned(), model);
         }
     }
-    out
+    // The OpenRouter endpoint has provider order, as do explicit ranked lists.
+    if !openrouter && value["ordered"] != true {
+        ids.sort_unstable();
+    }
+    Ok((ids, metadata))
 }
 
-/// Fill OpenRouter-documented metadata into the unset fields of a row.
-fn apply_discovered_metadata(row: &mut Value, model: &DiscoveredModel) {
+#[cfg(test)]
+fn parse_models(value: Value) -> anyhow::Result<Vec<String>> {
+    parse_listing(&value, false).map(|(ids, _)| ids)
+}
+
+fn apply_discovered_metadata(row: &mut Value, model: Option<&DiscoveredModel>, pinned: &[String], tracked: bool) {
     use crate::profiles::known_models::{effort_levels, unset};
-    if let Some(length) = model.context_length {
-        if unset(row, "context_window") {
-            row["context_window"] = json!(length);
+    let id = row["slug"].as_str().unwrap_or_default().to_owned();
+    let can_fill = |key: &str, empty| !pinned.iter().any(|item| item == key) && (tracked || empty);
+    if let Some(model) = model {
+        if let Some(name) = &model.display_name {
+            if can_fill("display_name", unset(row, "display_name") || row["display_name"] == id) {
+                row["display_name"] = json!(name);
+            }
+        }
+        if let Some(description) = &model.description {
+            if can_fill("description", unset(row, "description")) {
+                row["description"] = json!(description);
+            }
+        }
+        if let Some(length) = model.context_length {
+            let fits = row["max_context_window"].as_i64().is_none_or(|max| length <= max);
+            if fits && can_fill("context_window", unset(row, "context_window")) {
+                row["context_window"] = json!(length);
+            }
+        }
+        if let Some(image) = model.image {
+            if row.get("input_modalities").is_none() && can_fill("input_modalities", true) {
+                row["input_modalities"] = if image { json!(["text", "image"]) } else { json!(["text"]) };
+            }
+        }
+        if model.reasoning == Some(true) && unset(row, "supported_reasoning_levels")
+            && can_fill("supported_reasoning_levels", true) {
+            row["supported_reasoning_levels"] = effort_levels(OPENROUTER_EFFORTS);
         }
     }
-    if let Some(image) = model.image {
-        if row.get("input_modalities").is_none() {
-            row["input_modalities"] = if image { json!(["text", "image"]) } else { json!(["text"]) };
-        }
+    let chat = model.and_then(|model| model.chat).unwrap_or_else(|| !non_chat_id(&id));
+    if row["visibility_owner_set"] != true {
+        row["visibility"] = json!(if chat { "list" } else { "hide" });
     }
-    if model.reasoning == Some(true) && unset(row, "supported_reasoning_levels") {
-        row["supported_reasoning_levels"] = effort_levels(OPENROUTER_EFFORTS);
+    if chat && unset(row, "model_specialty") {
+        if let Some(specialty) = model.and_then(|model| model.specialty.clone())
+            .or_else(|| chat_specialty(&Value::Null, &id)) {
+            row["model_specialty"] = json!(specialty);
+        }
     }
 }
 
@@ -183,10 +323,9 @@ pub fn fetch(base: &str, key: &str, proxy: &OutboundProxy) -> anyhow::Result<Mod
     ensure!(response.status().is_success(), "model discovery did not return success");
     let value: Value = response.body_mut().with_config().limit(4 * 1024 * 1024).read_json()
         .map_err(|_| anyhow::anyhow!("invalid or oversized model discovery response"))?;
-    let metadata = if is_openrouter(&url) { parse_openrouter_metadata(&value) } else { BTreeMap::new() };
     // A provider message is quoted in the error; it must never carry the key,
     // also not a part of it cut off by the message bound: redact first.
-    let models = parse_models(redact_strings(value, key)).map_err(|error| {
+    let (models, metadata) = parse_listing(&redact_strings(value, key), is_openrouter(&url)).map_err(|error| {
         let error = error.to_string().replace(key, "[redacted]");
         anyhow::anyhow!(if coding_plan { format!("{error} ({CODING_PLAN_KEY_HINT})") } else { error })
     })?;
@@ -245,18 +384,23 @@ pub fn preset(catalog: &ModelCatalog, existing: Option<&Value>, selected: Option
 /// (`edits` None = no edit record: every existing row is treated as legacy).
 pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, selected: Option<&str>, edits: Option<&ModelEdits>) -> (Value, Vec<crate::profiles::known_models::FieldChange>) {
     let mut changes = Vec::new();
-    let mut ids: BTreeSet<_> = catalog.models.iter().map(String::as_str).collect();
-    if let Some(selected) = selected { ids.insert(selected); }
+    let mut ids = catalog.models.iter().map(String::as_str).collect::<Vec<_>>();
+    let discovered: BTreeSet<_> = ids.iter().copied().collect();
+    let mut extras = BTreeSet::new();
+    if let Some(selected) = selected { extras.insert(selected); }
     // Local configurations are not returned by the provider's /models. Keep
     // them and their base rows even if the provider temporarily omits a model.
     if let Some(rows) = existing.and_then(|catalog| catalog["models"].as_array()) {
         for row in rows {
             if let Some(target) = row["request_model"].as_str() {
-                if let Some(id) = row["slug"].as_str() { ids.insert(id); }
-                ids.insert(target);
+                if let Some(id) = row["slug"].as_str() { extras.insert(id); }
+                extras.insert(target);
+            } else if row["visibility_owner_set"] == true {
+                if let Some(id) = row["slug"].as_str() { extras.insert(id); }
             }
         }
     }
+    ids.extend(extras.difference(&discovered).copied());
     let rows = ids.into_iter().map(|id| {
         if let Some(old) = existing.and_then(|v| v["models"].as_array())
             .and_then(|rows| rows.iter().find(|row| row["slug"].as_str() == Some(id))) {
@@ -264,8 +408,10 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
             let tracked = edits.is_some_and(|edits| !edits.legacy.contains(id));
             let pinned = edits.map(|edits| edits.pinned_fields(id)).unwrap_or_default();
             changes.extend(crate::profiles::known_models::refresh_row(&mut row, &pinned, tracked));
+            if discovered.contains(id) && row["request_model"].is_null() {
+                apply_discovered_metadata(&mut row, catalog.metadata.get(id), &pinned, tracked);
+            }
             apply_known_model_metadata_overlays(&mut row);
-            if let Some(model) = catalog.metadata.get(id) { apply_discovered_metadata(&mut row, model); }
             // r290 P13: refreshed unpinned fields update catalog defaults, not owner originals.
             if row.get("context_settings").is_some() {
                 let values=super::model_context::settings_values(&row);
@@ -279,8 +425,10 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
             return row;
         }
         let mut row = template_row(id);
+        if discovered.contains(id) {
+            apply_discovered_metadata(&mut row, catalog.metadata.get(id), &[], true);
+        }
         apply_known_model_metadata_overlays(&mut row);
-        if let Some(model) = catalog.metadata.get(id) { apply_discovered_metadata(&mut row, model); }
         row
     }).collect::<Vec<_>>();
     (json!({"models": rows}), changes)
@@ -452,11 +600,88 @@ mod tests {
         }
         // A rediscovery keeps rows (and owner edits) as they are.
         let mut edited = result.clone();
-        edited["models"].as_array_mut().unwrap().iter_mut()
-            .find(|row| row["slug"] == "gemini-3-pro-image-preview").unwrap()["visibility"] = json!("list");
+        let image = edited["models"].as_array_mut().unwrap().iter_mut()
+            .find(|row| row["slug"] == "gemini-3-pro-image-preview").unwrap();
+        crate::profiles::catalog_api::apply_model_patch(image, &crate::profiles::catalog_api::ModelPatch {
+            visibility: Some(crate::profiles::catalog_api::ModelVisibility::List),
+            ..Default::default()
+        }).unwrap();
         let again = preset(&catalog, Some(&edited), None);
         assert_eq!(again, edited);
     }
+    #[test]
+    fn discovery_classifies_non_chat_and_keeps_specialised_chat() {
+        let body = json!({"data": [
+            {"id": "embed-capable-chat", "architecture": {"output_modalities": ["text", "image"]}},
+            {"id": "plain-looking", "type": "embedding"},
+            {"id": "gemini-tts", "supportedGenerationMethods": ["generateContent"], "outputModalities": ["audio"]},
+            {"id": "custom-video", "supportedGenerationMethods": ["predictLongRunning"]},
+            {"id": "gemini-tts-no-modality", "supportedGenerationMethods": ["generateContent"]},
+            {"id": "service-e1", "supported_endpoints": ["/v1/embeddings"]},
+            {"id": "vendor/lyria-2"},
+            {"id": "vendor/gpt-realtime-mini"},
+            {"id": "vendor/gemini-live"},
+            {"id": "vendor/imagen-4"},
+            {"id": "text-embedding-4"},
+            {"id": "deep-research-preview", "model_specialty": "deepResearch"},
+            {"id": "web-search-preview", "model_specialty": "search"},
+            {"id": "ordinary", "model_specialty": "cyber"}
+        ]});
+        let (models, metadata) = parse_listing(&body, false).unwrap();
+        let catalog = ModelCatalog { models, metadata, ..Default::default() };
+        let result = preset(&catalog, None, None);
+        let row = |id: &str| result["models"].as_array().unwrap().iter()
+            .find(|row| row["slug"] == id).unwrap();
+        for id in ["plain-looking", "gemini-tts", "custom-video", "vendor/lyria-2", "vendor/gpt-realtime-mini",
+            "vendor/gemini-live", "vendor/imagen-4", "text-embedding-4", "gemini-tts-no-modality", "service-e1"] {
+            assert_eq!(row(id)["visibility"], "hide", "{id}");
+        }
+        assert_eq!(row("embed-capable-chat")["visibility"], "list");
+        assert_eq!(row("deep-research-preview")["visibility"], "list");
+        assert_eq!(row("deep-research-preview")["model_specialty"], "deep-research");
+        assert_eq!(row("web-search-preview")["visibility"], "list");
+        assert_eq!(row("web-search-preview")["model_specialty"], "search");
+        assert_eq!(row("ordinary")["model_specialty"], Value::Null);
+    }
+
+    #[test]
+    fn google_shaped_metadata_and_explicit_relay_order_reach_the_catalog() {
+        let body = json!({"ordered":true,"models": [
+            {"name":"models/z-chat","displayName":"Z Chat","description":"Fast responses",
+             "inputTokenLimit":250000,"supportedGenerationMethods":["generateContent"],"instructions":"remote prompt"},
+            {"name":"models/a-embed","displayName":"A Embedding","supportedGenerationMethods":["embedContent"]}
+        ]});
+        let (models, metadata) = parse_listing(&body, false).unwrap();
+        assert_eq!(models, ["z-chat", "a-embed"]);
+        let catalog = ModelCatalog { models, metadata, ..Default::default() };
+        let result = preset(&catalog, None, None);
+        assert_eq!(result["models"][0]["slug"], "z-chat");
+        assert_eq!(result["models"][0]["display_name"], "Z Chat");
+        assert_eq!(result["models"][0]["description"], "Fast responses");
+        assert_eq!(result["models"][0]["context_window"], 250000);
+        assert!(!result.to_string().contains("remote prompt"));
+        assert_eq!(result["models"][1]["visibility"], "hide");
+    }
+
+    #[test]
+    fn owner_hidden_survives_rediscovery_and_temporary_omission() {
+        use crate::profiles::catalog_api::{apply_model_patch, ModelPatch, ModelVisibility};
+        let catalog = ModelCatalog { models: vec!["relay-chat".into(), "old-image".into()], ..Default::default() };
+        let mut old = preset(&catalog, None, None);
+        apply_model_patch(&mut old["models"][0], &ModelPatch {
+            visibility: Some(ModelVisibility::Hide), ..Default::default()
+        }).unwrap();
+        let again = preset(&catalog, Some(&old), None);
+        assert_eq!(again["models"][0]["visibility"], "hide");
+        assert_eq!(again["models"][0]["visibility_owner_set"], true);
+        let omitted = preset(&ModelCatalog::default(), Some(&again), None);
+        assert_eq!(omitted["models"][0]["slug"], "relay-chat");
+        assert_eq!(omitted["models"][0]["visibility"], "hide");
+        let mut changed = catalog;
+        changed.metadata.insert("old-image".into(), DiscoveredModel { chat: Some(true), ..Default::default() });
+        assert_eq!(preset(&changed, Some(&again), None)["models"][1]["visibility"], "list");
+    }
+
     #[test]
     fn discovery_keeps_unselected_configurations_and_their_base_metadata() {
         let catalog = ModelCatalog { source_url: String::new(), fetched_at: String::new(), models: vec!["new-model".into()], ..Default::default() };
@@ -483,7 +708,7 @@ mod tests {
              "architecture": {"input_modalities": ["text"]}, "supported_parameters": ["tools"]},
             {"id": "vendor/bare"}
         ]});
-        let metadata = parse_openrouter_metadata(&body);
+        let (_, metadata) = parse_listing(&body, true).unwrap();
         assert_eq!(metadata.len(), 2);
         let catalog = ModelCatalog { models: parse_models(body).unwrap(), metadata, ..Default::default() };
         let old = json!({"models": [{"slug": "vendor/text", "context_window": 1000}]});

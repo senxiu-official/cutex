@@ -79,15 +79,16 @@ enum PublishScope {
 }
 
 fn native_event_context(context: &AppServerRuntimeEventContext) -> NativeEventContext {
-    if context.runtime_backend == "dsh" || context.runtime_backend == "kimi" {
+    if matches!(context.runtime_backend.as_str(), "dsh" | "kimi" | "antigravity") {
         let kimi = context.runtime_backend == "kimi";
+        let antigravity = context.runtime_backend == "antigravity";
         return NativeEventContext {
             cutex_session_id: context.cutex_session_id.clone(), thread_id: context.thread_id.clone(),
             host_id: current_host_name(), runtime_generation: context.runtime_generation, runtime_backend: context.runtime_backend.clone(),
             schema: AppServerSchema {
-                protocol: if kimi { "kimi-acp-subset".into() } else { "dsh-acp-subset".into() }, major_version: 1, version: context.schema.version.clone(), sha256: context.schema.sha256.clone(),
+                protocol: if antigravity { "antigravity-acp-subset".into() } else if kimi { "kimi-acp-subset".into() } else { "dsh-acp-subset".into() }, major_version: 1, version: context.schema.version.clone(), sha256: context.schema.sha256.clone(),
                 channel: AppServerSchemaChannel::Experimental,
-                capabilities: serde_json::json!({"sameTurnSteering":false,"fork":false,"revert":false,"delete":false,"contextOccupancy":true,"billingUsage":true}), extensions: vec![if kimi { "kimi-runtime-v1".into() } else { "dsh-runtime-spike-v1".into() }],
+                capabilities: serde_json::json!({"sameTurnSteering":false,"fork":false,"revert":false,"delete":false,"contextOccupancy":true,"billingUsage":!antigravity}), extensions: vec![if antigravity { "antigravity-runtime-v1".into() } else if kimi { "kimi-runtime-v1".into() } else { "dsh-runtime-spike-v1".into() }],
             },
         };
     }
@@ -308,7 +309,7 @@ fn complete_runtime_event(
         eprintln!("\x1b[33mwarning:\x1b[0m failed to update session usage: {err:#}");
     }
     cutex::management::v2::profile_quota_native::ingest_runtime_event(&envelope, profile.key());
-    if context.runtime_backend == "dsh" || context.runtime_backend == "kimi" {
+    if matches!(context.runtime_backend.as_str(), "dsh" | "kimi" | "antigravity") {
         record_dsh_latest_state(&envelope, &context.thread_id);
     }
     }
@@ -321,6 +322,14 @@ fn complete_runtime_event(
     super::asks_runtime::on_runtime_event(&context.cutex_session_id, context.runtime_generation, event);
     if let cutex::app_server::client::AppServerEvent::Notification(notification) = event {
         if notification.method == "turn/completed" && notification.params.as_ref().and_then(|p| p.get("threadId")).and_then(serde_json::Value::as_str) == Some(context.thread_id.as_str()) {
+            if context.runtime_backend == "antigravity" {
+                let params = notification.params.as_ref().expect("matched notification thread");
+                if params.pointer("/turn/error/code").and_then(serde_json::Value::as_str) == Some("antigravity_verification_required") {
+                    let _ = cutex::runtime::antigravity::note_verification_required();
+                } else if params.pointer("/turn/status").and_then(serde_json::Value::as_str) == Some("completed") {
+                    let _ = cutex::runtime::antigravity::clear_verification_required();
+                }
+            }
             if let Some(turn) = notification.params.as_ref().and_then(|p| p.pointer("/turn/id")).and_then(serde_json::Value::as_str) {
                 cutex::browser_relay::turn_completed(&context.cutex_session_id, &context.thread_id, context.runtime_generation, turn);
             }
@@ -483,7 +492,7 @@ pub(crate) fn connect_runtime_with_model_provider(
     let mut resume =
         thread_resume_params_for_session_with_model_provider(record, model_provider)?;
     if record.dsh_session.is_none() {
-        cutex::memory::attach_launch_augmentation_to_thread_resume(&mut resume, record);
+        cutex::memory::attach_launch_augmentation_to_thread_resume(&mut resume, record)?;
     }
     let runtime_backend = serde_json::to_value(record.runtime_backend)?
         .as_str()

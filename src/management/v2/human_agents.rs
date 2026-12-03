@@ -75,6 +75,9 @@ pub struct HumanCreateAgentRequest {
     pub start: bool,
     #[serde(default = "crate::session::model::default_memory_injection", skip_serializing_if = "crate::session::model::is_memory_injection_default")]
     pub memory_injection: bool,
+    /// Explicit initial presentation mode. Omission preserves legacy creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_mode: Option<crate::session::model::CutexSessionAvatarMode>,
     /// Optional per-thread launch overrides (sandbox, approval, network,
     /// writable roots, model, effort); absent fields use the agent defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,6 +349,25 @@ mod tests {
 
     fn request(value: Value) -> Result<HumanCreateAgentRequest, serde_json::Error> {
         serde_json::from_value(value)
+    }
+
+    #[test]
+    fn create_agent_avatar_mode_is_explicit_and_backwards_compatible() {
+        use crate::session::model::CutexSessionAvatarMode::{Fixed, Inherit};
+
+        for (value, mode) in [(json!("inherit"), Inherit), (json!("fixed"), Fixed)] {
+            let payload = request(json!({"requestId": "avatar-mode", "name": "Worker", "avatarMode": value})).unwrap();
+            payload.validate().unwrap();
+            assert_eq!(payload.avatar_mode, Some(mode));
+            assert_eq!(serde_json::to_value(payload).unwrap()["avatarMode"], value);
+        }
+        let omitted = request(json!({"requestId": "avatar-mode", "name": "Worker"})).unwrap();
+        let null = request(json!({"requestId": "avatar-mode", "name": "Worker", "avatarMode": null})).unwrap();
+        assert_eq!(omitted, null);
+        assert!(serde_json::to_value(omitted).unwrap().get("avatarMode").is_none());
+        for invalid in [json!("auto"), json!(true), json!({})] {
+            assert!(request(json!({"requestId": "avatar-mode", "name": "Worker", "avatarMode": invalid})).is_err());
+        }
     }
 
     #[test]

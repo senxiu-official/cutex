@@ -49,6 +49,18 @@ impl LocalDeployment {
         );
         ensure!(self.native_home.is_dir(), "install-runtime: native home directory missing: {}", self.native_home.display());
         self.check_instance_paths()?;
+        let bundle = self.verified_template()?;
+        ensure!(
+            bundle.soon_ingress(),
+            "local deployment requires compatible light runtime"
+        );
+        let managed = super::native_managed::copy(self)?;
+        super::native_managed::select_default(&managed)
+    }
+
+    /// Validate the package with its own config template. The source history
+    /// home may differ; this does not validate an existing session's pin.
+    pub(crate) fn verified_template(&self) -> anyhow::Result<super::stock::StockBundle> {
         let bundle: super::stock::StockBundle =
             serde_json::from_slice(&std::fs::read(&self.bundle_manifest)
                 .with_context(|| format!("install-runtime: read bundle manifest {}", self.bundle_manifest.display()))?)
@@ -61,13 +73,7 @@ impl LocalDeployment {
                 .context("bundle config parent missing")?,
             &self.bundle_manifest,
             &file_sha256(&self.bundle_manifest)?,
-        )?;
-        ensure!(
-            bundle.soon_ingress(),
-            "local deployment requires compatible light runtime"
-        );
-        let managed = super::native_managed::copy(self)?;
-        super::native_managed::select_default(&managed)
+        )
     }
 
     pub fn source_home() -> anyhow::Result<PathBuf> {
@@ -184,6 +190,16 @@ impl LocalDeployment {
         sessions: &CutexSessionStore,
         history_home: Option<&Path>,
     ) -> anyhow::Result<()> {
+        self.adopt_from_with_catalog(record, sessions, history_home, crate::profiles::native_models::StockCatalogRead::Direct)
+    }
+
+    pub(crate) fn adopt_from_with_catalog(
+        &self,
+        record: &mut CutexSessionRecord,
+        sessions: &CutexSessionStore,
+        history_home: Option<&Path>,
+        catalog: crate::profiles::native_models::StockCatalogRead<'_>,
+    ) -> anyhow::Result<()> {
         ensure!(
             record.runtime_pid.is_none()
                 && record.current_runtime_agent_id.is_none()
@@ -257,7 +273,7 @@ impl LocalDeployment {
         if candidate.approval_policy.is_none() {
             candidate.approval_policy = Some("never".into());
         }
-        super::stock::migration_configuration(&candidate)?.validate_auth_home(&source_home)?;
+        super::stock::migration_configuration(&candidate, catalog)?.validate_auth_home(&source_home)?;
         let history_hash = match &prefixes {
             Some(prefixes) => prefixes[0].sha256.clone(),
             None => file_sha256(&source_history)?,
@@ -345,7 +361,7 @@ impl LocalDeployment {
         };
         super::stock::StockBundle::load(&contract)?;
         candidate.explicit_launch = Some(contract.clone());
-        super::stock::validate_native(&candidate, sessions, &contract)?;
+        super::stock::validate_native_with_catalog(&candidate, sessions, &contract, catalog)?;
         *record = candidate;
         Ok(())
     }
@@ -359,6 +375,7 @@ impl LocalDeployment {
         sessions: &CutexSessionStore,
         current: &ExplicitLaunchContract,
         target: &ExplicitLaunchContract,
+        catalog: crate::profiles::native_models::StockCatalogRead<'_>,
     ) -> anyhow::Result<()> {
         ensure!(
             record.explicit_launch.as_ref() == Some(current)
@@ -375,7 +392,7 @@ impl LocalDeployment {
                 && record.pending_launch_id.is_none(),
             "v3 runtime package migration requires offline/no claim"
         );
-        super::stock::validate_native(record, sessions, current)
+        super::stock::validate_native_with_catalog(record, sessions, current, catalog)
             .context("current v3 runtime home is not valid migration evidence")?;
 
         let source_home = current

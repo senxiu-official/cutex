@@ -91,7 +91,7 @@ mod tests {
         assert!(!super::CUTEX_METHOD_SCHEMA.contains('\r'));
         assert_eq!(
             super::cutex_method_schema_sha256(),
-            "e37b0709d75f0eab5cfad024bc696720e33fc20154964db4afbb40167868f363"
+            "821a31e02dbe3ed13de92d5728e547fd0bca401960384e913424f95fd9c10249"
         );
     }
 
@@ -111,6 +111,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn owner_attachment_refs_validate_on_all_submit_outputs() {
+        let refs=json!([{"ref":"cutex:attachment/11111111-1111-4111-8111-111111111111","mime":"image/gif","size":9,"inputIndex":0}]);
+        let time="2026-12-03T00:00:00Z";
+        let origin=json!({"kind":"other","clientId":"desktop"});
+        let input=json!([{"type":"localImage","path":"image.gif"}]);
+        for (schema,mut item) in [
+            ("queueItemEvent",json!({"queueId":"q","clientUserMessageId":"m","origin":origin,"input":input,"position":0,
+                "revision":1,"state":"queued","createdAt":time,"updatedAt":time})),
+            ("userInputSubmitted",json!({"managementRequestId":"r","clientUserMessageId":"m","origin":origin,"input":input,
+                "disposition":"started","nativeRequestId":1,"nativeMethod":"turn/start","turnId":"t","appServerAccepted":true,"submittedAt":time})),
+            ("userInputSubmitResult",json!({"clientUserMessageId":"m","disposition":"started","appServerAccepted":true,
+                "nativeRequestId":1,"turnId":"t","queue":null})),
+        ] {
+            let validator=validator_for_definition(schema);
+            item["attachmentRefs"]=refs.clone();
+            validator.validate(&item).unwrap();
+            item["attachmentRefs"][0]["localPath"]=json!("private");
+            assert!(!validator.is_valid(&item));
+        }
+    }
 
     #[test]
     fn delegation_control_receipt_and_invalidation_events_match_the_wire_schema() {
@@ -145,17 +167,19 @@ mod tests {
 
     #[test]
     fn runtime_event_validation_is_exact() {
-        validate_cutex_event_message(&json!({
-            "method": "cutex/runtime/online",
-            "params": {
-                "runtimeGeneration": 2,
-                "backend": "host",
-                "status": "online",
-                "runtimeAgentId": null,
-                "occurredAt": "2026-07-13T00:00:00Z"
-            }
-        }))
-        .expect("valid runtime event");
+        for backend in ["host", "antigravity"] {
+            validate_cutex_event_message(&json!({
+                "method": "cutex/runtime/online",
+                "params": {
+                    "runtimeGeneration": 2,
+                    "backend": backend,
+                    "status": "online",
+                    "runtimeAgentId": null,
+                    "occurredAt": "2026-07-13T00:00:00Z"
+                }
+            }))
+            .expect("valid runtime event");
+        }
         validate_cutex_request(&json!({
             "requestId": "runtime-online-1",
             "method": "cutex/runtime/online",
@@ -544,7 +568,28 @@ mod tests {
     }
 }
     #[test]
-    fn nullable_badge_tint_matches_request_and_resource_contracts() {
-        validate_cutex_request(&serde_json::json!({"requestId":"badge-null","method":"cutex/session/metadata/update","params":{"expectedRevision":1,"badge":{"text":"A","tint":null}}})).unwrap();
-        crate::management::v2::schema_export::assert_valid("sessions","badge",&serde_json::json!({"text":"A","tint":null}));
+    fn badge_tint_matches_request_and_resource_contracts() {
+        use serde_json::json;
+        let resource = crate::management::v2::schema_export::validator("sessions", "badge").unwrap();
+        for (tint, accepted) in [
+            (json!(null), true),
+            (json!("blue"), true),
+            (json!("green"), true),
+            (json!("amber"), true),
+            (json!("pink"), true),
+            (json!("violet"), true),
+            (json!("#12abef"), true),
+            (json!("#12ABef"), false),
+            (json!("#abc"), false),
+            (json!("#12abef\n"), false),
+            (json!("red"), false),
+        ] {
+            let badge = json!({"text": "A", "tint": tint});
+            let request = json!({"requestId": "badge-tint", "method": "cutex/session/metadata/update",
+                "params": {"expectedRevision": 1, "badge": badge}});
+            let badge_model = serde_json::from_value(badge.clone()).unwrap();
+            assert_eq!(crate::session::model::validate_session_badge(&badge_model).is_ok(), accepted, "{tint}");
+            assert_eq!(validate_cutex_request(&request).is_ok(), accepted, "{tint}");
+            assert_eq!(resource.is_valid(&badge), accepted, "{tint}");
+        }
     }

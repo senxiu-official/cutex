@@ -7,6 +7,7 @@
 //! Runtime facts (health, last seen, pid) live in `state.json`, written only by
 //! the daemon's supervisor.
 
+use super::change_notice::{self, Action as NoticeAction, Actor as NoticeActor};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -433,6 +434,8 @@ pub struct Registry {
     pub services: BTreeMap<String, ServiceRecord>,
     #[serde(default)]
     pub tombstones: BTreeMap<String, ServiceTombstone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_service_notices: Vec<change_notice::Notice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,6 +579,8 @@ pub struct ServiceRegistration {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
     /// Optional owner-side compare-and-set for a grant/migration or stale UI.
     #[serde(default)]
     pub if_registration: Option<ServiceRegistration>,
@@ -1531,6 +1536,13 @@ impl ServiceStore {
             if unchanged {
                 return Ok((existing.unwrap(), false, check));
             }
+            if let Some(before) = existing.as_ref().filter(|before| {
+                commit && (before.runtime.supervised() || record.runtime.supervised())
+                    && change_notice::eligible(before, caller)
+            }) {
+                change_notice::record(registry, before, Some(&record), &NoticeActor::for_caller(caller),
+                    NoticeAction::Update, None, chrono::Utc::now());
+            }
             registry.tombstones.remove(&record.slug);
             if existing.is_none() && commit {
                 super::lifecycle::for_store(self).forget(&record.slug);
@@ -1609,6 +1621,7 @@ impl ServiceStore {
         commit: bool,
         expected: Option<&ServiceRecord>,
     ) -> ServicesResult<(ServiceRecord, MutationCheck)> {
+        change_notice::validate_reason(request.reason.as_deref())?;
         if matches!(caller, Caller::Agent { .. })
             && (request.remote_access.is_some()
                 || request.if_registration.is_some()
@@ -1856,6 +1869,10 @@ impl ServiceStore {
             record.ceiling = ceiling_for(record.runtime);
             if record != before {
                 record.updated_at = now_rfc3339();
+                if commit && (before.runtime.supervised() || record.runtime.supervised()) && change_notice::eligible(&before, caller) {
+                    change_notice::record(registry, &before, Some(&record), &NoticeActor::for_caller(caller),
+                        NoticeAction::Update, request.reason.as_deref(), chrono::Utc::now());
+                }
                 registry.services.insert(slug.to_string(), record.clone());
             }
             Ok((record, check))
@@ -1868,7 +1885,11 @@ impl ServiceStore {
     }
 
     pub fn remove(&self, slug: &str, caller: &Caller) -> ServicesResult<ServiceRecord> {
-        self.remove_inner(slug, caller, None)
+        self.remove_with_reason(slug, caller, None)
+    }
+
+    pub fn remove_with_reason(&self, slug: &str, caller: &Caller, reason: Option<&str>) -> ServicesResult<ServiceRecord> {
+        self.remove_inner(slug, caller, None, reason)
     }
 
     /// Approval applies to the exact record shown to the owner. Never delete
@@ -1879,7 +1900,12 @@ impl ServiceStore {
         caller: &Caller,
         expected: &ServiceRecord,
     ) -> ServicesResult<ServiceRecord> {
-        self.remove_inner(slug, caller, Some(expected))
+        self.remove_if_unchanged_with_reason(slug, caller, expected, None)
+    }
+
+    pub fn remove_if_unchanged_with_reason(&self, slug: &str, caller: &Caller, expected: &ServiceRecord,
+        reason: Option<&str>) -> ServicesResult<ServiceRecord> {
+        self.remove_inner(slug, caller, Some(expected), reason)
     }
 
     fn remove_inner(
@@ -1887,7 +1913,9 @@ impl ServiceStore {
         slug: &str,
         caller: &Caller,
         expected: Option<&ServiceRecord>,
+        reason: Option<&str>,
     ) -> ServicesResult<ServiceRecord> {
+        change_notice::validate_reason(reason)?;
         self.mutate(|registry| {
             let record = registry
                 .services
@@ -1908,6 +1936,10 @@ impl ServiceStore {
                     "service_archived",
                     "the owner archived this service; only the owner can restore or remove it",
                 ));
+            }
+            if record.runtime.supervised() && change_notice::eligible(&record, caller) {
+                change_notice::record(registry, &record, None, &NoticeActor::for_caller(caller),
+                    NoticeAction::Unregister, reason, chrono::Utc::now());
             }
             registry.services.remove(slug);
             super::lifecycle::for_store(self).forget(slug);
@@ -1942,6 +1974,12 @@ impl ServiceStore {
     /// (`service_restart`). Only the owner of the record; managed services
     /// only; a service the owner stopped stays stopped (409).
     pub fn request_restart(&self, slug: &str, caller: &Caller) -> ServicesResult<ServiceRecord> {
+        self.request_restart_with_reason(slug, caller, None)
+    }
+
+    pub fn request_restart_with_reason(&self, slug: &str, caller: &Caller,
+        reason: Option<&str>) -> ServicesResult<ServiceRecord> {
+        change_notice::validate_reason(reason)?;
         self.mutate(|registry| {
             let record = registry
                 .services
@@ -1972,6 +2010,7 @@ impl ServiceStore {
                     format!("service `{slug}` was stopped by the owner; only the owner can start it again"),
                 ));
             }
+            let before = record.clone();
             let mut at = now_rfc3339();
             if record.restart_requested_at.as_deref() == Some(at.as_str()) {
                 // Same millisecond as the previous request: still a new token.
@@ -1979,24 +2018,47 @@ impl ServiceStore {
             }
             record.restart_requested_at = Some(at);
             record.idle_wake_failed_at = None;
-            Ok(record.clone())
+            let after = record.clone();
+            if change_notice::eligible(&before, caller) {
+                change_notice::record(registry, &before, Some(&after), &NoticeActor::for_caller(caller),
+                    NoticeAction::Restart, reason, chrono::Utc::now());
+            }
+            Ok(after)
         })
     }
 
     /// Persist the managed `stopped` flag (start/stop from the owner).
     pub fn set_stopped(&self, slug: &str, stopped: bool) -> ServicesResult<ServiceRecord> {
+        self.set_stopped_with_notice(slug, stopped, Some((if stopped { NoticeAction::Stop } else { NoticeAction::Start }, None)), false)
+    }
+
+    pub(super) fn set_stopped_with_notice(&self, slug: &str, stopped: bool,
+        notice: Option<(NoticeAction, Option<&str>)>, preserve_owner_stop: bool) -> ServicesResult<ServiceRecord> {
+        change_notice::validate_reason(notice.and_then(|(_, reason)| reason))?;
         self.mutate(|registry| {
             let record = registry
                 .services
                 .get_mut(slug)
                 .ok_or_else(|| ServicesError::not_found(slug))?;
+            if preserve_owner_stop && (record.stopped || record.archived || !record.runtime.supervised()) {
+                return Err(ServicesError::new(409, "service_changed", "Service changed while restarting."));
+            }
+            let before = record.clone();
             if record.stopped != stopped || record.stopped_idle_at.is_some() || record.idle_wake_failed_at.is_some() {
                 record.stopped = stopped;
                 record.stopped_idle_at = None;
                 record.idle_wake_failed_at = None;
                 record.updated_at = now_rfc3339();
             }
-            Ok(record.clone())
+            let after = record.clone();
+            if let Some((action, reason)) = notice {
+                if (before != after || matches!(action, NoticeAction::Start | NoticeAction::Restart))
+                    && before.runtime.supervised() && change_notice::eligible(&before, &Caller::Owner) {
+                    change_notice::record(registry, &before, Some(&after), &NoticeActor::for_caller(&Caller::Owner),
+                        action, reason, chrono::Utc::now());
+                }
+            }
+            Ok(after)
         })
     }
 

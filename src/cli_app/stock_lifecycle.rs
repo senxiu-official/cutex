@@ -338,7 +338,9 @@ pub(super) fn reconnect_ready_runtime(
 ) -> anyhow::Result<StockRuntimeReceipt> {
     let (receipt, binding) = reconnect_preflight(record, sessions)?;
     super::app_server_runtime::verify_exact_live_runtime_claim(record, binding)?;
-    reconnect_verified(record, receipt)
+    cutex::agent_bus::ready_reconnect::ReadyReconnect::during(record, || {
+        reconnect_verified(record, receipt)
+    })
 }
 
 /// r273.1 (B1): [`reconnect_ready_runtime`] for a lifecycle entry that holds
@@ -431,7 +433,13 @@ fn reconnect_verified(
     record: &CutexSessionRecord,
     receipt: &StockRuntimeReceipt,
 ) -> anyhow::Result<StockRuntimeReceipt> {
-    StockExecutor::default().connect(record, receipt)?;
+    if let Err(error)=StockExecutor::default().connect(record, receipt) {
+        if cutex::personal_assistants::write_check::is_verification_failure(&error) {
+            let outcome=super::native_stop::stop_and_commit(record,true)?;
+            ensure!(outcome.stopped,"PA hook verification failed and the verified occurrence could not be stopped");
+        }
+        return Err(error);
+    }
     // A blocking bus call (with retries): outside the fence, claim compared after.
     let status = cutex::agent_management::verify_claim_outside_host_fence(
         "agent bus registration refresh",
@@ -451,10 +459,30 @@ fn reconnect_verified(
 
 #[derive(Default)]
 pub(super) struct StockExecutor {
+    pub(super) readiness_failure: Option<cutex::schedules::runtime::RuntimeOnlineFailure>,
     child: Option<super::stock_publication::GatedChild>,
     publication: Option<(cutex::agent_management::StockPublication, std::fs::File)>,
     #[cfg(target_os = "linux")]
     scope: Option<cutex::runtime::process_scope::LinuxRuntimeScope>,
+}
+
+impl StockExecutor {
+    pub(super) fn stage_owned_child(
+        &mut self,
+        launch: &LaunchCommand,
+        cwd: &str,
+        log: &std::path::Path,
+        secret: Option<&cutex::launch::selected_profile::ApiKey>,
+    ) -> anyhow::Result<u32> {
+        self.child = Some(super::stock_publication::spawn_with_secret(
+            launch,
+            cwd,
+            log,
+            &self.publication.as_ref().context("publication lease missing")?.1,
+            secret,
+        )?);
+        Ok(self.child.as_ref().expect("spawned owned child").id())
+    }
 }
 impl Drop for StockExecutor {
     fn drop(&mut self) {
@@ -825,14 +853,16 @@ pub(super) fn bootstrap_native(
             socket.as_os_str().len() < 104,
             "private bootstrap socket path too long"
         );
-        let launch = configured(
-            clean_launch(&bundle.executable.path, &review.native_home)?,
-            &review.configuration,
-            true,
-            None,
-            &bundle,
-            &review.native_home,
-        )?;
+        let launch = bundle.prepare_native_arguments(&review.bundle_manifest, || {
+            configured(
+                clean_launch(&bundle.executable.path, &review.native_home)?,
+                &review.configuration,
+                true,
+                None,
+                &bundle,
+                &review.native_home,
+            )
+        })?;
         let launch = permission_profile(launch, &review.configuration)?;
         #[cfg(unix)]
         let launch = launch
@@ -1205,10 +1235,16 @@ impl StockRuntimeExecutor for StockExecutor {
         if std::env::var("CUTEX_STOCK_TEST_GUARDED_NATIVE").as_deref() == Ok("1") {
             mcp_env.extend(["LD_PRELOAD", "S4_TEST_ALLOWED_PORTS"]);
         }
+        // Explicit normal PAs use this cutex release's facade, as Claude does.
+        // Old immutable bundle facades predate the PA edit hook/result shape.
+        let normal_pa=cutex::personal_assistants::runtime_policy::normal_agent(record)?;
+        let facade = if normal_pa {
+            cutex::personal_assistants::runtime_policy::verified_current_facade()?
+        } else { bundle.facade.path.clone() };
         launch = option(
             launch,
             "mcp_servers.cutex",
-            serde_json::json!({"command":bundle.facade.path,"env_vars":mcp_env,
+            serde_json::json!({"command":&facade,"env_vars":mcp_env,
                 "env":facade_config_env(cutex::management::service::management_port(&config)),
                 "default_tools_approval_mode":"approve","enabled":cutex::agent_bus::tool_policy::cutex_mcp_enabled_for_launch(record,&profile.profile_id)}),
         )?;
@@ -1229,6 +1265,11 @@ impl StockRuntimeExecutor for StockExecutor {
         // Scoped MCP (DESIGN 4.11): project then agent servers, agent disables.
         // Built-in names are rejected by the store, so cutex/cutex_job stay as above.
         launch = scoped.apply(launch);
+        if normal_pa {
+            for (key,value) in cutex::personal_assistants::write_check::native_hook_options(&facade)? {
+                launch = option(launch, &key, value)?;
+            }
+        }
         // A daemon-owned native keeps the whole agent tree across transport
         // loss. Only opt in after probing this exact (possibly pinned) server;
         // older binaries may silently ignore unknown configuration keys.
@@ -1264,7 +1305,9 @@ impl StockRuntimeExecutor for StockExecutor {
             // The accepted artifact is the direct app-server, not the stock CLI.
             args.remove(0);
             let directory = directories.scratch.as_ref().context("stock ingress scratch missing")?;
-            let path = ExternalInputBinding::from_review(receipt).stage(directory)?;
+            let ingress = ExternalInputBinding::from_review(receipt);
+            let path = ingress.stage(directory)?;
+            ingress.stage_image_sidecar(directory)?;
             args.extend([
                 "--external-input-binding-file".into(),
                 path.to_string_lossy().into_owned(),
@@ -1316,22 +1359,13 @@ impl StockRuntimeExecutor for StockExecutor {
             .map(|p| p.secret())
             .transpose()?
             .flatten();
-        self.child = Some(super::stock_publication::spawn_with_secret(
+        let pid = self.stage_owned_child(
             &launch,
             &cutex::session::reviewed_registration::occurrence_launch_cwd(receipt)?,
             &log,
-            &self
-                .publication
-                .as_ref()
-                .context("publication lease missing")?
-                .1,
             secret.as_ref(),
-        )?);
-        let child = self.child.as_mut().expect("spawned owned child");
-        let mut binding = layout.binding(
-            child.id(),
-            cutex::platform::process::process_started_at(child.id())?.to_rfc3339(),
-        );
+        )?;
+        let mut binding = layout.binding(pid, cutex::platform::process::process_started_at(pid)?.to_rfc3339());
         #[cfg(target_os = "linux")]
         {
             binding.linux_scope = self.scope.is_some();
@@ -1356,6 +1390,43 @@ impl StockRuntimeExecutor for StockExecutor {
         Ok(binding)
     }
     fn connect(
+        &mut self,
+        record: &CutexSessionRecord,
+        receipt: &StockRuntimeReceipt,
+    ) -> anyhow::Result<()> {
+        let result = self.connect_runtime(record, receipt);
+        self.readiness_failure = result.as_ref().err().and_then(
+            cutex::schedules::runtime::RuntimeOnlineFailure::from_error,
+        );
+        result
+    }
+    fn cleanup_owned(&mut self) -> anyhow::Result<()> {
+        if let Some(mut child) = self.child.take() {
+            child.cleanup()?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(scope) = self.scope.as_ref() {
+            ensure!(scope.terminate(true)?.stopped, "failed to empty stock runtime scope");
+            self.scope.take();
+        }
+        self.publication.take();
+        Ok(())
+    }
+    fn retain_owner(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.scope.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = std::thread::Builder::new()
+                .name("stock-child-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+    }
+}
+
+impl StockExecutor {
+    fn connect_runtime(
         &mut self,
         record: &CutexSessionRecord,
         receipt: &StockRuntimeReceipt,
@@ -1388,10 +1459,11 @@ impl StockRuntimeExecutor for StockExecutor {
                     "published stock child exited before readiness"
                 );
             }
-            ensure!(
-                std::time::Instant::now() < until,
-                "published stock owner not ready; retry exact action, no fallback"
-            );
+            if std::time::Instant::now() >= until {
+                return Err(anyhow::Error::new(
+                    cutex::schedules::runtime::RuntimeOnlineFailure::ConnectionTimeout,
+                ).context("published stock owner not ready; retry exact action, no fallback"));
+            }
             std::thread::park_timeout(std::time::Duration::from_millis(10));
         }
         let manager = super::app_server_runtime::runtime_manager();
@@ -1404,6 +1476,10 @@ impl StockRuntimeExecutor for StockExecutor {
                     && status.runtime_generation == receipt.expected_generation,
                 "stock manager occurrence mismatch"
             );
+            cutex::agent_management::verify_claim_outside_host_fence(
+                "Personal Assistant loaded hook verification",||live_runtime_claim(&record.cutex_session_id),|| {
+                    cutex::personal_assistants::write_check::verify_loaded_native_hook(record,&status.thread_id,&manager.handle_for_generation(&record.cutex_session_id,receipt.expected_generation)?)
+                })?;
         } else {
             let cfg = &receipt.review.configuration;
             manager.connect_binding(
@@ -1443,7 +1519,7 @@ impl StockRuntimeExecutor for StockExecutor {
                     cutex::memory::attach_launch_augmentation_to_thread_resume(
                         &mut resume,
                         record,
-                    );
+                    )?;
                     resume
                 },
                 receipt.expected_generation,
@@ -1497,6 +1573,7 @@ impl StockRuntimeExecutor for StockExecutor {
                 &receipt.review.contract.native_id,
             )
             .with_cutex_session_id(&record.cutex_session_id);
+            options.image_model = Some(super::asks_runtime::image_model_for_occurrence);
             options.registration_only = !bundle.common_ingress();
             if !options.registration_only {
                 options.external_input_generation = Some(receipt.expected_generation);
@@ -1546,29 +1623,6 @@ impl StockRuntimeExecutor for StockExecutor {
             }
         }
         Ok(())
-    }
-    fn cleanup_owned(&mut self) -> anyhow::Result<()> {
-        if let Some(mut child) = self.child.take() {
-            child.cleanup()?;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(scope) = self.scope.as_ref() {
-            ensure!(scope.terminate(true)?.stopped, "failed to empty stock runtime scope");
-            self.scope.take();
-        }
-        self.publication.take();
-        Ok(())
-    }
-    fn retain_owner(&mut self) {
-        #[cfg(target_os = "linux")]
-        self.scope.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = std::thread::Builder::new()
-                .name("stock-child-reaper".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-        }
     }
 }
 

@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use serde_json::json;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::http::server::require_service_bridge_token;
 use crate::http::server::write_json_response;
 use crate::http::server::SimpleHttpRequest;
+use crate::management::client_tokens::constant_time_eq;
 use crate::management::server::ManagementNativeForwardError;
 use crate::management::server::ManagementNativeRequestHandler;
 use crate::management::server::ManagementRequestContext;
@@ -70,6 +71,58 @@ pub fn handle_v2_request(
         .split('?')
         .next()
         .unwrap_or(request.path.as_str());
+    let _owner_request = crate::management::users::authenticated_owner_request(
+        authenticated_root_request(request, agent_management_admin_token)
+            && crate::management::users::caller_is_owner(),
+    );
+    if let Some((session, image)) = super::owner_images::received_image_path(path) {
+        if request.method == "GET" && authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            if let Some((mime, bytes)) = super::owner_images::received_image(session, image)? {
+                return crate::http::server::write_http_response(stream, 200, "OK", mime, &bytes);
+            }
+        }
+        return write_v2_error(stream, 404, "Not Found", "image_not_found", "not found", false, json!({}));
+    }
+    if let Some(id) = super::session_avatars::parse_path(path) {
+        if !authenticated_root_request(request, agent_management_admin_token) {
+            return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "a Management credential is required for session avatar pictures", false, json!({}));
+        }
+        if request.method == "PUT" && !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "changing a session avatar picture requires the owner with full device scope", false, json!({}));
+        }
+        return super::session_avatars::handle(
+            stream, request, &id, context.mutate_session, management_v2_repository()?,
+        );
+    }
+    if path == super::member_settings::DIRECTOR_PATH {
+        if !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
+            || !authenticated_root_request(request, agent_management_admin_token)
+            || !crate::management::users::caller_is_owner()
+            || crate::management::listeners::current_client_token().is_some()
+        {
+            return write_v2_error(stream, 403, "Forbidden", "unauthorized", "local Management authority required", false, json!({}));
+        }
+        if request.method != "POST" {
+            return write_v2_error(stream, 405, "Method Not Allowed", "invalid_method", "POST required", false, json!({}));
+        }
+        let reply = match serde_json::from_slice::<super::member_settings::Forward>(&request.body) {
+            Ok(payload) => super::member_settings::invoke(payload, context, management_v2_repository()?),
+            Err(_) => Ok(json!({"ok":false,"code":"invalid_arguments"})),
+        }?;
+        return write_json_response(stream, 200, "OK", &reply);
+    }
+    if path == crate::personal_assistants::project_activity::LOCAL_PATH {
+        if !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
+            || !authenticated_root_request(request, agent_management_admin_token)
+            || !crate::management::users::caller_is_owner()
+            || crate::management::listeners::current_client_token().is_some()
+        {
+            return write_v2_error(stream, 403, "Forbidden", "unauthorized", "local Management authority required", false, json!({}));
+        }
+        return super::project_activity::handle(stream, request, context.load_runtime_status);
+    }
     if super::feature_profiles::is_path(path) {
         if !authenticated_root_request(request, agent_management_admin_token) {
             return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
@@ -81,7 +134,7 @@ pub fn handle_v2_request(
         }
         return super::feature_profiles::handle(stream, request, path);
     }
-    if path == super::text_rewrite::PATH {
+    if super::text_rewrite::is_path(path) {
         if !authenticated_root_request(request, agent_management_admin_token)
             || crate::management::users::current_principal().is_some_and(|principal| !principal.is_owner()) {
             return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
@@ -272,6 +325,11 @@ pub fn handle_v2_request(
     }
     if path == "/v2/peers" || path.starts_with("/v2/peers/") {
         if !authenticated_root_request(request, agent_management_admin_token) { return write_v2_error(stream, 401, "Unauthorized", "unauthorized", "the Management root credential is required", false, json!({})); }
+        if request.method == "GET" {
+            if let Some((peer, session)) = super::peer_avatars::parse_path(path) {
+                return super::peer_avatars::handle(stream, request, peer, session);
+            }
+        }
         return crate::peers::routes::handle_v2(stream, request);
     }
     // Remote-client routes (root credential or a Management client token,
@@ -371,6 +429,9 @@ pub fn handle_v2_request(
         }
         return super::claude_skills_import::handle(stream, request);
     }
+    if matches!(path, "/v2/antigravity/status" | "/v2/antigravity/status/refresh") {
+        return super::antigravity_api::handle(stream, request, path, agent_management_admin_token);
+    }
     if super::kimi_accounts_api::is_path(path) {
         // r266 Kimi accounts (subscription logins of the owner): root only.
         if !authenticated_root_request(request, agent_management_admin_token) {
@@ -401,7 +462,7 @@ pub fn handle_v2_request(
             return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
                 "the Management root credential is required for approvals", false, json!({}));
         }
-        return super::approvals::handle(stream, request);
+        return super::approvals::handle(stream, request, context);
     }
     if super::model_overload_retry::is_path(path) {
         if !authenticated_root_request(request, agent_management_admin_token) {
@@ -417,6 +478,13 @@ pub fn handle_v2_request(
                 "the Management root credential is required for quota auto-continue", false, json!({}));
         }
         return super::quota_continue::handle(stream, request);
+    }
+    if super::runtime_skills::is_path(path) {
+        if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "full owner credentials are required for runtime skills", false, json!({}));
+        }
+        return super::runtime_skills::handle(stream, request);
     }
     if super::skills_archive::is_path(path) {
         // Skills archive (list, archive, restore): root, incl. device / client tokens.
@@ -475,6 +543,13 @@ pub fn handle_v2_request(
                 "the Management root credential is required for documents", false, json!({}));
         }
         return super::documents::handle(stream, request);
+    }
+    if super::mention_grants::matches(path) {
+        if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream,403,"Forbidden","ownerRequired",
+                "Mention grants require a full owner credential",false,json!({}));
+        }
+        return super::mention_grants::handle(stream,request);
     }
     if super::artifact_store::is_path(path) {
         // The artifact store (capability `artifacts`) is the owner's view:
@@ -566,6 +641,13 @@ pub fn handle_v2_request(
         return super::safety_checks::handle(stream, request);
     }
     if super::owner_pins::is_path(path) {
+        if request.method=="POST" {
+            let owner=crate::management::users::current_principal().is_none_or(|p|p.is_owner());
+            let full=crate::management::listeners::current_client_token().is_none_or(|t|t.scope==crate::management::client_tokens::DeviceScope::Full);
+            if !super::schedules_api::owner_allowed(authenticated_root_request(request,agent_management_admin_token),owner,full,&request.method) {
+                return write_v2_error(stream,403,"Forbidden","owner_pin_owner_required","Creating owner notes requires the owner and full device scope",false,json!({}));
+            }
+        }
         // 备忘: the owner's view, like owner notifications (root incl. device / client tokens).
         if !authenticated_root_request(request, agent_management_admin_token) {
             return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
@@ -642,14 +724,7 @@ pub fn handle_v2_request(
         return super::memory::handle_memory_request(stream, request, repository);
     }
     let required_token = v2_required_token(path, token, agent_management_admin_token);
-    let agent_management_admin_scoped = agent_management_admin_path(path);
-    let agent_management_scoped =
-        path.starts_with("/v2/agent-management") && !agent_management_admin_scoped;
-    let required_credential_missing = (agent_management_scoped && token.is_none())
-        || (agent_management_admin_scoped && agent_management_admin_token.is_none());
-    if require_service_bridge_token(request, required_token, "Management v2").is_err()
-        || required_credential_missing
-    {
+    if !matches_management_credential(request, required_token) {
         return write_v2_error(
             stream,
             401,
@@ -683,8 +758,21 @@ pub(super) fn is_remote_client_root_path(path: &str) -> bool {
 /// durable sessions and `GET /v2/sessions?includeHidden=true` lists them.
 /// Persistent agents are never hidden since `im-exposure-retired`.
 pub(crate) fn authenticated_root_request(request: &SimpleHttpRequest, root: Option<&str>) -> bool {
-    root.is_some_and(|root| !root.is_empty())
-        && require_service_bridge_token(request, root, "Management root").is_ok()
+    matches_management_credential(request, root)
+}
+
+fn matches_management_credential(request: &SimpleHttpRequest, token: Option<&str>) -> bool {
+    // Management credentials are required even though the shared service
+    // bridge helper supports callers that intentionally opt out of auth.
+    let Some(token) = token.filter(|token| !token.trim().is_empty()) else {
+        return false;
+    };
+    let Some(actual) = request.headers.get("authorization") else {
+        return false;
+    };
+    let expected = Sha256::digest(format!("Bearer {token}").as_bytes());
+    let actual = Sha256::digest(actual.as_bytes());
+    constant_time_eq(&expected, &actual)
 }
 
 fn authenticated_owner_host_maintenance(request: &SimpleHttpRequest, root: Option<&str>) -> bool {
@@ -702,8 +790,7 @@ fn authenticated_owner_cutex_request(request: &SimpleHttpRequest, root: Option<&
         // root credential. The retained user principal still distinguishes
         // a scoped sender from the owner; the rewritten header is not proof.
         && crate::management::users::caller_is_owner()
-        && root.is_some()
-        && require_service_bridge_token(request, root, "Human Cutex request").is_ok()
+        && authenticated_root_request(request, root)
 }
 
 /// Routes removed in r219 that still answer for one release (HTTP 410,
@@ -770,6 +857,7 @@ fn agent_management_admin_path(path: &str) -> bool {
             | super::archive::api::EXECUTE
             | "/v2/agent-management/adopt-saved-native"
             | "/v2/agent-management/archive-actions"
+            | "/v2/agent-management/project-helper-settle"
             | "/v2/agent-management/legacy-director-ownership-import"
             | "/v2/agent-management/reservation-reconciliation"
             | "/v2/agent-management/create-abandon"
@@ -815,6 +903,7 @@ fn agent_management_admin_path(path: &str) -> bool {
         || super::scoped_mcp::parse_path(path).is_some()
         || super::agent_bus_state::history::parse_path(path).is_some()
         || history_session_id_from_path(path).is_some()
+        || super::member_settings_history::session_id_from_path(path).is_some()
         || history_turn_path(path).is_some()
         || super::media_refs::parse_path(path).is_some()
         || super::event_blobs::parse_path(path).is_some()
@@ -969,7 +1058,7 @@ fn handle_v2_request_with_repository(
             super::archive::api::handle(stream, &request, context.owner_archive_action)
         }
         ("POST", "/v2/agent-management/archive-review") => {
-            let payload = match serde_json::from_slice(&request.body) {
+            let payload:crate::agent_management::AgentArchiveReviewRequest = match serde_json::from_slice(&request.body) {
                 Ok(payload) => payload,
                 Err(_) => {
                     return write_v2_error(
@@ -985,6 +1074,9 @@ fn handle_v2_request_with_repository(
             };
             let principal =
                 crate::management::control_plane::HumanManagementPrincipal::authenticated();
+            if let Err(e)=crate::personal_assistants::boundaries::individual_session(payload.cutex_session_id.as_str()) {
+                return write_v2_error(stream,409,"Conflict","personal_assistant_lifecycle_managed",&e.to_string(),false,json!({}));
+            }
             match (context.review_agent_archive)(&principal, &payload) {
                 Ok(response) => {
                     write_json_response(stream, 200, "OK", &serde_json::to_value(response)?)
@@ -992,8 +1084,25 @@ fn handle_v2_request_with_repository(
                 Err(error) => write_agent_management_control_error(stream, error),
             }
         }
+        ("POST", "/v2/agent-management/project-helper-settle") => {
+            if !crate::management::users::caller_is_owner() {
+                return write_v2_error(stream,403,"Forbidden","owner_required","Only the owner can settle an interrupted assistant action",false,json!({}));
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all="camelCase",deny_unknown_fields)]
+            struct Input { action_id: crate::agent_management::AgentActionId }
+            let input: Input = match serde_json::from_slice(&request.body) {
+                Ok(input) => input,
+                Err(_) => return write_v2_error(stream,400,"Bad Request","invalid_request","Exact helper provider actionId required",false,json!({})),
+            };
+            let principal = crate::management::control_plane::HumanManagementPrincipal::authenticated();
+            match (context.settle_project_helper_archive)(&principal,&input.action_id) {
+                Ok(receipt) => write_json_response(stream,200,"OK",&serde_json::to_value(receipt)?),
+                Err(error) => write_agent_management_control_error(stream,error),
+            }
+        }
         ("POST", "/v2/agent-management/archive-actions") => {
-            let payload = match serde_json::from_slice(&request.body) {
+            let payload:crate::agent_management::AgentArchiveRequest = match serde_json::from_slice(&request.body) {
                 Ok(payload) => payload,
                 Err(_) => {
                     return write_v2_error(
@@ -1009,6 +1118,9 @@ fn handle_v2_request_with_repository(
             };
             let principal =
                 crate::management::control_plane::HumanManagementPrincipal::authenticated();
+            if let Err(e)=crate::personal_assistants::boundaries::individual_session(payload.review.cutex_session_id.as_str()) {
+                return write_v2_error(stream,409,"Conflict","personal_assistant_lifecycle_managed",&e.to_string(),false,json!({}));
+            }
             match (context.execute_agent_archive)(&principal, &payload) {
                 Ok(response) => {
                     write_json_response(stream, 200, "OK", &serde_json::to_value(response)?)
@@ -1060,6 +1172,10 @@ fn handle_v2_request_with_repository(
         }
         ("GET", "/v2/host") => write_json_response(stream, 200, "OK", &super::host_info::host_resource()),
         (_, super::profile_auto_pick::PATH) => super::profile_auto_pick::handle(stream, request),
+        (_, path @ (super::browser_identities::DIRECTORY | super::browser_identities::DESKTOP
+            | super::browser_identities::SYNC | super::browser_identities::MUTATIONS)) => {
+            super::browser_identities::handle(stream, request, path)
+        }
         (_, super::profile_link::SECRET_PATH) => super::profile_link::handle(stream, request),
         (_, super::guides_preferences::PATH) => super::guides_preferences::handle(stream, request),
         (_, path) if super::profile_quota::parse_path(path).is_some() => {
@@ -1172,6 +1288,10 @@ fn handle_v2_request_with_repository(
             let id = super::interaction_history::session_id_from_path(path).expect("matched interaction history path");
             handle_session_interaction_history(stream, request, context, repository, &id)
         }
+        ("GET", path) if super::member_settings_history::session_id_from_path(path).is_some() => {
+            let id = super::member_settings_history::session_id_from_path(path).expect("matched member settings history");
+            handle_member_settings_history(stream, request, context, repository, &id, root)
+        }
         ("GET", path) if history_session_id_from_path(path).is_some() => {
             let cutex_session_id =
                 history_session_id_from_path(path).expect("matched history path");
@@ -1225,7 +1345,10 @@ fn handle_v2_request_with_repository(
             match lifecycle {
                 super::archive::SessionLifecycleQuery::Retired => {
                     match super::session::retired_session_resource(&cutex_session_id)? {
-                        Some(resource) => write_json_response(stream, 200, "OK", &resource),
+                        Some(mut resource) => {
+                            super::session_avatars::project_read(&mut resource, super::session_avatars::accepts_pictures(request));
+                            super::session_avatars::write_resource(stream, &resource)
+                        },
                         None => write_v2_error(
                             stream,
                             404,
@@ -1246,7 +1369,10 @@ fn handle_v2_request_with_repository(
                         repository,
                         root,
                     )? {
-                        Some(resource) => write_json_response(stream, 200, "OK", &resource),
+                        Some(mut resource) => {
+                            super::session_avatars::project_read(&mut resource, super::session_avatars::accepts_pictures(request));
+                            super::session_avatars::write_resource(stream, &resource)
+                        },
                         None => write_v2_error(
                             stream,
                             404,
@@ -1280,6 +1406,9 @@ fn handle_v2_request_with_repository(
             super::summary::handle_summary(stream, request, context, repository)
         }
         ("GET", super::summary::SUMMARY_EVENTS_PATH) => super::summary::handle_events(stream, request),
+        ("GET", super::attention::SNAPSHOT_PATH) |
+        ("POST", super::attention::READ_PATH | super::attention::DISMISS_PATH) =>
+            super::summary::handle_attention(stream, request, path),
         ("POST", super::summary::SUMMARY_READ_PATH) => super::summary::handle_read(stream, request),
         ("GET", path) if super::project_events::parse_route(path).is_some() => {
             match super::project_events::parse_route(path).expect("matched above") {
@@ -1556,6 +1685,10 @@ fn handle_management_project_mutation(
             }
         };
     let principal = crate::management::control_plane::HumanManagementPrincipal::authenticated();
+    if let Err(e)=crate::personal_assistants::boundaries::project_mutation(&payload) {
+        let(status,code)=crate::personal_assistants::error_status(&e);
+        return write_v2_error(stream,status,http_reason_for(status),code,&e.to_string(),status==503,json!({}));
+    }
     match (context.execute_management_project_mutation)(&principal, &payload) {
         Ok(response) => write_json_response(stream, 200, "OK", &serde_json::to_value(response)?),
         Err(error) => write_agent_management_control_error(stream, error),
@@ -1720,15 +1853,19 @@ fn handle_bootstrap(
                 .externalize_media(cutex_session_id,&mut response)?;
             if let Some(shaper) = &shaper {
                 shaper.finish_body(&mut response);
-                return write_json_response(stream, 200, "OK", &response);
+            } else {
+                if compact {
+                    super::compact::compact_items(&mut response);
+                }
+                if media {
+                    super::media_refs::apply_default_with_saved_files(&mut response, cutex_session_id, saved_files);
+                }
             }
-            if compact {
-                super::compact::compact_items(&mut response);
+            if super::session_avatars::accepts_pictures(request) && !session["avatarPicture"].is_null() {
+                response["cutexState"]["avatar"] = session["avatarPicture"].clone();
+                response["cutexState"]["avatarFallback"] = session["avatar"].clone();
             }
-            if media {
-                super::media_refs::apply_default_with_saved_files(&mut response, cutex_session_id, saved_files);
-            }
-            write_json_response(stream, 200, "OK", &response)
+            super::session_avatars::write_resource(stream, &response)
         }
         Err(BootstrapBuildError::Native { message, details }) => write_v2_error(
             stream,
@@ -1797,6 +1934,34 @@ fn handle_session_interaction_history(
         return write_v2_error(stream, 404, "Not Found", "session_not_found", "the cutex session does not exist on this host", false, json!({}));
     }
     write_json_response(stream, 200, "OK", &super::interaction_history::resource(id, &query)?)
+}
+
+fn handle_member_settings_history(
+    stream: &mut TcpStream,
+    request: &SimpleHttpRequest,
+    context: ManagementRequestContext,
+    repository: &EventRepository,
+    id: &str,
+    root: bool,
+) -> anyhow::Result<()> {
+    use super::member_settings_history::{self, Query};
+    if !root || !crate::management::users::caller_is_owner() {
+        return write_v2_error(stream, 403, "Forbidden", "owner_required", "owner authority required", false, json!({}));
+    }
+    let query = match Query::parse(request) {
+        Ok(query) => query,
+        Err(message) => return write_v2_error(stream, 400, "Bad Request", "invalid_request", message, false, json!({})),
+    };
+    let registry = (context.load_registry)()?;
+    if owner_session_resource(id, &registry, context.load_runtime_status, repository, root)?.is_none()
+        && session_resource_including_archive(id, &registry, context.load_runtime_status, repository)?.is_none()
+    {
+        return write_v2_error(stream, 404, "Not Found", "session_not_found", "the cutex session does not exist on this host", false, json!({}));
+    }
+    match member_settings_history::page(repository, id, &query)? {
+        Some(page) => write_json_response(stream, 200, "OK", &serde_json::to_value(page)?),
+        None => write_v2_error(stream, 410, "Gone", "member_settings_cursor_expired", "member settings history cursor is no longer available", false, json!({})),
+    }
 }
 
 fn handle_session_history(
@@ -1901,6 +2066,9 @@ fn handle_session_history_read(
         )
     };
     if response.is_success() {
+        if let Some(native) = response.body.get_mut("native") {
+            super::owner_images::annotate_history(cutex_session_id, native)?;
+        }
         super::native_errors::annotate_history_response(&mut response.body);
         super::event_blobs::EventBlobStore::open_default()?
             .externalize_media(cutex_session_id,&mut response.body)?;
@@ -2003,7 +2171,7 @@ fn build_bootstrap_resource_shaped(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut history_page = Value::Null;
-    let native = if app_server_connected {
+    let mut native = if app_server_connected {
         let Some(thread_id) = thread_id else {
             return Err(BootstrapBuildError::Native {
                 message: "the connected app-server session has no bound native thread".to_string(),
@@ -2069,6 +2237,7 @@ fn build_bootstrap_resource_shaped(
         .pointer("/runtime/runtimeGeneration")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    super::owner_images::annotate_history(cutex_session_id, &mut native).map_err(BootstrapBuildError::State)?;
     let bus_window = bounded_bus.then(|| super::agent_bus_state::history::Window::from_native(&native));
     let collections = load_state(runtime_generation, bus_window.as_ref()).map_err(BootstrapBuildError::State)?;
     let user_input_queue = required_bootstrap_array(&collections, "userInputQueue")
@@ -2961,6 +3130,7 @@ fn handle_control_diagnostics(stream: &mut TcpStream, request: &SimpleHttpReques
     // response is the r273.1 one.
     if let Some(ledger) = super::input_ledger_timing::diagnostics() {
         body["inputLedger"] = ledger;
+        body["ownerHeld"] = super::owner_held::claim_diagnostics();
     }
     write_json_response(stream, 200, "OK", &body)
 }
@@ -3079,6 +3249,10 @@ fn handle_cutex_request(
             return write_cutex_request_validation_error(stream, request_id_hint.as_deref(), error);
         }
     };
+    let _owner_input = crate::management::users::authenticated_owner_input(owner_caller && matches!(
+        cutex_request.method.as_str(),
+        "cutex/userInput/submit" | "cutex/userInput/queue/update" | "cutex/userInput/queue/merge"
+    ) || owner_caller && cutex_request.method == crate::owner_notify::REPLY_METHOD);
     // Safety grants are the owner's: refused before any state is read.
     if super::safety_checks::is_command(&cutex_request.method) && owner.is_none() {
         return write_v2_request_error(
@@ -3164,6 +3338,9 @@ fn handle_cutex_request(
             json!({ "cutexSessionId": cutex_session_id }),
         ));
     };
+    let fork_uses_acp_binding = cutex_request.method == super::session_fork::METHOD
+        && crate::session::store::shared_session_row(cutex_session_id)?
+            .is_some_and(|record| record.dsh_session.is_some());
     trace.advance(SubmitStage::IdempotencyBegin);
     let canonical_body: Value = serde_json::from_slice(&request.body)
         .expect("validated cutex request body must remain valid JSON");
@@ -3249,6 +3426,12 @@ fn handle_cutex_request(
     };
 
     trace.advance(SubmitStage::Dispatch);
+    // ACP forks hold the source lane while copying and recording the child,
+    // then release it before importing the child under the host authority fence.
+    // The durable request claim still deduplicates the entire operation.
+    if fork_uses_acp_binding {
+        trace.request_guard.take();
+    }
     // Safety cancellation preflight uses try-locks and latches retry disabled on
     // failure. The original dispatcher below keeps its native concurrency guard;
     // errors still converge through normal operation/idempotency settlement.
@@ -3401,6 +3584,8 @@ fn handle_cutex_request(
             &session,
             &cutex_request,
         )
+    } else if cutex_request.method == super::member_settings::REVERT {
+        super::member_settings::revert(context, event_repository, cutex_session_id, &cutex_request, owner_caller)
     } else if cutex_request.method == super::agent_bus_wake::METHOD {
         super::agent_bus_wake::dispatch(
             event_repository,
@@ -3508,6 +3693,10 @@ fn write_cutex_request_validation_error(
             false,
             json!({}),
         ),
+        CutexRequestValidationError::UnsupportedGrantSendShape => write_v2_request_error(
+            stream, 400, "Bad Request", request_id, "unsupportedSendShape",
+            "Mention grants require an ordinary owner submission", false, json!({}),
+        ),
         CutexRequestValidationError::UnsupportedMethod(method) => write_v2_request_error(
             stream,
             403,
@@ -3564,7 +3753,19 @@ fn write_cutex_operation_error_traced(
     let diagnostic = super::request_idempotency::UnknownDiagnostic::new(&error.code, &error.stage)
         .with_correlation(&error.details)
         .with_correlation(correlation.unwrap_or(&Value::Null));
-    let status = cutex_operation_error_status(&error.code, error.outcome_unknown);
+    let status = if !error.outcome_unknown && correlation.is_some_and(|params| params.get("mentionGrants").is_some()) {
+        match error.code.as_str() {
+        "invalidIntent" | "unsupportedSendShape" => 400,
+        "ownerRequired" | "roleChanged" | "targetOutsideManagement" | "peerPolicyDenied" | "scopeEscalation" => 403,
+        "resourceNotFound" | "grantNotFound" => 404,
+        "staleRevision" | "actionConflict" | "grantRevoked" | "grantExpired" | "featureUnsupported"
+        | "preparationExpired" | "dispatchInterrupted" => 409,
+        "peerUnavailable" | "receiptPending" | "persistenceUnavailable" => 503,
+            _ => cutex_operation_error_status(&error.code, false),
+        }
+    } else {
+        cutex_operation_error_status(&error.code, error.outcome_unknown)
+    };
     let reason = http_reason(status);
     let outcome_unknown = error.outcome_unknown;
     let generic_unknown = error.outcome_unknown && error.code != "revert_partial";
@@ -3677,7 +3878,7 @@ fn write_post_cutex_operation_outcome_unknown_traced(
 /// (local-only, not IM-exposed) active durable sessions; persistent agents
 /// resolve for both since `im-exposure-retired`. Ordinary bridge callers keep
 /// the listing-visibility rule.
-fn owner_session_resource(
+pub(super) fn owner_session_resource(
     cutex_session_id: &str,
     registry: &crate::im::registry::ImRegistry,
     load_runtime_status: super::session::RuntimeStatusLoader,
@@ -3715,6 +3916,7 @@ pub(super) struct ValidatedCutexRequest {
 enum CutexRequestValidationError {
     Invalid(String),
     UnsupportedMethod(String),
+    UnsupportedGrantSendShape,
 }
 
 fn validate_cutex_request_body(
@@ -3765,6 +3967,9 @@ fn validate_cutex_request_body(
         .ok_or_else(|| {
             CutexRequestValidationError::Invalid("params must be an object".to_string())
         })?;
+    if method == super::input_ledger::INTERRUPT_SEND_METHOD && params.get("mentionGrants").is_some() {
+        return Err(CutexRequestValidationError::UnsupportedGrantSendShape);
+    }
     super::contract_validation::validate_cutex_request(&value)
         .map_err(CutexRequestValidationError::Invalid)?;
     Ok(ValidatedCutexRequest {
@@ -4360,7 +4565,7 @@ fn runtime_event_params(
     params
 }
 
-fn dispatch_session_defaults_update(
+pub(super) fn dispatch_session_defaults_update(
     event_repository: &EventRepository,
     mutate_session: ManagementSessionMutationHandler,
     cutex_session_id: &str,
@@ -4536,6 +4741,7 @@ pub(super) fn validate_session_metadata_params(
         ));
     }
     optional_safe_integer_param(object, "expectedRevision")?;
+    let echoed_picture = object.get("avatar").is_some_and(crate::session::model::is_session_avatar_picture);
     if object.contains_key("avatarMode") {
         if object.get("expectedRevision").and_then(Value::as_u64).is_none() {
             return Err(invalid_user_input_error("avatarMode changes require expectedRevision"));
@@ -4546,7 +4752,7 @@ pub(super) fn validate_session_metadata_params(
             return Err(invalid_user_input_error("avatarMode must be fixed, inherit or null"));
         }
         if object.get("avatarMode").and_then(Value::as_str) == Some("inherit")
-            && object.get("avatar").is_some_and(|value| !value.is_null())
+            && !echoed_picture && object.get("avatar").is_some_and(|value| !value.is_null())
         {
             return Err(invalid_user_input_error("avatarMode inherit cannot include a non-null avatar"));
         }
@@ -4594,6 +4800,7 @@ pub(super) fn validate_session_metadata_params(
     }
     match object.get("avatar") {
         None | Some(Value::Null) => {}
+        Some(_) if echoed_picture => {}
         Some(avatar) => {
             let parsed: crate::session::model::CutexSessionAvatar =
                 serde_json::from_value(avatar.clone()).map_err(|_| {
@@ -4641,7 +4848,7 @@ fn dispatch_session_metadata_update(
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid_user_input_error("metadata mutation omitted revision"))?;
     let field = |key: &str| result.get(key).cloned().unwrap_or(Value::Null);
-    let metadata = json!({
+    let mut metadata = json!({
         "cutexSessionId": cutex_session_id,
         "revision": revision,
         "displayName": field("displayName"),
@@ -4651,6 +4858,12 @@ fn dispatch_session_metadata_update(
         "avatarMode": field("avatarMode"),
         "badge": field("badge"),
     });
+    if let Some(picture) = result.get("avatarPicture").filter(|value| !value.is_null()) {
+        metadata["avatarPicture"] = picture.clone();
+    }
+    if result["metadataUnchanged"] == true {
+        return Ok(metadata);
+    }
     append_cutex_event(
         event_repository,
         cutex_session_id,
@@ -4665,6 +4878,7 @@ fn dispatch_session_metadata_update(
             "displayNameOverride": metadata["displayNameOverride"],
             "note": metadata["note"],
             "avatar": metadata["avatar"],
+            "avatarPicture": metadata["avatarPicture"],
             "avatarMode": metadata["avatarMode"],
             "badge": metadata["badge"],
             "updatedAt": chrono::Utc::now().to_rfc3339(),
@@ -4874,6 +5088,9 @@ pub(super) fn dispatch_user_input_submit(
     session: &Value,
     request: &ValidatedCutexRequest,
 ) -> Result<Value, super::user_input::UserInputExecutionError> {
+    let _ordinary_claim=request.params.get("clientUserMessageId").and_then(Value::as_str)
+        .filter(|id|!super::mention_grants::current_dispatch(cutex_session_id,id,&request.request_id))
+        .map(|id|super::mention_grants::claim_input(cutex_session_id,id,false)).transpose()?;
     // `owner-admission-held-v1`: a client that understands `disposition:
     // "held"` opts in with `allowHeld: true`; it is not part of the input.
     let mut submit_params = request.params.clone();
@@ -4905,6 +5122,7 @@ pub(super) fn dispatch_user_input_submit(
             outcome_unknown: false,
         })?
         .to_string();
+    super::mention_grants::release_for_dispatch(cutex_session_id, &params.client_user_message_id, &request.request_id)?;
     append_cutex_event(
         event_repository,
         cutex_session_id,
@@ -4935,7 +5153,16 @@ pub(super) fn dispatch_user_input_submit(
     )
     .map_err(persistence_user_input_error)?;
     super::input_ledger_owner::route_accepted(cutex_session_id, &params);
+    let owner_image_source=super::owner_images::stage_owner_input(cutex_session_id,&params).map_err(persistence_user_input_error)?;
+    user_input_repository().and_then(|repository| repository.register_identity_and_images(
+        cutex_session_id,&params,owner_image_source,||{
+            crate::personal_assistants::owner_instruction::record_ingress(
+            &crate::management::control_plane::HumanManagementPrincipal::authenticated(),
+            cutex_session_id,&thread_id,&params,
+        )},
+    )).map_err(persistence_user_input_error)?;
     let claude_backend = session.pointer("/runtime/backend").and_then(Value::as_str) == Some("claude_subscription");
+    super::mention_grants::before_invocation(cutex_session_id,&params.client_user_message_id,&request.request_id)?;
     let execution = super::owner_held::with_allow_held(allow_held, claude_backend, || handle_user_input(UserInputSubmitCommand {
         management_request_id: request.request_id.clone(),
         cutex_session_id: cutex_session_id.to_string(),
@@ -5003,6 +5230,8 @@ pub fn publish_submit_outcome(
 ) -> Result<Value, super::user_input::UserInputExecutionError> {
     super::input_ledger_owner::submit_outcome(cutex_session_id, params, &execution);
     let mut result = publish_submit_outcome_events(event_repository, cutex_session_id, thread_id, request_id, params, claude_backend, execution)?;
+    let refs = super::owner_images::message_refs(cutex_session_id,params).map_err(post_operation_persistence_error)?;
+    if !refs.is_empty() { result["attachmentRefs"] = json!(refs); }
     super::input_ledger_owner::add_result_input(&mut result, cutex_session_id, &params.client_user_message_id);
     Ok(result)
 }
@@ -5074,6 +5303,8 @@ fn publish_submit_outcome_events(
                         queued_event["queueRevision"] = json!(revision);
                     }
                 }
+                let refs=super::owner_images::message_refs(cutex_session_id,params).map_err(post_operation_persistence_error)?;
+                if !refs.is_empty(){queued_event["attachmentRefs"]=json!(refs);}
                 if let Some(reason) = execution.queued_reason { queued_event["queuedReason"] = json!(reason); }
                 append_cutex_event(
                     event_repository,
@@ -5119,6 +5350,8 @@ fn publish_submit_outcome_events(
                         "submittedAt": chrono::Utc::now().to_rfc3339(),
                         });
                         if let Some(mode) = image_delivery { submitted["imageDelivery"] = json!(mode); }
+                        let refs=super::owner_images::message_refs(cutex_session_id,params).map_err(post_operation_persistence_error)?;
+                        if !refs.is_empty(){submitted["attachmentRefs"]=json!(refs);}
                         if let Some(report)=&execution.passive_notes {submitted["passiveNotes"]=json!(report);}
                         submitted
                     },
@@ -5147,13 +5380,19 @@ fn publish_submit_outcome_events(
             Ok(result)
         }
         Err(error) => {
-            let event_error = json!({
+            let mut event_error = json!({
                 "source": "cutex",
                 "code": error.code,
                 "message": error.message,
                 "retryable": error.retryable,
                 "details": error.details,
             });
+            if super::mention_grants::current_dispatch(cutex_session_id, &params.client_user_message_id, request_id) {
+                if !event_error["details"].is_object() {
+                    event_error["details"] = json!({"original":error.details});
+                }
+                event_error["details"]["mentionGrantNonDelivery"] = json!(!error.outcome_unknown);
+            }
             append_cutex_event(
                 event_repository,
                 cutex_session_id,
@@ -5201,7 +5440,11 @@ fn dispatch_queue_update(
     }
     let item = user_input_repository()
         .and_then(|repository| {
-            repository.update(cutex_session_id, queue_id, expected_revision, input)
+            repository.update_with_provenance(cutex_session_id,queue_id,expected_revision,input,|thread,item|
+                crate::personal_assistants::owner_instruction::record_queue_ingress(
+                    &crate::management::control_plane::HumanManagementPrincipal::authenticated(),
+                    cutex_session_id,thread,item,
+                ))
         })
         .map_err(queue_repository_error)?
         .ok_or_else(|| queue_not_found_error(queue_id))?;
@@ -5278,7 +5521,11 @@ fn dispatch_queue_merge(
         }
     };
     let (merged, removed) = user_input_repository()
-        .and_then(|repository| repository.merge(cutex_session_id, &items, input))
+        .and_then(|repository| repository.merge_with_provenance(cutex_session_id,&items,input,|thread,item|
+            crate::personal_assistants::owner_instruction::record_queue_ingress(
+                &crate::management::control_plane::HumanManagementPrincipal::authenticated(),
+                cutex_session_id,thread,item,
+            )))
         .map_err(queue_repository_error)?
         .ok_or_else(|| queue_not_found_error(&items.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(",")))?;
     // The queue is the new source of truth. Never leave the survivor's
@@ -5326,7 +5573,8 @@ fn dispatch_queue_remove(
     let queue_id = required_string_param(object, "queueId")?;
     let expected_revision = required_safe_integer_param(object, "expectedRevision")?;
     let removed = user_input_repository()
-        .and_then(|repository| repository.remove(cutex_session_id, queue_id, expected_revision))
+        .and_then(|repository| repository.remove_with(cutex_session_id, queue_id, expected_revision, |item|
+            crate::mention_grants::delivery::withdraw_owner_input(cutex_session_id,&item.client_user_message_id)))
         .map_err(queue_repository_error)?
         .ok_or_else(|| queue_not_found_error(queue_id))?;
     let (queue_revision, _) = user_input_repository()
@@ -5689,7 +5937,8 @@ pub(super) fn cutex_operation_error_status(code: &str, outcome_unknown: bool) ->
         "codex_app_server_unavailable" => 503,
         "native_history_unavailable" => 502,
         "cutex_method_denied" => 403,
-        "session_not_found" => 404,
+        "session_not_found" | "member_settings_event_not_found" => 404,
+        "member_settings_revert_conflict" | "member_settings_previous_value_unavailable" => 409,
         "project_not_found" => 404,
         "workspace_root_required"
         | "cwd_required"
@@ -5734,6 +5983,7 @@ pub(super) fn cutex_operation_error_status(code: &str, outcome_unknown: bool) ->
         | "session_fork_unsupported"
         | "session_fork_blocked_external_input"
         | "turn_in_progress"
+        | "agent_pause_changed"
         // Asks (委托).
         | "ask_obligations_pending"
         | "ask_closed"
@@ -6513,6 +6763,11 @@ mod tests {
         adopt_saved_native: |_, _| panic!("unexpected native adoption"),
         review_agent_archive: |_, _| panic!("unexpected archive review"),
         owner_archive_action: |_, _| panic!("unexpected permanent archive"),
+        settle_project_helper_archive: |_, _| panic!("unexpected helper settlement"),
+        prepare_pa_project_director: |_, _| panic!("unexpected PA project Director preparation"),
+        plan_pa_project_director: |_, _, _, _| panic!("unexpected PA project Director planner"),
+        execute_pa_self_effect: |_| panic!("unexpected PA self effect"),
+        settle_pa_self_action: |_,_,_,_,_| panic!("unexpected PA self settlement"),
         execute_agent_archive: |_, _| panic!("unexpected archive"),
         durable_agent_candidates: |_| panic!("unexpected agent candidates"),
         import_durable_agent: |_, _| panic!("unexpected agent import"),
@@ -6564,6 +6819,7 @@ mod tests {
         read_management_project: |_, _| panic!("unexpected project read"),
         update_management_project_presentation: |_, _| panic!("unexpected project update"),
         execute_management_operator_action: |_, _| panic!("unexpected operator action"),
+        execute_personal_assistant_project_lifecycle: |_, _| panic!("unexpected PA lifecycle effect"),
         execute_management_project_mutation: |_, _| panic!("unexpected project mutation"),
         create_human_agent: |_, _| panic!("unexpected agent create"),
         create_human_session: |_, _| panic!("unexpected session create"),
@@ -6923,7 +7179,8 @@ mod tests {
     }
 
     #[test]
-    fn request_lock_protects_durable_completion_but_not_response_io() {
+    fn request_lock_protects_durable_completion_by_default() {
+        // ACP forks relinquish this capability explicitly at dispatch.
         let lock = super::super::session_coordination::OperationLane::new();
         let mut trace = SlowSubmitTrace::new();
         trace.request_guard = Some(lock.lock().unwrap());
@@ -6990,6 +7247,7 @@ mod tests {
         pin.set(Some(true));
         let on = read(&request);
         drop(pin);
+        assert!(on["ownerHeld"]["available"].is_boolean());
         let ledger = &on["inputLedger"];
         for key in ["transition", "lockWait", "commit", "publish"] {
             assert!(ledger[key]["count"].is_u64(), "{key}: {ledger}");
@@ -7195,6 +7453,7 @@ mod tests {
         for code in ["ask_not_waiting", "ask_not_reopenable", "ask_not_running", "too_many_revisions"] {
             assert_eq!(cutex_operation_error_status(code, false), 409, "{code}");
         }
+        assert_eq!(cutex_operation_error_status("agent_pause_changed", false), 409);
         assert_eq!(cutex_operation_error_status("revision_not_found", false), 404);
     }
 
@@ -7934,6 +8193,15 @@ mod tests {
             "cutex/runtime/online",
             false
         ));
+    }
+
+    #[test]
+    fn mention_grants_interrupt_send_returns_shape_error_before_dispatch() {
+        let body = serde_json::to_vec(&json!({
+            "requestId":"unsupported-grant-shape","method":"cutex/input/interruptSend",
+            "params":{"inputId":"message","mentionGrants":{"version":1,"items":[]}}
+        })).unwrap();
+        assert_eq!(validate_cutex_request_body(&body).unwrap_err(), CutexRequestValidationError::UnsupportedGrantSendShape);
     }
 
     #[test]
@@ -9638,4 +9906,9 @@ mod quota_attribution_admission_tests {
             |(feature, capability)| *feature == "quota-attribution" && *capability == "quotaAttribution"
         ));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn personal_assistant_fixture_context() -> ManagementRequestContext {
+    tests::personal_assistant_fixture_context()
 }

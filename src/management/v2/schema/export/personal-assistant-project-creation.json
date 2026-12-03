@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:personal-assistant-project-creation",
+  "title": "Personal Assistant project creation",
+  "anyOf": [
+    {"$ref":"#/$defs/CreateAction"},
+    {"$ref":"#/$defs/CreationPolicyPatch"},
+    {"$ref":"#/$defs/ApprovalCard"},
+    {"$ref":"#/$defs/ApproveProject"},
+    {"$ref":"#/$defs/ProjectCreationActionStatus"}
+  ],
+  "$defs": {
+    "Revision": {"type":"integer","minimum":0,"maximum":9007199254740991},
+    "ProjectRef": {"type":"object","additionalProperties":false,"required":["instanceId","projectId"],
+      "properties":{"instanceId":{"type":"string"},"projectId":{"type":"string"}}},
+    "Presentation": {"type":"object","additionalProperties":false,"required":["display_name","badge_label","color"],
+      "properties":{"display_name":{"type":"string"},"badge_label":{"type":"string"},
+        "color":{"type":"string"},"icon":{"type":["object","null"]}}},
+    "FirstTask": {"type":"string","minLength":1,"maxLength":8192,"description":"Complete task text. The server limits the field to 8192 UTF-8 bytes."},
+    "WorkspaceChoice": {"oneOf":[
+      {"type":"object","additionalProperties":false,"required":["kind","path"],"properties":{
+        "kind":{"const":"existing"},"path":{"type":"string","minLength":1}}},
+      {"type":"object","additionalProperties":false,"required":["kind","directoryName"],"properties":{
+        "kind":{"const":"new"},"directoryName":{"type":"string","minLength":1}}}
+    ]},
+    "DirectorOptions": {"type":"object","additionalProperties":false,"properties":{
+      "name":{"type":"string","minLength":1,"maxLength":128,"description":"Optional formal name for the Director. A conflicting name gets a numeric suffix."},
+      "profile":{"type":"string"},"model":{"type":"string"},"reasoning":{"type":"string"}}},
+    "CreateAction": {"type":"object","additionalProperties":false,
+      "required":["actionId","expectedAssistantRevision","projectRef","expectedProjectRevision","expectedAuthorityEpoch","operation"],
+      "properties":{"actionId":{"type":"string"},"expectedAssistantRevision":{"$ref":"#/$defs/Revision"},
+        "projectRef":{"$ref":"#/$defs/ProjectRef"},"expectedProjectRevision":{"const":0},"expectedAuthorityEpoch":{"const":0},
+        "operation":{"type":"object","additionalProperties":false,"required":["kind","presentation"],"properties":{
+          "kind":{"const":"createProject"},"presentation":{"$ref":"#/$defs/Presentation"},
+          "setup":{"type":"object","additionalProperties":false,"required":["workspace","firstTask"],"properties":{
+            "workspace":{"$ref":"#/$defs/WorkspaceChoice"},"director":{"$ref":"#/$defs/DirectorOptions"},"firstTask":{"$ref":"#/$defs/FirstTask"}}}}}}},
+    "CreationPolicyInput": {"type":"object","additionalProperties":false,"properties":{
+      "autoConfirm":{"type":"boolean","default":false},"allowedWorkspaceRoots":{"type":"array","uniqueItems":true,"items":{"type":"string"}},
+      "defaultProjectRoot":{"type":["string","null"]}}},
+    "CreationPolicyPatch": {"type":"object","additionalProperties":false,"required":["actionId","expectedRevision","change"],
+      "properties":{"actionId":{"type":"string"},"expectedRevision":{"$ref":"#/$defs/Revision"},
+        "change":{"type":"object","additionalProperties":false,"required":["kind","policy"],"properties":{
+          "kind":{"const":"projectCreation"},"policy":{"$ref":"#/$defs/CreationPolicyInput"}}}}},
+    "DirectoryAnchor": {"type":"object","required":["path","identity"],"properties":{
+      "path":{"type":"string"},"identity":{"type":"string","description":"Opaque directory identity."}}},
+    "CreationPolicyView": {"type":"object","required":["autoConfirm","allowedWorkspaceRoots"],"properties":{
+      "autoConfirm":{"type":"boolean"},"allowedWorkspaceRoots":{"type":"array","items":{"$ref":"#/$defs/DirectoryAnchor"}},
+      "defaultProjectRoot":{"$ref":"#/$defs/DirectoryAnchor"}}},
+    "CreationPlan": {"type":"object","required":["presentation","workspace","director","firstTask"],"properties":{
+      "presentation":{"$ref":"#/$defs/Presentation"},
+      "workspace":{"oneOf":[
+        {"type":"object","required":["kind","directory"],"properties":{"kind":{"const":"existing"},
+          "directory":{"$ref":"#/$defs/DirectoryAnchor"}}},
+        {"type":"object","required":["kind","parent","directoryName"],"properties":{"kind":{"const":"new"},
+          "parent":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}},
+        {"type":"object","required":["kind","hostHome","directoryName"],"properties":{"kind":{"const":"managedRootNew"},
+          "hostHome":{"$ref":"#/$defs/DirectoryAnchor"},"existingRoot":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}}]},
+      "director":{"type":"object","required":["name","profile","model","reasoning","cwd","runtime_backend"],"properties":{
+        "name":{"type":"string"},"profile":{"type":"string"},"model":{"type":"string"},"reasoning":{"type":"string"},
+        "cwd":{"type":"string"},"runtime_backend":{"enum":["host","claude_subscription"]}}},
+      "firstTask":{"anyOf":[{"$ref":"#/$defs/FirstTask"},{"type":"null"}]}}},
+    "OwnerSelection": {"type":"object","additionalProperties":false,"required":["expectedProposalDigest"],"properties":{
+      "expectedProposalDigest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"projectName":{"type":["string","null"]},
+      "workspace":{"anyOf":[{"$ref":"#/$defs/WorkspaceChoice"},{"type":"null"}]},
+      "director":{"anyOf":[{"$ref":"#/$defs/DirectorOptions"},{"type":"null"}]},
+      "firstTask":{"description":"Omit to keep the proposed task. Send null or an empty string to remove it.","anyOf":[{"$ref":"#/$defs/FirstTask"},{"const":""},{"type":"null"}]}}},
+    "ApproveProject": {"type":"object","additionalProperties":false,"required":["projectCreation"],"properties":{
+      "note":{"type":["string","null"]},"client":{"type":["object","null"]},"projectCreation":{"$ref":"#/$defs/OwnerSelection"}}},
+    "ApprovalCard": {"type":"object","required":["approvalId","kind","requestSha256","state","details"],"properties":{
+      "approvalId":{"type":"string"},"kind":{"const":"personal_assistant_project_creation"},
+      "requestSha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"state":{"enum":["pending","approved","consumed","denied","expired"]},
+      "details":{"type":"object","required":["assistantId","actionId","projectRef","workspacePath","createsDirectory","proposal"],"properties":{
+        "assistantId":{"type":"string"},"actionId":{"type":"string"},"projectRef":{"$ref":"#/$defs/ProjectRef"},
+        "workspacePath":{"type":"string"},"createsDirectory":{"type":"boolean"},"proposal":{"$ref":"#/$defs/CreationPlan"},
+        "approvedPlan":{"$ref":"#/$defs/CreationPlan"},"ownerSelection":{"$ref":"#/$defs/OwnerSelection"}}}}},
+    "ProjectCreationActionStatus": {"type":"object","required":["schema","actionId","state"],
+      "if":{"properties":{"state":{"const":"blocked"}}},"then":{"required":["reason","updatedAt"]},"properties":{
+      "schema":{"const":"cutex.personal-assistant-project-action.v1"},"actionId":{"type":"string"},
+      "state":{"enum":["approvalRequired","approved","denied","expired","completed","notFound","blocked"]},
+      "reason":{"type":"string"},"updatedAt":{"type":"string","format":"date-time"},
+      "assistantId":{"type":"string"},"approvalId":{"type":"string"},"decisionSource":{"const":"ownerSetting"},
+      "projectRef":{"$ref":"#/$defs/ProjectRef"},"outcomeUnknown":{"type":"boolean"},
+      "execution":{"type":"object","required":["state","code"],"properties":{"state":{"const":"blocked"},"code":{"type":"string"}}},
+      "result":{"type":"object","properties":{"directorSessionId":{"type":"string"},
+        "directorRuntime":{"type":"object","required":["status"],"properties":{"status":{"enum":["ready","blocked"]},"code":{"type":"string"}}},
+        "firstTaskDelivery":{"enum":["notRequested","pending","queued"]},"firstTaskRequestId":{"type":"string"}}}}}
+  }
+}

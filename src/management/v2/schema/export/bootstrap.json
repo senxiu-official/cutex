@@ -299,11 +299,23 @@
       "minimum": 0,
       "maximum": 9007199254740991
     },
+    "sessionAvatarPicture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "value", "version"],
+      "properties": {
+        "kind": { "const": "picture" },
+        "value": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "version": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
     "cutexState": {
       "type": "object",
       "required": ["sessionRevision", "runtime", "userInputQueue", "pendingServerRequests", "agentBusMessages"],
       "properties": {
         "sessionRevision": { "type": "integer" },
+        "avatar": { "$ref": "#/$defs/sessionAvatarPicture" },
+        "avatarFallback": { "type": ["object", "null"] },
         "runtime": {
           "type": "object",
           "required": ["status", "runtimeGeneration"],

@@ -229,7 +229,7 @@ fn project_pause_after_eligibility_prevents_both_reopen_and_retry_submission() {
     fire(&store,&asks,&session,&plan,due(&plan),|_|{
         asks.with_state(|s|{
             let ctx=RoutingContext{project_id:"retry-project".into(),authority_epoch:0,current_director:None,actor:RoutingActor::Owner,operator_may_route:false};
-            p::pause(s,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members},
+            p::pause(s,&ctx,&p::PauseRequest{action_id:"pause".into(),expected_epoch:0,mode:p::Mode::AfterTurn,scope:p::Scope::Members, note: None },
                 &p::Membership{revision:0,members:[session.clone()].into(),excluded:Default::default()},"test-host",Utc::now()).unwrap();
         }).unwrap();Ok(server.client.handle())
     }).unwrap();

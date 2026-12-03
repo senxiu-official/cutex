@@ -312,6 +312,13 @@ fn received_row(row: &StoredAgentBusMessage) -> anyhow::Result<Value> {
         (value.as_object_mut(), row.canonical_envelope.as_ref())
     {
         object.extend(system_sender_fields(canonical));
+        if crate::services::change_notice::is_notice(canonical) {
+            object.insert("senderKind".into(), json!("cutex"));
+            if let Some(payload) = &canonical.control_payload {
+                object.insert("serviceChange".into(), payload.clone());
+            }
+            object.insert("queuedAt".into(), json!(sent_at(row)));
+        }
     }
     Ok(value)
 }

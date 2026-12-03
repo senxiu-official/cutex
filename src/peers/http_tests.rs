@@ -62,6 +62,11 @@ fn context() -> ManagementRequestContext {
         adopt_saved_native: |_, _| panic!("unexpected native adoption"),
         review_agent_archive: |_, _| panic!("unexpected archive review"),
         owner_archive_action: |_, _| panic!("unexpected permanent archive"),
+        settle_project_helper_archive: |_, _| panic!("unexpected helper settlement"),
+        prepare_pa_project_director: |_, _| panic!("unexpected PA project Director preparation"),
+        plan_pa_project_director: |_, _, _, _| panic!("unexpected PA project Director planner"),
+        execute_pa_self_effect: |_| panic!("unexpected PA self effect"),
+        settle_pa_self_action: |_,_,_,_,_| panic!("unexpected PA self settlement"),
         execute_agent_archive: |_, _| panic!("unexpected archive"),
         durable_agent_candidates: |_| panic!("unexpected agent candidates"),
         import_durable_agent: |_, _| panic!("unexpected agent import"),
@@ -95,6 +100,7 @@ fn context() -> ManagementRequestContext {
         read_management_project: |_, _| panic!("unexpected project read"),
         update_management_project_presentation: |_, _| panic!("unexpected project update"),
         execute_management_operator_action: |_, _| panic!("unexpected operator action"),
+        execute_personal_assistant_project_lifecycle: |_, _| panic!("unexpected PA lifecycle effect"),
         execute_management_project_mutation: |_, _| panic!("unexpected project mutation"),
         create_human_agent: |_, _| panic!("unexpected agent create"),
         create_human_session: |_, _| panic!("unexpected session create"),
@@ -109,6 +115,18 @@ fn exchange(
     instance_header: Option<&str>,
     body: &Value,
 ) -> (u16, Value) {
+    let (status, _, raw) = exchange_raw(remote, method, path, bearer, instance_header, body);
+    (status, serde_json::from_slice(&raw).unwrap())
+}
+
+fn exchange_raw(
+    remote: bool,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    instance_header: Option<&str>,
+    body: &Value,
+) -> (u16, String, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let body = body.to_string();
@@ -156,8 +174,143 @@ fn exchange(
     let split = response.windows(4).position(|v| v == b"\r\n\r\n").unwrap();
     let headers = std::str::from_utf8(&response[..split]).unwrap();
     let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
-    let value = serde_json::from_slice(&response[split + 4..]).unwrap();
-    (status, value)
+    (status, headers.to_owned(), response[split + 4..].to_owned())
+}
+
+#[test]
+fn session_avatar_picture_peer_http_requires_current_export_and_version() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    const ID: &str = "cutex.00000000-0000-0000-0000-0000000000c7";
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    let store = Store::open().unwrap();
+    let (peer_id, bearer) = insert_peer(&store, "avatar-reader", false);
+    let data = "UklGRh4AAABXRUJQVlA4TBEAAAAvH8AHAAdQoML0qf+BiOh/AAA=";
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+    let version = format!("{:x}", Sha256::digest(&bytes));
+    let mut record = crate::session::model::CutexSessionRecord::new(
+        ID.into(), None, crate::platform::host::current_host_name(),
+        instance.root.to_string_lossy().into_owned(), None,
+    ).unwrap();
+    record.agent_enabled = true;
+    record.registration_class = crate::agent_bus::model::AgentRegistrationClass::Persistent;
+    record.avatar_picture_sha256 = Some(version.clone());
+    let mut sessions = crate::session::model::CutexSessionStore::default();
+    sessions.sessions.insert(ID.into(), record);
+    let path = crate::config::paths::config_dir().unwrap()
+        .join(crate::management::v2::session_avatars::DIR).join(&version);
+    crate::config::atomic::write_private_bytes_atomic(&path, &bytes).unwrap();
+    crate::session::store::save_cutex_session_store(&sessions).unwrap();
+    let path = format!("/peer/v1/agents/{ID}/avatar/{version}");
+    let get = |path: &str| exchange(true, "GET", path, Some(&bearer), Some(&peer_id), &json!({}));
+    assert_eq!(exchange(true, "GET", &path, None, Some(&peer_id), &json!({})).0, 401);
+    store.with(|state| {
+        state.peers.get_mut(&peer_id).unwrap().policy.inbound.exports.clear();
+        Ok(())
+    }).unwrap();
+    assert_eq!(get(&path).0, 404);
+    store.with(|state| {
+        state.peers.get_mut(&peer_id).unwrap().policy.inbound.exports =
+            vec![super::policy::Export::Agent { agent: ID.into() }];
+        Ok(())
+    }).unwrap();
+    assert_eq!(get(&path), (200, json!({"version":version, "contentType":"image/webp", "data":data})));
+    assert_eq!(get(&format!("/peer/v1/agents/{ID}/avatar/{}", "0".repeat(64))).0, 404);
+    assert_eq!(get(&format!("/v2/sessions/{ID}/avatar")).0, 401);
+    let (status, directory) = get("/peer/v1/agents");
+    assert_eq!(status, 200);
+    assert_eq!(directory["agents"][0]["avatar"], Value::Null);
+    assert_eq!(directory["agents"][0]["avatarPicture"], json!({"kind":"picture","value":version,"version":version}));
+}
+
+#[test]
+fn peer_agent_avatar_proxy_requires_visibility_and_verifies_remote_bytes() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    use crate::management::client_tokens::DeviceScope;
+    use crate::management::users::{Grant, OWNER, UserStore};
+
+    const ID: &str = "cutex.00000000-0000-0000-0000-0000000000d7";
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let store = Store::open().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut pairing = peer();
+    pairing.allow_loopback = true;
+    pairing.urls = vec![format!("http://{}", upstream.local_addr().unwrap())];
+    pairing.negotiated_features.push(crate::management::v2::session_avatars::PEER_FEATURE.into());
+    let outbound = token::generate();
+    store.insert(pairing.clone(), &outbound).unwrap();
+
+    let data = "UklGRh4AAABXRUJQVlA4TBEAAAAvH8AHAAdQoML0qf+BiOh/AAA=";
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+    let version = format!("{:x}", Sha256::digest(&bytes));
+    let dto = json!({"version":version,"contentType":"image/webp","data":data});
+    crate::management::v2::schema_export::assert_valid("peers", "agentAvatarPeerResponse", &dto);
+    crate::management::v2::schema_export::assert_valid("peers", "agentAvatarProxyQuery", &json!({"version":version}));
+    let directory_path = store.dir.join(format!("directory-{}.json", pairing.peer_id));
+    let directory = |row: Value| {
+        crate::config::atomic::write_private_pretty_json_atomic(
+            &directory_path, &json!({"fetchedAt":null,"agents":[row]}), "peer directory",
+        ).unwrap();
+    };
+    directory(json!({"cutexSessionId":ID,"avatarPicture":{"kind":"picture","value":version,"version":version}}));
+
+    let users = UserStore::open_default().unwrap();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let owner = tokens.issue_scoped("avatar-owner-reader", DeviceScope::Read).unwrap();
+    users.bind_token(&owner.token_id, Some(OWNER), "root").unwrap();
+    let guest = users.create_user("Guest", None, Grant::default(), "root").unwrap();
+    let scoped = tokens.issue_scoped("avatar-guest-reader", DeviceScope::Read).unwrap();
+    users.bind_token(&scoped.token_id, Some(&guest.id), "root").unwrap();
+    let path = format!("/v2/peers/{}/agents/{ID}/avatar", pairing.peer_id);
+    let request = format!("{path}?version={version}");
+    let get = |path: &str| exchange(true, "GET", path, Some(&owner.token), None, &Value::Null);
+    assert_eq!(exchange(true, "GET", &request, None, None, &Value::Null).0, 401);
+    assert_eq!(exchange(true, "GET", &request, Some(&scoped.token), None, &Value::Null).0, 403);
+    let (status, invalid) = get(&path);
+    assert_eq!((status, error_code(&invalid)), (400, Some("invalid_avatar_version")));
+    let (status, missing) = get(&format!("{path}?version={}", "0".repeat(64)));
+    assert_eq!((status, error_code(&missing)), (404, Some("avatar_not_found")));
+
+    // Same validated dimensions and type, with different valid WebP bytes.
+    // An extra metadata chunk is legal and changes only the content digest.
+    let mut wrong_bytes = bytes.clone();
+    wrong_bytes.extend_from_slice(b"EXIF\x02\0\0\0xx");
+    let riff_size = (wrong_bytes.len() as u32 - 8).to_le_bytes();
+    wrong_bytes[4..8].copy_from_slice(&riff_size);
+    let mut bad_row = dto.clone();
+    bad_row["data"] = json!(base64::engine::general_purpose::STANDARD.encode(wrong_bytes));
+    let expected_path = format!("/peer/v1/agents/{ID}/avatar/{version}");
+    let upstream = std::thread::spawn(move || {
+        for (index, (status, body)) in [(200, dto.clone()), (200, bad_row), (404, json!({"code":"not_found"})), (200, dto)].into_iter().enumerate() {
+            let (mut stream, _) = upstream.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let request = crate::http::server::read_simple_http_request(&mut stream).unwrap();
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, expected_path);
+            assert!(token::bearer(&request).is_some_and(|bearer| bearer == outbound));
+            if index == 3 {
+                crate::config::atomic::write_private_pretty_json_atomic(
+                    &directory_path, &json!({"fetchedAt":null,"agents":[]}), "peer directory",
+                ).unwrap();
+            }
+            crate::http::server::write_json_response(&mut stream, status, "fixture", &body).unwrap();
+        }
+    });
+    let (status, head, actual) = exchange_raw(true, "GET", &request, Some(&owner.token), None, &Value::Null);
+    assert_eq!((status, actual), (200, bytes));
+    assert!(head.contains("Content-Type: image/webp"));
+    assert!(head.contains(&format!("ETag: \"{version}\"")));
+    assert!(head.contains("Cache-Control: private, no-cache"));
+    let (status, refused) = get(&request);
+    assert_eq!((status, error_code(&refused)), (502, Some("peer_avatar_unavailable")));
+    let (status, gone) = get(&request);
+    assert_eq!((status, error_code(&gone)), (404, Some("avatar_not_found")));
+    let (status, stale) = get(&request);
+    assert_eq!((status, error_code(&stale)), (404, Some("avatar_not_found")));
+    upstream.join().unwrap();
 }
 
 #[test]
@@ -287,6 +440,10 @@ fn management_and_peer_routes_enforce_the_http_credential_matrix() {
         ("GET", "/peer/v1/hello", json!({}), 200, ""),
         ("GET", "/peer/v1/agents", json!({}), 200, ""),
         ("POST", super::names::ROUTE, json!({"target":"old","unknown":true}), 400, "invalid_request"),
+        ("POST", crate::personal_assistants::default_target::ROUTE, json!({}), 400, "invalid_request"),
+        ("POST", crate::personal_assistants::default_target::ROUTE,
+            json!({"instanceId":crate::management::instance::instance_id(),"assistantId":"pa-missing"}),
+            403,"peer_policy_denied"),
         ("GET", ask_read.as_str(), json!({}), 404, "ask_not_found"),
         (
             "PUT",
@@ -357,7 +514,7 @@ fn management_and_peer_routes_enforce_the_http_credential_matrix() {
             }
         }
     }
-    assert_eq!(count, 144);
+    assert_eq!(count, 2*credentials.len()*routes.len());
     assert!(store.get(&active_id).unwrap().enabled);
 }
 

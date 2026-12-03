@@ -699,10 +699,13 @@ pub(crate) fn cmd_management_serve(
         }
     }
     cutex::management::v2::profile_quota_native::start_refresher();
+    cutex::management::v2::reset_credit_schedule::start_worker();
     cutex::management::v2::usage::catalog::start_refresher();
     cutex::management::v2::usage::start_index_catch_up();
     cutex::management::v2::usage::external::start_scanner();
     cutex::management::v2::owner_rotation_api::start_driver(management_context::management_request_context());
+    cutex::personal_assistants::recovery::start(management_context::management_request_context())?;
+    cutex::personal_assistants::calendar_subscription::start_worker()?;
     // Workflow runs (approvals, Agent Bus submissions, drivers, retention).
     cutex::management::v2::workflows_api::start(management_context::management_request_context());
     cutex::management::v2::prime_job_capabilities();

@@ -7,7 +7,7 @@
 //!   cutex: {version, release?, executable?},
 //!   native: Entry[], claude: Entry[],
 //!   unpinnedAgentCount }
-//! Entry = { release, version?, path?, releaseDir?, sha256Prefix?, selected?,
+//! Entry = { release, version?, displayVersion?, cliVersion?, sdkVersion?, path?, releaseDir?, sha256Prefix?, selected?,
 //!           latest?, missing?, agents: [{cutexSessionId, name}], agentCount }
 //! ```
 //!
@@ -78,6 +78,8 @@ pub struct Entry {
     pub release: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(flatten)]
+    pub claude_display: Option<crate::components::claude_runtime::DisplayVersion>,
     /// `<release dir>/<file>` of the executable (native) or the adapter
     /// source directory name (Claude); never a full path.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,11 +285,9 @@ fn build_inventory(inputs: &Inputs<'_>, mode: InventoryMode) -> Built {
         if let Some(session) = &record.claude_session {
             let adapter = session.deployment.adapter_source.to_string_lossy().into_owned();
             let label = claude_runtime_label(&adapter);
-            let entry = claude.entry(label).or_insert_with(|| Entry {
-                path: file_name(&adapter),
-                missing: !(inputs.exists)(&adapter),
-                ..Entry::default()
-            });
+            let entry = claude
+                .entry(label.clone())
+                .or_insert_with(|| claude_entry(&adapter, &label, inputs.exists));
             entry.add_agent(agent_ref(record), archived);
             continue;
         }
@@ -351,18 +351,12 @@ fn build_inventory(inputs: &Inputs<'_>, mode: InventoryMode) -> Built {
         }
     }
 
-    // --- Claude: the selected deployment
     if let Some(adapter) = &inputs.selected_claude_adapter {
         let label = claude_runtime_label(adapter);
-        let entry = claude.entry(label).or_insert_with(|| Entry {
-            path: file_name(adapter),
-            missing: !(inputs.exists)(adapter),
-            ..Entry::default()
-        });
+        let entry = claude
+            .entry(label.clone())
+            .or_insert_with(|| claude_entry(adapter, &label, inputs.exists));
         entry.selected = true;
-    }
-    for (label, entry) in claude.iter_mut() {
-        entry.release = label.clone();
     }
 
     // Newest first: registry entries by version (descending), then unknown.
@@ -374,6 +368,16 @@ fn build_inventory(inputs: &Inputs<'_>, mode: InventoryMode) -> Built {
     let mut claude: Vec<Entry> = claude.into_values().collect();
     claude.sort_by(|a, b| natural_key(Some(&b.release)).cmp(&natural_key(Some(&a.release))));
     Built { native, claude, unpinned_agent_count }
+}
+
+fn claude_entry(adapter: &str, label: &str, exists: &dyn Fn(&str) -> bool) -> Entry {
+    Entry {
+        release: label.to_owned(),
+        path: file_name(adapter),
+        missing: !exists(adapter),
+        claude_display: Some(crate::components::claude_runtime::display_version(Path::new(adapter), label)),
+        ..Entry::default()
+    }
 }
 
 /// Compare `0.160.0-r50` / `claude-r5` by their numbers.

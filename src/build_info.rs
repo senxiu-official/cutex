@@ -35,7 +35,7 @@ const fn first(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'sta
     }
 }
 
-/// `Cargo.toml` package version (not a release id).
+/// Product SemVer from `Cargo.toml`. Private builds use `<target>-rNNN`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASE: Option<&str> = non_empty(option_env!("CUTEX_RELEASE"));
 pub const COMMIT: Option<&str> =

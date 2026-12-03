@@ -6,6 +6,96 @@ use super::{
 use serde_json::json;
 mod limits_and_recovery;
 mod recurring_agenda;
+mod phase1;
+mod request_staleness;
+mod request_results;
+
+#[test]
+fn project_contacts_director_request_has_one_private_receipt_through_rotation() {
+    use crate::agent_management::{AgentManagementStore, ProjectAuthority, ProjectId};
+    use crate::role_revision::Rfc3339;
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    let f = isolated("contact-receipt");
+    let roster = AgentManagementStore::open_default().unwrap();
+    let project = ProjectId::new(&f.project).unwrap();
+    let director = format!("cutex.{}", uuid::Uuid::new_v4());
+    let successor = format!("cutex.{}", uuid::Uuid::new_v4());
+    let seat = |who: &str, epoch| roster.with_state(true, |mut s| {
+        s.projects.insert(project.clone(), ProjectAuthority {
+            project_id: project.clone(), authorized_director_session: crate::role_revision::CutexSessionId::new(who).unwrap(),
+            authority_epoch: epoch, updated_at: Rfc3339::new(crate::management::instance::now_utc()).unwrap(),
+        });
+        Ok((s,(),true))
+    }).unwrap();
+    seat(&director,1);
+    let request = json!({"projectId":f.project,"sessionId":f.session,"actionId":"baidu",
+        "kind":"request","text":"Please check the registered MCP grant for the named project agent."});
+    let send = |who, body: &serde_json::Value| tools::call(&f.store,who,"director_contact_assistant",body);
+    let receipt = send(&director,&request).unwrap();
+    let id=receipt["requestId"].as_str().unwrap();
+    assert_eq!(receipt["state"],"received");
+    assert_eq!(send(&director,&request).unwrap(),receipt);
+    let mut changed=request.clone();
+    changed["text"]=json!("changed");
+    must_fail(send(&director,&changed),"idempotency_conflict");
+    let page=tools::call(&f.store,&f.session,"pa_contact_inbox",&json!({})).unwrap();
+    assert_eq!(page["items"],json!([receipt]));
+    let reply=json!({"requestId":id,"text":"The registered service requires a separate grant."});
+    let saved=tools::call(&f.store,&f.session,"pa_contact_reply",&reply).unwrap();
+    assert_eq!(tools::call(&f.store,&f.session,"pa_contact_reply",&reply).unwrap(),saved);
+    assert_eq!(tools::call(&f.store,&f.session,"pa_contact_inbox",&json!({})).unwrap()["items"],json!([]));
+    assert_eq!(project_contacts::read_receipt(&f.store,&director,id).unwrap()["reply"],reply["text"]);
+    changed["actionId"]=json!("pending-rotation");
+    let pending=send(&director,&changed).unwrap();
+    seat(&successor,2);
+    must_fail(send(&director,&request),"director_required");
+    for who in [&director,&successor] {
+        must_fail(tools::call(&f.store,who,"director_contact_receipt",&json!({"requestId":id})),"request_not_found");
+    }
+    assert_eq!(tools::call(&f.store,&f.session,"pa_contact_inbox",&json!({})).unwrap()["items"],json!([]));
+    must_fail(tools::call(&f.store,&f.session,"pa_contact_reply",&json!({"requestId":pending["requestId"],"text":"late reply"})),"request_not_found");
+    let renewed=send(&successor,&changed).unwrap();
+    let latest=f.store.get(&f.assistant.id).unwrap();
+    f.store.configure("owner",&latest.id,"withdraw",latest.revision,
+        &Update::Settings {name:latest.config.name, project_ids: Default::default()}, |_|Ok(())).unwrap();
+    must_fail(send(&successor,&request),"assistant_outside_scope");
+    assert_eq!(tools::call(&f.store,&f.session,"pa_contact_inbox",&json!({})).unwrap()["items"],json!([]));
+    must_fail(tools::call(&f.store,&f.session,"pa_contact_reply",&json!({"requestId":renewed["requestId"],"text":"withdrawn"})),"request_not_found");
+    let asks=crate::asks::store::AskStore::open_default().unwrap().snapshot().unwrap();
+    assert!(!asks.asks.values().any(|ask|ask.target_cutex_session_id==f.session));
+}
+
+#[test]
+fn project_contacts_bound_handler_refuses_delegation_even_when_disabled() {
+    let _home=crate::profiles::lifecycle::tests::TestHome::new();
+    let store=Store::open_default().unwrap();
+    let pa=store.begin("owner","create",Config {
+        name:"contact test".into(), profile:"fixture".into(), home_instance_id:crate::management::instance::instance_id(),
+        project_ids:Default::default(),
+    }, |_|Ok(())).unwrap();
+    let id=format!("cutex.{}",uuid::Uuid::new_v4());
+    let row=store.bind(&pa.id,&id).unwrap();
+    assert_eq!(boundaries::delegation_handler(&id).unwrap_err().code,boundaries::REQUEST_REQUIRED);
+    store.configure("owner",&row.id,"disable",row.revision,&Update::Enabled{enabled:false}, |_|Ok(())).unwrap();
+    assert_eq!(boundaries::delegation_handler(&id).unwrap_err().code,boundaries::REQUEST_REQUIRED);
+    assert!(boundaries::delegation_handler(&format!("cutex.{}",uuid::Uuid::new_v4())).is_ok());
+}
+
+#[test]
+fn project_contacts_filter_observe_disabled_and_other_projects() {
+    let f = isolated("project-contacts");
+    let mut row = f.assistant.clone();
+    assert!(super::project_contacts::eligible(&row,&f.project));
+    assert!(!super::project_contacts::eligible(&row,"other"));
+    row.enabled = false;
+    assert!(!super::project_contacts::eligible(&row,&f.project));
+    row.enabled = true;
+    row.grants.tier = Tier::Inbox;
+    assert!(!super::project_contacts::eligible(&row,&f.project));
+    row.grants.tier = Tier::Coordinator;
+    row.project_rules = Some(Default::default());
+    assert!(!super::project_contacts::eligible(&row,&f.project));
+}
 
 struct Fixture {
     root: std::path::PathBuf,
@@ -38,9 +128,13 @@ fn isolated(label: &str) -> Fixture {
 }
 fn draft(f: &Fixture, text: &str) -> Draft {
     Draft {
+        start_director: None,
+        needs_owner: None,
         project_id: f.project.clone(),
         outcome: text.into(),
         constraints: "within this project".into(),
+        acceptance_criteria: None,
+        evidence_to_return: None,
         source_ref: "test-owner-input-1".into(),
         due_at: None,
     }
@@ -236,7 +330,16 @@ fn director_confirmation_fences_identity_and_epoch_and_preserves_admission_order
     let mut notices = Vec::new();
     store
         .deliver_notices(|key, to, body| {
-            assert!(!body.contains("First draft"));
+            if to == target {
+                assert!(body.contains("First draft") || body.contains("Second draft"));
+                assert!(body.contains(&f.session), "the copy retains the PA sender");
+            } else {
+                assert_eq!(to, f.session);
+                assert!(body.contains("First draft"), "PA updates carry the request title");
+                if key == super::request_notice::update_notice_id(&first.id, completed.revision) {
+                    assert!(body.contains("Result in test project"), "the PA receives the report content");
+                }
+            }
             notices.push((key.to_owned(), to.to_owned()));
             Ok(())
         })
@@ -510,6 +613,14 @@ fn empty_eva_fixture_project_has_no_director_or_members() {
         .unwrap();
     let session = format!("cutex.{}", uuid::Uuid::new_v4());
     store.bind(&a.id, &session).unwrap();
+    let listed=tools::call(&store,&session,"pa_project_list",&json!({})).unwrap();
+    let item=&listed["items"][0];
+    assert_eq!(item["projectId"], project);
+    assert_eq!(item["displayName"],"Empty assistant fixture");
+    assert!(item["cwd"].is_null() && item["director"]["name"].is_null());
+    let resolved=tools::call(&store,&session,"pa_project_read",&json!({"query":"Empty assistant fixture"})).unwrap();
+    assert_eq!(&resolved,item);
+    must_fail(tools::call(&store,&session,"pa_project_read",&json!({"query":"private unknown"})),"project_unresolved");
     assert_eq!(
         tools::call(
             &store,

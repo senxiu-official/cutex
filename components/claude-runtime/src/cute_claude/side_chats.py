@@ -22,6 +22,7 @@ all Side state; a leftover hidden thread is deleted on the next Side request.
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import datetime
 import hashlib
 import json
@@ -78,6 +79,7 @@ MAX_CHATS = 32
 MAX_TEXT_BYTES = 64 * 1024
 MAX_MESSAGE_IDS = 4096
 MAX_WAIT_MS = 25000
+OPEN_TIMEOUT_SECONDS = 30
 
 
 def side_error(code: str, message: str, rpc: int = -32009, **details) -> RpcError:
@@ -128,6 +130,7 @@ class SideChat:
         self.peer = None
         self.changed = asyncio.Event()
         self.operation = asyncio.Lock()
+        self.preparation: asyncio.Task | None = None
 
     def touch(self) -> None:
         self.revision += 1
@@ -137,7 +140,7 @@ class SideChat:
 
     def push(self, method: str, params) -> None:
         self.touch()
-        event = {'seq': self.revision, 'method': method, 'params': params}
+        event = {'seq': self.revision, 'method': method, 'params': deepcopy(params)}
         size = len(json.dumps(event, ensure_ascii=False))
         if size > MAX_EVENT_BYTES:
             self.truncated = True
@@ -290,22 +293,37 @@ class SideChats:
                 raise side_error('side_chat_already_open', 'close the current Side before choosing another source turn',
                                  chatId=existing.id, anchorTurnId=existing.anchor)
             if existing.status == 'opening':
-                raise side_error('side_chat_opening', 'Side is still opening')
+                raise side_error('side_chat_opening', 'Side is still opening', chatId=existing.id)
             return {'chat': existing.snapshot()}
         if len(self.chats) >= MAX_CHATS:
             raise side_error('side_chat_capacity', 'close an unused Side chat first')
         chat = SideChat(tid, anchor, cutoff, model)
         self.chats[chat.id] = chat
+        chat.preparation = asyncio.create_task(self._prepare(chat))
         try:
-            await self._prepare(chat)
+            try:
+                await asyncio.wait_for(chat.preparation, timeout=OPEN_TIMEOUT_SECONDS)
+            except TimeoutError:
+                raise side_error('side_chat_open_timeout', 'Side did not open within the time limit',
+                                 -32000, chatId=chat.id) from None
+            except asyncio.CancelledError:
+                if chat.status == 'closed':
+                    raise side_error('side_chat_not_found', 'Side was closed while opening', -32004,
+                                     chatId=chat.id) from None
+                raise
         except BaseException:
+            if chat.status != 'closed':
+                chat.status = 'stale'
+                chat.touch()
             self.chats.pop(chat.id, None)
-            if chat.thread:
+            if chat.thread and chat.status != 'closed':
                 try:
                     await self._discard(chat)
                 except Exception:
                     pass  # Hidden and swept by a later adapter process.
             raise
+        finally:
+            chat.preparation = None
         return {'chat': chat.snapshot()}
 
     async def _prepare(self, chat: SideChat) -> None:
@@ -322,6 +340,9 @@ class SideChats:
             native = (await ops.api().call('fork', session['session_id'], upToMessageId=point, title='Side'))['sessionId']
         else:
             native = identifier()
+        if chat.status == 'closed':
+            raise side_error('side_chat_not_found', 'Side was closed while opening', -32004,
+                             chatId=chat.id)
         side = identifier()
         # Instructions, settings and permission mode are the parent's (Codex:
         # InheritSaved); no turns, inputs or grants are copied. Plan mode is not inherited.
@@ -391,6 +412,9 @@ class SideChats:
 
     async def interrupt(self, chat: SideChat) -> None:
         if chat.active_turn is None:
+            if chat.status == 'running':
+                chat.status = 'ready'
+                chat.touch()
             return
         try:
             await self.server.engine.interrupt(chat.thread, chat.active_turn)
@@ -431,6 +455,8 @@ class SideChats:
     async def close(self, chat: SideChat) -> None:
         """Interrupt the Side turn (never the parent's), delete the hidden thread
         and its native transcript. A failed cleanup stays retryable."""
+        if chat.preparation is not None and chat.thread is None:
+            chat.preparation.cancel()
         if chat.thread is not None:
             try:
                 await self._discard(chat)

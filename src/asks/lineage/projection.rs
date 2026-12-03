@@ -175,11 +175,13 @@ impl TreeSnapshot {
                 };
                 json!({
                 "state":c.state,"revision":c.revision,"budgetEpoch":c.budget_epoch,
-                "roundNumber":c.round_number,"startedAt":c.started_at,"deadlineAt":c.deadline_at,
-                "nextWakeAt":c.next_wake_at,"limitReason":c.limit_reason,"cancelReason":c.cancel_reason,
+                "roundNumber":c.round_number,"startedAt":c.started_at,
+                "nextWakeAt":(c.state!=crate::asks::continuation::Phase::Paused).then_some(c.next_wake_at).flatten(),
+                "limitReason":c.limit_reason,"cancelReason":c.cancel_reason,
                 "reconciling":c.reconciling,"blockedReason":crate::asks::continuation::runtime::waiting_blocker(ask),
                 "approval":own_access.continuation_approval,
-                "maxRounds":crate::asks::continuation::MAX_ROUNDS,"maxElapsedSeconds":crate::asks::continuation::MAX_ELAPSED_SECONDS,
+                "emptyWakes":c.empty_wakes,"stallThreshold":crate::asks::continuation::STALL_WAKES,
+                "legacyLimitMigratedAt":ask.bounded_continuation.legacy_limit_migrated_at,
                 "waitingFor":if visible_wait{serde_json::to_value(&c.declaration.wake).unwrap()}else{Value::Null},
                 "sourceAttemptId":own_access.read_attempts.then_some(&c.declaration.source.attempt_id),
             })});

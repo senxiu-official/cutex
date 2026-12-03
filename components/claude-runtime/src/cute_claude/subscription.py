@@ -4,7 +4,7 @@ The open adapter owns RPC, FIFO inbox and host tool execution. The unmodified
 selected official runtime owns inference/authentication/native context. Local history
 is an audit projection, never replayed as a native Claude transcript.
 
-Public SDK API target: claude-agent-sdk 0.2.187. No credentials are extracted.
+Public SDK API target: claude-agent-sdk 0.2.188. No credentials are extracted.
 """
 from __future__ import annotations
 
@@ -29,7 +29,8 @@ from .tools import ToolContext, ToolRegistry, ToolResult
 from .browser_content import BROWSER_TOOLS, journal_result
 from .subscription_auth import ApiAccount, resolve_config_dir
 from .sdk_runtime import RuntimeOwner, TurnInterrupted, OutcomeUncertain, system_prompt_option, file_backed_system_prompt
-from .inputs import sdk_user_message
+from .external_images import AttachmentUnavailable
+from .inputs import content_blocks, sdk_user_message
 from .side_chats import BOUNDARY_BLOCKS as SIDE_BOUNDARY_BLOCKS
 from .model_config import ModelConfig
 from .live_settings import Compaction
@@ -49,7 +50,7 @@ from .tool_gate import ENDED as GATE_ENDED, EXPIRED as GATE_EXPIRED, HOOK_TIMEOU
 # Largest single message read from Claude Code (SDK `max_buffer_size`; its default is 1 MiB).
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
-SDK_TARGET = '0.2.187'
+SDK_TARGET = '0.2.188'
 SERVER_NAME = 'cutex'
 CALL_FIELD = '_cutex_invocation'
 # Tools a subagent may use in plan mode (besides MCP tools).
@@ -839,6 +840,38 @@ class SdkToolBridge:
         held = await self.hold_at_gate(call_id, full_name, agent_id, binding)
         if held is not None:
             return held
+        if (self.engine.settings.personal_assistant_agent and not agent_id
+                and full_name in {'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}):
+            import hashlib
+            original = data.get('tool_input', {})
+            paths = [original.get('file_path', original.get('path', original.get('notebook_path')))]
+            paths += [edit.get('file_path') for edit in original.get('edits', []) if isinstance(edit, dict)]
+            try:
+                own = self.engine.settings.workspace.resolve()
+                paths = sorted({path for path in paths if isinstance(path, str) and not (
+                    (own / path).resolve().is_relative_to(own))})
+            except (OSError, ValueError):
+                return self.denied('Invalid Personal Assistant editor path')
+            if paths:
+                compact = {'_cutexExplicitWrite': {'paths': paths,
+                    'sha256': hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()}}
+                result = await self.engine.tools.execute('pa_file_write_check', {
+                    'toolName': full_name, 'payload': compact,
+                    'cwd': str(self.engine.settings.workspace),
+                }, ToolContext(self.tid, binding[0], call_id, self.engine.settings.workspace))
+                if not result.success:
+                    return self.denied('The Personal Assistant project-write check could not be completed')
+                try:
+                    decision = json.loads(result.text)
+                    if decision.get('ok') is True:
+                        decision = decision['result']
+                    hook = decision.get('hookSpecificOutput', {})
+                    if hook.get('permissionDecision') == 'deny':
+                        return decision
+                    if decision != {}:
+                        return self.denied('Invalid Personal Assistant project-write check result')
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    return self.denied('Invalid Personal Assistant project-write check result')
         if full_name == 'AskUserQuestion':
             args = data.get('tool_input', {})
             call_id = tool_use_id or data.get('tool_use_id')
@@ -1469,6 +1502,47 @@ class SubscriptionEngine(Engine):
         row = self.store.db.execute('SELECT * FROM sdk_sessions WHERE thread_id=?', (tid,)).fetchone()
         return dict(row) if row else None
 
+    async def _forwarded_message(self, tid, record, payload, note_payloads, prompt, message, leading, prefix):
+        """Build one SDK user message while keeping each note beside its images."""
+        mid = record['message_id']
+        owner = payload['source']['kind'] == 'user'
+        blocks = [{'type': 'text', 'text': text} for text in leading]
+
+        async def add_external(event_id, event, *, passive):
+            images = event.get('externalImages', [])
+            try:
+                attachments = await asyncio.to_thread(self.external_inputs.image_parts, tid, images, encode=True) if images else []
+            except AttachmentUnavailable:
+                self.external_inputs.attachment_failed(tid, event_id, passive=passive)
+                if not passive:
+                    raise
+                await self.external_inputs.notify_change(tid, event_id)
+                return
+            frame = Store.project_input(event)[0]['text']
+            content = content_blocks(frame, attachments)
+            blocks.extend([{'type': 'text', 'text': content}] if isinstance(content, str) else content)
+
+        order = payload.get('metadata', {}).get('automaticInputOrder', [])
+        if order:
+            by_id = dict(note_payloads)
+            by_id[mid] = payload
+            note_payloads = [(key, event) for key, event in note_payloads if key not in order]
+            note_payloads.extend((key, by_id[key]) for key in order if key in by_id)
+        elif not owner:
+            note_payloads.append((mid, payload))
+        for event_id, event in note_payloads:
+            await add_external(event_id, event, passive=event_id != mid)
+        if owner:
+            for original in prefix:
+                content = content_blocks(original['text'], original.get('attachments') or [])
+                blocks.extend([{'type': 'text', 'text': content}] if isinstance(content, str) else content)
+            content = content_blocks(prompt, payload.get('attachments') or [])
+            blocks.extend([{'type': 'text', 'text': content}] if isinstance(content, str) else content)
+            if not prompt:
+                message['client_composed'] = True
+        message['message']['content'] = blocks
+        return message
+
     async def _run_turn(self, tid: str, record: dict) -> None:
         turn_id = record['turn_id']
         state, error = 'completed', None
@@ -1748,11 +1822,12 @@ class SubscriptionEngine(Engine):
                 await self.emit(tid, 'item/completed', {'threadId': tid, 'turnId': turn_id, 'item': item})
             self._usage(turn_id, usage_calls)
             prompt = '/compact' if compact else (record.get('prompt') or Store.project_input(payload)[0]['text'])
-            if planning and not compact:
-                prompt = ('[Frontend Plan mode: use read-only tools and AskUserQuestion as needed. '
-                          'This frontend displays and stores your final plan; no plan-file writing or ExitPlanMode tool is available. '
-                          'Return the final plan inside <proposed_plan>...</proposed_plan> and end the turn. '
-                          'The user will approve through the frontend before implementation.]\n\n' + prompt)
+            plan_instruction = ('[Frontend Plan mode: use read-only tools and AskUserQuestion as needed. '
+                                'This frontend displays and stores your final plan; no plan-file writing or ExitPlanMode tool is available. '
+                                'Return the final plan inside <proposed_plan>...</proposed_plan> and end the turn. '
+                                'The user will approve through the frontend before implementation.]') if planning and not compact else None
+            if plan_instruction:
+                prompt = plan_instruction + '\n\n' + prompt
             # Other agents' and services' text is data: never expand its @paths or
             # run its slash commands. The user's own text keeps @path mentions, but
             # a leading "/" is literal; only thread/compact/start runs /compact.
@@ -1760,15 +1835,25 @@ class SubscriptionEngine(Engine):
             # Notes read in at an owner turn's start (Store.claim) go first, each its own
             # text block: Claude Code expands @path mentions only in the last text block
             # (the owner's text), never in these. An agent's turn has them in its prompt.
-            notes = [*quota_notes, *self.store.turn_note_frames(turn_id)] if payload['source']['kind'] == 'user' and not compact else []
+            note_payloads = [] if compact else self.store.turn_note_payloads(turn_id)
+            has_forwarded_images = payload.get('externalImages') or any(note.get('externalImages') for _, note in note_payloads)
+            notes = []
+            if payload['source']['kind'] == 'user' and not compact and not has_forwarded_images:
+                notes = [*quota_notes, *self.store.turn_note_frames(turn_id)]
             # A Side chat's first message follows its instructions and boundary (cute-codex /side).
             side = getattr(self, 'side_chats', None)
-            if side is not None and not compact and side.boundary_pending(tid):
+            side_boundary = side is not None and not compact and side.boundary_pending(tid)
+            if side_boundary:
                 notes = [*SIDE_BOUNDARY_BLOCKS, *notes]
             prefix = payload.get('metadata', {}).get('ownerInputs', [])
             message = sdk_user_message(prompt, payload.get('attachments') or [], verbatim=verbatim,
                                        preceding=[] if prefix and not compact else notes)
-            if prefix and not compact:
+            if not record.get('retry_continuation') and has_forwarded_images:
+                leading = [*(SIDE_BOUNDARY_BLOCKS if side_boundary else ()), *quota_notes]
+                if plan_instruction and payload['source']['kind'] != 'user':
+                    leading.append(plan_instruction)
+                message = await self._forwarded_message(tid, record, payload, note_payloads, prompt, message, leading, prefix)
+            elif prefix and not compact:
                 # All blocks are owner user input, in source order. Preserve
                 # images/parts rather than converting earlier inputs to notes.
                 blocks = [{'type': 'text', 'text': note} for note in notes]
@@ -1923,7 +2008,8 @@ class SubscriptionEngine(Engine):
                         if account else f'Subscription turn failed ({type(exc).__name__}). Inspect official login/seat access; no API fallback.')
             msg = str(exc) if isinstance(exc, (RpcError, ProviderError)) else fallback
             error = {'message': msg, 'codexErrorInfo': exc.codex_error_info if isinstance(exc, SdkResponseError) else ({'httpConnectionFailed': {'httpStatusCode': None}} if getattr(exc, 'transport_failure', False) else 'other'),
-                     'additionalDetails': exc.additional_details if isinstance(exc, SdkResponseError) else None}
+                     'additionalDetails': exc.additional_details if isinstance(exc, SdkResponseError) else
+                     ('attachmentUnavailable' if isinstance(exc, AttachmentUnavailable) else None)}
         finally:
             from .queue_recovery import plan, held_plan, QueueRetryHeld, owner_stamp
             in_flight = bool(self.open_tools.get(turn_id)) or self.store.db.execute(

@@ -7,7 +7,7 @@
 //! (`sha256:<hex>`) used for optimistic concurrency by the Management API.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -17,6 +17,11 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::agent_management::ProjectId;
+
+#[path = "index.rs"]
+mod index;
+pub use index::{MemoryIndexView, MemoryProblem};
+pub(crate) use index::is_index_companion;
 
 pub const MEMORY_INDEX_FILE: &str = "MEMORY.md";
 pub const MEMORY_TYPES: [&str; 4] = ["user", "feedback", "project", "reference"];
@@ -60,6 +65,19 @@ pub fn project_memory_key(project_id: &str) -> String {
 
 /// `~/.cutex/projects/<project-key>/memory`.
 pub fn project_memory_dir(project_id: &ProjectId) -> anyhow::Result<PathBuf> {
+    if project_id.as_str().starts_with("pa-") && project_id.as_str().ends_with("-home")
+        && crate::personal_assistants::Store::present()? {
+        if let Some(row)=crate::personal_assistants::Store::open_default()?.for_coordination_project(project_id.as_str())? {
+            if row.runtime_policy.is_some() {
+                return Ok(crate::personal_assistants::runtime_policy::workspace(&row)?.join("memory"));
+            }
+        }
+    }
+    legacy_project_memory_dir(project_id)
+}
+
+/// Original location, retained as the source of an explicit PA migration.
+pub fn legacy_project_memory_dir(project_id: &ProjectId) -> anyhow::Result<PathBuf> {
     Ok(projects_root()?
         .join(project_memory_key(project_id.as_str()))
         .join("memory"))
@@ -109,6 +127,12 @@ pub struct MemoryFrontmatter {
     pub description: Option<String>,
     #[serde(rename = "type")]
     pub memory_type: Option<String>,
+    pub areas: Vec<String>,
+    pub review: Option<String>,
+    #[serde(skip)]
+    invalid_areas: bool,
+    #[serde(skip)]
+    invalid_review: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -122,6 +146,10 @@ pub struct MemoryEntry {
     pub bytes: u64,
     pub updated_at: Option<String>,
     pub revision: String,
+    pub areas: Vec<String>,
+    pub review: Option<String>,
+    pub created_at: String,
+    pub problems: Vec<MemoryProblem>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -168,6 +196,7 @@ pub enum ExpectedRevision {
 pub enum MemoryError {
     InvalidFileName,
     InvalidContent(String),
+    IndexReadOnly,
     NotFound,
     RevisionConflict { current: Option<String> },
     Io(anyhow::Error),
@@ -181,6 +210,7 @@ impl std::fmt::Display for MemoryError {
                 "memory file names must match [a-z0-9][a-z0-9._-]*.md (max {MAX_MEMORY_FILE_NAME_CHARS} chars) or be MEMORY.md"
             ),
             Self::InvalidContent(message) => write!(f, "{message}"),
+            Self::IndexReadOnly => write!(f, "cutex generates MEMORY.md from the topic files"),
             Self::NotFound => write!(f, "memory file not found"),
             Self::RevisionConflict { .. } => write!(f, "memory file revision does not match expectedRevision"),
             Self::Io(error) => write!(f, "memory store unavailable: {error:#}"),
@@ -228,7 +258,10 @@ pub fn parse_frontmatter(content: &str) -> Option<MemoryFrontmatter> {
     }
     let mut frontmatter = MemoryFrontmatter::default();
     let mut top_level_type = None;
-    let mut parent: Option<String> = None;
+    let mut metadata = false;
+    let mut metadata_indent = None;
+    let mut block_areas = false;
+    let mut raw_areas = Vec::new();
     let mut closed = false;
     for line in lines {
         let trimmed_end = line.trim_end();
@@ -240,26 +273,48 @@ pub fn parse_frontmatter(content: &str) -> Option<MemoryFrontmatter> {
         if body.is_empty() || body.starts_with('#') {
             continue;
         }
-        let indented = body.len() != trimmed_end.len();
-        let Some((key, value)) = body.split_once(':') else {
+        let indent = trimmed_end.len() - body.len();
+        if block_areas && metadata_indent.is_some_and(|level| indent >= level) {
+            if let Some(item) = body.strip_prefix("- ") {
+                raw_areas.push(unquote_yaml_scalar(item.trim()));
+                continue;
+            }
+        }
+        block_areas = false;
+        let Some((key, raw_value)) = body.split_once(':') else {
             continue;
         };
         let key = key.trim();
-        let value = unquote_yaml_scalar(value.trim());
-        if !indented {
-            if value.is_empty() {
-                parent = Some(key.to_string());
-                continue;
-            }
-            parent = None;
+        let value = unquote_yaml_scalar(raw_value.trim());
+        if indent == 0 {
+            metadata = key == "metadata" && value.is_empty();
+            metadata_indent = None;
             match key {
                 "name" => frontmatter.name = Some(value),
                 "description" => frontmatter.description = Some(value),
                 "type" => top_level_type = Some(value),
                 _ => {}
             }
-        } else if parent.as_deref() == Some("metadata") && key == "type" && !value.is_empty() {
-            frontmatter.memory_type = Some(value);
+        } else if metadata && indent == *metadata_indent.get_or_insert(indent) {
+            match key {
+                "type" if !value.is_empty() => frontmatter.memory_type = Some(value),
+                "areas" => {
+                    block_areas = value.is_empty();
+                    raw_areas = parse_inline_areas(&value);
+                }
+                "review" if !value.is_empty() => {
+                    frontmatter.review = parse_review(&value);
+                    frontmatter.invalid_review = frontmatter.review.is_none();
+                }
+                _ => {}
+            }
+        }
+    }
+    for area in raw_areas {
+        if !is_kebab_slug(&area) || frontmatter.areas.contains(&area) || frontmatter.areas.len() == 3 {
+            frontmatter.invalid_areas = true;
+        } else {
+            frontmatter.areas.push(area);
         }
     }
     if !closed {
@@ -269,6 +324,19 @@ pub fn parse_frontmatter(content: &str) -> Option<MemoryFrontmatter> {
         frontmatter.memory_type = top_level_type;
     }
     Some(frontmatter)
+}
+
+fn parse_inline_areas(value: &str) -> Vec<String> {
+    let list = value.strip_prefix('[').and_then(|value| value.strip_suffix(']')).unwrap_or(value);
+    if list.trim().is_empty() {
+        return Vec::new();
+    }
+    list.split(',').map(|item| unquote_yaml_scalar(item.trim())).collect()
+}
+
+fn parse_review(value: &str) -> Option<String> {
+    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    (value.len() == 10 && date.format("%Y-%m-%d").to_string() == value).then(|| value.to_string())
 }
 
 fn unquote_yaml_scalar(value: &str) -> String {
@@ -343,67 +411,6 @@ pub fn validate_memory_content(content: &str) -> Result<MemoryFrontmatter, Memor
     Ok(frontmatter)
 }
 
-/// One `MEMORY.md` index line for an entry.
-pub fn index_line(file: &str, frontmatter: &MemoryFrontmatter) -> String {
-    let title = frontmatter.name.as_deref().unwrap_or(file);
-    match frontmatter.description.as_deref() {
-        Some(description) if !description.trim().is_empty() => {
-            format!("- [{title}]({file}) — {}", description.trim())
-        }
-        _ => format!("- [{title}]({file})"),
-    }
-}
-
-fn index_line_references(line: &str, file: &str) -> bool {
-    let line = line.trim_start();
-    (line.starts_with("- [") || line.starts_with("* ["))
-        && (line.contains(&format!("]({file})")) || line.contains(&format!("](./{file})")))
-}
-
-/// Insert or replace the index line for `file`. Returns `None` when unchanged.
-pub fn upsert_index_line(index: Option<&str>, file: &str, line: &str) -> Option<String> {
-    let index = index.unwrap_or("");
-    let mut replaced = false;
-    let mut changed = false;
-    let mut lines = Vec::new();
-    for existing in index.lines() {
-        if !replaced && index_line_references(existing, file) {
-            replaced = true;
-            if existing != line {
-                changed = true;
-            }
-            lines.push(line.to_string());
-        } else {
-            lines.push(existing.to_string());
-        }
-    }
-    if !replaced {
-        lines.insert(0, line.to_string());
-        changed = true;
-    }
-    changed.then(|| {
-        let mut next = lines.join("\n");
-        next.push('\n');
-        next
-    })
-}
-
-/// Remove every index line referencing `file`. Returns `None` when unchanged.
-pub fn remove_index_lines(index: &str, file: &str) -> Option<String> {
-    let kept: Vec<&str> = index
-        .lines()
-        .filter(|line| !index_line_references(line, file))
-        .collect();
-    if kept.len() == index.lines().count() {
-        return None;
-    }
-    let mut next = kept.join("\n");
-    if !next.is_empty() {
-        next.push('\n');
-    }
-    Some(next)
-}
-
 #[derive(Clone, Debug)]
 pub struct MemoryStore {
     dir: PathBuf,
@@ -433,7 +440,7 @@ impl MemoryStore {
     }
 
     /// Serialises cooperating API writers across daemon/CLI processes, including the revision
-    /// check and the index RMW. Direct agent file writes do not participate in this advisory lock.
+    /// check, topic mutation and generated index. Direct agent file writes do not participate in this advisory lock.
     fn write_lock(&self) -> anyhow::Result<fs::File> {
         self.ensure_dir()?;
         let mut options = fs::OpenOptions::new();
@@ -452,6 +459,18 @@ impl MemoryStore {
         &self,
         file: &MemoryFileName,
     ) -> Result<Option<(Vec<u8>, fs::Metadata)>, MemoryError> {
+        let limit = match file {
+            MemoryFileName::Index => MAX_MEMORY_INDEX_BYTES,
+            MemoryFileName::Entry(_) => MAX_MEMORY_FILE_BYTES,
+        };
+        self.read_raw_bounded(file, limit as u64 + 1)
+    }
+
+    fn read_raw_bounded(
+        &self,
+        file: &MemoryFileName,
+        limit: u64,
+    ) -> Result<Option<(Vec<u8>, fs::Metadata)>, MemoryError> {
         let path = self.path(file);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -462,12 +481,19 @@ impl MemoryStore {
                 ))
             }
         };
-        if !metadata.is_file() {
+        if !is_regular(&metadata) {
             // Symlinks and directories are never followed or served.
             return Ok(None);
         }
-        let bytes =
-            fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+        let mut bytes = Vec::new();
+        match open_without_following_links(&path) {
+            Ok(file) if is_regular(&file.metadata().context("stat open memory file")?) => file.take(limit).read_to_end(&mut bytes)
+                .with_context(|| format!("failed to read {}", path.display()))?,
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(anyhow::Error::new(error).context(format!("failed to open {}", path.display())).into()),
+        };
+
         Ok(Some((bytes, metadata)))
     }
 
@@ -490,58 +516,20 @@ impl MemoryStore {
     }
 
     pub fn read(&self, file: &MemoryFileName) -> Result<MemoryDocument, MemoryError> {
-        let (bytes, metadata) = self.read_raw(file)?.ok_or(MemoryError::NotFound)?;
+        if *file == MemoryFileName::Index {
+            return self.read_index()?.ok_or(MemoryError::NotFound);
+        }
+        let (bytes, metadata) = self.read_raw_bounded(file, u64::MAX)?.ok_or(MemoryError::NotFound)?;
         Ok(Self::document(file, bytes, &metadata))
     }
 
     pub fn read_index(&self) -> Result<Option<MemoryDocument>, MemoryError> {
-        match self.read(&MemoryFileName::Index) {
-            Ok(document) => Ok(Some(document)),
-            Err(MemoryError::NotFound) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(self.index_view_with_diagnostics(false)?.index)
     }
 
-    /// All entries (excluding `MEMORY.md`), sorted by file name. Files whose
-    /// names do not match the memory file rule are ignored.
-    pub fn list(&self) -> Result<Vec<MemoryEntry>, MemoryError> {
-        let read_dir = match fs::read_dir(&self.dir) {
-            Ok(read_dir) => read_dir,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(MemoryError::Io(anyhow::Error::new(error).context(format!(
-                    "failed to list memory dir {}",
-                    self.dir.display()
-                ))))
-            }
-        };
-        let mut entries = Vec::new();
-        for item in read_dir {
-            let item = item.with_context(|| format!("failed to list {}", self.dir.display()))?;
-            let Some(name) = item.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let file = match MemoryFileName::parse(&name) {
-                Ok(MemoryFileName::Entry(name)) => MemoryFileName::Entry(name),
-                _ => continue,
-            };
-            let Some((bytes, metadata)) = self.read_raw(&file)? else {
-                continue;
-            };
-            let document = Self::document(&file, bytes, &metadata);
-            let frontmatter = document.frontmatter.unwrap_or_default();
-            entries.push(MemoryEntry {
-                file: document.file,
-                name: frontmatter.name,
-                description: frontmatter.description,
-                memory_type: frontmatter.memory_type,
-                bytes: document.bytes,
-                updated_at: document.updated_at,
-                revision: document.revision,
-            });
-        }
-        entries.sort_by(|left, right| left.file.cmp(&right.file));
-        Ok(entries)
+    #[cfg(test)]
+    fn list(&self) -> Result<Vec<MemoryEntry>, MemoryError> {
+        Ok(self.index_view()?.entries)
     }
 
     fn check_expected(
@@ -562,51 +550,24 @@ impl MemoryStore {
         }
     }
 
-    /// Write one file. Entries are validated (frontmatter); `MEMORY.md` is
-    /// written raw. When `update_index` is set, writing an entry inserts or
-    /// replaces its `MEMORY.md` line.
+    /// Validate and write the topic under the same lock as index generation.
+    /// Keep accepting the old updateIndex argument from existing clients.
     pub fn write(
         &self,
         file: &MemoryFileName,
         content: &str,
         expected: &ExpectedRevision,
-        update_index: bool,
+        _update_index: bool,
     ) -> Result<MemoryWriteOutcome, MemoryError> {
-        let frontmatter = match file {
-            MemoryFileName::Index => {
-                if content.len() > MAX_MEMORY_INDEX_BYTES {
-                    return Err(MemoryError::InvalidContent(format!(
-                        "MEMORY.md is limited to {MAX_MEMORY_INDEX_BYTES} bytes"
-                    )));
-                }
-                None
-            }
-            MemoryFileName::Entry(_) => Some(validate_memory_content(content)?),
-        };
-        let _guard = self.write_lock()?;
-        let current = self
-            .read_raw(file)?
-            .map(|(bytes, _)| content_revision(&bytes));
-        Self::check_expected(current.as_deref(), expected)?;
-        self.ensure_dir()?;
-        crate::config::atomic::write_private_bytes_atomic(&self.path(file), content.as_bytes())?;
-        let mut index_updated = false;
-        if let (true, Some(frontmatter)) = (update_index, frontmatter.as_ref()) {
-            let index = self
-                .read_raw(&MemoryFileName::Index)?
-                .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned());
-            if let Some(next) = upsert_index_line(
-                index.as_deref(),
-                file.as_str(),
-                &index_line(file.as_str(), frontmatter),
-            ) {
-                crate::config::atomic::write_private_bytes_atomic(
-                    &self.path(&MemoryFileName::Index),
-                    next.as_bytes(),
-                )?;
-                index_updated = true;
-            }
+        if *file == MemoryFileName::Index {
+            return Err(MemoryError::IndexReadOnly);
         }
+        validate_memory_content(content)?;
+        let _guard = self.write_lock()?;
+        let current = self.entry_revision(file)?;
+        Self::check_expected(current.as_deref(), expected)?;
+        crate::config::atomic::write_private_bytes_atomic(&self.path(file), content.as_bytes())?;
+        let index_updated = self.reconcile_after_mutation();
         let document = self.read(file)?;
         Ok(MemoryWriteOutcome {
             change: if current.is_some() {
@@ -619,38 +580,79 @@ impl MemoryStore {
         })
     }
 
-    /// Delete one entry and its index line(s). `MEMORY.md` cannot be deleted.
+    /// Delete one topic and rebuild its index.
     pub fn delete(
         &self,
         file: &MemoryFileName,
         expected: &ExpectedRevision,
     ) -> Result<MemoryDeleteOutcome, MemoryError> {
         if *file == MemoryFileName::Index {
-            return Err(MemoryError::InvalidContent(
-                "MEMORY.md cannot be deleted; write an empty index instead".to_string(),
-            ));
+            return Err(MemoryError::IndexReadOnly);
         }
         let _guard = self.write_lock()?;
-        let current = self
-            .read_raw(file)?
-            .map(|(bytes, _)| content_revision(&bytes))
-            .ok_or(MemoryError::NotFound)?;
+        let current = self.entry_revision(file)?.ok_or(MemoryError::NotFound)?;
         Self::check_expected(Some(&current), expected)?;
         let path = self.path(file);
         fs::remove_file(&path).with_context(|| format!("failed to delete {}", path.display()))?;
-        let mut index_updated = false;
-        if let Some((bytes, _)) = self.read_raw(&MemoryFileName::Index)? {
-            let index = String::from_utf8_lossy(&bytes);
-            if let Some(next) = remove_index_lines(&index, file.as_str()) {
-                crate::config::atomic::write_private_bytes_atomic(
-                    &self.path(&MemoryFileName::Index),
-                    next.as_bytes(),
-                )?;
-                index_updated = true;
+        Ok(MemoryDeleteOutcome { index_updated: self.reconcile_after_mutation() })
+    }
+
+    fn entry_revision(&self, file: &MemoryFileName) -> Result<Option<String>, MemoryError> {
+        let Some((bytes, _)) = self.read_raw(file)? else { return Ok(None) };
+        if bytes.len() <= MAX_MEMORY_FILE_BYTES {
+            return Ok(Some(content_revision(&bytes)));
+        }
+        // Existing direct-write files may be over budget. Preserve the hash
+        // precondition without loading their entire contents into memory.
+        use std::io::BufReader;
+        let input = open_without_following_links(&self.path(file)).context("open memory topic")?;
+        if !is_regular(&input.metadata().context("stat open memory topic")?) {
+            return Ok(None);
+        }
+        let mut input = BufReader::new(input);
+        let mut hasher = Sha256::new();
+        io::copy(&mut input, &mut hasher).context("hash memory topic")?;
+        Ok(Some(format!("sha256:{}", hex(&hasher.finalize()))))
+    }
+
+    fn reconcile_after_mutation(&self) -> bool {
+        match self.reconcile_index_locked(false) {
+            Ok((_, updated)) => updated,
+            Err(error) => {
+                eprintln!("memory topic changed but its index refresh failed: {error}");
+                false
             }
         }
-        Ok(MemoryDeleteOutcome { index_updated })
     }
+}
+
+fn open_without_following_links(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+fn is_regular(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 fn modified_rfc3339(metadata: &fs::Metadata) -> Option<String> {
@@ -664,7 +666,7 @@ fn modified_rfc3339(metadata: &fs::Metadata) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn temp_store() -> MemoryStore {
+    pub(super) fn temp_store() -> MemoryStore {
         MemoryStore::new(
             std::env::temp_dir()
                 .join(format!("cutex-memory-store-{}", uuid::Uuid::new_v4()))
@@ -818,36 +820,6 @@ mod tests {
     }
 
     #[test]
-    fn index_lines_upsert_and_remove() {
-        let fm = parse_frontmatter(FEEDBACK).unwrap();
-        let line = index_line("test-style.md", &fm);
-        assert_eq!(
-            line,
-            "- [test-style](test-style.md) — Prefer real DB in integration tests"
-        );
-        let created = upsert_index_line(None, "test-style.md", &line).unwrap();
-        assert_eq!(created, format!("{line}\n"));
-        assert!(upsert_index_line(Some(&created), "test-style.md", &line).is_none());
-        let other = "- [other](other.md) — o\n";
-        let appended = upsert_index_line(Some(other), "test-style.md", &line).unwrap();
-        assert_eq!(appended, format!("{line}\n- [other](other.md) — o\n"));
-        let replaced = upsert_index_line(
-            Some(&appended),
-            "test-style.md",
-            "- [t](test-style.md) — new",
-        )
-        .unwrap();
-        assert!(replaced.contains("- [t](test-style.md) — new"));
-        assert!(!replaced.contains("Prefer real DB"));
-        let removed = remove_index_lines(&replaced, "test-style.md").unwrap();
-        assert_eq!(removed, other);
-        assert!(remove_index_lines(other, "test-style.md").is_none());
-        let old_order = format!("{other}\n{line}\n");
-        let updated = upsert_index_line(Some(&old_order), "test-style.md", "- [t](test-style.md) — revised").unwrap();
-        assert_eq!(updated, format!("{other}\n- [t](test-style.md) — revised\n"));
-    }
-
-    #[test]
     fn store_round_trip_with_revisions_and_index_maintenance() {
         let store = temp_store();
         assert!(store.list().unwrap().is_empty());
@@ -917,7 +889,7 @@ mod tests {
         ));
         assert!(matches!(
             store.delete(&MemoryFileName::Index, &ExpectedRevision::Any),
-            Err(MemoryError::InvalidContent(_))
+            Err(MemoryError::IndexReadOnly)
         ));
         assert!(matches!(
             store.delete(&file, &ExpectedRevision::Exact("sha256:00".into())),
@@ -934,16 +906,10 @@ mod tests {
             Err(MemoryError::NotFound)
         ));
 
-        let raw = store
-            .write(
-                &MemoryFileName::Index,
-                "# anything\n",
-                &ExpectedRevision::Any,
-                true,
-            )
-            .unwrap();
-        assert_eq!(raw.change, MemoryChange::Updated);
-        assert!(!raw.index_updated);
+        assert!(matches!(
+            store.write(&MemoryFileName::Index, "# anything\n", &ExpectedRevision::Any, true),
+            Err(MemoryError::IndexReadOnly)
+        ));
         fs::remove_dir_all(store.dir().parent().unwrap()).unwrap();
     }
 }

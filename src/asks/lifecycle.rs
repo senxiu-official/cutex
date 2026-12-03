@@ -45,7 +45,7 @@ pub fn blocking_asks(state: &AskState, session: &str) -> Vec<Value> {
 
 /// Refusal for a fork / revert while asks are in the runtime.
 pub fn check_no_obligations(store: &AskStore, session: &str, operation: &str) -> Result<(), AskError> {
-    let Some(state) = store.peek().map_err(|error| AskError::new("persistence_unavailable", format!("{error:#}")))? else {
+    let Some(state) = store.peek().map_err(|error| obligations_unavailable(operation, error))? else {
         return Ok(());
     };
     let blocking = blocking_asks(&state, session);
@@ -61,10 +61,38 @@ pub fn check_no_obligations(store: &AskStore, session: &str, operation: &str) ->
 
 /// Default-store wrapper for Management v2.
 pub fn check_no_obligations_default(session: &str, operation: &str) -> Result<(), AskError> {
-    match AskStore::open_default() {
-        Ok(store) => check_no_obligations(&store, session, operation),
-        Err(_) => Ok(()),
+    let store = open_obligations_store().map_err(|error| obligations_unavailable(operation, error))?;
+    check_no_obligations(&store, session, operation)
+}
+
+fn obligations_unavailable(operation: &str, error: anyhow::Error) -> AskError {
+    AskError::new("persistence_unavailable", format!(
+        "{operation} is refused because the ask store is unavailable; delegation obligations could not be checked. Retry when storage is available."
+    )).with(json!({"operation":operation,"store":"asks","diagnostic":format!("{error:#}")}))
+}
+
+fn open_obligations_store() -> anyhow::Result<AskStore> {
+    #[cfg(test)]
+    if UNAVAILABLE_STORE.with(std::cell::Cell::get) {
+        anyhow::bail!("synthetic AskStore::open_default failure");
     }
+    AskStore::open_default()
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNAVAILABLE_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Fail only the lifecycle opener, without breaking unrelated route setup.
+#[cfg(test)]
+pub(crate) fn with_unavailable_store<T>(body: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { UNAVAILABLE_STORE.with(|flag| flag.set(self.0)); }
+    }
+    let _restore = Restore(UNAVAILABLE_STORE.with(|flag| flag.replace(true)));
+    body()
 }
 
 /// After a revert removed `turn_ids` of `session`: flag asks answered in
@@ -225,6 +253,29 @@ mod tests {
     use crate::asks::scheduler::tests::{world, FakeRuntime};
     use crate::asks::scheduler::tick;
     use crate::asks::store::tests::{new_ask, temp_store, REQUESTER, TARGET};
+
+    #[test]
+    fn unavailable_store_never_certifies_fork_or_revert() {
+        for operation in ["fork", "revert"] {
+            let error = with_unavailable_store(|| check_no_obligations_default(TARGET, operation)).unwrap_err();
+            assert_eq!(error.code, "persistence_unavailable");
+            assert!(error.detail.contains("ask store is unavailable"));
+            assert_eq!(error.extra["operation"], operation);
+            assert!(error.extra["diagnostic"].as_str().unwrap().contains("AskStore::open_default"));
+        }
+    }
+
+    #[test]
+    fn corrupt_store_refuses_but_a_new_empty_store_has_no_obligations() {
+        let (store, dir) = temp_store("obligation-read-failure");
+        assert!(check_no_obligations(&store, TARGET, "fork").is_ok());
+        std::fs::create_dir_all(store.dir()).unwrap();
+        std::fs::write(store.dir().join("asks-v1.json"), b"not an ask store").unwrap();
+        for operation in ["fork", "revert"] {
+            assert_eq!(check_no_obligations(&store, TARGET, operation).unwrap_err().code, "persistence_unavailable");
+        }
+        drop(store); std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Acceptance §12.3 item 8 (part): fork/revert refused with the
     /// blocking asks named; revert of an answering turn flags the ask.

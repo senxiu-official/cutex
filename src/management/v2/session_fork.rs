@@ -146,8 +146,7 @@ pub(super) fn dispatch(
     }
     let fork = parse_params(&request.params)?;
     // Asks (委托) in the runtime are native obligations: refuse, naming them.
-    crate::asks::lifecycle::check_no_obligations_default(cutex_session_id, "fork")
-        .map_err(super::asks::operation_error)?;
+    check_source_obligations(cutex_session_id)?;
     let facts = (context.fork_session)(owner, cutex_session_id, &fork);
     super::history::invalidate_session(cutex_session_id);
     let facts = facts?;
@@ -188,6 +187,12 @@ pub(super) fn dispatch(
     )
     .map_err(post_operation_persistence_error)?;
     Ok(result)
+}
+
+/// Recheck under the source lane when the backend owns that lane separately.
+pub fn check_source_obligations(cutex_session_id: &str) -> Result<(), UserInputExecutionError> {
+    crate::asks::lifecycle::check_no_obligations_default(cutex_session_id, "fork")
+        .map_err(super::asks::operation_error)
 }
 
 /// The response; `warnings` (problems after the fork was committed, e.g. the

@@ -66,10 +66,16 @@ pub fn record(
                 | "/peer/v1/tells"
                 | "/peer/v1/owner-profile"
                 | "/peer/v1/owner-profile/avatar"
+                | crate::browser_identities::peer::PATH
         ) || ask_id.is_some_and(|id| {
             route == format!("/peer/v1/asks/{id}") || route == format!("/peer/v1/asks/{id}/ops")
         }) {
             route
+        } else if route.strip_prefix("/peer/v1/agents/").and_then(|tail| tail.split_once("/avatar/"))
+            .is_some_and(|(id, version)| crate::agent_bus::routing::is_full_durable_cutex_session_id(id)
+                && crate::session::model::is_session_avatar_picture_tag(version))
+        {
+            "/peer/v1/agents/{id}/avatar/{version}"
         } else {
             "unknown"
         };

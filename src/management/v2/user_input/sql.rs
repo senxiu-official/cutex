@@ -220,6 +220,30 @@ pub(super) fn identity(
     bytes.map(decode).transpose()
 }
 
+pub(super) fn stopped_turn_steers(
+    sql: &Connection,
+    session: &str,
+    thread: &str,
+    turn: &str,
+) -> anyhow::Result<Vec<super::StopSteerCandidate>> {
+    query();
+    let mut statement = sql.prepare("SELECT id,data FROM owner_identities WHERE session=?1 AND delivery='accepted'
+        AND json_extract(CAST(data AS TEXT),'$.delivery.threadId')=?2
+        AND json_extract(CAST(data AS TEXT),'$.delivery.turnId')=?3
+        AND json_type(CAST(data AS TEXT),'$.stopSteer') IS NOT NULL
+        ORDER BY expires_at,expires_sub,id")?;
+    let mut rows = statement.query(params![session, thread, turn])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let bytes: Vec<u8> = row.get(1)?;
+        let identity: ClientInputIdentity = decode(bytes)?;
+        if let (Some(delivery), Some(payload)) = (identity.delivery, identity.stop_steer) {
+            result.push(super::StopSteerCandidate { id: row.get(0)?, delivery, payload });
+        }
+    }
+    Ok(result)
+}
+
 /// Read live owner rows in one SQLite snapshot. Before a verified import
 /// (including after rollback), the legacy file is still authoritative.
 pub(super) fn read_numbered_sessions(

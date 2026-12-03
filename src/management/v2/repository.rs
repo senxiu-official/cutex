@@ -1204,7 +1204,13 @@ impl EventRepository {
             // An owner-notify outbox retry is the same logical event. Keeping
             // its identity lets existing webhook/client consumers deduplicate
             // after a crash between this append and the outbox acknowledgement.
-            event_id: if pending.source == EventSource::Cutex && pending.cutex.as_ref().is_some_and(|event|matches!(event.method.as_str(),crate::owner_notify::CREATED_EVENT|crate::owner_notify::UPDATED_EVENT|crate::owner_notify::DELETED_EVENT)) {
+            event_id: if pending.source == EventSource::Cutex
+                && pending.cutex.as_ref().is_some_and(|event| matches!(event.method.as_str(), super::member_settings::EVENT | super::member_settings::UNKNOWN_EVENT)) {
+                pending.correlation.management_request_id.as_deref()
+                    .and_then(|id| id.strip_prefix("member-settings-outbox:"))
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .unwrap_or_else(Uuid::new_v4).to_string()
+            } else if pending.source == EventSource::Cutex && pending.cutex.as_ref().is_some_and(|event|matches!(event.method.as_str(),crate::owner_notify::CREATED_EVENT|crate::owner_notify::UPDATED_EVENT|crate::owner_notify::DELETED_EVENT)) {
                 pending.correlation.management_request_id.as_deref().and_then(|id|id.strip_prefix("owner-notify-outbox:")).and_then(|id|Uuid::parse_str(id).ok()).map(|id|id.to_string()).unwrap_or_else(||Uuid::new_v4().to_string())
             } else {Uuid::new_v4().to_string()},
             cursor: format!("c2:{}", Uuid::new_v4()),

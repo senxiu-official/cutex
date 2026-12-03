@@ -425,6 +425,8 @@ fn activity_link(state: &AskState, ask: &AskRecord, summary: &Value) -> Value {
         (Some("approval"), "openApproval")
     } else if summary["ownerQuestions"].as_u64().unwrap_or(0) > 0 {
         (Some("question"), "openDelegation")
+    } else if summary["continuationWait"]["state"] == "paused" {
+        (Some("paused"), "openDelegation")
     } else if ask.execution == ExecutionState::Interrupted
         && ask.current_attempt().and_then(|a| a.interrupt_reason) == Some(InterruptReason::OutcomeUnknown)
     {
@@ -483,11 +485,12 @@ pub fn continuation_wait(ask: &AskRecord) -> Value {
         return Value::Null;
     }
     if let Some(record) = ask.bounded_continuation.current.as_ref().filter(|r|
-        matches!(r.state, Phase::Waiting | Phase::Ready | Phase::Resuming | Phase::Limited)) {
+        matches!(r.state, Phase::Waiting | Phase::Ready | Phase::Resuming | Phase::Limited | Phase::Paused)) {
         let state = match record.state {
             Phase::Waiting => "waiting",
             Phase::Ready | Phase::Resuming => "ready",
             Phase::Limited => "limited",
+            Phase::Paused => "paused",
             _ => return Value::Null,
         };
         let kind = match record.declaration.wake {
@@ -495,7 +498,10 @@ pub fn continuation_wait(ask: &AskRecord) -> Value {
             _ => "after",
         };
         let mut wait = json!({"state":state,"kind":kind,"since":record.declaration.yielded_at,
-            "nextWakeAt":if kind=="after" && state!="limited" {json!(record.next_wake_at)} else {Value::Null}});
+            "nextWakeAt":if kind=="after" && !matches!(state,"limited"|"paused") {json!(record.next_wake_at)} else {Value::Null}});
+        if record.state == Phase::Paused {
+            wait["pauseReason"] = json!(record.limit_reason);
+        }
         if let Some(reason) = super::continuation::runtime::waiting_blocker(ask) {
             wait["blockedReason"] = json!(reason);
         }
@@ -519,6 +525,13 @@ pub fn owner_view(state: &AskState, ask: &AskRecord) -> Value {
 pub(crate) fn owner_view_at_position(state: &AskState, ask: &AskRecord, position: Option<u64>) -> Value {
     let mut value = serde_json::to_value(ask).unwrap_or(Value::Null);
     if let Some(object) = value.as_object_mut() {
+        if let Some(stages) = object.get_mut("boundedContinuation")
+            .and_then(|data| data["stages"].as_array_mut())
+        {
+            for row in stages.iter_mut().filter_map(Value::as_object_mut) {
+                row.remove("backgroundNotice");
+            }
+        }
         object.insert("queuePosition".into(), json!(position));
         object.insert("continuationWait".into(), continuation_wait(ask)); // r290 P14
         if ask.project_id.is_none() {

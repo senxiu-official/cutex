@@ -186,8 +186,6 @@ struct Job {
     relay: Arc<Relay>,
     candidate: Candidate,
     deadline: Instant,
-    /// Held until this capture ends; the turn-end release waits for it.
-    _turn: Arc<()>,
 }
 static WORKERS: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
 fn workers() -> Option<&'static mpsc::SyncSender<Job>> {
@@ -220,12 +218,10 @@ fn workers() -> Option<&'static mpsc::SyncSender<Job>> {
         })
         .as_ref()
 }
-/// Queues this turn's end-of-turn screenshots. The returned handle has one
-/// extra holder per capture still queued or running.
-pub fn completed(relay: &Arc<Relay>, session: &str, thread: &str, generation: u64, turn: &str) -> Arc<()> {
-    let pending = Arc::new(());
+/// Queues this turn's end-of-turn screenshots.
+pub fn completed(relay: &Arc<Relay>, session: &str, thread: &str, generation: u64, turn: &str) {
     if !identifier(session) || !identifier(thread) || !identifier(turn) {
-        return pending;
+        return;
     }
     let candidates = take(relay, session, thread, generation, turn);
     let deadline = Instant::now() + COMMAND_TIMEOUT;
@@ -238,7 +234,6 @@ pub fn completed(relay: &Arc<Relay>, session: &str, thread: &str, generation: u6
                 relay: Arc::clone(relay),
                 candidate,
                 deadline,
-                _turn: Arc::clone(&pending),
             })
             .is_ok()
         });
@@ -248,14 +243,12 @@ pub fn completed(relay: &Arc<Relay>, session: &str, thread: &str, generation: u6
             }
         }
     }
-    pending
 }
 fn capture(job: Job) {
     let Job {
         relay,
         candidate,
         deadline,
-        _turn,
     } = job;
     if Instant::now() >= deadline
         || !(candidate.authority.identity_current)()
@@ -271,6 +264,8 @@ fn capture(job: Job) {
     });
     let id = format!("turn-shot-{}", uuid::Uuid::new_v4().simple());
     let authority = Authority {
+        // The desktop rechecks access-admitted leases against this actor.
+        actor: candidate.authority.actor.clone(),
         agent: candidate.authority.agent.clone(),
         current: Arc::clone(&check),
         identity_current: Arc::clone(&candidate.authority.identity_current),
@@ -362,6 +357,7 @@ mod tests {
         };
         let candidate = Candidate {
             authority: Authority {
+                actor: None,
                 agent: agent.clone(),
                 current: Arc::new(|| true),
                 identity_current: Arc::new(|| true),
@@ -412,6 +408,7 @@ mod tests {
                     host_id: "local".into(),
                     provider_id: "browser".into(),
                     executor: "inApp".into(),
+                    capabilities: vec![IDENTITIES_V1.into()],
                 },
                 10000,
                 30000,
@@ -459,6 +456,7 @@ mod tests {
         let candidate = Candidate {
             authority: Authority {
                 agent,
+                actor: Some(Actor::Assistant { assistant_id: "pa-fixture".into() }),
                 current: Arc::new(|| false),
                 identity_current: Arc::new(|| true),
             },
@@ -474,7 +472,6 @@ mod tests {
             relay: Arc::clone(&relay),
             candidate: candidate.clone(),
             deadline: Instant::now() - Duration::from_millis(1),
-            _turn: Arc::new(()),
         });
         assert!(subscription.receiver.try_recv().is_err());
         let worker_relay = Arc::clone(&relay);
@@ -495,6 +492,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(frame["purpose"], "owner-turn-shot");
+            assert_eq!(frame["actor"], json!({"kind":"assistant","assistantId":"pa-fixture"}));
             assert_eq!(frame["operation"], json!({"kind":"tab.screenshot"}));
             let mut out = std::io::Cursor::new(Vec::new());
             image::DynamicImage::new_rgb8(2, 3)
@@ -514,7 +512,6 @@ mod tests {
             relay: Arc::clone(&relay),
             candidate: candidate.clone(),
             deadline: Instant::now() + COMMAND_TIMEOUT,
-            _turn: Arc::new(()),
         });
         let items = super::super::shot_store::list("s", "turn").unwrap();
         assert_eq!(items["items"].as_array().unwrap().len(), 1);
@@ -537,7 +534,6 @@ mod tests {
             relay: Arc::clone(&relay),
             candidate,
             deadline: Instant::now() + COMMAND_TIMEOUT,
-            _turn: Arc::new(()),
         });
         assert_eq!(relay.state.lock().unwrap().requests.len(), count);
         done_tx.send(()).unwrap();

@@ -58,6 +58,30 @@ async def test_native_soon_claims_once_and_waits_for_sdk_context_ack(ph):
     assert len(ph.store.db.execute('SELECT * FROM turns').fetchall()) == 1
 
 
+async def test_bound_project_pause_notice_only_reaches_its_active_turn(ph):
+    tid, turn, bridge = await begin(ph)
+    service = install(ph, subscription=True)
+    base = {'version': 1, 'ownerId': service.settings.external_owner_id, 'threadId': tid,
+            'runtimeGeneration': service.runtime_generation, 'turnId': turn}
+    msg = {**base, 'noticeId': 'pause-1', 'text': 'Cutex system notice: finish <safely>.'}
+    assert service.capabilities()['externalInputTurnNotice'] == 1
+    assert not (await invoke(service, ph, 'turnNotice', {**msg, 'turnId': 'earlier'}))['accepted']
+    assert (await invoke(service, ph, 'turnNotice', msg))['accepted']
+    hook, data = await hook_for(ph, bridge)
+    assert await hook({**data, 'agent_id': 'subagent'}, 'tool-1', {}) == {}
+    out = await hook(data, 'tool-1', {})
+    assert out['hookSpecificOutput']['additionalContext'] == 'Cutex system notice: finish &lt;safely&gt;.'
+    assert (await invoke(service, ph, 'turnNotice', msg))['accepted']  # duplicate registration
+    hook, data = await hook_for(ph, bridge, call='tool-2')
+    assert await hook(data, 'tool-2', {}) == {}
+    assert (await invoke(service, ph, 'turnNotice', {**msg, 'noticeId': 'unread'}))['accepted']
+    ph.store.finish(tid, turn, 'completed')
+    ph.server.busy_delivery.observe(tid, 'turn/completed', {'turn': {'id': turn, 'status': 'completed'}})
+    assert not (await invoke(service, ph, 'turnNotice', msg))['accepted']
+    assert ph.store.claim(tid) is None
+    assert tid not in ph.server.busy_delivery.turn_notices
+
+
 async def test_no_tool_or_turn_boundary_leaves_exactly_one_fifo_turn(ph):
     tid, first, bridge = await begin(ph)
     service = install(ph, subscription=True)

@@ -48,6 +48,7 @@ pub enum Scoped {
     SessionList,
     SessionSearch,
     SessionRead,
+    SessionAvatar,
     SessionBootstrap,
     SessionHistory,
     SessionHistoryTurn,
@@ -144,6 +145,9 @@ fn session_blob_shape(path: &str) -> bool {
     super::event_blobs::parse_path(path).is_some()
 }
 // r290 P4
+fn session_avatar_shape(path: &str) -> bool {
+    super::session_avatars::parse_path(path).is_some()
+}
 fn session_media_shape(path: &str) -> bool { super::media_refs::parse_path(path).is_some() }
 fn attachment_read_shape(path: &str) -> bool { super::attachments::read_path(path).is_some() }
 fn server_requests_shape(path: &str) -> bool { super::server_requests::session_id_from_path(path).is_some() }
@@ -194,12 +198,15 @@ macro_rules! owner_prefixes {
 /// Ordered: the first matching rule wins. Scoped rules use the exact path
 /// parsers of the handlers they guard; `OwnerOnly` prefix rules follow.
 const SCOPED_RULES: &[Rule] = &[
+    Rule { methods: ANY, matcher: Matcher::Shape(|path| super::scoped_mcp::parse_path(path).is_some()), class: Class::OwnerOnly },
+    Rule { methods: ANY, matcher: Matcher::Shape(super::attention::is_path), class: Class::OwnerOnly },
+    Rule { methods: ANY, matcher: Matcher::Shape(super::runtime_skills::is_path), class: Class::OwnerOnly },
     Rule { methods: ANY, matcher: Matcher::Exact(super::archive::batch::PATH), class: Class::OwnerOnly },
     Rule {methods:ANY,matcher:Matcher::Prefix("/v2/pairing/"),class:Class::OwnerOnly},
     Rule {methods:POST,matcher:Matcher::Exact("/v2/job-service/close-follow-up"),class:Class::OwnerOnly},
     Rule {methods:ANY,matcher:Matcher::Shape(super::feature_profiles::is_path),class:Class::OwnerOnly},
     Rule { methods: ANY, matcher: Matcher::Shape(|path| super::service_notifications::parse_route(path).is_some()), class: Class::OwnerOnly },
-    Rule {methods:ANY,matcher:Matcher::Exact(super::text_rewrite::PATH),class:Class::OwnerOnly},
+    Rule {methods:ANY,matcher:Matcher::Shape(super::text_rewrite::is_path),class:Class::OwnerOnly},
     Rule {methods:ANY,matcher:Matcher::Exact(crate::agent_bus::native_subagent::PROOF_PATH),class:Class::OwnerOnly},
     Rule { methods: GET_PUT_DELETE, matcher: Matcher::Shape(super::user_layout_api::is_path), class: Class::Scoped(Scoped::UserLayout) },
     Rule { methods: GET, matcher: Matcher::Exact("/v2/sessions/page"), class: Class::OwnerOnly },
@@ -222,6 +229,8 @@ const SCOPED_RULES: &[Rule] = &[
     Rule { methods: GET, matcher: Matcher::Shape(history_shape), class: Class::Scoped(Scoped::SessionHistory) },
     Rule { methods: GET, matcher: Matcher::Shape(history_turn_shape), class: Class::Scoped(Scoped::SessionHistoryTurn) },
     Rule { methods: GET, matcher: Matcher::Shape(session_blob_shape), class: Class::Scoped(Scoped::SessionBlob) },
+    Rule { methods: GET, matcher: Matcher::Shape(session_avatar_shape), class: Class::Scoped(Scoped::SessionAvatar) },
+    Rule { methods: ANY, matcher: Matcher::Shape(session_avatar_shape), class: Class::OwnerOnly },
     // r290 P4
     Rule { methods: GET, matcher: Matcher::Shape(session_media_shape), class: Class::Scoped(Scoped::SessionMedia) },
     Rule { methods: GET, matcher: Matcher::Shape(attachment_read_shape), class: Class::Scoped(Scoped::AttachmentRead) },
@@ -272,7 +281,8 @@ const OWNER_RULES: &[Rule] = owner_prefixes![
     "/v2/project-actions",
     "/v2/schedules", // r290 P5 schedules: owner-only configuration and history.
     "/v2/personal-assistants",
-    "/v2/admission", "/v2/agent-bus", "/v2/agent-management", "/v2/alarms", "/v2/approval-rules", "/v2/approvals",
+    "/v2/browser-identities",
+    "/v2/admission", "/v2/agent-bus", "/v2/agent-management", "/v2/alarms", "/v2/antigravity", "/v2/approval-rules", "/v2/approvals",
     "/v2/artifact-store", "/v2/artifacts", "/v2/asks", "/v2/browser", "/v2/capabilities",
     "/v2/claude", "/v2/client-tokens", "/v2/clients", "/v2/codex", "/v2/components", "/v2/director-rotations",
     "/v2/diagnostics", "/v2/documents", "/v2/events", "/v2/experimental", "/v2/fs", "/v2/health", "/v2/host", "/v2/human", "/v2/identity",
@@ -298,7 +308,13 @@ fn rule_matches(rule: &Rule, method: &str, path: &str) -> bool {
 /// The explicit class of a route, `None` when no rule covers it (treated as
 /// `OwnerOnly`).
 pub fn classify(method: &str, path: &str) -> Option<Class> {
-    if path == super::project_batch::PATH { return Some(Class::OwnerOnly); }
+    if super::mention_grants::matches(path)
+        || super::personal_assistants::contacts_project(path).is_some()
+        || path == super::project_batch::PATH
+        || path == crate::personal_assistants::project_activity::LOCAL_PATH
+    {
+        return Some(Class::OwnerOnly);
+    }
     if path == "/v2" {
         return Some(Class::OwnerOnly);
     }
@@ -487,6 +503,9 @@ pub fn gate(
 ) -> Gate {
     let path = request.path.split('?').next().unwrap_or(&request.path);
     let class = classify(&request.method, path).unwrap_or(Class::OwnerOnly);
+    if !matches!(principal, Principal::Owner) && super::owner_images::received_image_path(path).is_some() {
+        return not_found(stream, "image_not_found");
+    }
     match class {
         Class::Public | Class::AnyPrincipal => return Gate::Continue,
         Class::HostRead => return Gate::Handled(write_host_read(stream, path, principal)),
@@ -565,7 +584,12 @@ fn scoped_gate(
             retain_array(&mut resource, "sessions", |item| {
                 item["cutexSessionId"].as_str().is_some_and(|id| scope.sees_session(id))
             });
-            Gate::Handled(write_json_response(stream, 200, "OK", &resource))
+            super::session_avatars::project_list(&mut resource, super::session_avatars::accepts_pictures(request));
+            Gate::Handled(super::session_avatars::write_resource(stream, &resource))
+        }
+        Scoped::SessionAvatar => {
+            let id = super::session_avatars::parse_path(path).unwrap_or_default();
+            session_gate(stream, &id).unwrap_or(Gate::Continue)
         }
         Scoped::SessionRead => {
             let id = srv::session_id_from_path(path).unwrap_or_default();
@@ -940,7 +964,7 @@ pub fn scope_need(
     pending_method: impl Fn(&str, &Value) -> Option<String>,
 ) -> ScopeNeed {
     use super::server as srv;
-    if path == super::profile_link::SECRET_PATH {
+    if path == super::profile_link::SECRET_PATH || super::attention::is_path(path) {
         return ScopeNeed::Full;
     }
     match classify(method, path) {
@@ -1024,6 +1048,15 @@ pub fn device_scope_gate(stream: &mut TcpStream, request: &SimpleHttpRequest, sc
         return Gate::Continue;
     }
     let path = request.path.split('?').next().unwrap_or(&request.path);
+    if super::owner_images::received_image_path(path).is_some() {
+        return not_found(stream, "image_not_found");
+    }
+    if super::attention::is_path(path)
+        && crate::management::listeners::current_client_token().as_ref()
+            .is_some_and(super::attention::allows_narrowed_device)
+    {
+        return Gate::Continue;
+    }
     let body: Value = if request.method == "POST" {
         serde_json::from_slice(&request.body).unwrap_or(Value::Null)
     } else {

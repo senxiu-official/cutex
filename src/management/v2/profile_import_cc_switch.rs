@@ -88,7 +88,7 @@ fn profile_signatures(store: &AccountsStore) -> Vec<(App, String, Option<String>
             let (app, base, model) = match account.cli_kind {
                 // CC Switch imports Codex and Claude accounts only. A DSH
                 // env reference must not match a Codex DeepSeek provider.
-                CliKind::Dsh | CliKind::Kimi => return None,
+                CliKind::Dsh | CliKind::Kimi | CliKind::Antigravity => return None,
                 CliKind::Codex => (
                     App::Codex,
                     crate::profiles::inspect::account_model_api_base(account)?,

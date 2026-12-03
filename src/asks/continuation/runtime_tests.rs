@@ -73,14 +73,14 @@ fn waste_scale_a06_continuation_not_due() {
 }
 
 #[test]
-fn waste_guard_continuation_waiting_has_zero_store_drafts_but_stop_and_limit_commit(){
+fn waste_guard_continuation_waiting_has_zero_store_drafts_but_stop_and_ready_commit(){
     let f=Fixture::new("guard-continuation");f.declare(1);f.finish(1,f.now,"completed");
     f.store.with_state(|state|state.asks.extend(crate::test_support::waste_scale::asks().asks)).unwrap();
     let before=crate::asks::store::whole_state_copies_on_this_thread();
     for _ in 0..4 {tick_due(&f.world,&f.runtime,&f.store,f.now+Duration::seconds(1)).unwrap();}
     assert_eq!(crate::asks::store::whole_state_copies_on_this_thread()-before,0,"not-due continuations must not draft the whole store");
-    tick_due(&f.world,&f.runtime,&f.store,f.now+Duration::seconds(i64::from(MAX_ELAPSED_SECONDS)+1)).unwrap();
-    assert_eq!(f.store.shared().unwrap().asks[&f.ask].bounded_continuation.current.as_ref().unwrap().state,Phase::Limited);
+    tick_due(&f.world,&f.runtime,&f.store,f.now+Duration::seconds(86_401)).unwrap();
+    assert_eq!(f.store.shared().unwrap().asks[&f.ask].bounded_continuation.current.as_ref().unwrap().state,Phase::Ready);
     let stopped=Fixture::new("guard-continuation-stop");stopped.declare(1);stopped.finish(1,stopped.now,"completed");
     stopped.store.with_state(|state|{state.asks.get_mut(&stopped.ask).unwrap().closed=Some(model::CloseOutcome::Stopped);}).unwrap();
     tick_due(&stopped.world,&stopped.runtime,&stopped.store,stopped.now+Duration::seconds(1)).unwrap();
@@ -121,6 +121,118 @@ struct Fixture {
     ask: String,
     now: DateTime<Utc>,
     dirs: Vec<std::path::PathBuf>,
+}
+
+impl Fixture {
+    fn wait_after_for_task(&self) -> u64 {
+        let mut request = self.request(1);
+        request.wake = Some(WakeCondition::After { delay_seconds: 900 });
+        self.store.with_state(|state| declare_current(
+            state, TARGET, &self.ask, &request,
+            Guards { online: true, permission_valid: true, occurrence_valid: true, ..Default::default() },
+            self.now, None,
+        )).unwrap().unwrap();
+        self.finish(1, self.now, "completed");
+        self.store.snapshot().unwrap().asks[&self.ask].attempts[0].runtime_generation
+    }
+}
+
+fn task_notice(id: &str, turn: &str) -> crate::agent_bus::model::AgentBusMessage {
+    use crate::agent_bus::claude_task;
+    let notice = serde_json::from_value(json!({
+        "noticeId": id, "taskId": id, "taskType": "local_bash", "status": "completed",
+        "originTurnId": turn, "description": "private command", "summary": "handler-only fixture output"
+    })).unwrap();
+    let request = claude_task::send_request(TARGET, &notice).unwrap();
+    serde_json::from_value(json!({
+        "id": request.external_message_id, "kind":"message", "from":"Claude Task", "to":"runtime",
+        "toCutexSessionId": TARGET, "content": request.content, "deliveryMode":"after_turn",
+        "triggerTurn": true, "createdAtEpochSecs": 1, "senderKind":"agent",
+        "controlType": request.control_type, "controlPayload": request.control_payload,
+        "externalMessageId": request.external_message_id,
+    })).unwrap()
+}
+
+#[test]
+fn claude_task_after_wait_captures_once_and_keeps_output_private() {
+    use crate::asks::store::tests::REQUESTER;
+    let f = Fixture::new("claude-task-after");
+    let generation = f.wait_after_for_task();
+    let first = task_notice("first", "turn-1");
+    let second = task_notice("second", "turn-1");
+    let now = f.now + Duration::seconds(1);
+    assert_eq!(capture_claude_task(&f.store, TARGET, generation + 1, &first, now).unwrap(), ClaudeTaskWake::Ordinary);
+    assert_eq!(capture_claude_task(&f.store, TARGET, generation, &task_notice("foreign", "owner-turn"), now).unwrap(), ClaudeTaskWake::Ordinary);
+    let mut ambiguous = first.clone();
+    ambiguous.control_payload.as_mut().unwrap()["tasks"] = json!([
+        {"taskId":"a","status":"completed"}, {"taskId":"b","status":"completed"}
+    ]);
+    assert_eq!(capture_claude_task(&f.store, TARGET, generation, &ambiguous, now).unwrap(), ClaudeTaskWake::Ordinary);
+    f.tick(1);
+    assert_eq!(f.runtime.submitted.borrow().len(), 1);
+
+    let original_id = f.store.snapshot().unwrap().asks[&f.ask].bounded_continuation
+        .current.as_ref().unwrap().wake.as_ref().unwrap().id.clone();
+    assert_eq!(capture_claude_task(&f.store, TARGET, generation, &first, now).unwrap(), ClaudeTaskWake::Held);
+    let reopened = AskStore::at(f.store.dir().to_owned());
+    assert_eq!(capture_claude_task(&reopened, TARGET, generation + 1, &first, now).unwrap(), ClaudeTaskWake::Held);
+    assert_eq!(capture_claude_task(&reopened, TARGET, generation, &second, now).unwrap(), ClaudeTaskWake::Passive);
+    f.tick(2);
+    f.tick(901);
+    assert_eq!(f.runtime.submitted.borrow().len(), 2);
+    let state = f.store.snapshot().unwrap();
+    let ask = &state.asks[&f.ask];
+    assert_eq!(ask.attempts.len(), 2);
+    let attempt = &ask.attempts[1];
+    assert_eq!(attempt.continuation.as_ref().unwrap().bounded_wake_id.as_deref(), Some(original_id.as_str()));
+    let private_art = attempt.event_artifact.as_deref().unwrap();
+    assert!(f.store.read_artifact(private_art, Some(REQUESTER)).unwrap().is_none());
+    let (_, bytes) = f.store.read_artifact(private_art, Some(TARGET)).unwrap().unwrap();
+    assert!(String::from_utf8(bytes).unwrap().contains("handler-only fixture output"));
+    assert!(!crate::asks::view::owner_view(&state, ask).to_string().contains("handler-only fixture output"));
+    assert!(state.answers.is_empty());
+    observe::observe(&f.store, TARGET, "turn/started",
+        &json!({"threadId":"t","turn":{"id":"turn-2","status":"inProgress","items":[]}}), now).unwrap();
+    assert_eq!(capture_claude_task(&reopened, TARGET, generation, &first, now).unwrap(), ClaudeTaskWake::Captured);
+}
+
+#[test]
+fn claude_task_after_wait_honors_busy_pause_and_manual_controller() {
+    use crate::asks::store::tests::REQUESTER;
+    let f = Fixture::new("claude-task-after-held");
+    let generation = f.wait_after_for_task();
+    let now = f.now + Duration::seconds(1);
+    f.runtime.set(TARGET, |status| status.active_turn_id = Some("owner-turn".into()));
+    f.store.with_state(|state| {
+        crate::asks::agent_pause::pause(state, TARGET, "owner", None, now);
+        assert!(awaits::resume_now(state, &f.ask, Some("other"), None, now).is_err());
+        assert_eq!(awaits::resume_now(state, &f.ask, Some(REQUESTER), Some("please continue"), now).unwrap()["resuming"], true);
+        assert_eq!(awaits::resume_now(state, &f.ask, Some(REQUESTER), Some("duplicate"), now).unwrap()["resuming"], true);
+    }).unwrap();
+    assert_eq!(capture_claude_task(&f.store, TARGET, generation, &task_notice("held", "turn-1"), now).unwrap(), ClaudeTaskWake::Held);
+    f.tick(2);
+    assert_eq!(f.runtime.submitted.borrow().len(), 1);
+    f.store.with_state(|state| crate::asks::agent_pause::resume(state, TARGET)).unwrap();
+    f.tick(3);
+    assert_eq!(f.runtime.submitted.borrow().len(), 1);
+    f.runtime.set(TARGET, |status| status.active_turn_id = None);
+    f.tick(4);
+    assert_eq!(f.runtime.submitted.borrow().len(), 2);
+    assert_eq!(f.store.snapshot().unwrap().asks[&f.ask].attempts[1].continuation.as_ref().unwrap().note.as_deref(), Some("please continue"));
+}
+
+#[test]
+fn claude_task_after_wait_returns_to_ordinary_delivery_when_stopped_before_admission() {
+    let f = Fixture::new("claude-task-after-stop");
+    let generation = f.wait_after_for_task();
+    let first = task_notice("stopped-wait", "turn-1");
+    let now = f.now + Duration::seconds(1);
+    assert_eq!(capture_claude_task(&f.store, TARGET, generation, &first, now).unwrap(), ClaudeTaskWake::Held);
+    crate::asks::tools::close_ask(&f.store, None, &f.ask, "stop", now).unwrap();
+    let reopened = AskStore::at(f.store.dir().to_owned());
+    assert_eq!(capture_claude_task(&reopened, TARGET, generation, &first, now).unwrap(), ClaudeTaskWake::Ordinary);
+    f.tick(2);
+    assert_eq!(f.runtime.submitted.borrow().len(), 1);
 }
 
 #[test]
@@ -552,7 +664,7 @@ fn real_store_limit_outbox_is_once_and_reset_never_erases_stage_or_starts_a_runt
         .with_state(|state| {
             state.update_ask(&f.ask, f.now, |ask| {
                 ask.bounded_continuation
-                    .enforce_limits(f.now + Duration::seconds(86_400), Some("current-director"));
+                    .pause(LimitReason::Stall, Some("current-director"));
             });
             changed_and_notice(
                 state,
@@ -577,7 +689,7 @@ fn real_store_limit_outbox_is_once_and_reset_never_erases_stage_or_starts_a_runt
     let notices: Vec<_> = snapshot
         .notices
         .iter()
-        .filter(|notice| notice.method == "cutex/delegation/continuationLimited")
+        .filter(|notice| notice.method == "cutex/delegation/continuationPaused")
         .collect();
     assert_eq!(notices.len(), 1);
     assert!(notices[0].sessions.contains(&"current-director".into()));
@@ -614,19 +726,32 @@ fn reloaded_timed_wait_reports_quota_and_resumes_once_after_release() {
     let ask = &snapshot.asks[&f.ask];
     let revision = ask.revision;
     let wait = crate::asks::view::continuation_wait(ask);
-    assert_eq!(wait["state"], "ready");
-    assert_eq!(wait["blockedReason"], "quota");
-    assert_eq!(wait["nextWakeAt"], json!(due));
+    assert_eq!(wait["state"], "paused");
+    assert_eq!(wait["pauseReason"], "quota");
+    assert!(wait["nextWakeAt"].is_null());
     assert!(ask.resume.is_none());
 
     tick_due(&f.world, &f.runtime, &store, due + Duration::seconds(1)).unwrap();
     assert_eq!(store.snapshot().unwrap().asks[&f.ask].revision, revision);
     f.runtime.status.borrow_mut().get_mut(TARGET).unwrap().blocked = None;
     tick_due(&f.world, &f.runtime, &store, due + Duration::seconds(2)).unwrap();
+    assert!(store.snapshot().unwrap().asks[&f.ask].resume.is_none());
+
+    let ctx = continuation_approval_context(crate::asks::routing_policy::RoutingActor::Owner, None, 0);
+    store.with_state(|state| {
+        super::approval::sync_one(state, &f.ask, Some(&ctx), due);
+        let card = state.asks[&f.ask].bounded_continuation.approval.as_ref().unwrap();
+        assert_eq!(card.reason, LimitReason::Quota);
+        let input = decision_input(card, crate::asks::routing_policy::RoutingDecision::Approve);
+        super::approval::decide(state, &f.ask, Some(&ctx), &Actor::Owner, &input, due).unwrap();
+        assert!(state.deliveries.values().any(|d| d.ref_id.starts_with("continuationApproved@")
+            && d.decided_by == Some(Actor::Owner)));
+    }).unwrap();
+    let due = due + Duration::seconds(i64::from(MIN_WAKE_SECONDS));
+    tick_due(&f.world, &f.runtime, &store, due).unwrap();
     let snapshot = store.snapshot().unwrap();
     let ask = &snapshot.asks[&f.ask];
     assert!(ask.resume.is_some());
-    assert!(crate::asks::view::continuation_wait(ask).get("blockedReason").is_none());
 
     let wake_id = bounded_wake(ask).unwrap();
     store.with_state(|state| record_routing_wait(state, &f.ask, &wake_id, due + Duration::seconds(2))).unwrap();
@@ -643,8 +768,8 @@ fn reloaded_timed_wait_reports_quota_and_resumes_once_after_release() {
     assert!(crate::asks::view::continuation_wait(&store.snapshot().unwrap().asks[&f.ask])
         .get("blockedReason").is_none());
 
-    f.tick(66);
-    f.tick(67);
+    f.tick(126);
+    f.tick(127);
     assert_eq!(f.runtime.submitted.borrow().len(), 2);
 }
 
@@ -674,8 +799,8 @@ fn cancelled_plan_settles_outer_in_the_same_scheduler_transaction_but_limit_rese
     f.tick(61);assert_eq!(f.runtime.submitted.borrow().len(),1);
 
     let limited=Fixture::new("continuation-limit-reset");limited.declare(1);limited.finish(1,limited.now,"completed");
-    let at=limited.now+Duration::seconds(MAX_ELAPSED_SECONDS);
-    tick_due(&limited.world,&limited.runtime,&limited.store,at).unwrap();
+    let at=limited.now+Duration::seconds(86_400);
+    pause_fixture(&limited, at);
     let state=limited.store.snapshot().unwrap();let a=&state.asks[&limited.ask];assert!(a.is_open());
     let revision=a.bounded_continuation.current.as_ref().unwrap().revision;
     let actor=Actor::Owner;
@@ -797,6 +922,8 @@ fn sticky_project_pause_is_inherited_by_actual_continuation_admission() {
                     interrupt_unknown: Default::default(),
                     excluded_session_ids: Default::default(),
                     members: [TARGET.to_string()].into_iter().collect(),
+                    note: None,
+                    notice_claimed: Default::default(),
                 },
             );
         })
@@ -841,7 +968,7 @@ fn archive_cancels_a_persisted_timer_and_keeps_its_stage() {
 }
 
 #[test]
-fn real_scheduler_enforces_elapsed_budget_while_the_target_is_paused() {
+fn runtime_pause_does_not_create_a_continuation_pause_even_after_a_day() {
     let f = Fixture::new("bounded-runtime-wall-clock");
     f.declare(1);
     f.finish(1, f.now, "completed");
@@ -861,15 +988,15 @@ fn real_scheduler_enforces_elapsed_budget_while_the_target_is_paused() {
             .as_ref()
             .unwrap()
             .state,
-        Phase::Limited
+        Phase::Ready
     );
     assert_eq!(
         snapshot
             .notices
             .iter()
-            .filter(|n| n.method == "cutex/delegation/continuationLimited")
+            .filter(|n| n.method == "cutex/delegation/continuationPaused")
             .count(),
-        1
+        0
     );
     assert!(snapshot.answers.is_empty());
     assert!(f.runtime.interrupts.borrow().is_empty());
@@ -891,12 +1018,235 @@ fn continuation_approval_context(
     }
 }
 
-fn expired_approval_fixture(label: &str) -> (Fixture, DateTime<Utc>) {
+fn pause_fixture(f: &Fixture, at: DateTime<Utc>) {
+    f.store.with_state(|state| {
+        state.update_ask(&f.ask, at, |ask| {
+            assert!(ask.bounded_continuation.pause(LimitReason::Stall, None));
+        });
+        changed_and_notice(state, &f.ask, None, at);
+    }).unwrap();
+}
+
+#[test]
+fn progressing_after_loop_and_stall_use_the_same_observer_path() {
+    let f = Fixture::new("bounded-runtime-stall");
+    f.declare(1);
+    f.finish(1, f.now, "completed");
+    for n in 2..=36 {
+        let seconds = i64::from(n - 1) * 3_600;
+        let at = f.now + Duration::seconds(seconds);
+        f.tick(seconds);
+        f.declare(n);
+        f.store.with_state(|state| {
+            state.update_ask(&f.ask, at, |ask| {
+                ask.current_attempt_mut().unwrap().progress.push(model::ProgressNote {
+                    text: format!("Completed work for round {n}"),
+                    at: crate::asks::now_rfc3339(at),
+                    steps: None,
+                });
+            });
+        }).unwrap();
+        f.finish(n, at, "completed");
+    }
+    for n in 37..37 + STALL_WAKES {
+        let seconds = 35 * 3_600 + i64::from(n - 36) * i64::from(MIN_WAKE_SECONDS);
+        let at = f.now + Duration::seconds(seconds);
+        f.tick(seconds);
+        f.declare(n);
+        // A stage message and another continuation declaration are not progress.
+        f.finish(n, at, "completed");
+        f.finish(n, at, "completed");
+    }
+    let ask = f.store.shared().unwrap().asks[&f.ask].clone();
+    let record = ask.bounded_continuation.current.as_ref().unwrap();
+    assert_eq!(record.state, Phase::Paused);
+    assert_eq!(record.empty_wakes, STALL_WAKES);
+    assert_eq!(record.round_number, 36 + STALL_WAKES);
+    assert!(ask.is_open());
+    f.tick(36 * 3_600);
+    assert_eq!(f.runtime.submitted.borrow().len(), (36 + STALL_WAKES) as usize);
+}
+
+#[test]
+fn relative_time_polling_and_alternating_progress_notes_stall() {
+    let f = Fixture::new("bounded-repeated-poll");
+    for n in 1..=2 + STALL_WAKES {
+        let seconds = i64::from(n - 1) * i64::from(MIN_WAKE_SECONDS);
+        let at = f.now + Duration::seconds(seconds);
+        if n != 1 {
+            f.tick(seconds);
+        }
+        f.declare(n);
+        f.store.with_state(|state| {
+            state.update_ask(&f.ask, at, |ask| {
+                ask.current_attempt_mut().unwrap().progress.push(model::ProgressNote {
+                    text: if n % 2 == 0 { "Waiting for CI" } else { "CI is pending" }.into(),
+                    at: crate::asks::now_rfc3339(at),
+                    steps: None,
+                });
+            });
+        }).unwrap();
+        let turn = format!("turn-{n}");
+        let elapsed = match n {
+            1 => "54 seconds ago".to_string(),
+            2 => "about 1 minute ago".to_string(),
+            _ => format!("about {n} minutes ago"),
+        };
+        let command = json!({"type": "commandExecution", "id": format!("poll-{n}"),
+            "command": "gh run view", "aggregatedOutput": format!("Checks pending • started {elapsed}"),
+            "status": "completed", "exitCode": 0});
+        if n % 2 == 0 {
+            observe::observe(&f.store, TARGET, "item/completed",
+                &json!({"turnId": turn, "item": command}), at).unwrap();
+            f.finish(n, at, "completed");
+        } else {
+            observe::observe(&f.store, TARGET, "turn/completed",
+                &json!({"turn": {"id": turn, "status": "completed", "items": [command]}}), at).unwrap();
+            f.runtime.set(TARGET, |status| status.active_turn_id = None);
+        }
+        let state = f.store.shared().unwrap();
+        let record = state.asks[&f.ask].bounded_continuation.current.as_ref().unwrap();
+        assert_eq!(record.empty_wakes, n.saturating_sub(2));
+        assert_eq!(record.state, if record.empty_wakes == STALL_WAKES { Phase::Paused } else { Phase::Waiting });
+    }
+}
+
+#[test]
+fn changing_mcp_poll_numbers_stall_but_status_and_new_lines_count() {
+    let f = Fixture::new("bounded-mcp-poll");
+    let samples = [
+        ("pending at 2026-11-28T00:00:15Z, PID 51, attempt 1, duration 59s", 0),
+        ("pending at 2026-11-28T00:01:15.200+00:00, PID 105, attempt 2, duration 1 minute", 1),
+        ("passed at 2026-11-28T00:02:15Z, PID 228, attempt 3, duration 70s", 0),
+        ("passed at 2026-11-28T00:03:15Z, PID 887, attempt 4, duration 72s", 1),
+        ("passed at 2026-11-28T00:04:15Z, PID 992, attempt 5, duration 75s\nArtifacts uploaded", 0),
+    ];
+    for (index, (text, expected_empty_wakes)) in samples.into_iter().enumerate() {
+        let n = index as u32 + 1;
+        let seconds = index as i64 * i64::from(MIN_WAKE_SECONDS);
+        if n != 1 {
+            f.tick(seconds);
+        }
+        f.declare(n);
+        let tool = json!({"type": "mcpToolCall", "id": format!("poll-{n}"), "server": "github",
+            "tool": "run_view", "status": "completed", "result": {"content": [{"type": "text", "text": text}]}});
+        observe::observe(&f.store, TARGET, "turn/completed",
+            &json!({"turn": {"id": format!("turn-{n}"), "status": "completed", "items": [tool]}}),
+            f.now + Duration::seconds(seconds)).unwrap();
+        f.runtime.set(TARGET, |status| status.active_turn_id = None);
+        let state = f.store.shared().unwrap();
+        let record = state.asks[&f.ask].bounded_continuation.current.as_ref().unwrap();
+        assert_eq!(record.empty_wakes, expected_empty_wakes, "round {n}");
+    }
+}
+
+#[test]
+fn quota_pause_uses_the_current_model_family_and_shared_windows() {
+    let snapshot = crate::management::v2::profile_quota_claude::ClaudeQuotaSnapshot {
+        fetched_at: Some(1_000),
+        windows: ["5h", "7d", "Opus 7d", "Sonnet 7d", "OAuth apps 7d"].into_iter().map(|label|
+            crate::management::v2::profile_quota_claude::StoredWindow {
+                label: label.into(), used_percent: 99.0, reset_at: None,
+            }).collect(),
+        ..Default::default()
+    };
+    let gauges = snapshot.gauges(1_001, 60);
+    for (model, expected) in [
+        (Some("claude-opus-4-8"), vec!["5h", "7d", "Opus 7d"]),
+        (Some("claude-sonnet-4-6"), vec!["5h", "7d", "Sonnet 7d"]),
+        (None, vec!["5h", "7d"]),
+    ] {
+        let labels = gauges.iter().filter(|gauge| quota_gauge_applies(gauge, model))
+            .filter_map(|gauge| gauge.window_label.as_deref()).collect::<Vec<_>>();
+        assert_eq!(labels, expected);
+    }
+}
+
+#[test]
+fn legacy_limited_continuation_resumes_without_an_approval_and_notifies_once() {
+    let f = Fixture::new("bounded-runtime-legacy-limit");
+    f.declare(1);
+    f.finish(1, f.now, "completed");
+    f.store.with_state(|state| {
+        state.update_ask(&f.ask, f.now, |ask| {
+            let record = ask.bounded_continuation.current.as_mut().unwrap();
+            record.state = Phase::Limited;
+            record.limit_reason = Some(LimitReason::Elapsed);
+        });
+    }).unwrap();
+    let reloaded = AskStore::at(f.store.dir());
+    for seconds in [86_400, 86_401] {
+        scheduler::tick(&f.world, &f.runtime, &reloaded, f.now + Duration::seconds(seconds)).unwrap();
+    }
+    assert_eq!(f.runtime.submitted.borrow().len(), 2);
+    let state = reloaded.shared().unwrap();
+    let ask = &state.asks[&f.ask];
+    assert!(ask.bounded_continuation.approval.is_none());
+    assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().limit_reason, None);
+    assert_eq!(state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationMigrated@")).count(), 1);
+}
+
+#[test]
+fn quota_failure_inside_resumed_turn_keeps_previous_yielded_plan() {
+    let f = Fixture::new("bounded-runtime-midturn-quota");
+    f.declare(1);
+    f.finish(1, f.now, "completed");
+    f.tick(60);
+    let at = f.now + Duration::seconds(61);
+    observe::observe(&f.store, TARGET, "turn/completed", &json!({"turn": {
+        "id": "turn-2", "status": "failed",
+        "error": {"message": "usage limit", "codexErrorInfo": "usageLimitExceeded"}
+    }}), at).unwrap();
+    let state = f.store.shared().unwrap();
+    let ask = &state.asks[&f.ask];
+    assert!(ask.is_open());
+    assert_eq!(ask.current_attempt().unwrap().state, AttemptState::Yielded);
+    let record = ask.bounded_continuation.current.as_ref().unwrap();
+    assert_eq!(record.state, Phase::Paused);
+    assert_eq!(record.limit_reason, Some(LimitReason::Quota));
+    assert_eq!(record.declaration.source.attempt_id, format!("{}#1", f.ask));
+    assert!(!state.leases.contains_key(TARGET));
+}
+
+#[test]
+fn job_wait_replaces_a_timer_wake_without_closing_the_delegation() {
+    let f = Fixture::new("bounded-runtime-job-handoff");
+    f.declare(1);
+    f.finish(1, f.now, "completed");
+    f.tick(60);
+    let at = f.now + Duration::seconds(61);
+    f.store.with_state(|state| {
+        awaits::register(state, TARGET, &awaits::AwaitRequest {
+            delegation: Some(f.ask.clone()),
+            jobs: Some(vec!["job-bound".into()]),
+            note: "Wait for the submitted job".into(),
+            ..Default::default()
+        }, at)
+    }).unwrap().unwrap();
+    f.finish(2, at, "completed");
+    f.tick(86_400);
+    assert!(f.store.shared().unwrap().asks[&f.ask].is_waiting());
+    f.store.with_state(|state| {
+        assert!(awaits::note_job_completion(state, TARGET, "job-bound", "job-complete",
+            &awaits::JobOutcome { status: "exited".into(), exit_code: Some(0) },
+            f.now + Duration::seconds(86_401)));
+    }).unwrap();
+    f.tick(86_402);
+    assert_eq!(f.runtime.submitted.borrow().len(), 3);
+    let state = f.store.shared().unwrap();
+    let ask = &state.asks[&f.ask];
+    assert!(ask.is_open());
+    assert_eq!(ask.current_attempt().unwrap().continuation.as_ref().unwrap().reason, ResumeReason::Jobs);
+    drop(state);
+    assert_eq!(f.declare(3)["continuation"]["budgetEpoch"], 2);
+}
+
+fn paused_approval_fixture(label: &str) -> (Fixture, DateTime<Utc>) {
     let f = Fixture::new(label);
     f.declare(1);
     f.finish(1, f.now, "completed");
-    let at = f.now + Duration::seconds(MAX_ELAPSED_SECONDS);
-    tick_due(&f.world, &f.runtime, &f.store, at).unwrap();
+    let at = f.now + Duration::seconds(86_400);
+    pause_fixture(&f, at);
     (f, at)
 }
 
@@ -915,10 +1265,10 @@ fn decision_input(
 }
 
 #[test]
-fn expired_continuation_approval_survives_reload_and_starts_exactly_once() {
+fn paused_continuation_approval_survives_reload_and_starts_exactly_once() {
     use crate::asks::routing_policy::{RoutingActor, RoutingDecision, RoutingRef};
     use crate::asks::operations::{self, EffectState};
-    let (f, at) = expired_approval_fixture("approval-reload");
+    let (f, at) = paused_approval_fixture("approval-reload");
     let director = "director-a";
     let actor = Actor::Agent { session_id: director.into() };
     let ctx = continuation_approval_context(
@@ -936,7 +1286,7 @@ fn expired_continuation_approval_survives_reload_and_starts_exactly_once() {
         assert_eq!(a.director_session_id.as_deref(), Some(director));
         assert!(a.brief_preview.contains("implement"));
         assert!(a.progress_preview.as_deref().unwrap().contains("full stage"));
-        assert_eq!(state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationExpired@")).count(), 1);
+        assert_eq!(state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationPaused@")).count(), 1);
         assert!(state.notices.iter().any(|n| n.params["resourceId"] == a.id && n.sessions.iter().any(|s| s == director)));
         decision_input(a, RoutingDecision::Approve)
     }).unwrap();
@@ -952,19 +1302,25 @@ fn expired_continuation_approval_survives_reload_and_starts_exactly_once() {
         let data = &state.asks[&f.ask].bounded_continuation;
         assert_eq!(data.current.as_ref().unwrap().budget_epoch, 2);
         assert_eq!(data.budget_resets.len(), 1);
-        assert_eq!(state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationApproved@")).count(), 1);
+        assert_eq!(data.approval.as_ref().unwrap().decided_by.as_ref(), Some(&actor));
+        let resumed = state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationApproved@"))
+            .collect::<Vec<_>>();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].decided_by.as_ref(), Some(&actor));
+        let item = crate::asks::returns::return_item(&reopened, state, resumed[0]).unwrap();
+        assert_eq!(crate::asks::returns::item_json(&item)["decided_by"], json!(actor));
     }).unwrap();
-    f.tick(MAX_ELAPSED_SECONDS + i64::from(MIN_WAKE_SECONDS) - 1);
+    f.tick(86_400 + i64::from(MIN_WAKE_SECONDS) - 1);
     assert_eq!(f.runtime.submitted.borrow().len(), 1);
-    f.tick(MAX_ELAPSED_SECONDS + i64::from(MIN_WAKE_SECONDS));
-    f.tick(MAX_ELAPSED_SECONDS + i64::from(MIN_WAKE_SECONDS) + 1);
+    f.tick(86_400 + i64::from(MIN_WAKE_SECONDS));
+    f.tick(86_400 + i64::from(MIN_WAKE_SECONDS) + 1);
     assert_eq!(f.runtime.submitted.borrow().len(), 2);
 }
 
 #[test]
 fn rotated_director_invalidates_old_decisions_and_owner_can_deny_without_a_director() {
     use crate::asks::routing_policy::{RoutingActor, RoutingDecision, RoutingRef};
-    let (f, at) = expired_approval_fixture("approval-rotation");
+    let (f, at) = paused_approval_fixture("approval-rotation");
     let old_director = "director-a";
     let old_actor = Actor::Agent { session_id: old_director.into() };
     let agent = |id: &str| RoutingActor::Agent {reference: RoutingRef::new("local", id).unwrap(), name: None};
@@ -1005,14 +1361,14 @@ fn rotated_director_invalidates_old_decisions_and_owner_can_deny_without_a_direc
         assert!(state.deliveries.values().any(|d| d.ask_id == f.ask && d.terminal_notice.is_some()));
         assert!(super::approval::list(state, Some(&owner), true).is_empty());
     }).unwrap();
-    f.tick(MAX_ELAPSED_SECONDS + 120);
+    f.tick(86_400 + 120);
     assert_eq!(f.runtime.submitted.borrow().len(), 1);
 }
 
 #[test]
 fn owner_can_approve_a_current_card_while_the_project_has_a_director() {
     use crate::asks::routing_policy::{RoutingActor, RoutingDecision};
-    let (f, at) = expired_approval_fixture("approval-owner");
+    let (f, at) = paused_approval_fixture("approval-owner");
     let owner = continuation_approval_context(RoutingActor::Owner, Some("director-a"), 1);
     f.store.with_state(|state| {
         super::approval::sync_one(state, &f.ask, Some(&owner), at);
@@ -1028,7 +1384,7 @@ fn owner_can_approve_a_current_card_while_the_project_has_a_director() {
 
 #[test]
 fn legacy_owner_body_approves_an_unscoped_request_and_uses_the_continuation_revision() {
-    let (f, at) = expired_approval_fixture("unscoped-legacy");
+    let (f, at) = paused_approval_fixture("unscoped-legacy");
     f.store.with_state(|state| {
         state.update_ask(&f.ask, at, |ask| ask.project_id = None);
     }).unwrap();
@@ -1066,7 +1422,7 @@ fn legacy_owner_body_approves_an_unscoped_request_and_uses_the_continuation_revi
 #[test]
 fn requester_stop_after_approval_card_prevents_a_new_segment() {
     use crate::asks::routing_policy::{RoutingActor, RoutingDecision};
-    let (f, at) = expired_approval_fixture("approval-requester-stop");
+    let (f, at) = paused_approval_fixture("approval-requester-stop");
     let ctx = continuation_approval_context(RoutingActor::Owner, Some("director-a"), 1);
     let request = f.store.with_state(|state| {
         super::approval::sync_one(state, &f.ask, Some(&ctx), at);
@@ -1080,7 +1436,7 @@ fn requester_stop_after_approval_card_prevents_a_new_segment() {
         assert_eq!(state.asks[&f.ask].closed, Some(model::CloseOutcome::Stopped));
         assert!(state.asks[&f.ask].bounded_continuation.budget_resets.is_empty());
     }).unwrap();
-    f.tick(MAX_ELAPSED_SECONDS + 120);
+    f.tick(86_400 + 120);
     assert_eq!(f.runtime.submitted.borrow().len(), 1);
 }
 
@@ -1089,7 +1445,7 @@ fn continuation_approval_persists_while_runtime_admission_is_held() {
     use crate::asks::routing_policy::{RoutingActor, RoutingDecision, RoutingRef};
 
     for hold in ["busy", "offline", "owner-offline", "paused", "generation"] {
-        let (f, at) = expired_approval_fixture(&format!("approval-hold-{hold}"));
+        let (f, at) = paused_approval_fixture(&format!("approval-hold-{hold}"));
         match hold {
             "busy" => f.runtime.set(TARGET, |s| s.active_turn_id = Some("other-turn".into())),
             "offline" => f.runtime.set(TARGET, |s| s.online = false),
@@ -1122,7 +1478,7 @@ fn continuation_approval_persists_while_runtime_admission_is_held() {
             assert_eq!(receipt["continuationApproval"]["decision"], "approve", "{hold}");
             assert_eq!(state.asks[&f.ask].bounded_continuation.current.as_ref().unwrap().budget_epoch, 2);
         }).unwrap();
-        let due = MAX_ELAPSED_SECONDS + i64::from(MIN_WAKE_SECONDS);
+        let due = 86_400 + i64::from(MIN_WAKE_SECONDS);
         f.tick(due);
         assert_eq!(f.runtime.submitted.borrow().len(), 1, "{hold}");
         let wait = f.store.inspect(|state| crate::asks::view::continuation_wait(&state.asks[&f.ask])).unwrap();
@@ -1163,7 +1519,7 @@ fn continuation_approval_persists_while_runtime_admission_is_held() {
 fn approved_continuation_reports_a_late_runtime_refusal() {
     use crate::asks::routing_policy::{RoutingActor, RoutingDecision};
     use crate::asks::scheduler::SubmitOutcome;
-    let (f, at) = expired_approval_fixture("approval-late-refusal");
+    let (f, at) = paused_approval_fixture("approval-late-refusal");
     let ctx = continuation_approval_context(RoutingActor::Owner, None, 1);
     f.store.with_state(|state| {
         super::approval::sync_one(state, &f.ask, Some(&ctx), at);
@@ -1172,7 +1528,7 @@ fn approved_continuation_reports_a_late_runtime_refusal() {
         super::approval::decide(state, &f.ask, Some(&ctx), &Actor::Owner, &request, at).unwrap();
     }).unwrap();
     f.runtime.outcomes.borrow_mut().push(SubmitOutcome::Unsupported("exclusive input".into()));
-    f.tick(MAX_ELAPSED_SECONDS + i64::from(MIN_WAKE_SECONDS));
+    f.tick(86_400 + i64::from(MIN_WAKE_SECONDS));
     f.store.inspect(|state| {
         let ask = &state.asks[&f.ask];
         assert_eq!(ask.current_attempt().unwrap().state, AttemptState::Refused);
@@ -1183,7 +1539,7 @@ fn approved_continuation_reports_a_late_runtime_refusal() {
 #[test]
 fn continuation_approval_readdresses_when_the_handler_leaves_the_director_seat() {
     use crate::asks::routing_policy::{RoutingActor, RoutingDecision, RoutingRef};
-    let (f, at) = expired_approval_fixture("approval-director-handler");
+    let (f, at) = paused_approval_fixture("approval-director-handler");
     let agent = |id: &str| RoutingActor::Agent {
         reference: RoutingRef::new("local", id).unwrap(),
         name: None,
@@ -1227,10 +1583,10 @@ fn continuation_approval_readdresses_when_the_handler_leaves_the_director_seat()
 }
 
 #[test]
-fn archived_project_continuation_falls_back_to_owner_and_delivers_expiry() {
+fn archived_project_continuation_falls_back_to_owner_and_delivers_pause() {
     use crate::agent_management::{AgentManagementSnapshot, ProjectId};
     use crate::asks::routing_policy::RoutingDecision;
-    let (f, at) = expired_approval_fixture("approval-archived-project");
+    let (f, at) = paused_approval_fixture("approval-archived-project");
     let mut roster = AgentManagementSnapshot::empty();
     roster.project_states.insert(ProjectId::new("alpha").unwrap(),
         serde_json::from_value(json!({
@@ -1249,7 +1605,7 @@ fn archived_project_continuation_falls_back_to_owner_and_delivers_expiry() {
         assert_eq!(super::approval::list(state, Some(&ctx), true).len(), 1);
         assert!(state.notices.iter().any(|n| n.params["resourceId"] == a.id
             && n.sessions == [crate::management::v2::services::HOST_EVENT_SESSION_ID]));
-        assert_eq!(state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationExpired@")).count(), 1);
+        assert_eq!(state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationPaused@")).count(), 1);
         let request = decision_input(a, RoutingDecision::Deny);
         super::approval::decide(state, &id, Some(&ctx), &Actor::Owner, &request, at).unwrap();
     }).unwrap();

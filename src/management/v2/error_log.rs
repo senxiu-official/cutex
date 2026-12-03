@@ -16,7 +16,7 @@ pub fn scope(request:&crate::http::server::SimpleHttpRequest)->Scope {
     // This endpoint carries the owner's linking secret. Even malformed
     // requests must never copy body values into diagnostic identifier fields.
     let path = request.path.split('?').next().unwrap_or("");
-    let body:Value=if matches!(path, super::profile_link::SECRET_PATH | super::text_rewrite::PATH)
+    let body:Value=if path == super::profile_link::SECRET_PATH || super::text_rewrite::is_path(path)
         || super::feature_profiles::is_path(path) || crate::pan::api::is_path(path)
         || super::service_notifications::parse_route(path).is_some() {
         Value::Null

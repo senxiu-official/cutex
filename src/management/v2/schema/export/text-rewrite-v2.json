@@ -1,0 +1,676 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:text-rewrite-v2",
+  "title": "Owner structured text rewrite and template settings",
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "profile",
+            "featureProfile"
+          ]
+        },
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "profileId"
+      ]
+    },
+    "route": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "profiles"
+            },
+            "candidates": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/candidate"
+              },
+              "minItems": 1,
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "mode",
+            "candidates"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "agent"
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "fallback": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/candidate"
+              },
+              "minItems": 0,
+              "maxItems": 3
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        }
+      ]
+    },
+    "template": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "builtIn": {
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "enhance",
+            "correction"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384,
+          "description": "The server limits the UTF-8 encoding to 16384 bytes (16 KiB); maxLength alone counts Unicode characters."
+        },
+        "route": {
+          "$ref": "#/$defs/route"
+        },
+        "routeOverride": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/route"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null means follow the global route; route always carries the effective route."
+        }
+      },
+      "required": [
+        "id",
+        "builtIn",
+        "kind",
+        "name",
+        "prompt",
+        "route"
+      ]
+    },
+    "templates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": 2
+        },
+        "templates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/template"
+          },
+          "minItems": 1,
+          "maxItems": 35,
+          "description": "One built-in, up to 32 created owner templates, and up to two templates retained from the r297 built-ins."
+        }
+      },
+      "required": [
+        "contractVersion",
+        "templates"
+      ]
+    },
+    "create": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "enhance",
+            "correction"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384,
+          "description": "The server limits the UTF-8 encoding to 16384 bytes (16 KiB); maxLength alone counts Unicode characters."
+        },
+        "route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/route"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "prompt"
+      ]
+    },
+    "patch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384,
+          "description": "The server limits the UTF-8 encoding to 16384 bytes (16 KiB); maxLength alone counts Unicode characters."
+        },
+        "route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/route"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "minProperties": 1
+    },
+    "detail": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": 2
+        },
+        "template": {
+          "$ref": "#/$defs/template"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "template"
+      ]
+    },
+    "deleted": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": 2
+        },
+        "deleted": {
+          "const": true
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "contractVersion",
+        "deleted",
+        "id"
+      ]
+    },
+    "suggestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^s([1-9]|1[0-2])$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "needsInput": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "needsInput"
+      ]
+    },
+    "correction": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "original": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "replacement": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "category": {
+          "enum": [
+            "tense",
+            "mood",
+            "agreement",
+            "spelling",
+            "accent",
+            "wordChoice",
+            "punctuation",
+            "grammar",
+            "other"
+          ]
+        },
+        "explanation": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "language": {
+          "type": "string",
+          "pattern": "^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$",
+          "maxLength": 35
+        },
+        "alternatives": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "replacement": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "when": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "span": {
+                "type": "object",
+                "description": "Optional wider span of original draft that contains the primary correction, using half-open UTF-16 offsets. Omit for the primary span.",
+                "additionalProperties": false,
+                "properties": {
+                  "start": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "end": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "original": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  }
+                },
+                "required": [
+                  "start",
+                  "end",
+                  "original"
+                ]
+              }
+            },
+            "required": [
+              "replacement",
+              "when"
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 4
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "original",
+        "replacement",
+        "category",
+        "explanation",
+        "language",
+        "alternatives"
+      ]
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "templateId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "sessionId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uiLanguage": {
+          "type": "string",
+          "pattern": "^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$",
+          "maxLength": 35
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        },
+        "followUp": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "previous": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 24576
+                    },
+                    "suggestions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/$defs/suggestion"
+                      },
+                      "minItems": 0,
+                      "maxItems": 12
+                    }
+                  },
+                  "required": [
+                    "text",
+                    "suggestions"
+                  ]
+                },
+                "answers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 3
+                      },
+                      "text": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 1024
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  },
+                  "minItems": 1,
+                  "maxItems": 12
+                }
+              },
+              "required": [
+                "previous",
+                "answers"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/protection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "templateId",
+        "uiLanguage",
+        "text"
+      ]
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": 2
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24576
+        },
+        "suggestions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/suggestion"
+          },
+          "minItems": 0,
+          "maxItems": 12
+        },
+        "corrections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/correction"
+          },
+          "minItems": 0,
+          "maxItems": 24
+        },
+        "used": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "profileId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "model": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "requestedModel": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "fallbackUsed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "profileId",
+            "provider",
+            "model",
+            "requestedModel",
+            "fallbackUsed"
+          ]
+        },
+        "droppedCorrections": {
+          "description": "Number of invalid or overlapping proposed corrections that were skipped. Older v2 responses omit this field.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 24
+        },
+        "protection": {
+          "$ref": "#/$defs/protection"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "text",
+        "suggestions",
+        "corrections",
+        "used"
+      ]
+    },
+    "protection": {
+      "description": "Host-signed round protection. Carry the object unchanged in memory with the same original text and template. The server limits literals to 32768 UTF-8 bytes total.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "literals": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32768
+          }
+        },
+        "retained": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1023
+          },
+          "description": "Indexes into literals. Each index must exist in the array."
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$",
+          "description": "Host signature over the protection and rewrite context."
+        }
+      },
+      "required": [
+        "literals",
+        "retained",
+        "signature"
+      ]
+    },
+    "globalRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contractVersion": {
+          "const": 2
+        },
+        "route": {
+          "$ref": "#/$defs/route"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "route"
+      ]
+    },
+    "globalRoutePatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "route": {
+          "$ref": "#/$defs/route"
+        }
+      },
+      "required": [
+        "route"
+      ]
+    }
+  }
+}

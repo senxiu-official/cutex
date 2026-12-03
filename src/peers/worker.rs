@@ -41,9 +41,13 @@ pub fn spawn() -> anyhow::Result<()> {
                 if let Ok(store) = Store::open() {
                     // Merely starting a daemon with peers disabled does not create a peer store.
                     if store.dir.exists() {
-                        if let Ok(asks) = AskStore::open_default() {
-                            let _ = maintain(&store, &asks);
-                            if let Ok(state) = store.snapshot() {
+                        let asks = AskStore::open_default().ok();
+                        if let Some(asks) = &asks {
+                            let _ = maintain(&store, asks);
+                        }
+                        if let Ok(state) = store.snapshot() {
+                            crate::browser_identities::peer::schedule(&store, &state);
+                            if let Some(asks) = asks {
                                 let projected =
                                     super::routes::peer_views(&state, &asks).unwrap_or_default();
                                 for peer in state.peers.values() {
@@ -74,7 +78,9 @@ pub fn spawn() -> anyhow::Result<()> {
                                         .spawn(move || {
                                             // Remove the running marker even if one peer task panics.
                                             let _ = std::panic::catch_unwind(|| {
-                                                send_peer(&store, &asks, &thread_id)
+                                                let result = send_peer(&store, &asks, &thread_id);
+                                                let _ = crate::mention_grants::peer_revoke::flush(&store, &thread_id);
+                                                result
                                             });
                                             task_running
                                                 .lock()
@@ -644,6 +650,9 @@ fn maintain_inner(store: &Store, asks: &AskStore, before_commit: impl FnOnce()) 
 }
 pub fn tick(store: &Store, asks: &AskStore) -> Result<()> {
     maintain(store, asks)?;
+    if let Err(error)=crate::personal_assistants::communications::maintain_image_transfers() {
+        eprintln!("peer image staging cleanup: {error:#}");
+    }
     for id in store.snapshot()?.peers.keys() {
         send_peer(store, asks, id)?;
     }
@@ -841,6 +850,18 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
     if !due(&peer.next_probe_at) {
         return Ok(());
     }
+    if peer.owner_pair_confirmed && peer.status == "online" {
+        // Failed PA synchronization is retried on this destination's next tick.
+        // Ordinary peer asks have independent authorization and delivery state.
+        let _ = crate::personal_assistants::owner_rule_edits::deliver_one(store, peer);
+        if super::pa_catalog::refresh(store, peer).is_ok() {
+            let _ = super::pa_scope::reconcile(store, peer);
+        }
+        let _ = super::pa_scope::flush(store, peer);
+        let _ = crate::personal_assistants::crosshost_requests::dispatch_one(store, peer);
+        let _ = crate::personal_assistants::crosshost_outbox::deliver_one(store, peer);
+        let _ = crate::personal_assistants::communications::peer::tick(store, peer);
+    }
     let refresh = peer.status != "online"
         || peer
             .last_seen_at
@@ -855,7 +876,7 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
         }
         if peer.status != "online" {
             asks.with_state(|s| {
-                for a in s.asks.values_mut() {
+                s.asks.for_each_value_mut(|_, a| {
                     if let Some(r) = a.remote.as_mut().filter(|r| r.peer_id == id) {
                         r.sync.next_attempt_at = None;
                         r.sync.reconcile_at = None;
@@ -865,7 +886,7 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
                             i.next_attempt_at = None;
                         }
                     }
-                }
+                });
             })?;
         }
     }
@@ -914,16 +935,29 @@ pub fn send_peer(store: &Store, asks: &AskStore, id: &str) -> Result<()> {
                 Some(o) if o.op == "create" && reconcile_create => {
                     super::client::call(store, &peer, "GET", &route, None)
                 }
-                Some(o) if o.op == "create" => super::client::call(
-                    store,
-                    &peer,
-                    "PUT",
-                    &route,
-                    Some(&serde_json::to_value(match create_dispatch.as_ref() {
-                        Some(CreateDispatch::Send(request)) => request,
-                        _ => unreachable!("create preflight must commit before PUT"),
-                    })?),
-                ),
+                Some(o) if o.op == "create" => (|| -> Result<_> {
+                    let request=match create_dispatch.as_ref() {
+                        Some(CreateDispatch::Send(request))=>request,
+                        _=>unreachable!("create preflight must commit before PUT"),
+                    };
+                    let scoped;
+                    let request = if request.mention_grant_id.is_none() {
+                        let legacy=crate::name_target_pins::pinned_delegate_grant(&request.requester.cutex_session_id,&a.action_id,&peer.peer_id,&request.target)
+                            .map_err(|error|Error::new(error.code(),503))?;
+                        if legacy.is_some() {
+                            scoped=super::model::Create { mention_grant_id:legacy,..request.clone() };
+                            &scoped
+                        } else {request}
+                    } else {request};
+                    if let Some(proof)=request.contact_proof(&a.ask_id) {
+                        crate::mention_grants::peer_contact::outbound(&peer,&proof)
+                            .map_err(crate::mention_grants::peer_contact::error)
+                            .and_then(|()|super::client::call(store,&peer,"PUT",&format!("{route}/grant-create"),
+                                Some(&serde_json::json!({"grantId":proof.grant_id,"request":super::wire::WireCreateV1::from(request)}))))
+                    }else{
+                        super::client::call(store,&peer,"PUT",&route,Some(&serde_json::to_value(request)?))
+                    }
+                })(),
                 Some(o) => super::client::call(
                     store,
                     &peer,
@@ -1229,7 +1263,7 @@ mod source_routing_tests {
         test_support::configure(&mut state,&fixture,now).unwrap();
         let ctx = routing::trusted_context(&fixture.snapshot,"alpha",RoutingActor::Owner,&host).unwrap();
         control::pause(&mut state,&ctx,&control::PauseRequest {action_id:"peer-fresh-pause".into(),expected_epoch:0,
-            mode:control::Mode::AfterTurn,scope:control::Scope::Members},&control::Membership{
+            mode:control::Mode::AfterTurn,scope:control::Scope::Members, note: None },&control::Membership{
                 revision:0,members:Default::default(),excluded:Default::default()},&host,now).unwrap();
         assert!(!crate::asks::agent_pause::is_paused(&state,&source),"cached members omit the source");
         assert!(crate::asks::pause_admission::is_paused_in(&state,&fixture.snapshot,&source));
@@ -1242,7 +1276,7 @@ mod source_routing_tests {
         state.project_control.projects.clear();
         let other = crate::asks::routing_policy::RoutingContext {project_id:"other".into(),..ctx};
         control::pause(&mut state,&other,&control::PauseRequest {action_id:"peer-controller-pause".into(),expected_epoch:0,
-            mode:control::Mode::AfterTurn,scope:control::Scope::Members},&control::Membership{
+            mode:control::Mode::AfterTurn,scope:control::Scope::Members, note: None },&control::Membership{
                 revision:1,members:[controller.clone()].into(),excluded:Default::default()},&host,now).unwrap();
         crate::asks::model::route::pin(&ask.ask_id,crate::asks::model::route::Pin {
             controller:Ok(Some(controller)),history:vec![source.clone()],questions:None});

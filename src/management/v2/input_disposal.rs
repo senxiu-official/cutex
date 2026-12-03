@@ -230,7 +230,11 @@ pub(super) fn drain_once() -> anyhow::Result<()> {
 fn settle_local(record: &super::input_ledger::InputRecord) -> Result<(), String> {
     use super::input_ledger::InputKind;
     match record.kind {
-        InputKind::Owner => super::input_ledger_owner::dismiss(record),
+        InputKind::Owner => {
+            crate::mention_grants::delivery::withdraw_owner_input(&record.cutex_session_id,&record.input_id)
+                .map_err(|error|error.to_string())?;
+            super::input_ledger_owner::dismiss(record)
+        }
         InputKind::AgentMessage
         | InputKind::PeerMessage
         | InputKind::Alarm
@@ -282,6 +286,7 @@ pub(super) fn drain_on(
 }
 
 fn settle_missing(session: &str, id: &str) -> Result<bool, String> {
+    crate::mention_grants::delivery::withdraw_owner_input(session,id).map_err(|error|error.to_string())?;
     if super::input_ledger_owner::dismiss_id(session, id)? {
         return Ok(true);
     }

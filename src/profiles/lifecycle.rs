@@ -65,6 +65,7 @@ pub enum NewProfileKind {
     ApiKey,
     /// r266 Kimi Code profile on a Kimi account (subscription login).
     Kimi,
+    Antigravity,
 }
 
 impl NewProfileKind {
@@ -75,6 +76,7 @@ impl NewProfileKind {
             "dsh" => Some(Self::Dsh),
             "apiKey" => Some(Self::ApiKey),
             "kimi" => Some(Self::Kimi),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -86,6 +88,7 @@ impl NewProfileKind {
             Self::Dsh => "dsh",
             Self::ApiKey => "apiKey",
             Self::Kimi => "kimi",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -290,6 +293,14 @@ pub fn create_profile(request: &NewProfile) -> Result<StoredAccount, LifecycleEr
                 account.options.dsh.model = model.clone();
             }
             account.options.dsh.validate().map_err(|error| LifecycleError::Invalid(error.to_string()))?;
+        }
+        NewProfileKind::Antigravity => {
+            account = base_account(&name, CliKind::Antigravity, "antigravity");
+            if let Some(model) = &request.model {
+                let defaults = super::runtime_variants::VariantDefaults { model: Some(model.clone()), reasoning_effort: None };
+                crate::runtime::antigravity::validate_defaults(&defaults).map_err(|error| LifecycleError::Invalid(error.to_string()))?;
+                account.variants.antigravity_defaults = Some(defaults);
+            }
         }
         NewProfileKind::Kimi => {
             // r266: the Kimi account is attached by the caller (`kimiAccount`).

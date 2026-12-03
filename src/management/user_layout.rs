@@ -70,22 +70,14 @@ pub fn identity(store: &users::UserStore) -> Result<Identity, UserError> {
     let persons = store.persons_snapshot().map_err(unavailable)?;
     // Explicitly unconfirmed hosts keep today's shared owner layout. Do not
     // infer ownership here: only the persisted confirmation splits documents.
-    let owner_key = persons
-        .owner_person
-        .as_ref()
-        .and_then(|p| p.public_key.as_deref())
-        .filter(|key| {
-            persons
-                .keys_of(users::OWNER)
-                .iter()
-                .any(|k| k.public_key == *key)
-        });
+    let owner = confirmed_owner(&persons);
     let token = super::listeners::current_client_token();
     let presented = token
         .as_ref()
         .and_then(|t| persons.token_persons.get(&t.token_id))
         .map(String::as_str);
-    let doc_key = derive_doc_key(&user_id, token.is_none(), presented, owner_key);
+    let owner_key = owner.and_then(|owner| owner.public_key.as_deref());
+    let doc_key = derive_doc_key(&user_id, token.is_none(), primary_or_presented(owner, presented), owner_key);
     let fingerprint = doc_key.strip_prefix("owner~").map(str::to_string);
     let state = store.snapshot().map_err(unavailable)?;
     let display_name = if fingerprint.is_some() {
@@ -115,6 +107,57 @@ pub fn identity(store: &users::UserStore) -> Result<Identity, UserError> {
         display_name,
         owner_person_confirmed: owner_key.is_some(),
     })
+}
+
+fn confirmed_owner(persons: &super::persons::State) -> Option<&super::persons::OwnerPerson> {
+    persons.owner_person.as_ref().filter(|owner| {
+        owner.public_key.as_ref().is_some_and(|key| {
+            persons.keys_of(users::OWNER).iter().any(|entry| entry.public_key == *key)
+        })
+    })
+}
+
+fn primary_or_presented<'a>(
+    owner: Option<&'a super::persons::OwnerPerson>,
+    presented: Option<&'a str>,
+) -> Option<&'a str> {
+    match (owner, presented) {
+        (Some(owner), Some(key)) if owner.also_keys.iter().any(|alias| alias == key) => owner.public_key.as_deref(),
+        _ => presented,
+    }
+}
+
+/// The same owner buckets as layout, with a verified key on multi-person hosts.
+pub(crate) fn attention_person_key(store: &users::UserStore) -> Result<String, UserError> {
+    if !users::current_principal().is_none_or(|principal| principal.is_owner()) {
+        return Err(UserError::new(403, "owner_required", "attention is available to the host owner"));
+    }
+    let Some(token) = super::listeners::current_client_token() else {
+        return Ok(users::OWNER.into());
+    };
+    let persons = store.persons_snapshot().map_err(unavailable)?;
+    attention_owner_bucket(&persons, persons.token_persons.get(&token.token_id).map(String::as_str))
+}
+
+fn attention_owner_bucket(persons: &super::persons::State, presented: Option<&str>) -> Result<String, UserError> {
+    let keys = persons.keys_of(users::OWNER);
+    let owner = confirmed_owner(persons);
+    let Some(owner) = owner else {
+        return if keys.len() <= 1 {
+            Ok(users::OWNER.into())
+        } else {
+            Err(UserError::new(409, "attention_owner_identity_unconfirmed", "confirm the host owner's person key from an owner-local client"))
+        };
+    };
+    let primary = owner.public_key.as_deref();
+    let different_owner = keys.iter().any(|key| primary != Some(key.public_key.as_str())
+        && !owner.also_keys.contains(&key.public_key));
+    if !different_owner {
+        return Ok(users::OWNER.into());
+    }
+    let presented = presented.filter(|key| keys.iter().any(|entry| entry.public_key == *key))
+        .ok_or_else(|| UserError::new(409, "attention_person_binding_required", "bind this device to an existing owner person key"))?;
+    Ok(derive_doc_key(users::OWNER, false, primary_or_presented(Some(owner), Some(presented)), primary))
 }
 
 pub fn derive_doc_key(

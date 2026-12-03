@@ -34,7 +34,7 @@ impl AskRuntime for StopRuntime {
         if self.lose_response { anyhow::bail!("response lost after effect"); }
         Ok(())
     }
-    fn resume_gate(&self, session: &str) -> anyhow::Result<()> { self.inner.resume_gate(session) }
+    fn resume_gate(&self, session: &str, command_id: &str) -> bool { self.inner.resume_gate(session, command_id) }
     fn read_turn(&self, session: &str, turn: &str) -> Option<serde_json::Value> { self.inner.read_turn(session, turn) }
     fn respond_question(&self, session: &str, generation: u64, response_id: &str,
         request_id: &serde_json::Value, response: crate::asks::scheduler::QuestionResponse<'_>) -> RespondOutcome {

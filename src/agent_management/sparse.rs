@@ -1042,6 +1042,9 @@ fn live_profile_facts_variant(requested: &str, variant: Option<&str>) -> Result<
     })?;
     let plan = crate::profiles::runtime_variants::plan(account, variant)
         .map_err(|refusal| refuse(refusal.code, refusal.message))?;
+    if plan.runtime() == &crate::profiles::model::CliKind::Antigravity {
+        return Err(refuse("antigravity_owner_only", "Antigravity uses the host owner’s personal subscription; the owner creates these agents."));
+    }
     if plan.runtime() == &crate::profiles::model::CliKind::Kimi {
         let (status, reason) = crate::profiles::runtime_variants::compatibility(account, &crate::profiles::model::CliKind::Kimi);
         if status != crate::profiles::runtime_variants::Status::Supported {

@@ -57,6 +57,9 @@ pub fn require_control(record: &CutexSessionRecord) -> anyhow::Result<()> {
     if record.dsh_session.as_ref().is_some_and(|session| session.flavor == super::AcpFlavor::Kimi) {
         return crate::runtime::kimi::require_control(record);
     }
+    if record.dsh_session.as_ref().is_some_and(|session| session.flavor == super::AcpFlavor::Antigravity) {
+        return crate::runtime::antigravity::require_control(record);
+    }
     ensure!(record.runtime_backend == CutexSessionRuntimeBackend::Dsh && !crate::agent_management::agent_execution_blocked(&record), "not an active DSH session");
     let session = record.dsh_session.as_ref().context("DSH session binding missing")?;
     if session.spike { return super::require_spike(); }
@@ -67,6 +70,9 @@ pub fn require_control(record: &CutexSessionRecord) -> anyhow::Result<()> {
 pub fn require_session(record: &CutexSessionRecord) -> anyhow::Result<()> {
     if record.dsh_session.as_ref().is_some_and(|session| session.flavor == super::AcpFlavor::Kimi) {
         return crate::runtime::kimi::require_session(record);
+    }
+    if record.dsh_session.as_ref().is_some_and(|session| session.flavor == super::AcpFlavor::Antigravity) {
+        return crate::runtime::antigravity::require_session(record);
     }
     require_control(record)?;
     let session = record.dsh_session.as_ref().context("DSH session binding missing")?;

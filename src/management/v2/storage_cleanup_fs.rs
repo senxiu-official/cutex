@@ -1049,10 +1049,10 @@ impl Fingerprint {
         self.entries.get("").map(|entry| entry.identity)
     }
 
-    pub(super) fn only_regular_child(&self, name: &str) -> bool {
-        self.entries.len() == 2
+    pub(super) fn only_regular_children(&self, names: &[&str]) -> bool {
+        self.entries.len() == names.len() + 1
             && self.entries.get("").is_some_and(|entry| entry.kind == "directory")
-            && self.entries.get(name).is_some_and(|entry| entry.kind == "file")
+            && names.iter().all(|name|self.entries.get(*name).is_some_and(|entry| entry.kind == "file"))
     }
 
     pub(super) fn is_regular_file(&self) -> bool {

@@ -237,6 +237,7 @@ pub fn auth_kind(account: &StoredAccount) -> &'static str {
                 "none"
             }
         }
+        CliKind::Antigravity => if crate::runtime::antigravity::cached_status()["status"] == "ready" { "antigravity" } else { "none" },
         // r266: a Kimi-kind profile's account login.
         CliKind::Kimi => {
             let usable = account
@@ -345,6 +346,10 @@ pub fn profile_item(account: &StoredAccount, config: &CodezConfig, detail: bool)
             account.options.dsh.reasoning_effort.clone(),
         ),
         // r266 Kimi-kind profiles: their defaults, else the account's default model.
+        None if account.cli_kind == CliKind::Antigravity => {
+            let defaults = account.variants.antigravity_defaults.clone().unwrap_or_default();
+            (defaults.model, None, None, defaults.reasoning_effort)
+        }
         None if account.cli_kind == CliKind::Kimi => (
             crate::profiles::kimi::profile_selected_model(account, &crate::profiles::kimi::profile_catalog(account)),
             None,
@@ -531,10 +536,10 @@ pub fn profile_item(account: &StoredAccount, config: &CodezConfig, detail: bool)
             "editable": {
                 "name": true,
                 "providerEnvKey": provider_env_key_editable,
-                "model": codex || matches!(account.cli_kind, CliKind::Dsh | CliKind::Kimi),
+                "model": codex || matches!(account.cli_kind, CliKind::Dsh | CliKind::Kimi | CliKind::Antigravity),
                 "modelProvider": codex,
                 "forcedLoginMethod": codex,
-                "modelReasoningEffort": codex || matches!(account.cli_kind, CliKind::Dsh | CliKind::Kimi),
+                "modelReasoningEffort": codex || matches!(account.cli_kind, CliKind::Dsh | CliKind::Kimi | CliKind::Antigravity),
                 // DeepSeek profiles: the preset removes the key.
                 "modelReasoningSummary": codex && reasoning_summary_supported(config_provider),
                 "updatePlanEnabled": codex,
@@ -1087,6 +1092,16 @@ pub(crate) fn update_profile_locked(
     let mut account = original.clone();
 
     apply_default_variant(&mut account, patch)?;
+    if account.cli_kind == CliKind::Antigravity {
+        crate::runtime::antigravity::apply_profile_patch(&mut account, patch)?;
+        apply_store_options(&mut account, &ProfileApiPatch { codex_config: Default::default(), ..patch.clone() })?;
+        let changed = store_fields_changed(&account, &original);
+        if changed {
+            store.accounts[index] = account.clone();
+            crate::profiles::store::save_store(&store)?;
+        }
+        return Ok((account, changed));
+    }
     if account.cli_kind == CliKind::Kimi {
         ensure!(matches!(patch.dsh, ConfigValueUpdate::Unchanged), "dsh applies to DSH profiles only");
         ensure!(patch.credential.is_none() && patch.api_key.is_none() && !patch.api_key_clear,

@@ -56,6 +56,14 @@ fn lock_path() -> anyhow::Result<PathBuf> {
 }
 
 fn acquire_at(path: &Path, mode: Mode) -> anyhow::Result<Rc<Lease>> {
+    acquire_at_inner(path, mode, false)?.context("runtime reference lock unavailable")
+}
+
+fn acquire_at_inner(
+    path: &Path,
+    mode: Mode,
+    nonblocking: bool,
+) -> anyhow::Result<Option<Rc<Lease>>> {
     let parent = path
         .parent()
         .context("runtime reference lock has no parent")?;
@@ -69,7 +77,7 @@ fn acquire_at(path: &Path, mode: Mode) -> anyhow::Result<Rc<Lease>> {
             held.mode == Mode::Shared && mode == Mode::Shared,
             "runtime reference lock cannot be upgraded or nested exclusively"
         );
-        return Ok(held);
+        return Ok(Some(held));
     }
     let file = OpenOptions::new()
         .create(true)
@@ -78,18 +86,27 @@ fn acquire_at(path: &Path, mode: Mode) -> anyhow::Result<Rc<Lease>> {
         .write(true)
         .open(&key)
         .context("open runtime reference lock")?;
-    match mode {
+    let locked = match mode {
         Mode::Shared => fs2::FileExt::lock_shared(&file),
+        Mode::Exclusive if nonblocking => fs2::FileExt::try_lock_exclusive(&file),
         Mode::Exclusive => fs2::FileExt::lock_exclusive(&file),
+    };
+    if nonblocking
+        && locked.as_ref().is_err_and(|error| {
+            error.kind() == std::io::ErrorKind::WouldBlock
+                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+        })
+    {
+        return Ok(None);
     }
-    .context("acquire runtime reference lock")?;
+    locked.context("acquire runtime reference lock")?;
     let lease = Rc::new(Lease { file, mode });
     HELD.with(|slots| {
         let mut slots = slots.borrow_mut();
         slots.retain(|_, lease| lease.strong_count() > 0);
         slots.insert(key, Rc::downgrade(&lease));
     });
-    Ok(lease)
+    Ok(Some(lease))
 }
 
 pub fn acquire_shared() -> anyhow::Result<SharedGuard> {
@@ -104,6 +121,12 @@ pub fn acquire_exclusive() -> anyhow::Result<ExclusiveGuard> {
     Ok(ExclusiveGuard {
         _lease: acquire_at(&lock_path()?, Mode::Exclusive)?,
     })
+}
+
+/// Nonblocking exclusive admission for a bounded runtime inspection.
+pub fn try_exclusive() -> anyhow::Result<Option<ExclusiveGuard>> {
+    Ok(acquire_at_inner(&lock_path()?, Mode::Exclusive, true)?
+        .map(|lease| ExclusiveGuard { _lease: lease }))
 }
 
 /// Short spelling for the prune entry point.

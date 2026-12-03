@@ -6,6 +6,7 @@ use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_management::{ExplicitLaunchContract, file_sha256};
+use crate::profiles::native_models::{self, StockCatalogRead};
 use crate::role_revision::Sha256;
 use crate::session::model::{CutexSessionRecord, CutexSessionRuntimeBackend, CutexSessionStore};
 
@@ -187,6 +188,47 @@ pub struct ExternalInputBinding {
     pub canonical_byte_limit: CanonicalBytePolicy,
 }
 impl ExternalInputBinding {
+    /// The owner identity comes from the authenticated launch receipt.
+    /// Hash it so no session name becomes a path component.
+    pub fn image_snapshot_root(owner: &str) -> anyhow::Result<PathBuf> {
+        use sha2::{Digest,Sha256};
+        let parent = crate::config::paths::runtime_dir()?.join("owner-image-forward");
+        let root = parent.join("recipients").join(format!("{:x}",Sha256::digest(owner.as_bytes())));
+        for dir in [&parent,&parent.join("recipients"),&root] {
+            crate::management::client_tokens::ensure_private_dir(dir)?;
+        }
+        Ok(root)
+    }
+
+    pub fn stage_image_sidecar(&self,directory:&Path) -> anyhow::Result<PathBuf> {
+        use std::io::Write;
+        let root = Self::image_snapshot_root(&self.owner_id)?;
+        let path = directory.join("external-input-images-v1.json");
+        let data = serde_json::to_vec(&serde_json::json!({
+            "version":1,"ownerId":self.owner_id,"threadId":self.thread_id,
+            "runtimeGeneration":self.runtime_generation,"imageSnapshotRoot":root
+        }))?;
+        #[cfg(windows)]
+        {
+            use crate::platform::private_fs;
+            let (_guard,identity) = private_fs::open_validated_directory(directory)?;
+            let mut file = private_fs::open_child(directory,identity,"external-input-images-v1.json",
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,false)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            Self::private_directory(directory)?;
+            let mut file=std::fs::OpenOptions::new().write(true).create_new(true)
+                .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&path)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+        }
+        Ok(path)
+    }
+
     #[cfg(not(any(unix, windows)))]
     pub fn stage(&self, _directory: &Path) -> anyhow::Result<PathBuf> {
         anyhow::bail!("ExternalInput requires private Unix transport")
@@ -312,6 +354,19 @@ impl VerifiedFile {
         );
         Ok(())
     }
+
+    pub(crate) fn launch_stamp(&self) -> anyhow::Result<crate::agent_management::LaunchFileStamp> {
+        crate::agent_management::launch_file_stamp(&self.path)
+            .context("native executable identity unavailable")
+    }
+
+    pub(crate) fn require_launch_stamp(
+        &self,
+        expected: &crate::agent_management::LaunchFileStamp,
+    ) -> anyhow::Result<()> {
+        ensure!(&self.launch_stamp()? == expected, "native executable changed during launch");
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +391,32 @@ pub struct StockBundle {
 }
 
 impl StockBundle {
+    /// Native argument projection can query a pinned server or CLI. These
+    /// callers prepare their command before spawning or writing a session row.
+    pub fn prepare_native_arguments<T>(
+        &self,
+        manifest: &Path,
+        prepare: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        if !crate::agent_management::host_fence_registered() {
+            return prepare();
+        }
+        let provider = crate::agent_management::AgentManagementProvider::open_default()?;
+        let manifest_stamp = crate::agent_management::launch_file_stamp(manifest)
+            .context("bootstrap bundle manifest unavailable")?;
+        let executable_stamp = self.executable.launch_stamp()?;
+        self.executable.validate()?;
+        self.executable.require_launch_stamp(&executable_stamp)?;
+        let cli = self.cli.as_ref().map(|file| file.launch_stamp().map(|stamp| (file, stamp))).transpose()?;
+        provider.prepare_stock_effect("bootstrap native arguments", prepare, || {
+            self.executable.require_launch_stamp(&executable_stamp)?;
+            if let Some((file, stamp)) = &cli {
+                file.require_launch_stamp(stamp)?;
+            }
+            Ok(crate::agent_management::launch_file_stamp(manifest).as_ref() == Some(&manifest_stamp))
+        })
+    }
+
     pub fn common_ingress(&self) -> bool {
         (self.version == 2
             && self.native_patch_commit.as_deref() == Some(S6_COMMIT)
@@ -873,6 +954,7 @@ impl StockConfiguration {
             true,
             false,
             false,
+            StockCatalogRead::Direct,
         )?;
         Ok(())
     }
@@ -1025,7 +1107,14 @@ impl ProviderMode {
 }
 
 pub fn current_configuration(record: &CutexSessionRecord) -> anyhow::Result<StockConfiguration> {
-    let mut config = configuration_for_record(record, record_uses_selected_projection(record))?;
+    current_configuration_with_catalog(record, StockCatalogRead::Direct)
+}
+
+pub(crate) fn current_configuration_with_catalog(
+    record: &CutexSessionRecord,
+    catalog: StockCatalogRead<'_>,
+) -> anyhow::Result<StockConfiguration> {
+    let mut config = configuration_for_record(record, record_uses_selected_projection(record), catalog)?;
     // Receipt equality compares the reviewed launch configuration.
     config.reasoning_resolution = None;
     Ok(config)
@@ -1037,18 +1126,26 @@ fn record_uses_selected_projection(record: &CutexSessionRecord) -> bool {
 }
 
 pub fn fresh_effort_resolution(record: &CutexSessionRecord) -> anyhow::Result<Option<crate::profiles::reasoning::SessionEffort>> {
+    fresh_effort_resolution_with_catalog(record, StockCatalogRead::Direct)
+}
+
+pub(crate) fn fresh_effort_resolution_with_catalog(
+    record: &CutexSessionRecord,
+    catalog: StockCatalogRead<'_>,
+) -> anyhow::Result<Option<crate::profiles::reasoning::SessionEffort>> {
     if record.reasoning_resolution.is_none() {
         return Ok(None);
     }
-    Ok(configuration_for_record(record, record_uses_selected_projection(record))?.reasoning_resolution)
+    Ok(configuration_for_record(record, record_uses_selected_projection(record), catalog)?.reasoning_resolution)
 }
 
 /// Only maintenance review calls this before installing the explicit v3 marker.
 /// The original profile and independent auth path remain authoritative.
 pub(crate) fn migration_configuration(
     record: &CutexSessionRecord,
+    catalog: StockCatalogRead<'_>,
 ) -> anyhow::Result<StockConfiguration> {
-    let mut config = configuration_for_record(record, true)?;
+    let mut config = configuration_for_record(record, true, catalog)?;
     config.reasoning_resolution = None;
     Ok(config)
 }
@@ -1056,6 +1153,7 @@ pub(crate) fn migration_configuration(
 fn configuration_for_record(
     record: &CutexSessionRecord,
     migration: bool,
+    catalog: StockCatalogRead<'_>,
 ) -> anyhow::Result<StockConfiguration> {
     ensure!(
         record.default_cli_args.is_empty(),
@@ -1077,6 +1175,7 @@ fn configuration_for_record(
         migration,
         false,
         record.reasoning_resolution.is_some(),
+        catalog,
     )?;
     let profiles = crate::profiles::settings_api::load_store()?;
     let family = conversation_family_for_record(record, &profiles);
@@ -1119,6 +1218,18 @@ fn ensure_conversation_family(family: &str, profile: &crate::profiles::model::St
 pub fn bootstrap_configuration(
     spec: &crate::agent_management::ManagedAgentSpec,
 ) -> anyhow::Result<StockConfiguration> {
+    if !crate::agent_management::host_fence_registered() {
+        return bootstrap_configuration_with_catalog(spec, StockCatalogRead::Direct);
+    }
+    let provider = crate::agent_management::AgentManagementProvider::open_default()?;
+    let prepared = provider.prepare_bootstrap_catalog(spec)?;
+    bootstrap_configuration_with_catalog(spec, StockCatalogRead::Locked(prepared.as_ref()))
+}
+
+pub(crate) fn bootstrap_configuration_with_catalog(
+    spec: &crate::agent_management::ManagedAgentSpec,
+    catalog: StockCatalogRead<'_>,
+) -> anyhow::Result<StockConfiguration> {
     ensure!(
         spec.runtime_backend == "host",
         "stock bootstrap requires host backend"
@@ -1134,12 +1245,30 @@ pub fn bootstrap_configuration(
         false,
         false,
         false,
+        catalog,
     )
 }
 
 /// Installed native defaults accept the same selected-profile projection as
 /// Human New, while keeping the typed request's explicit model and permissions.
 pub fn local_bootstrap_configuration(
+    spec: &crate::agent_management::ManagedAgentSpec,
+) -> anyhow::Result<StockConfiguration> {
+    if !crate::agent_management::host_fence_registered() {
+        return local_bootstrap_configuration_direct(spec);
+    }
+    // Managed preflight and configure callers build their session rows in
+    // memory. The model-list check can query both installed executables.
+    let provider = crate::agent_management::AgentManagementProvider::open_default()?;
+    let sources = native_models::selected_probe_witnesses()?;
+    provider.prepare_stock_effect(
+        "local bootstrap profile",
+        || local_bootstrap_configuration_direct(spec),
+        || Ok(native_models::selected_probe_witnesses()? == sources),
+    )
+}
+
+fn local_bootstrap_configuration_direct(
     spec: &crate::agent_management::ManagedAgentSpec,
 ) -> anyhow::Result<StockConfiguration> {
     configuration_for_selection(
@@ -1153,6 +1282,7 @@ pub fn local_bootstrap_configuration(
         true,
         true,
         true,
+        StockCatalogRead::Direct,
     )
 }
 
@@ -1195,6 +1325,7 @@ pub fn local_configuration_with_selection(
         true,
         false,
         true,
+        StockCatalogRead::Direct,
     )
 }
 
@@ -1224,6 +1355,7 @@ fn configuration_for_selection(
     // (`profiles::model_check`).
     check_listed: bool,
     resolve_effort: bool,
+    catalog: StockCatalogRead<'_>,
 ) -> anyhow::Result<StockConfiguration> {
     use crate::profiles::model::{AccountsStore, CliKind, RuntimeConfig};
     // A new-session / inherited default effort is a DEFAULT, not a choice:
@@ -1242,7 +1374,7 @@ fn configuration_for_selection(
     // An official profile with model edits selects the effective catalog of
     // the live upstream list plus its overlay (content-addressed file, so the
     // review below digests exactly what the runtime reads). Best effort.
-    crate::profiles::catalog_overlay::refresh_for_launch(name);
+    crate::profiles::catalog_overlay::refresh_for_stock_launch(name, catalog)?;
     // Read current store without canonicalizing, selecting another account or writing it.
     let accounts: AccountsStore =
         serde_json::from_slice(&std::fs::read(crate::config::paths::accounts_path()?)?)?;
@@ -1351,8 +1483,13 @@ fn configuration_for_selection(
             let row = match projection.catalog.as_ref() {
                 Some(catalog) => super::selected_profile::catalog_row(catalog, &model)?,
                 None if projection.route == super::selected_profile::Route::ChatgptFile => {
-                    crate::profiles::native_models::for_profile(account, Some(&model)).ok()
-                        .and_then(|models| models.rows.into_iter().find(|row| row["slug"] == model))
+                    match catalog.rows(native_models::Rows::Picker(Some(&model))) {
+                        Ok(rows) => rows.into_iter().find(|row| row["slug"] == model),
+                        Err(error) if native_models::stock_catalog_boundary_error(&error) => {
+                            return Err(error);
+                        }
+                        Err(_) => None,
+                    }
                 }
                 None => None,
             };
@@ -1625,6 +1762,15 @@ pub fn validate_native(
     sessions: &CutexSessionStore,
     contract: &ExplicitLaunchContract,
 ) -> anyhow::Result<PathBuf> {
+    validate_native_with_catalog(record, sessions, contract, StockCatalogRead::Direct)
+}
+
+pub(crate) fn validate_native_with_catalog(
+    record: &CutexSessionRecord,
+    sessions: &CutexSessionStore,
+    contract: &ExplicitLaunchContract,
+    catalog: StockCatalogRead<'_>,
+) -> anyhow::Result<PathBuf> {
     ensure!(
         crate::runtime::lifecycle::cutex_session_host_is_local(
             &record.host_id,
@@ -1669,7 +1815,7 @@ pub fn validate_native(
             "stock home is not authoritative native home"
         );
     }
-    current_configuration(record)?.validate_auth_home(&contract.native_home)?;
+    current_configuration_with_catalog(record, catalog)?.validate_auth_home(&contract.native_home)?;
     super::native_history::current(&contract.native_home, &contract.native_id)
 }
 

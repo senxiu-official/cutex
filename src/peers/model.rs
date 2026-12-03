@@ -156,12 +156,32 @@ pub struct Requester {
     pub name: Option<String>,
     pub caps: Caps,
 }
+/// Persistent ask representation. The transport DTO remains frozen at v1.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all="camelCase")]
+struct StoredCreate {
+    #[serde(flatten)]
+    request: super::wire::WireCreateV1,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    mention_grant_id: Option<String>,
+}
+impl From<Create> for StoredCreate {
+    fn from(value:Create)->Self {
+        Self{request:super::wire::WireCreateV1::from(&value),mention_grant_id:value.mention_grant_id}
+    }
+}
+impl TryFrom<StoredCreate> for Create {
+    type Error=super::wire::UnknownValue;
+    fn try_from(value:StoredCreate)->Result<Self,Self::Error>{
+        let mut request=Create::try_from(value.request)?;
+        request.mention_grant_id=value.mention_grant_id;
+        Ok(request)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    into = "super::wire::WireCreateV1",
-    try_from = "super::wire::WireCreateV1"
-)]
+#[serde(into="StoredCreate",try_from="StoredCreate")]
 pub struct Create {
+    pub(crate) mention_grant_id:Option<String>,
     pub requester: Requester,
     pub target: String,
     pub title: String,
@@ -171,6 +191,12 @@ pub struct Create {
     pub request_sha256: String,
 }
 impl Create {
+    pub(crate) fn contact_proof(&self,id:&str)->Option<crate::mention_grants::peer_contact::Proof> {
+        self.mention_grant_id.as_ref().map(|grant|crate::mention_grants::peer_contact::Proof{
+            grant_id:grant.clone(),kind:crate::mention_grants::peer_contact::Kind::Delegate,
+            operation_id:id.into(),sender:self.requester.cutex_session_id.clone(),target:self.target.clone(),digest:self.request_sha256.clone()
+        })
+    }
     pub fn digest(&self) -> String {
         super::wire::WireCreateV1::from(self).digest()
     }

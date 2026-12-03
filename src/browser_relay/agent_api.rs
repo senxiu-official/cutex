@@ -139,9 +139,11 @@ fn deterministic_refusal(receipt: &Receipt) -> bool {
         Status::Failed => receipt.code.is_some_and(|e| {
             e.code == "unsupported_operation"
                 || receipt.operation_kind == "tab.act" && matches!(e.code,
-                    "permission_denied" | "target_hidden" | "owner_paused" | "invalid_request")
+                    "permission_denied" | "target_hidden" | "owner_paused" | "invalid_request" | "approval_required" | "approval_denied")
                 // Provenance registration fails before guest navigation.
-                || receipt.operation_kind == "tabs.open" && e.code == "browser_identity_unavailable"
+                || receipt.operation_kind == "tabs.open" && matches!(e.code,
+                    "browser_identity_unavailable" | "identity_not_allowed" | "identity_unknown" | "identity_ambiguous" | "lease_limit")
+                || receipt.operation_kind == "tabs.claim" && e.code == "no_matching_tab"
         }),
         _ => false,
     }
@@ -161,22 +163,6 @@ fn settle_admission(repo: &RequestIdempotencyRepository, claim: &RequestClaim, m
     // reservation too; the ledger must neither redispatch nor leak a new row.
     receipt.claim = Some(claim.clone());
     settle_receipt(repo, &receipt)
-}
-fn choose_device(relay: &Arc<Relay>) -> Result<(String, String, String)> {
-    let state = relay
-        .state
-        .lock()
-        .map_err(|_| RelayError::new("browser_unavailable"))?;
-    let device = state::preferred_device(&state).ok_or(RelayError::new("browser_unavailable"))?;
-    let identity = device.identity.clone();
-    let selected = (
-        device.registration.device_id.clone(),
-        device.registration.host_id.clone(),
-        device.generation.clone(),
-    );
-    drop(state);
-    identity.check()?;
-    Ok(selected)
 }
 pub fn submit(
     relay: &Arc<Relay>,
@@ -222,16 +208,20 @@ pub fn submit(
     }
     let plan = if matches!(
         input.tool.as_str(),
-        "browser_list" | "browser_release" | "browser_claim"
+        "browser_list" | "browser_release"
     ) {
         None
     } else {
         Some(relay.plan(&agent, &input)?)
     };
-    let selected = if input.tool == "browser_claim" {
-        Some(choose_device(relay)?)
+    let negotiated = if let Some(plan) = &plan {
+        let state = relay.state.lock().map_err(|_| RelayError::new("browser_unavailable"))?;
+        state.devices.get(&plan.target.device_id)
+            .filter(|device| device.generation == plan.generation && device.sender.is_some())
+            .ok_or(RelayError::new("stale_connection"))?
+            .registration.identities_v1()
     } else {
-        None
+        false
     };
     let device = if input.tool == "browser_list" {
         "none".into()
@@ -249,10 +239,8 @@ pub fn submit(
             })
             .map(|l| l.view.target.device_id.clone())
             .ok_or_else(|| state.missing_lease(&agent.session, input.arguments["guestId"].as_str()))?
-    } else if let Some(plan) = &plan {
-        plan.target.device_id.clone()
     } else {
-        selected.as_ref().unwrap().0.clone()
+        plan.as_ref().ok_or(RelayError::new("invalid_request"))?.target.device_id.clone()
     };
     let scope = scope(&agent, &device);
     // Desktop's bounded ledger deduplicates by wire requestId. Fresh reads
@@ -262,7 +250,7 @@ pub fn submit(
     let key = key(&scope, &wire_id);
     let claim = match repo
         .begin_for_method(
-            if non_persistent(&input) {
+            if non_persistent(&input, negotiated) {
                 "thread/read"
             } else {
                 "browser/write"
@@ -289,7 +277,15 @@ pub fn submit(
                 .state
                 .lock()
                 .map_err(|_| RelayError::new("browser_unavailable"))?;
-            let mut leases:Vec<_>=state.leases.values().filter(|l|l.view.cutex_session_id==agent.session&&l.view.state=="active").map(|l|json!({"guestId":l.view.target.guest_id,"title":l.view.title,"url":safe_url(&l.view.url)})).collect();
+            let mut leases: Vec<_> = state.leases.values()
+                .filter(|lease| lease.view.cutex_session_id == agent.session && lease.view.state == "active")
+                .map(|lease| {
+                    let mut tab = json!({"guestId":lease.view.target.guest_id,"title":lease.view.title,"url":safe_url(&lease.view.url)});
+                    if let Some(identity) = &lease.identity {
+                        tab["identity"] = json!(identity);
+                    }
+                    tab
+                }).collect();
             leases.sort_by_key(|v| v["guestId"].as_str().unwrap_or_default().to_owned());
             drop(state);
             let result = super::results::text_result(json!(leases));
@@ -321,45 +317,27 @@ pub fn submit(
                 json!({"released":true}),
             )));
         }
-        let (device, host, generation) = if let Some(plan) = &plan {
-            (
-                plan.target.device_id.clone(),
-                plan.target.host_id.clone(),
-                plan.generation.clone(),
-            )
-        } else {
-            selected.clone().unwrap()
-        };
-        {
-            let state = relay
-                .state
-                .lock()
-                .map_err(|_| RelayError::new("browser_unavailable"))?;
-            if !state
-                .devices
-                .get(&device)
-                .is_some_and(|d| d.generation == generation && d.sender.is_some())
-            {
-                return Err(RelayError::new("stale_connection"));
-            }
-        }
-        relay.check_device(&device, &generation)?;
+        let mut plan = plan.ok_or(RelayError::new("unsupported_operation"))?;
+        relay.check_device(&device, &plan.generation)?;
         let owner_agent = super::owner::agent(context, &agent.session)?;
-        let store = crate::approvals::ApprovalStore::open_default()
-            .map_err(|_| RelayError::new("browser_unavailable"))?;
-        let approval = super::approval::gate(
-            &store,
-            &super::approval::Context {
+        let store = if !negotiated && matches!(input.tool.as_str(), "browser_open" | "browser_claim") {
+            Some(crate::approvals::ApprovalStore::open_default()
+                .map_err(|_| RelayError::new("browser_unavailable"))?)
+        } else {
+            None
+        };
+        let approval = if let Some(store) = &store {
+            super::approval::gate(store, &super::approval::Context {
                 agent: &agent,
                 agent_name: &owner_agent.name,
-                host: &host,
-                device: &device,
-                generation: &generation,
+                host: &plan.target.host_id,
+                device: &plan.target.device_id,
+                generation: &plan.generation,
                 full_access: owner_agent.full_access,
-            },
-            &input,
-            crate::config::browser::current().agent_open_approval,
-        )?;
+            }, &input, crate::config::browser::current().agent_open_approval)?
+        } else {
+            super::approval::Decision::Proceed
+        };
         if let super::approval::Decision::Refused { code, approval_id } = approval {
             // The desktop grants local pages by itself within about a second:
             // answer with that lease instead of a round trip through the owner.
@@ -371,10 +349,11 @@ pub fn submit(
             }
             return immediate_error(repo, &claim, RelayError::new(code), Some(&approval_id));
         }
-        let mut plan = plan.ok_or(RelayError::new("unsupported_operation"))?;
         normalize_operation(&mut plan)?;
         let popup_opener = if input.tool == "browser_act" { plan.lease_id.clone() } else { None };
         let admitted_at = Instant::now();
+        let actor = negotiated.then(|| auth::actor(&agent.session));
+        let identity_actor = actor.clone();
         let expected_identity = agent.clone();
         let identity_request = SimpleHttpRequest {
             method: "POST".into(),
@@ -389,6 +368,7 @@ pub fn submit(
                     && now.thread == expected_identity.thread
                     && now.generation == expected_identity.generation
             }) && crate::agent_bus::tool_policy::browser_tools_enabled(&expected_identity.session)
+                && identity_actor.as_ref().is_none_or(|actor| auth::actor(&expected_identity.session) == *actor)
         });
         let expected = agent.clone();
         let original = SimpleHttpRequest {
@@ -397,6 +377,7 @@ pub fn submit(
             headers: request.headers.clone(),
             body: Vec::new(),
         };
+        let expected_actor = actor.clone();
         let current = Arc::new(move || {
             auth::agent(&original, context, false).is_ok_and(|now| {
                 now.session == expected.session
@@ -405,6 +386,7 @@ pub fn submit(
                     && now.generation == expected.generation
                     && now.turn == expected.turn
             }) && crate::agent_bus::tool_policy::browser_tools_enabled(&expected.session)
+                && expected_actor.as_ref().is_none_or(|actor| auth::actor(&expected.session) == *actor)
         });
         let session = agent.session.clone();
         let admission = Admission {
@@ -413,16 +395,18 @@ pub fn submit(
             digest,
             authority: Authority {
                 agent,
+                actor,
                 current,
                 identity_current,
             },
             plan,
-            title: input.arguments["title"].as_str().unwrap().into(),
+            title: input.arguments["title"].as_str().unwrap_or("List browser identities").into(),
             deadline: started + COMMAND_TIMEOUT,
             purpose: "agent",
             claim: Some(claim.clone()),
         };
         if let super::approval::Decision::Approved { approval_id } = approval {
+            let store = store.as_ref().ok_or(RelayError::new("browser_unavailable"))?;
             store
                 .try_consume_browser_open(&approval_id, &session, chrono::Utc::now(), || {
                     relay.enqueue(admission)
@@ -493,7 +477,7 @@ fn claimed_result(lease: &LeaseView, approval_id: &str) -> Value {
     }))
 }
 fn normalize_operation(plan: &mut Plan) -> Result<()> {
-    for path in ["/url", "/action/condition/url"] {
+    for path in ["/url", "/urlHint", "/action/condition/url"] {
         let Some(url) = plan.operation.pointer(path).and_then(Value::as_str) else {
             continue;
         };
@@ -519,7 +503,7 @@ fn normalize_operation(plan: &mut Plan) -> Result<()> {
 fn read_only(input: &AgentCommand) -> bool {
     matches!(
         input.tool.as_str(),
-        "browser_list" | "browser_read" | "browser_find" | "browser_screenshot"
+        "browser_list" | "browser_read" | "browser_find" | "browser_screenshot" | "browser_identities"
     ) || input.tool == "browser_act"
         && input
             .arguments
@@ -527,8 +511,8 @@ fn read_only(input: &AgentCommand) -> bool {
             .and_then(Value::as_str)
             == Some("wait")
 }
-fn non_persistent(input: &AgentCommand) -> bool {
-    read_only(input) || input.tool == "browser_claim"
+fn non_persistent(input: &AgentCommand, negotiated: bool) -> bool {
+    read_only(input) || input.tool == "browser_claim" && !negotiated
 }
 fn wire_request_id(input: &AgentCommand) -> String {
     if read_only(input) {
@@ -676,6 +660,7 @@ mod tests {
                     host_id: "local".into(),
                     provider_id: "browser".into(),
                     executor: "inApp".into(),
+                    capabilities: Vec::new(),
                 },
                 10000,
                 30000,
@@ -728,6 +713,7 @@ mod tests {
                 digest: "digest".into(),
                 authority: Authority {
                     agent,
+                    actor: None,
                     current: Arc::new(|| true),
                     identity_current: Arc::new(|| true),
                 },
@@ -815,14 +801,14 @@ mod tests {
         let prefix = format!("browser:{}:", "a".repeat(64));
         let scope = format!("{prefix}device");
         let claim = AgentCommand { request_id: "claim".into(), tool: "browser_claim".into(), arguments: json!({}) };
-        assert!(non_persistent(&claim));
+        assert!(non_persistent(&claim, false));
         assert!(!read_only(&claim));
         // Reads and approval intentions bypass even an already-full quota.
         let BeginRequest::Forward(protected) = repo.begin(&scope, "protected", &json!({})).unwrap() else { panic!(); };
         repo.mark_outcome_unknown(&protected).unwrap();
         for n in 0..100 {
             let id = format!("claim-{n}");
-            let BeginRequest::Forward(ephemeral) = repo.begin_for_method(if non_persistent(&claim) { "thread/read" } else { "browser/write" }, &scope, &id, &json!({})).unwrap() else { panic!(); };
+            let BeginRequest::Forward(ephemeral) = repo.begin_for_method(if non_persistent(&claim, false) { "thread/read" } else { "browser/write" }, &scope, &id, &json!({})).unwrap() else { panic!(); };
             assert_eq!(immediate_error(&repo, &ephemeral, RelayError::new("approval_required"), Some("apr-fixture")).unwrap().value["error"]["details"]["approvalId"], "apr-fixture");
             assert!(repo.browser_lookup(&prefix, &id).unwrap().is_empty());
         }

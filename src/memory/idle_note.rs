@@ -2,7 +2,6 @@
 //! is an owner policy, not a measurement of any provider's actual cache TTL.
 //! Seen/pending state survives a daemon restart; acceptance is not delivery.
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::Path;
 
 use crate::store::{ApplyBatch, Expect, KeyedStore, KvStore, Scope, StoreDb, Versioned};
@@ -49,28 +48,10 @@ impl Snapshot {
         Self::read(&scope).map(Some)
     }
     pub fn read(scope: &super::ProjectMemoryScope) -> anyhow::Result<Self> {
-        let path = scope.dir.join(super::MEMORY_INDEX_FILE);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                anyhow::ensure!(metadata.is_file(), "memory index is not a regular file")
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let index = match std::fs::File::open(&path) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(super::MAX_MEMORY_INDEX_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                anyhow::ensure!(
-                    bytes.len() <= super::MAX_MEMORY_INDEX_BYTES,
-                    "memory index exceeds reminder read budget"
-                );
-                String::from_utf8(bytes).context("memory index is not UTF-8")?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let index = super::MemoryStore::new(&scope.dir)
+            .read_index()
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .map_or_else(String::new, |document| document.content);
         Ok(Self::new(scope, &index))
     }
 }

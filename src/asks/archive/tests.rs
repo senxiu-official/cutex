@@ -989,9 +989,7 @@ fn benchmark_eva_shaped_split() {
         .map(|ask| serde_json::to_vec(ask).unwrap().len() - ask.body.text.len())
         .sum();
     let brief_bytes = 4_600_000_usize.saturating_sub(ask_overhead) / 881;
-    for ask in state.asks.values_mut() {
-        ask.body = body(&"a".repeat(brief_bytes));
-    }
+    state.asks.for_each_value_mut(|_, ask| ask.body = body(&"a".repeat(brief_bytes)));
     let seed = state.asks.values().next().unwrap().clone();
     let mut ids = state.asks.keys().cloned().cycle();
     for n in 0..878 {
@@ -1031,7 +1029,9 @@ fn benchmark_eva_shaped_split() {
     }
     // Keep eight genuinely open/queued old records hot, plus their answers.
     // An age-only filter would incorrectly archive these too.
-    for ask in state.asks.values_mut().rev().take(8) {
+    let newest: Vec<_> = state.asks.keys().rev().take(8).cloned().collect();
+    for id in newest {
+        let ask = state.asks.get_mut(&id).unwrap();
         ask.closed = None;
         ask.closed_at = None;
         ask.execution = ExecutionState::Queued;

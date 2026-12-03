@@ -11,9 +11,11 @@ set -euo pipefail
 
 tc="${RUNNER_TOOL_CACHE:?not on a GitHub runner}"
 if command -v cygpath > /dev/null 2>&1; then tc="$(cygpath -u "$tc")"; fi
+arch=x64
+if [ "${RUNNER_OS:-}" = macOS ]; then arch=arm64; fi
 pick() {
   local d
-  d="$(ls -d "$tc"/Python/"$1".*/x64 2> /dev/null | sort -V | tail -1 || true)"
+  d="$(ls -d "$tc"/Python/"$1".*/"$arch" 2> /dev/null | sort -V | tail -1 || true)"
   printf '%s' "$d"
 }
 exe_in() {

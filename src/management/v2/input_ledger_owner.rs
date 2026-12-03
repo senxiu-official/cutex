@@ -238,7 +238,12 @@ pub fn plan(current: Option<&InputRecord>, step: &Step, create: Option<&NewInput
         Step::Waiting(reason) => {
             // `Sending`: an explicit refusal cutex re-queued (decision 3).
             if let Received | Held | Waiting | Sending = reopened(&mut out) {
-                out.push(Next::waiting(reason));
+                let waiting = Next::waiting(reason);
+                if *reason == "stopHold" && !matches!(state, Sending | Failed | Uncertain) {
+                    out.push(waiting.surface(Surface::NextUp));
+                } else {
+                    out.push(waiting);
+                }
             }
         }
         Step::Sending { .. } => {
@@ -734,6 +739,18 @@ pub fn submit_outcome(
     }
     // The route is over: nothing it left pending outlives it on this thread.
     clear_route_context();
+}
+
+pub(super) fn queue_stop_state(session: &str, id: &str, stopped: bool) {
+    if !ledger::enabled() {
+        return;
+    }
+    let Some(record) = current_record(session, id) else { return };
+    if stopped && matches!(record.state, InputState::Held | InputState::Waiting) {
+        run(session, id, Step::Waiting("stopHold"), None);
+    } else if !stopped && record.state == InputState::Waiting && record.reason.as_deref() == Some("stopHold") {
+        run(session, id, Step::Waiting("explicitQueue"), None);
+    }
 }
 
 fn write_submit_outcome(

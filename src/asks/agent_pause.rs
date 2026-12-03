@@ -2,6 +2,7 @@
 //! `asks::control`: the older asks pause remains delegation-only.
 
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::now_rfc3339;
@@ -51,6 +52,7 @@ pub fn pause(
         phase: if busy { AgentPausePhase::Pausing } else { AgentPausePhase::Paused },
         requested_at: at.clone(),
         paused_at: (!busy).then_some(at),
+        pause_id: Some(uuid::Uuid::new_v4().to_string()),
         by: by.into(),
         by_cutex_session_id: by_session.map(str::to_string),
         at: None,
@@ -171,10 +173,57 @@ pub fn pause_in_store(
         .map_err(|error| AskError::new("persistence_unavailable", format!("{error:#}")))
 }
 
+/// Identity of a pause observed after it settled. Live tool-gate telemetry
+/// can change during a restart and is intentionally outside the comparison.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpectedPause {
+    requested_at: String,
+    paused_at: String,
+    by: String,
+    by_cutex_session_id: Option<String>,
+    pause_id: Option<String>,
+}
+
+impl ExpectedPause {
+    fn matches(&self, pause: &AgentPause) -> bool {
+        pause.phase == AgentPausePhase::Paused
+            && self.requested_at == pause.requested_at
+            && Some(self.paused_at.as_str()) == pause.paused_at.as_deref()
+            && self.by == pause.by
+            && self.by_cutex_session_id == pause.by_cutex_session_id
+            && self.pause_id == pause.pause_id
+    }
+}
+
 pub fn resume_in_store(store: &AskStore, session: &str) -> Result<Value, AskError> {
+    resume_in_store_checked(store, session, None)
+}
+
+pub fn resume_if_current(
+    store: &AskStore,
+    session: &str,
+    expected: &ExpectedPause,
+) -> Result<Value, AskError> {
+    resume_in_store_checked(store, session, Some(expected))
+}
+
+fn resume_in_store_checked(
+    store: &AskStore,
+    session: &str,
+    expected: Option<&ExpectedPause>,
+) -> Result<Value, AskError> {
     store
-        .with_state(|state| resume(state, session))
-        .map_err(|error| AskError::new("persistence_unavailable", format!("{error:#}")))
+        .with_state(|state| {
+            if let Some(expected) = expected {
+                let current = state.presence.get(session).and_then(|row| row.agent_pause.as_ref());
+                if !current.is_some_and(|pause| expected.matches(pause)) {
+                    return Err(AskError::new("agent_pause_changed", "the expected agent pause is no longer current"));
+                }
+            }
+            Ok(resume(state, session))
+        })
+        .map_err(|error| AskError::new("persistence_unavailable", format!("{error:#}")))?
 }
 
 #[cfg(test)]
@@ -318,6 +367,8 @@ mod tests {
             requested_by: None, requested_at: Some(now), mode: Mode::AfterTurn, scope: Scope::Members,
             membership_revision: 1, excluded_session_ids: Default::default(),
             members: [TARGET.to_string()].into(), interrupt_unknown: Default::default(),
+            note: None,
+            notice_claimed: Default::default(),
         });
         pause(&mut state, TARGET, "director", Some("cutex.director"), now);
         control::runtime_gate_pause(&mut state, TARGET, 7, now);
@@ -339,6 +390,8 @@ mod tests {
             requested_by: None, requested_at: Some(Utc::now()), mode: Mode::AfterTurn, scope: Scope::Members,
             membership_revision: 1, excluded_session_ids: Default::default(),
             members: [TARGET.to_string()].into(), interrupt_unknown: Default::default(),
+            note: None,
+            notice_claimed: Default::default(),
         });
         assert_eq!(resume(&mut state, TARGET)["changed"], false);
         assert!(super::super::project_control::is_paused(&state, TARGET));
@@ -361,6 +414,47 @@ mod tests {
         assert_eq!(state.commands.len(), 1);
         drop(reopened);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn conditional_resume_checks_stable_identity_in_the_store() {
+        let (store, _dir) = crate::asks::store::tests::temp_store("conditional-agent-resume");
+        let now = "2026-11-28T23:00:00Z".parse().unwrap();
+        pause_in_store(&store, TARGET, "owner", None, now).unwrap();
+        // Reproduce a pause written by the r301 predecessor.
+        let legacy = store.with_state(|state| {
+            let pause = state.presence.get_mut(TARGET).unwrap().agent_pause.as_mut().unwrap();
+            pause.pause_id = None;
+            ExpectedPause {
+                requested_at: pause.requested_at.clone(),
+                paused_at: pause.paused_at.clone().unwrap(),
+                by: pause.by.clone(),
+                by_cutex_session_id: None,
+                pause_id: None,
+            }
+        }).unwrap();
+
+        let wrong = ExpectedPause { paused_at: "2026-11-28T23:01:00Z".into(), ..legacy };
+        assert_eq!(resume_if_current(&store, TARGET, &wrong).unwrap_err().code, "agent_pause_changed");
+        let state = store.snapshot().unwrap();
+        assert!(is_paused(&state, TARGET));
+        assert!(state.commands.is_empty());
+
+        let legacy = ExpectedPause { paused_at: legacy.paused_at, ..wrong };
+        assert_eq!(resume_if_current(&store, TARGET, &legacy).unwrap()["changed"], true);
+        let replacement = pause_in_store(&store, TARGET, "owner", None, now).unwrap();
+        assert!(replacement["agentPause"]["pauseId"].is_string());
+        assert_eq!(resume_if_current(&store, TARGET, &legacy).unwrap_err().code, "agent_pause_changed");
+        assert!(is_paused(&store.snapshot().unwrap(), TARGET));
+
+        let expected: ExpectedPause = serde_json::from_value(json!({
+            "requestedAt": replacement["agentPause"]["requestedAt"],
+            "pausedAt": replacement["agentPause"]["pausedAt"],
+            "by": "owner",
+            "pauseId": replacement["agentPause"]["pauseId"],
+        })).unwrap();
+        assert_eq!(resume_if_current(&store, TARGET, &expected).unwrap()["changed"], true);
+        assert_eq!(resume_if_current(&store, TARGET, &expected).unwrap_err().code, "agent_pause_changed");
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub fn exported(peer: &Peer) -> Result<Value> {
     let visible:Vec<_>=directory.agents.values().filter(|a|super::policy::visible(peer,a)).collect();
     let index=crate::short_ids::Index::new(visible.iter().map(|a|crate::short_ids::Entry{id:a.cutex_session_id.clone(),name:a.name.clone()}));
     let agents:Vec<_>=visible.into_iter().map(|a|json!({
-        "cutexSessionId":a.cutex_session_id,"name":a.name,"short":index.short(&a.cutex_session_id,6),
+        "avatar":a.avatar,"avatarPicture":a.avatar_picture,"cutexSessionId":a.cutex_session_id,"name":a.name,"short":index.short(&a.cutex_session_id,6),
         "status":state.presence.get(&a.cutex_session_id).map(|p|match p.status(){"idle"=>"idle","busy"=>"busy",_=>"offline"}).unwrap_or("offline"),"runtime":if a.claude{"claude"}else{"codex"},
         "scope":crate::agent_names::NameScope::for_project(crate::memory::project_for_session(&authority,&a.cutex_session_id).as_ref().map(|p|p.as_str()))
     })).collect();
@@ -112,6 +112,14 @@ fn refresh_directory(store: &Store, peer: &Peer) -> Result<Value> {
         if let Some(name) = agent["name"].as_str() {
             agent["name"] = json!(super::wire::sanitize_name(name));
         }
+        if let Some(avatar) = agent.get_mut("avatar") {
+            *avatar = directory_avatar(avatar).unwrap_or(Value::Null);
+        }
+        if let Some(picture) = agent.get_mut("avatarPicture") {
+            if !crate::session::model::is_session_avatar_picture(picture) {
+                *picture = Value::Null;
+            }
+        }
     }
     value["fetchedAt"] = json!(super::now());
     crate::config::atomic::write_private_pretty_json_atomic(
@@ -131,13 +139,20 @@ fn refresh_directory(store: &Store, peer: &Peer) -> Result<Value> {
     })?;
     Ok(value)
 }
+fn directory_avatar(value: &Value) -> Option<Value> {
+    use crate::session::model::{CutexSessionAvatar, validate_session_avatar};
+    let avatar: CutexSessionAvatar = serde_json::from_value(value.clone()).ok()?;
+    validate_session_avatar(&avatar).ok()?;
+    serde_json::to_value(avatar).ok()
+}
+
 pub fn cached(store: &Store, peer: &Peer) -> Value {
     std::fs::read(store.dir.join(format!("directory-{}.json", peer.peer_id)))
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok())
         .unwrap_or_else(|| json!({"fetchedAt":null,"agents":[]}))
 }
-pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Result<()> {
+pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crate::management::server::ManagementRequestContext) -> anyhow::Result<()> {
     let mut audited_peer = None;
     let result = (|| {
         let store = Store::open()?;
@@ -163,7 +178,104 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
         {
             return Err(Error::new("pair_incomplete", 409));
         }
+        let data = if crate::mention_grants::peer_envelope::applies(path) {
+                    if !crate::management::v2::input_ledger::enabled() { return Err(Error::new("featureUnsupported",409)); }
+            crate::mention_grants::peer_envelope::receive(&request.method,path,&peer,&store.secret(&peer.peer_id)?,data)?
+        } else {data};
         let result = match (request.method.as_str(), path) {
+            ("POST", "/peer/v1/reset-credit/schedule-status") => crate::management::v2::reset_credit_schedule::peer_status(&store, &peer, &data),
+            ("POST", "/peer/v1/pa/scope-sync") => super::pa_scope::receive(&store, &peer, data),
+            ("POST", super::owner_images::CHUNK_ROUTE) => crate::personal_assistants::communications::peer::receive_image_chunk(&store,&peer,data),
+            ("POST", super::owner_images::DIRECTOR_CHUNK_ROUTE) => crate::personal_assistants::crosshost_requests::director_images::read_chunk(&store,&peer,data),
+            ("POST", crate::personal_assistants::communications::peer::ROUTE) =>
+                crate::personal_assistants::communications::peer::receive(&store, &peer, data, false),
+            ("POST", crate::personal_assistants::communications::peer::CHECK_DIRECTOR_ROUTE) =>
+                crate::personal_assistants::communications::peer::receive(&store, &peer, data, true),
+            ("POST", "/peer/v1/pa/folder") => super::pa_catalog::folder_page(&store,&peer,data),
+            ("POST", "/peer/v1/pa/catalog") => super::pa_catalog::page(&store,&peer,data),
+            ("POST", "/peer/v1/pa/project-lookup") => super::pa_scope::lookup_projects(&store,&peer,data),
+            ("POST", "/peer/v1/pa/activity") => super::pa_scope::activity(&store, &peer, data, context.load_runtime_status),
+            ("POST", "/peer/v1/pa/check-scope") => super::pa_scope::confirm_live_scope(&store, &peer, data),
+            ("POST", crate::personal_assistants::project_admin::roles_peer::APPLY) =>
+                crate::personal_assistants::project_admin::roles_peer::receive(&store, &peer, data, context),
+            ("POST", crate::personal_assistants::project_admin::roles_peer::CHECK) =>
+                crate::personal_assistants::project_admin::roles_peer::confirm(&peer, data),
+            ("POST", "/peer/v1/pa/check-delivery") => crate::personal_assistants::crosshost_requests::confirm_delivery(&store,&peer,data),
+            ("POST", "/peer/v1/pa/prepare") => crate::personal_assistants::crosshost_requests::handle(&store,&peer,data,true),
+            ("POST", "/peer/v1/pa/receipt") => crate::personal_assistants::crosshost_requests::handle(&store,&peer,data,false),
+            ("POST", "/peer/v1/pa/cards") => crate::personal_assistants::crosshost_requests::cards(&store,&peer,data),
+            ("POST", "/peer/v1/pa/owner-rules") => crate::personal_assistants::owner_rule_edits::receive(&store, &peer, data),
+            ("POST", "/peer/v1/pa/owner-decision") => crate::personal_assistants::crosshost_requests::forwarded_decision(&store,&peer,data),
+            ("POST","/peer/v1/mention-grants/child-revoke")=>{
+                let input=serde_json::from_value(data).map_err(|_|Error::new("invalidIntent",400))?;
+                let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
+                    .map_err(|_|Error::new("persistenceUnavailable",503))?;
+                crate::mention_grants::peer_child::receive_revoke(&mut db,&peer,input,chrono::Utc::now().timestamp_millis())
+                    .map_err(|e|{let(status,code)=crate::mention_grants::peer::failure(&e);Error::new(code,status)})
+            }
+            ("POST","/peer/v1/mention-grants/child-source-use"|"/peer/v1/mention-grants/child-target-use"|"/peer/v1/mention-grants/child-read")=>{
+                let input=serde_json::from_value(data).map_err(|_|Error::new("invalidIntent",400))?;
+                let db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
+                    .map_err(|_|Error::new("persistenceUnavailable",503))?;
+                let now=chrono::Utc::now().timestamp_millis();
+                if path.ends_with("/child-read"){crate::mention_grants::peer_child::usage::serve(&db,Some(&peer),&input,now)}
+                else{crate::mention_grants::peer_child::usage::authorize(&db,&peer,input,path.ends_with("/child-source-use"),now)}
+                    .map_err(|e|{let(status,code)=crate::mention_grants::peer::failure(&e);Error::new(code,status)})
+            }
+            ("POST","/peer/v1/mention-grants/prepare-child"|"/peer/v1/mention-grants/commit-child"|"/peer/v1/mention-grants/finalize-child"|"/peer/v1/mention-grants/confirm-source")=>{
+                let ticket=serde_json::from_value(data).map_err(|_|Error::new("invalidIntent",400))?;
+                let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
+                    .map_err(|_|Error::new("persistenceUnavailable",503))?;
+                let now=chrono::Utc::now().timestamp_millis();
+                match path {
+                    "/peer/v1/mention-grants/prepare-child"=>crate::mention_grants::peer_child::prepare_participant(&mut db,&peer,ticket,now),
+                    "/peer/v1/mention-grants/commit-child"=>crate::mention_grants::peer_child::commit_participant(&mut db,&peer,ticket,now),
+                    "/peer/v1/mention-grants/finalize-child"=>crate::mention_grants::peer_child::finalize_participant(&mut db,&peer,ticket,now),
+                    _=>crate::mention_grants::peer_child::confirm_source(&db,&peer,ticket,now),
+                }
+                    .map_err(|e|{let(status,code)=crate::mention_grants::peer::failure(&e);Error::new(code,status)})
+            }
+            ("POST","/peer/v1/mention-grants/authorize-contact")=>{
+                let input=serde_json::from_value(data).map_err(|_|Error::new("invalidIntent",400))?;
+                crate::mention_grants::peer_contact::authorize(&peer,input).map_err(crate::mention_grants::peer_contact::error)
+            }
+            ("POST","/peer/v1/mention-grants/tell")=>{
+                let grant=data["grantId"].as_str().ok_or_else(||Error::new("invalidIntent",400))?;
+                super::tells::receive_granted(&store,&peer,data["request"].clone(),grant.into())
+            }
+            ("POST","/peer/v1/mention-grants/read"|"/peer/v1/mention-grants/see"|"/peer/v1/mention-grants/validate-use")=>{
+                let input=serde_json::from_value(data.clone()).map_err(|_|Error::new("invalidIntent",400))?;
+                let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
+                    .map_err(|_|Error::new("persistenceUnavailable",503))?;
+                let now=chrono::Utc::now().timestamp_millis();
+                let result=if !path.ends_with("/validate-use"){crate::mention_grants::peer_use::serve(&db,&peer,input,now,path.ends_with("/see"))}
+                    else{crate::mention_grants::peer_use::validate_use(&mut db,&peer,input,now)};
+                result.map_err(|e|{let(status,code)=crate::mention_grants::peer::failure(&e);Error::new(code,status)})
+            }
+            ("POST","/peer/v1/mention-grants/revoke") => {
+                let input=serde_json::from_value(data.clone()).map_err(|_|Error::new("invalidIntent",400))?;
+                let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
+                    .map_err(|_|Error::new("persistenceUnavailable",503))?;
+                crate::mention_grants::peer_revoke::receive(&mut db,&peer,input,chrono::Utc::now().timestamp_millis())
+                    .map_err(|e|{let (status,code)=crate::mention_grants::peer::failure(&e); Error::new(code,status)})
+            }
+            ("POST","/peer/v1/mention-grants/abort") => {
+                let input=serde_json::from_value(data.clone()).map_err(|_|Error::new("invalidIntent",400))?;
+                let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
+                    .map_err(|_|Error::new("persistenceUnavailable",503))?;
+                crate::mention_grants::peer_revoke::abort(&mut db,&peer,input,chrono::Utc::now().timestamp_millis())
+                    .map_err(|e|{let (status,code)=crate::mention_grants::peer::failure(&e); Error::new(code,status)})
+            }
+            ("POST","/peer/v1/mention-grants/commit"|"/peer/v1/mention-grants/status") => {
+                let input=serde_json::from_value(data.clone()).map_err(|_|Error::new("invalidIntent",400))?;
+                let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
+                    .map_err(|_|Error::new("persistenceUnavailable",503))?;
+                let now=chrono::Utc::now().timestamp_millis();
+                let result=if path.ends_with("/status"){crate::mention_grants::peer::status(&db,&peer,input,now)}
+                    else{crate::mention_grants::peer::commit(&mut db,&peer,input,now)};
+                result
+                    .map_err(|e|{let (status,code)=crate::mention_grants::peer::failure(&e); Error::new(code,status)})
+            }
             ("GET", "/peer/v1/hello") => Ok(super::pair::hello()),
             ("POST", "/peer/v1/confirm") => super::pair::confirm(&store, &peer),
             ("POST", "/peer/v1/abort") => {
@@ -191,6 +303,17 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                 Ok(json!({"removed":true}))
             }
             ("GET", "/peer/v1/agents") => exported(&peer),
+            ("GET", path) if path.starts_with("/peer/v1/agents/") => {
+                let Some((session, version)) = path.strip_prefix("/peer/v1/agents/")
+                    .and_then(|tail| tail.split_once("/avatar/")) else {
+                    return Err(Error::new("not_found", 404));
+                };
+                crate::management::v2::session_avatars::peer_picture(session, version, &peer)
+            }
+            ("POST",crate::personal_assistants::default_target::ROUTE)=>crate::personal_assistants::default_target::receive(&peer,data),
+            ("POST", crate::browser_identities::peer::PATH) => {
+                crate::browser_identities::peer::receive(&peer, data)
+            }
             ("POST", super::names::ROUTE) => super::names::receive(&peer, data),
             ("GET", super::profiles::ROUTE | super::profiles::AVATAR_ROUTE) => {
                 super::profiles::handle(path)
@@ -236,6 +359,15 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                 }
                 let asks = crate::asks::store::AskStore::open_default()?;
                 match (request.method.as_str(), rest) {
+                    ("PUT", "grant-create")=>{
+                        let wire:super::wire::WireCreateV1=serde_json::from_value(data["request"].clone()).map_err(|_|Error::new("invalidIntent",400))?;
+                        let mut create=super::model::Create::try_from(wire).map_err(|_|Error::new("invalidIntent",400))?;
+                        if create.digest()!=create.request_sha256{return Err(Error::new("invalidIntent",400));}
+                        create.mention_grant_id=Some(data["grantId"].as_str().ok_or_else(||Error::new("invalidIntent",400))?.into());
+                        let proof=create.contact_proof(id).ok_or_else(||Error::new("invalidIntent",400))?;
+                        crate::mention_grants::peer_contact::inbound(&peer,&proof).map_err(crate::mention_grants::peer_contact::error)?;
+                        super::asks::receive(&asks,&peer,id,create)
+                    }
                     ("PUT", "") => {
                         let wire: super::wire::WireCreateV1 = serde_json::from_value(data)
                             .map_err(|_| Error::new("peer_protocol_error", 400))?;
@@ -315,6 +447,8 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
 pub fn owner_local_action(method: &str, path: &str, data: &Value) -> Option<&'static str> {
     match (method, path) {
         ("POST", "/v2/peers/invites") | ("POST", "/v2/peers") => Some("peerPair"),
+        ("POST", path) if path.strip_prefix("/v2/peers/")
+            .and_then(|tail| tail.strip_suffix("/confirm-owner-pair")).is_some_and(super::valid_id) => Some("peerPair"),
         ("PATCH", path) if path.starts_with("/v2/peers/") && data.get("enabled") == Some(&Value::Bool(true)) => {
             Some("peerEnable")
         }
@@ -407,6 +541,25 @@ pub fn handle_v2(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow:
                 let (id, rest) = tail.split_once('/').unwrap_or((tail, ""));
                 let peer = store.get(id)?;
                 match (request.method.as_str(), rest) {
+                    ("POST", "confirm-owner-pair") => {
+                        let epoch = data.get("epoch").and_then(Value::as_str)
+                            .and_then(|value| value.parse::<uuid::Uuid>().ok()).map(|v| v.to_string())
+                            .ok_or_else(|| Error::new("invalid_request", 400))?;
+                        if !(super::policy::own_host_allowed() || crate::management::users::request_is_full_owner_device()) {
+                            return Err(Error::new("full_owner_pair_required", 403));
+                        }
+                        store.with(|state| {
+                            let enabled = state.settings.enabled;
+                            let peer = state.peers.get_mut(id).ok_or_else(|| Error::new("peer_not_found", 404))?;
+                            if !enabled || !peer.enabled || peer.pending_until.is_some()
+                                || peer.user_id != super::store::OWNER_USER_ID
+                                || peer.owner_pair_epoch.as_ref() != Some(&epoch) || peer.status == "removedByPeer" {
+                                return Err(Error::new("owner_pair_mismatch", 409));
+                            }
+                            peer.owner_pair_confirmed = true;
+                            Ok(json!({"confirmed":true,"epoch":epoch}))
+                        })
+                    }
                     ("GET", "inflight") => {
                         let state = crate::asks::store::AskStore::open_default()?.snapshot()?;
                         Ok(

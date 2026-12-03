@@ -50,7 +50,7 @@ fn native_and_claude_recheck_scope_all_after_waiting_for_the_session_lane() {
         let (pause_id,epoch)=store.with_state(|state| {
             let epoch=state.project_control.projects.get("pause-project").map_or(0,|c|c.epoch);
             control::pause(state,&context(),&control::PauseRequest{action_id:format!("pause-{id}"),expected_epoch:epoch,
-                mode:control::Mode::AfterTurn,scope:control::Scope::All},
+                mode:control::Mode::AfterTurn,scope:control::Scope::All, note: None },
                 &control::Membership{revision:0,members:ids.iter().cloned().collect(),excluded:[ids[1].clone()].into()},
                 "private",Utc::now()).unwrap();
             let c=&state.project_control.projects["pause-project"];

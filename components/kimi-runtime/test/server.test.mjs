@@ -28,6 +28,19 @@ async function adapter(t, kimi, extra = {}) {
 const turnDone = (client, turnId) => poll(() => client.notifications.find(n => n.method === 'turn/completed' && n.params.turn.id === turnId), Boolean, `turn ${turnId} completed`, 60000);
 const send = async (client, threadId, text, extra = {}) => (await client.request('turn/start', { threadId, input: [{ type: 'text', text }], ...extra })).turn.id;
 
+test('provider 429 and 503 retries emit actual counters before completion', { skip: !install, timeout: 120000 }, async t => {
+  const kimi = await privateKimi(t, { label: 'retry', retryStatuses: [429, 503] });
+  const { client, threadId } = await adapter(t, kimi);
+  await client.request('thread/start', {});
+  const turnId = await send(client, threadId, 'Recover after retries.');
+  const done = await turnDone(client, turnId);
+  assert.equal(done.params.turn.status, 'completed');
+  const notices = client.notifications.slice(0, client.notifications.indexOf(done))
+    .filter(event => event.method === 'cutex/acp/modelRetry').map(event => event.params);
+  assert.deepEqual(notices.map(({ status, attempt }) => [status, attempt]), [[429, 1], [503, 2]]);
+  assert.ok(notices.every(notice => notice.turnId === turnId && notice.threadId === threadId && notice.max >= 2));
+});
+
 test('a turn streams text, completes, and its history and token usage are kept', { skip: !install, timeout: 120000 }, async t => {
   const kimi = await privateKimi(t, { label: 'hello' });
   const { client, threadId } = await adapter(t, kimi);
@@ -49,7 +62,7 @@ test('a turn streams text, completes, and its history and token usage are kept',
   assert.equal(usage.at(-1).params.turnId, turnId);
 });
 
-test('Bash waits for the owner; cutex tools, reads and in-workspace edits do not ask', { skip: !install, timeout: 120000 }, async t => {
+test('Bash waits for the owner; the pinned Kimi uses different workspace edit policies on Windows and POSIX', { skip: !install, timeout: 120000 }, async t => {
   const kimi = await privateKimi(t, { label: 'approve' });
   const { client, threadId } = await adapter(t, kimi);
   await client.request('thread/start', {});
@@ -57,9 +70,14 @@ test('Bash waits for the owner; cutex tools, reads and in-workspace edits do not
   const steps = [{ name: 'Read', args: { path: 'notes.txt' } }, { name: 'Edit', args: { path: 'notes.txt', old_string: 'beta', new_string: 'gamma' } },
     { name: 'Bash', args: { command: 'echo shell-ok > shell.txt && echo done' } }];
   const turnId = await send(client, threadId, `STEPS ${JSON.stringify(steps)}`);
-  const ask = await poll(() => client.requests.find(r => r.method === 'item/commandExecution/requestApproval'), Boolean, 'Bash approval');
-  assert.match(ask.params.command, /echo shell-ok/);
-  assert.equal(client.requests.length, 1, 'only Bash asked');
+  if (process.platform === 'win32') {
+    // Kimi Code 2.3.3 only auto-approves writes in a POSIX Git worktree.
+    const editAsk = await poll(() => client.requests[0], Boolean, 'Windows Edit approval');
+    assert.match(JSON.stringify(editAsk.params), /Edit[\s\S]*notes\.txt|notes\.txt[\s\S]*Edit/);
+    client.respond(editAsk.id, { decision: 'accept' });
+  }
+  const ask = await poll(() => client.requests.find(r => r.method === 'item/commandExecution/requestApproval' && /echo shell-ok/.test(r.params.command)), Boolean, 'Bash approval');
+  assert.equal(client.requests.length, process.platform === 'win32' ? 2 : 1);
   // No clock: still pending after a while.
   await delay(1500);
   assert.equal(client.notifications.some(n => n.method === 'turn/completed' && n.params.turn.id === turnId), false);

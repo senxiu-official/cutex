@@ -189,7 +189,8 @@
             "string",
             "null"
           ]
-        }
+        },
+        "selectedDisplayVersion": { "type": ["string", "null"] }
       }
     }
   }

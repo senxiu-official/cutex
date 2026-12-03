@@ -779,3 +779,47 @@ fn agenda_pages_due_requests_and_overlapping_calendar_events_and_detects_replace
         .unwrap();
     assert_eq!(read(&args)["calendar"]["status"], "disconnected");
 }
+
+#[test]
+fn owner_zone_uses_one_dst_day_for_reminders_schedules_due_requests_and_calendar() {
+    let _home = crate::profiles::lifecycle::tests::TestHome::new();
+    let f = isolated("owner-zone");
+    let start = DateTime::parse_from_rfc3339("2027-04-04T00:00:00+11:00").unwrap().to_utc();
+    let end = DateTime::parse_from_rfc3339("2027-04-05T00:00:00+10:00").unwrap().to_utc();
+    assert_eq!(end-start, Duration::hours(25));
+    for (key, at) in [("first",start),("last",end-Duration::seconds(1)),("next",end)] {
+        let mut task = draft(&f, key);
+        task.due_at = Some(at);
+        f.store.prepare(&f.session,key,&task,&director(2)).unwrap();
+        tools::call(&f.store,&f.session,"pa_reminder_set",&json!({"alarmId":key,"at":at.to_rfc3339(),"message":key})).unwrap();
+        crate::schedules::Store::open_default().unwrap().create(
+            CreateArgs { action_id: format!("zone-{key}"), target_session_id:f.session.clone(), message:key.into(), rule:Rule::Interval{hours:1}, enabled:true },
+            at-Duration::hours(1), &Utc, |_| Ok(())
+        ).unwrap();
+    }
+    let snapshot = calendar::Snapshot { source:"Imported fixture".into(), observed_at:start-Duration::days(1),
+        events:vec![calendar::Event{id:"last".into(),title:"Last hour".into(),starts_at:end-Duration::hours(1),ends_at:end},
+            calendar::Event{id:"next".into(),title:"Next day".into(),starts_at:end,ends_at:end+Duration::hours(1)}] };
+    f.store.replace_calendar(&f.assistant.id,"import-zone",0,Some(&snapshot)).unwrap();
+    let args=json!({"date":"2027-04-04","displayTimezone":"Australia/Sydney"});
+    let read=tools::call(&f.store,&f.session,"pa_agenda_read",&args).unwrap();
+    assert_eq!(read["displayTimezone"], "Australia/Sydney");
+    assert_eq!(read["timezone"], "Australia/Sydney");
+    for key in ["dueRequests","reminders","schedules"] {
+        assert_eq!(read[key].as_array().unwrap().len(),2,"{key}: {read}");
+    }
+    assert_eq!(read["calendar"]["items"][0]["id"], "last");
+    assert_eq!(read["calendar"]["items"].as_array().unwrap().len(),1);
+    assert_eq!(read["sources"]["calendar"]["status"],"snapshot");
+    assert_eq!(DateTime::parse_from_rfc3339(read["sources"]["calendar"]["observedAt"].as_str().unwrap()).unwrap().to_utc(),snapshot.observed_at);
+    assert_eq!(read["sources"]["projects"]["status"],"unknown");
+    assert!(read["sources"]["projects"]["observedAt"].is_null());
+    assert!(!read["projects"].as_array().unwrap().is_empty(),"failed project reads must retain issue rows");
+    let utc=tools::call(&f.store,&f.session,"pa_agenda_read",&json!({"date":"2027-04-04","displayTimezone":"UTC"})).unwrap();
+    assert_ne!(utc["dueRequests"],read["dueRequests"],"owner zone must change day membership");
+    must_fail(tools::call(&f.store,&f.session,"pa_agenda_read",&json!({"displayTimezone":"Not/AZone"})),"invalid_timezone");
+    must_fail(tools::call(&f.store,&f.session,"pa_agenda_read",&json!({"date":"2011-12-30","displayTimezone":"Pacific/Apia"})),"invalid_date");
+    let last_page = tools::call(&f.store,&f.session,"pa_agenda_read",&json!({"date":"2027-04-04","displayTimezone":"Australia/Sydney","projectCursor":"zzzz"})).unwrap();
+    assert_eq!(last_page["sources"]["projects"]["status"],"unknown");
+    assert_eq!(last_page["sources"]["projects"]["reason"],"not_observed_on_page");
+}

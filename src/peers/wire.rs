@@ -363,6 +363,7 @@ impl TryFrom<WireCreateV1> for model::Create {
             )));
         }
         Ok(Self {
+            mention_grant_id: None,
             requester: value.requester.into(),
             target: value.target,
             title: value.title,

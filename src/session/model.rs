@@ -99,13 +99,14 @@ pub enum CutexSessionRuntimeBackend {
     /// r266: Kimi Code (`kimi acp`) through cutex's ACP adapter; the record's
     /// `dsh_session` (flavor `kimi`) holds its binding.
     Kimi,
+    Antigravity,
     Future,
 }
 
 impl CutexSessionRuntimeBackend {
     /// The runtimes driven through cutex's ACP adapter protocol (DSH, Kimi Code).
     pub fn is_acp(self) -> bool {
-        matches!(self, Self::Dsh | Self::Kimi)
+        matches!(self, Self::Dsh | Self::Kimi | Self::Antigravity)
     }
 }
 
@@ -214,6 +215,7 @@ pub fn parse_cutex_session_runtime_backend(
         "future" => Ok(CutexSessionRuntimeBackend::Future),
         "dsh" => Ok(CutexSessionRuntimeBackend::Dsh),
         "kimi" => Ok(CutexSessionRuntimeBackend::Kimi),
+        "antigravity" => Ok(CutexSessionRuntimeBackend::Antigravity),
         other => anyhow::bail!("unsupported runtime_backend: {other}"),
     }
 }
@@ -249,6 +251,9 @@ pub struct CutexSessionStore {
     /// Exact receipts for Human import naming; committed atomically with the name.
     #[serde(default)]
     pub formal_name_receipts: SharedOrdRows<FormalAgentNameReceipt>,
+    /// Exact PA effects committed alongside the assistant's session row.
+    #[serde(default, skip_serializing_if = "SharedOrdRows::is_empty")]
+    pub pa_self_effect_receipts: SharedOrdRows<super::pa_self_effects::PaSelfEffectReceipt>,
     /// Explicit-launch actions removed by receipt retention
     /// (`crate::session::receipt_retention`): a replay or status query of one
     /// of these keys fails with `explicit_launch_action_pruned` instead of
@@ -402,8 +407,12 @@ pub fn validate_session_badge(badge: &CutexSessionBadge) -> Result<(), &'static 
     if !valid_badge_text(&badge.text) {
         return Err("badge.text must fit 1..4 display cells, 8 characters and 32 bytes, without whitespace, controls or invisible formatting");
     }
-    if badge.tint.as_deref().is_some_and(|t| !["blue", "green", "amber", "pink", "violet"].contains(&t)) {
-        return Err("badge.tint must be blue, green, amber, pink or violet");
+    if let Some(tint) = badge.tint.as_deref() {
+        let named = matches!(tint, "blue" | "green" | "amber" | "pink" | "violet");
+        let hex = is_avatar_hex_color(tint) && !tint.bytes().any(|byte| byte.is_ascii_uppercase());
+        if !named && !hex {
+            return Err("badge.tint must be blue, green, amber, pink, violet or lowercase #rrggbb");
+        }
     }
     Ok(())
 }
@@ -457,6 +466,26 @@ pub fn valid_badge_text(text: &str) -> bool {
         has_base |= visible;
     }
     has_base
+}
+
+/// A picture's content SHA-256 is its stable client version.
+pub fn is_session_avatar_picture_tag(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// A picture reference is separate from the legacy avatar on shared surfaces.
+pub fn session_avatar_picture(record: &CutexSessionRecord) -> Option<serde_json::Value> {
+    let tag = record.avatar_picture_sha256.as_deref().filter(|tag| is_session_avatar_picture_tag(tag))?;
+    Some(serde_json::json!({"kind":"picture","value":tag,"version":tag}))
+}
+
+/// Only an exact picture-reference shape can be treated as an echoed read.
+pub fn is_session_avatar_picture(value: &serde_json::Value) -> bool {
+    value.as_object().is_some_and(|fields| fields.len() == 3)
+        && value["kind"] == "picture"
+        && value["version"].as_str().is_some_and(|tag| {
+            is_session_avatar_picture_tag(tag) && value["value"] == tag
+        })
 }
 
 /// Shared avatar contract check (Management validation and the store patch).
@@ -548,6 +577,10 @@ pub struct CutexSessionRecord {
     /// Inherit stores no avatar and automatic avatar-only assignments refuse it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_mode: Option<CutexSessionAvatarMode>,
+    /// Content hash of the selected host-stored picture. The old avatar field
+    /// survives as the fallback for older readers of the session store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_picture_sha256: Option<String>,
     /// Creation-time provenance. Missing/null means unknown, including legacy
     /// sessions and imports; it must never be backfilled from current roles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -676,7 +709,7 @@ impl CutexSessionRecord {
     }
     /// Runtime ownership does not grant managed Agent identity or Project authority.
     pub fn is_owned_session(&self) -> bool {
-        (self.explicit_launch.is_some() || matches!(self.runtime_backend, CutexSessionRuntimeBackend::ClaudeSubscription | CutexSessionRuntimeBackend::Dsh | CutexSessionRuntimeBackend::Kimi)) && !self.agent_enabled
+        (self.explicit_launch.is_some() || matches!(self.runtime_backend, CutexSessionRuntimeBackend::ClaudeSubscription | CutexSessionRuntimeBackend::Dsh | CutexSessionRuntimeBackend::Kimi | CutexSessionRuntimeBackend::Antigravity)) && !self.agent_enabled
             && self.registration_class == crate::agent_bus::model::AgentRegistrationClass::LocalOnly
             && self.formal_agent_name.is_none()
     }
@@ -735,6 +768,7 @@ impl CutexSessionRecord {
             note: None,
             avatar: None,
             avatar_mode: None,
+            avatar_picture_sha256: None,
             created_by: None,
             creator_path_snapshot: None,
             badge: None,

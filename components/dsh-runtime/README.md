@@ -1,7 +1,7 @@
-# Optional DeepSeek Harness adapter — dsh-r3
+# Optional DeepSeek Harness adapter
 
 This source-only layout requires the cutex 0.2.1 `external-runtime-root-v1` interface.
-Older bundled installers cannot use this layout. The detailed guide is maintained in this
+The bundled-r2 installer cannot use it. The detailed guide is maintained in this
 repository, outside the immutable adapter archive; componentGuideUrl links here.
 
 ## What ships
@@ -21,13 +21,13 @@ absolute Node executable rather than an npm shim or a shell command string.
 ## Prerequisites
 
 - Stable Node 24.x >=24.9.0; recommended/test target24.21.0. Both adapters use
-  `node:sqlite`; the older layout's existing Node rules and session pins stay unchanged.
+  `node:sqlite`; r2's existing Node rules and session pins stay unchanged.
 - User-installed DeepSeek Harness 0.2.1-rc.3 and ws8.22.0 in one versioned npm prefix.
 - The matching `@deepseek-ai/dsh-session-format-catalog@0.2.1-rc.3` in that same prefix.
 
 The install prefix must contain `node_modules/@deepseek-ai/dsh/lib/bin.js` and the package metadata listed by the
 contract. Install a new version into a new prefix; configuring it changes only
-new agents. Never overwrite or rename the older bundled component directories. Normal
+new agents. Never overwrite or rename the old r2 component directories. Normal
 npm installation is a user action; the cutex adapter builder/installer runs no
 npm, lifecycle hooks, login or model requests.
 
@@ -68,8 +68,8 @@ steps. The desktop must provide configuration and detection actions; a static
 refresh does not configure a prefix. An interactive shell's PATH may differ
 from the service/GUI daemon's PATH, so explicit paths are preferred.
 
-The existing bundled layout remains valid for its pinned sessions. A new
-dsh-r3 selection affects new sessions only. Store resolved paths and versions in
+The existing bundled r2 layout remains valid for its pinned sessions. A new
+r3 selection affects new sessions only. Store resolved paths and versions in
 new session bindings; if an external package is upgraded in place, report the
 changed dependency on restart rather than silently rebinding it. Removing or
 updating an adapter does not delete profiles, histories or pinned versions.
@@ -79,13 +79,13 @@ updating an adapter does not delete profiles, histories or pinned versions.
 From a clean committed checkout with Python3.11+ and Git (no Node/npm needed):
 
 ```sh
-bash components/dsh-runtime/build.sh linux-x64 dsh-r3 /tmp/adapter-out
+bash components/dsh-runtime/build.sh linux-x64 dsh-r6 /tmp/adapter-out
 ```
 
 PowerShell7:
 
 ```powershell
-./components/dsh-runtime/build.ps1 windows-x64 dsh-r3 <out-dir>
+./components/dsh-runtime/build.ps1 windows-x64 dsh-r6 <out-dir>
 ```
 
 Public CI passes `PYTHON` explicitly and uses the same three-argument build
@@ -97,7 +97,7 @@ existing component artifact naming. Existing output names are never replaced.
 Public/private kits reuse one canonical released archive per identity/platform;
 local milestone builds are review fixtures, not published canonical assets.
 
-The older four-argument offline recipe is not accepted here. Never repack older bundled
+The four-argument offline r2 recipe is not accepted here. Never repack old r2
 bytes under the same version. The source checkout's runtime behavior tests
 still use explicit upstream installs and private test homes; no real keys are
 needed for the mock-provider tests.

@@ -169,6 +169,7 @@ pub fn runtime_backend_short_label(backend: CutexSessionRuntimeBackend) -> &'sta
         CutexSessionRuntimeBackend::Future => "future",
         CutexSessionRuntimeBackend::Dsh => "dsh",
         CutexSessionRuntimeBackend::Kimi => "kimi",
+        CutexSessionRuntimeBackend::Antigravity => "antigravity",
     }
 }
 

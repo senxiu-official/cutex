@@ -78,7 +78,7 @@ fn envelope() -> Envelope {
         owner_id: "owner".into(),
         thread_id: "thread".into(),
         runtime_generation: 7,
-        message: Message {
+        message: Message { images: vec![],
             id: "message".into(),
             source: Source {
                 kind: SourceKind::Service,
@@ -312,4 +312,27 @@ fn exclusive_admission_takes_v2_view_envelopes_when_the_runtime_does() {
     passive_v1.message.delivery = Delivery::Passive;
     passive_v1.semantic_sha256 = passive_v1.digest();
     assert!(exclusive_envelope_allowed(&passive_v1, true).is_err());
+}
+
+#[test]
+fn image_digest_matches_independent_framing_and_ignores_local_transport_path() {
+    let mut e=envelope();
+    e.version=3;
+    e.message.source=Source {kind:SourceKind::Agent,id:"director".into()};
+    e.message.event_type="message".into();
+    e.message.delivery=Delivery::AfterTurn;
+    e.message.text="inspect".into();
+    e.message.images=vec![ExternalImage {
+        attachment_ref:"cutex:attachment/11111111-1111-4111-8111-111111111111".into(),
+        mime:"image/png".into(),size:12,sha256:"a".repeat(64),local_path:std::env::temp_dir().join("image.png"),
+        origin:ExternalImageOrigin{kind:"owner".into(),session_id:"director".into(),message_id:"m1".into()}
+    }];
+    e.semantic_sha256=e.digest();
+    assert_eq!(e.semantic_sha256,"8b8177420b06e999a6625dc0931d60a7fb64fb2ef8615c4a4587a927ed89e4d4");
+    e.validate().unwrap();
+    e.message.images[0].local_path=std::env::temp_dir().join("other.png");
+    e.validate().unwrap();
+    e.message.images[0].origin.session_id="different-source".into();
+    e.semantic_sha256=e.digest();
+    assert!(e.validate().is_err());
 }

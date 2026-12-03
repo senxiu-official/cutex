@@ -1,9 +1,10 @@
 {
   "version": 1,
-  "release": "claude-r59",
+  "release": "claude-r66",
   "comment": "Feature switches cutex reads before it starts or talks to this adapter (components/claude-runtime/README.md). Catalog entries do not confirm account access.",
   "features": {
     "personalAssistantTools": true,
+    "personalAssistantAgent": true,
     "nativeSubagentScope": 1,
     "systemAppendFile": true,
     "turnStart": true,
@@ -58,6 +59,7 @@
     "usageLedger": true,
     "mcpStatus": true,
     "externalInput": true,
+    "externalInputImagesSidecar": true,
     "managedSkills": true,
     "memoryMode": false,
     "permissionPresets": [

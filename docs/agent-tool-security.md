@@ -103,11 +103,11 @@ can still read the app-server's `/proc/<pid>/environ`, and Claude API accounts
 (`ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` in the Claude Code process env) are
 inherited by Claude Code's Bash tool.
 
-Provider-key isolation must be checked for the selected native: a runtime supporting
-the launch-selected `--auth-file` can read it without exposing the provider key to
-model-reachable child processes. Older pinned natives can still require the exported
-key and the `-c` shell override. Do not remove either compatibility mechanism while
-an agent remains pinned to a native that depends on it.
+A future native (r53) will never pass the active provider's `env_key` to model-reachable
+child processes and can read the key from the launch-selected `--auth-file` instead.
+cutex still exports the key and keeps the `-c` override for every native: **r52 and older
+agents need the exported key** (no auth-file fallback) and the override, so neither may be
+dropped while any agent can run on r52.
 
 Debug builds only: `CUTEX_DEBUG_SHARED_AGENT_BUS_TOKEN=1` in the daemon environment makes
 every launch path hand out the root token again (for debugging old adapters). Release
@@ -144,9 +144,9 @@ directional:
 - The grant names the agent, not its creator tree or project: X's children, X's project
   and its other members stay invisible to P.
 - Only agents currently in P benefit; a member that leaves P loses the grant.
-- Because X cannot list the sender, a message from P to X carries a header line (agent messaging v2):
+- Because X cannot list the sender, a message from P to X carries a header line (r208, agent messaging v2):
   `Reply: this sender is not in your agent_list; answer with agent_tell to="<sender cutex_session_id>"`
-  (the older encoding appended a line to the text). Clients see `replyOnly: true`.
+  (before r208 it was a line appended to the text). Clients see `replyOnly: true`.
 - Removing the grant (PATCH without it) cuts both directions on the next bus request.
   Alarms already set keep their target (as for links).
 - A grant whose agent is already inside P is harmless (P sees it anyway).
@@ -246,7 +246,7 @@ results and pending Director reviews are retained; finalized/superseded/aborted 
 and resolved reviews are omitted. Unknown review states remain visible rather than being hidden.
 
 
-`director_rotate` (Directors only) was removed with the legacy Task Service together with the Director seat copy and the
+`director_rotate` (Directors only) was removed in r219 together with the Director seat copy and the
 legacy `cutex-director` / `cutex-release` seats (see `docs/r219-removals.md`): the Director role comes
 only from the Agent Management project authority (`authorized_director_session`), and a
 `director_rotate` call answers `tool_removed`.
@@ -316,7 +316,7 @@ allocates, a scratch dir another session also works in) and every root of the re
 compared as before. The exempt path is part of the target capabilities digest (`targetCaps` in the
 snapshot versions), so another session starting to work in it makes an earlier review stale.
 
-Claude agents' tool switches count too (2026-10-18 acceptance). A Claude agent has no OS
+Claude agents' tool switches count too (2026-10-18, r243 acceptance). A Claude agent has no OS
 sandbox: its sandbox label only names the composer preset (完全访问 / 自动 record
 `danger-full-access`, 每次询问 `read-only`, 自动编辑 `workspace-write`), so a Claude requester with
 command execution off looked like a superset of any Codex target. Now a Claude agent whose next
@@ -386,7 +386,7 @@ Opt-in, so older callers keep the immediate answer:
 
 - Façade: env `CUTEX_MCP_APPROVAL_WAIT_SECS` (1–120). cutex writes it into the Codex
   launch's `mcp_servers.cutex.env` (Codex's own MCP tool timeout is 300 s) and passes it to
-  Claude adapters that declare `features.approvalWait` through the descriptor's
+  Claude adapters that declare `features.approvalWait` (claude-r16+) through the descriptor's
   `approvalWaitSecs`; such an adapter gives the façade the hold and a 150 s timeout to
   `service_register`, `service_update`, `agent_create`, `member_replace` (and `delegation_wait`,
   whose Bus wait is 120 s). A pinned older façade or adapter ignores it.
@@ -452,7 +452,7 @@ small projects.
 - `send` (removed 2026-10-07; use `agent_delegate` / `agent_tell`) had `delivery_mode` `after_turn | soon | passive`;
   `interrupt` is no longer offered and answers `unsupported_delivery_mode`. The description
   says replies arrive as a new turn (`[message from <name>]`) and not to poll.
-- `agent_tell {to, text, wake?}`: a note by default (`passive`, starts no turn). `wake: true` sends
+- `agent_tell {to, text, wake?}` (r208): a note by default (`passive`, starts no turn). `wake: true` sends
   `after_turn` and is allowed only where `agent_delegate` to that target would run without owner review
   (target visible in `agent_list`, agent-enabled, delegation gate not required); otherwise `wake_not_allowed`
   and nothing is sent. Loop guard: a wake back to the agent whose wake started the caller's current turn
@@ -553,7 +553,7 @@ Migration:
 ## 12. Deferred (owner is designing the ask primitive)
 
 These stay proposals; `agent_ask` / `agent_wait` / `agent_start` / `agent_tell` will
-replace `send` (the legacy Task Service tools were removed, see `docs/r219-removals.md`):
+replace `send` (the Task Service tools were removed in r219, see `docs/r219-removals.md`):
 
 - U4 (naming): done 2026-10-07 — `<object>_<verb>` without the `cutex_` prefix
   (see §5), old names
@@ -566,3 +566,13 @@ replace `send` (the legacy Task Service tools were removed, see `docs/r219-remov
 - New tools get one row in `CUTEX_TOOL_RULES`, call `clamp_or_refuse` when they launch
   agents, `may_message` when they address agents (`may_see` when they show them), and
   `ApprovalStore::gate` when they exceed the caller's envelope.
+
+## Managed Claude shell CLI
+
+A local shell command can resolve its current managed Claude Agent through
+its operating-system process ancestry, the registered adapter occurrence,
+and the private launch receipt. Windows also checks membership in the
+managed Agent's Job. An environment hint alone cannot authenticate a
+Claude shell. Existing owner-private CLI configuration and action policy
+still apply. Bash and PowerShell do not need the Agent Bus credential injected
+for the adapter's MCP subprocess.

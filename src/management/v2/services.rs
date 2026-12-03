@@ -198,6 +198,12 @@ fn parse_body<T: for<'de> serde::Deserialize<'de>>(body: &[u8]) -> ServicesResul
         .map_err(|error| ServicesError::bad_request(format!("invalid request body: {error}")))
 }
 
+// Older action callers can send fields their route has always ignored.
+#[derive(serde::Deserialize)]
+struct ActionBody {
+    reason: Option<String>,
+}
+
 fn supervisor_required() -> ServicesResult<Arc<Supervisor>> {
     crate::services::supervisor::global().ok_or_else(|| {
         ServicesError::new(
@@ -505,7 +511,7 @@ pub fn route_json(
             if request.start == Some(true)
                 && record.runtime == crate::services::ServiceRuntime::Managed
             {
-                context.supervisor()?.open_service(slug)?;
+                context.supervisor()?.open_for_view_ticket(slug)?;
             }
             let entry = record.path.as_deref().unwrap_or("/");
             let mut next = request.path.as_deref().unwrap_or(entry).to_string();
@@ -627,16 +633,20 @@ pub fn route_json(
             Ok((200, json!({ "service": context.view(slug)? })))
         }
         ("DELETE", Route::Item(slug)) => {
-            context.store.remove(slug, &Caller::Owner)?;
+            let request: ActionBody = parse_body(body)?;
+            context.store.remove_with_reason(slug, &Caller::Owner, request.reason.as_deref())?;
             context.sync();
             Ok((200, json!({ "slug": slug, "removed": true })))
         }
         ("POST", Route::Action(slug, action)) => {
+            let request: ActionBody = parse_body(body)?;
+            let reason = request.reason.as_deref();
             let value = match action {
                 Action::Archive => {
                     context.store.update(
                         slug,
                         UpdateRequest {
+                            reason: request.reason.clone(),
                             archived: Some(true),
                             hidden: Some(true),
                             ..Default::default()
@@ -650,6 +660,7 @@ pub fn route_json(
                     context.store.update(
                         slug,
                         UpdateRequest {
+                            reason: request.reason.clone(),
                             archived: Some(false),
                             hidden: Some(false),
                             ..Default::default()
@@ -659,12 +670,12 @@ pub fn route_json(
                     context.sync();
                     json!({ "service": context.view(slug)? })
                 }
-                Action::Start => json!({ "service": context.supervisor()?.start_service(slug)? }),
-                Action::Stop => json!({ "service": context.supervisor()?.stop_service(slug)? }),
+                Action::Start => json!({ "service": context.supervisor()?.start_service_with_reason(slug, reason)? }),
+                Action::Stop => json!({ "service": context.supervisor()?.stop_service_with_reason(slug, reason)? }),
                 Action::Restart => {
-                    json!({ "service": context.supervisor()?.restart_service(slug)? })
+                    json!({ "service": context.supervisor()?.restart_service_with_reason(slug, reason)? })
                 }
-                Action::Open => context.supervisor()?.open_service(slug)?,
+                Action::Open => context.supervisor()?.open_service_with_reason(slug, reason)?,
             };
             Ok((200, value))
         }
@@ -817,6 +828,41 @@ mod tests {
         drop(context);
         assert!(root.starts_with(std::env::temp_dir()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn service_action_body_keeps_empty_and_legacy_requests_valid() {
+        for body in [b"".as_slice(), b" \t", br#"{"start":true}"#] {
+            assert!(parse_body::<ActionBody>(body).unwrap().reason.is_none());
+        }
+        assert_eq!(parse_body::<ActionBody>(br#"{"reason":"go again"}"#).unwrap().reason.as_deref(), Some("go again"));
+        assert!(parse_body::<ActionBody>(br#"{"reason":42}"#).is_err());
+    }
+
+    #[test]
+    fn management_service_change_reasons_reach_the_registrant_outbox() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let store = ServiceStore::open_default().unwrap().with_port_probe(|_| true);
+        store.register(serde_json::from_value(json!({
+            "slug":"reason-test","runtime":"worker","command":["fixture"],
+            "ownerCutexSessionId":"cutex.018e0000-0000-7000-8000-0000a0000aaa"
+        })).unwrap(), &Caller::Owner).unwrap();
+        let context = ServicesContext {
+            store: store.clone(), supervisor: None, owner_check: |_| Ok(()),
+            caller: "root".into(), load_runtime_status: |_| Ok(None),
+        };
+        let path = "/v2/services/reason-test";
+        let route = parse_path(path).unwrap();
+        assert_eq!(route_json(&context, "PATCH", path, &route,
+            br#"{"displayName":"renamed","reason":"align the label"}"#).unwrap().0, 200);
+        assert!(route_json(&context, "DELETE", path, &route,
+            br#"{"reason":42}"#).is_err());
+        assert_eq!(route_json(&context, "DELETE", path, &route,
+            br#"{"reason":"gone for good"}"#).unwrap().0, 200);
+        let notices = store.load().unwrap().pending_service_notices;
+        let payload = notices[0].payload();
+        assert_eq!(payload["changes"][0]["reason"], "align the label");
+        assert_eq!(payload["changes"][1]["reason"], "gone for good");
     }
 
     #[test]

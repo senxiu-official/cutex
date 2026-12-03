@@ -43,6 +43,7 @@ pub enum CliKind {
     Dsh,
     /// r266 Kimi Code CLI (`kimi acp`; docs/development/r266-kimi-profiles.md).
     Kimi,
+    Antigravity,
 }
 
 impl Default for CliKind {
@@ -58,6 +59,7 @@ impl std::fmt::Display for CliKind {
             CliKind::Claude => write!(f, "claude"),
             CliKind::Dsh => write!(f, "dsh"),
             CliKind::Kimi => write!(f, "kimi"),
+            CliKind::Antigravity => write!(f, "antigravity"),
         }
     }
 }
@@ -70,6 +72,7 @@ impl std::str::FromStr for CliKind {
             "claude" => Ok(CliKind::Claude),
             "dsh" => Ok(CliKind::Dsh),
             "kimi" => Ok(CliKind::Kimi),
+            "antigravity" => Ok(CliKind::Antigravity),
             _ => Err(anyhow!(
                 "unknown CLI kind: {s} (expected 'codex', 'claude', 'dsh' or 'kimi')"
             )),
@@ -594,7 +597,11 @@ pub struct CodezConfig {
     /// and older ignore and drop it.
     #[serde(default, skip_serializing_if = "crate::config::artifacts::ArtifactSettings::is_default")]
     pub artifacts: crate::config::artifacts::ArtifactSettings,
-    #[serde(default, skip_serializing_if = "crate::config::browser::BrowserSettings::is_default")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config::browser::deserialize_persisted",
+        skip_serializing_if = "crate::config::browser::BrowserSettings::is_default"
+    )]
     pub browser: crate::config::browser::BrowserSettings,
     /// Workflow limits and approval (`workflows`, cutex `workflows`). Older
     /// cutex ignores and drops it.

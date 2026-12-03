@@ -1,8 +1,20 @@
-//! Owner-only formal-name mutation. The provider supplies the scope/Director
+//! Formal-name mutation for Management and an admitted PA self-rename. The provider supplies the scope/Director
 //! and holds the ordinary authority -> session lane -> session store fences.
 use super::*;
 use crate::agent_names::{NameError, NameScope, RenameCommit, RenameRequest};
 use crate::management::control_plane::HumanManagementPrincipal;
+use crate::personal_assistants::{
+    self_actions::{self, EffectIntent},
+    Store as PaStore,
+};
+
+enum NameActor<'a> {
+    Management(&'a RenameRequest),
+    PersonalAssistant {
+        store: &'a PaStore,
+        intent: &'a EffectIntent,
+    },
+}
 
 impl AgentManagementProvider {
     /// Called inside the host authority fence before a membership mutation.
@@ -41,11 +53,56 @@ impl AgentManagementProvider {
 
     pub fn rename_formal_name_for_management(
         &self,
-        _principal: &HumanManagementPrincipal,
+        principal: &HumanManagementPrincipal,
         session: &str,
         request: &RenameRequest,
     ) -> anyhow::Result<RenameCommit> {
+        self.rename_formal_name_in_project(principal, session, request, None)
+    }
+
+    /// Same ledger and authority fences as ordinary rename, with a caller's
+    /// durable project binding checked under that fence before replay/write.
+    pub fn rename_formal_name_for_management_in_project(
+        &self,
+        principal: &HumanManagementPrincipal,
+        session: &str,
+        request: &RenameRequest,
+        project: &ProjectId,
+    ) -> anyhow::Result<RenameCommit> {
+        self.rename_formal_name_in_project(principal, session, request, Some(project))
+    }
+
+    pub fn rename_personal_assistant_self_session(
+        &self,
+        store: &PaStore,
+        intent: &EffectIntent,
+    ) -> anyhow::Result<Option<RenameCommit>> {
+        let project = super::projects::self_record::coordination_project(intent)?;
+        self.rename_formal_name_as(
+            intent.target().session_id(),
+            Some(&project),
+            NameActor::PersonalAssistant { store, intent },
+        )
+    }
+
+    fn rename_formal_name_in_project(
+        &self,
+        _principal: &HumanManagementPrincipal,
+        session: &str,
+        request: &RenameRequest,
+        expected_project: Option<&ProjectId>,
+    ) -> anyhow::Result<RenameCommit> {
         request.validate_typed()?;
+        self.rename_formal_name_as(session, expected_project, NameActor::Management(request))?
+            .ok_or_else(|| AgentManagementError::InvalidStore.into())
+    }
+
+    fn rename_formal_name_as(
+        &self,
+        session: &str,
+        expected_project: Option<&ProjectId>,
+        actor: NameActor<'_>,
+    ) -> anyhow::Result<Option<RenameCommit>> {
         let id = crate::role_revision::CutexSessionId::new(session.to_owned())
             .map_err(|_| NameError::new("invalid_request", "a full session ID is required"))?;
         let _execution = super::provider::provider_execution_lock()
@@ -63,11 +120,27 @@ impl AgentManagementProvider {
             .cloned()
             .map(Ok)
             .unwrap_or_else(crate::session::store::cutex_sessions_path)?;
-        if let Some(replay) = crate::session::store::formal_name_replay_at(&path, session, request)?
-        {
-            return Ok(replay);
-        }
         let snapshot = self.store().directory_snapshot()?;
+        if let Some(expected) = expected_project {
+            let current = snapshot
+                .agents
+                .get(&id)
+                .and_then(|agent| current_project_id(&snapshot, agent));
+            if current.as_ref() != Some(expected) {
+                return Err(NameError::new(
+                    "binding_conflict",
+                    "The Personal Assistant session changed coordination project.",
+                )
+                .into());
+            }
+        }
+        if let NameActor::Management(request) = &actor {
+            if let Some(replay) =
+                crate::session::store::formal_name_replay_at(&path, session, request)?
+            {
+                return Ok(Some(replay));
+            }
+        }
         if snapshot
             .agents
             .get(&id)
@@ -106,13 +179,65 @@ impl AgentManagementProvider {
                 "a permanently retired agent cannot be renamed",
             )
         })?;
-        crate::session::store::rename_formal_name_at(
-            &path,
-            session,
-            request,
-            &scope,
-            director,
-            "human-management",
-        )
+        let commit = |request: &RenameRequest, actor: &str| {
+            crate::session::store::rename_formal_name_at(
+                &path, session, request, &scope, director, actor,
+            )
+            .map(Some)
+        };
+        match actor {
+            NameActor::Management(request) => commit(request, "human-management"),
+            NameActor::PersonalAssistant { store, intent } => {
+                self_actions::with_provider_rename(store, intent, |row, journal| {
+                    super::projects::self_record::verify_bound_session(
+                        &snapshot, row, intent, &record,
+                    )?;
+                    anyhow::ensure!(
+                        record.is_active(),
+                        AgentManagementError::Conflict("assistant_self_binding_changed")
+                    );
+                    let mut receipt = None;
+                    journal.apply(
+                        row,
+                        |step| {
+                            let current = record.formal_agent_name.as_deref().ok_or_else(|| {
+                                NameError::new(
+                                    "binding_conflict",
+                                    "The Personal Assistant has no formal name.",
+                                )
+                            })?;
+                            let actor = format!("personal-assistant:{}:{}", row.id, session);
+                            if step.should_write(current)? {
+                                let request = step.session_request(record.durable_revision());
+                                request.validate_typed()?;
+                                receipt = commit(&request, &actor)?;
+                            } else {
+                                // The journal still holds the accepted rename. Recover the
+                                // matching ledger receipt without reusing today's revision.
+                                let history = crate::session::store::formal_name_history_at(
+                                    &path, session, None, 1,
+                                )?;
+                                if let Some(event) = history.events.first().filter(|event| {
+                                    event.actor == actor
+                                        && event.scope == scope
+                                        && event.old_name == step.previous
+                                        && event.new_name == step.desired
+                                }) {
+                                    let request = step.session_request(event.previous_revision);
+                                    if request.request_id == event.request_id {
+                                        receipt = crate::session::store::formal_name_replay_at(
+                                            &path, session, &request,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )?;
+                    Ok(receipt)
+                })
+            }
+        }
     }
 }

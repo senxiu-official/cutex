@@ -1,0 +1,328 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:attention",
+  "title": "PersonalAttention",
+  "description": "Attention snapshot, mutations and summary SSE attentionChanged data (attention-state-v1).",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/snapshot"
+    },
+    {
+      "$ref": "#/$defs/read"
+    },
+    {
+      "$ref": "#/$defs/dismiss"
+    },
+    {
+      "$ref": "#/$defs/mutationResult"
+    },
+    {
+      "$ref": "#/$defs/event"
+    }
+  ],
+  "$defs": {
+    "agentId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "through": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}/[0-9a-f]{32}$"
+    },
+    "itemKey": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "need": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "title",
+        "at",
+        "itemKey"
+      ],
+      "properties": {
+        "assistantId": { "type": "string" },
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "itemKey": {
+          "$ref": "#/$defs/itemKey"
+        }
+      },
+      "additionalProperties": true
+    },
+    "latest": {
+      "type": "object",
+      "required": [
+        "turnId",
+        "status",
+        "endedAt",
+        "through"
+      ],
+      "properties": {
+        "turnId": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "completed",
+            "failed"
+          ]
+        },
+        "endedAt": {
+          "type": "string"
+        },
+        "through": {
+          "$ref": "#/$defs/through"
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent": {
+      "type": "object",
+      "required": [
+        "agentId",
+        "unreadTurns",
+        "latest",
+        "needs"
+      ],
+      "properties": {
+        "agentId": {
+          "$ref": "#/$defs/agentId"
+        },
+        "unreadTurns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "latest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/latest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastTurnStartedAt": { "type": ["string", "null"] },
+        "running": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": ["turnId", "observedAt"],
+              "properties": {
+                "turnId": { "type": "string" },
+                "observedAt": { "type": ["string", "null"] }
+              },
+              "additionalProperties": false
+            },
+            { "type": "null" }
+          ]
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/need"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "unlisted": {
+      "type": "object",
+      "required": [
+        "agentId",
+        "needs"
+      ],
+      "properties": {
+        "agentId": {
+          "$ref": "#/$defs/agentId"
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/need"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "snapshot": {
+      "type": "object",
+      "required": [
+        "instanceId",
+        "personKey",
+        "cursor",
+        "agents",
+        "unlistedNeeds",
+        "needsYouCount"
+      ],
+      "properties": {
+        "instanceId": {
+          "type": "string"
+        },
+        "personKey": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "object",
+          "required": [
+            "streamId",
+            "after"
+          ],
+          "properties": {
+            "streamId": {
+              "type": "string"
+            },
+            "after": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/agent"
+          }
+        },
+        "unlistedNeeds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unlisted"
+          }
+        },
+        "needsYouCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "read": {
+      "type": "object",
+      "required": [
+        "reads"
+      ],
+      "properties": {
+        "reads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "agentId",
+              "through"
+            ],
+            "properties": {
+              "agentId": {
+                "$ref": "#/$defs/agentId"
+              },
+              "through": {
+                "$ref": "#/$defs/through"
+              }
+            },
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 100
+        }
+      },
+      "additionalProperties": false
+    },
+    "dismiss": {
+      "type": "object",
+      "required": [
+        "items"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "agentId",
+              "itemKey"
+            ],
+            "properties": {
+              "agentId": {
+                "$ref": "#/$defs/agentId"
+              },
+              "itemKey": {
+                "$ref": "#/$defs/itemKey"
+              }
+            },
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 100
+        }
+      },
+      "additionalProperties": false
+    },
+    "mutationResult": {
+      "type": "object",
+      "required": [
+        "changed"
+      ],
+      "properties": {
+        "changed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "event": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "agentIds"
+          ],
+          "properties": {
+            "agentIds": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/agentId"
+              },
+              "minItems": 1,
+              "maxItems": 100
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "resync"
+          ],
+          "properties": {
+            "resync": {
+              "const": true
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

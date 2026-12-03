@@ -8,6 +8,8 @@
 pub(crate) mod bus_changes;
 #[path = "automatic_input_order.rs"]
 pub(crate) mod automatic_input_order;
+#[path = "ask_changes.rs"]
+pub(crate) mod ask_changes;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -129,7 +131,7 @@ pub(super) fn connection(path: &Path) -> anyhow::Result<Connection> {
     db.execute_batch(&format!("CREATE INDEX IF NOT EXISTS agent_bus_management_starts ON hot_store_rows
         (json_extract(CAST(value_json AS TEXT),'$.canonicalEnvelope.controlType'), json_extract(CAST(value_json AS TEXT),'$.canonicalEnvelope.from'),row_key) WHERE {MANAGEMENT_START_ROWS};
         CREATE INDEX IF NOT EXISTS agent_bus_settlement_outbox ON hot_store_rows(row_key) WHERE {SETTLEMENT_OUTBOX_ROWS};
-        CREATE INDEX IF NOT EXISTS agent_bus_finished_time ON hot_store_rows({FINISHED_TIME},row_key) WHERE {FINISHED_ROWS};"))?;
+        CREATE INDEX IF NOT EXISTS agent_bus_finished_time_v2 ON hot_store_rows({FINISHED_TIME},row_key) WHERE {FINISHED_ROWS};"))?;
     db.execute_batch(&format!("CREATE INDEX IF NOT EXISTS asks_pending_notice_requester ON hot_store_rows
         (json_extract(CAST(value_json AS TEXT),'$.requesterCutexSessionId'),{ASK_NOTICE_TIME},row_key) WHERE {ASK_PENDING_NOTICE};
         CREATE INDEX IF NOT EXISTS asks_pending_notice_ask ON hot_store_rows
@@ -453,6 +455,9 @@ pub fn load_or_migrate(
     validate_rows: impl Fn(&Rows) -> anyhow::Result<()>,
 ) -> anyhow::Result<LoadedRows> {
     let mut db = connection(path)?;
+    if store == "asks" {
+        ask_changes::install(&db)?;
+    }
     {
         // Metadata and rows must belong to the same committed WAL snapshot,
         // including readers which deliberately do not hold the store OS lock.
@@ -545,6 +550,18 @@ pub fn commit(path: &Path, store: &str, expected_generation: u64, changes: Vec<R
     let next = commit_rows(&tx, store, expected_generation, &changes)?;
     tx.commit()?;
     Ok(next)
+}
+
+pub(crate) fn commit_asks(
+    path: &Path, expected: u64, changes: Vec<RowChange>,
+) -> anyhow::Result<ask_changes::Position> {
+    let mut db = connection(path)?;
+    ask_changes::install(&db)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let generation = commit_rows(&tx, "asks", expected, &changes)?;
+    let position = ask_changes::position(&tx, generation)?;
+    tx.commit()?;
+    Ok(position)
 }
 
 pub(super) fn commit_rows(tx: &Connection, store: &str, expected_generation: u64, changes: &[RowChange]) -> anyhow::Result<u64> {
@@ -958,10 +975,10 @@ pub(crate) fn settlement_outbox_rows(db: &Connection) -> anyhow::Result<Rows> {
 // The shape guard also prevents SQLite dynamic words (now/subsec) from making
 // an expression index reject legacy timestamps that Rust previously skipped.
 const FINISHED_TIME: &str = "IFNULL(CASE WHEN json_extract(CAST(value_json AS TEXT),'$.updatedAt') GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][Tt]*' THEN julianday(json_extract(CAST(value_json AS TEXT),'$.updatedAt')) ELSE NULL END,-1.0e100)";
-const FINISHED_ROWS: &str = "store='agent_bus' AND collection='message' AND json_extract(CAST(value_json AS TEXT),'$.snapshot.state') IN ('delivered','inbox_accepted','quarantined','discarded','failed') AND json_extract(CAST(value_json AS TEXT),'$.settlement') IS NULL AND (json_extract(CAST(value_json AS TEXT),'$.snapshot.presentation') IS NULL OR json_extract(CAST(value_json AS TEXT),'$.snapshot.presentation.receipt') IS NOT NULL)";
+const FINISHED_ROWS: &str = "store='agent_bus' AND collection='message' AND json_extract(CAST(value_json AS TEXT),'$.snapshot.state') IN ('delivered','inbox_accepted','quarantined','discarded','failed','continuation_handoff') AND json_extract(CAST(value_json AS TEXT),'$.settlement') IS NULL AND (json_extract(CAST(value_json AS TEXT),'$.snapshot.presentation') IS NULL OR json_extract(CAST(value_json AS TEXT),'$.snapshot.presentation.receipt') IS NOT NULL)";
 
 pub(crate) fn finished_message_rows(db: &Connection, cutoff: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Rows> {
-    let index = if existing_index(db,"agent_bus_finished_time")? {" INDEXED BY agent_bus_finished_time"} else {""};
+    let index = if existing_index(db,"agent_bus_finished_time_v2")? {" INDEXED BY agent_bus_finished_time_v2"} else {""};
     let sql = format!("SELECT collection,row_key,value_json FROM hot_store_rows{index} WHERE {FINISHED_ROWS} AND {FINISHED_TIME}<=IFNULL(julianday(?1),1.0e100) ORDER BY row_key");
     let mut query = db.prepare(&sql)?;
     let rows = query.query_map([cutoff.to_rfc3339()],|row|Ok(((row.get(0)?,row.get(1)?),row.get(2)?)))?.collect::<rusqlite::Result<Rows>>()?;

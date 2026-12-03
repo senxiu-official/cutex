@@ -1035,6 +1035,8 @@ fn project_mutation_summary(request: &HumanManagementProjectMutationRequest) -> 
             "Repair Director seat (removed in r219) for Project {}",
             request.project_id
         ),
+        HumanManagementProjectMutationKind::SetDirectorUltrafast { allowed } =>
+            format!("Director Ultrafast {}", if *allowed { "enabled" } else { "disabled" }),
         HumanManagementProjectMutationKind::SetWorkspaceRoot { workspace_root } => match workspace_root {
             Some(root) => format!("Set Project {} workspace root to {}", request.project_id, root),
             None => format!("Clear Project {} workspace root", request.project_id),
@@ -3253,6 +3255,8 @@ mod tests {
             while !stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                         let request =
                             cutex::http::server::read_simple_http_request(&mut stream).unwrap();
                         let mut context =
@@ -4868,6 +4872,7 @@ mod tests {
             authority_epoch: 1,
             lifecycle: ProjectLifecycle::Active,
             project_revision: 1,
+            allow_director_ultrafast: false,
             director: Some(ProjectDirectorProjection {
                 cutex_session_id: CutexSessionId::new("cutex.director").unwrap(),
                 member: None,

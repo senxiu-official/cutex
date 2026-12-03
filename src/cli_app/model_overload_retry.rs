@@ -163,7 +163,7 @@ fn envelope(session: &str, plan: &Plan) -> Envelope {
         owner_id: session.into(),
         thread_id: plan.thread_id.clone(),
         runtime_generation: plan.runtime_generation,
-        message: Message {
+        message: Message { images:vec![],
             id: plan.message_id.clone(),
             source: Source {
                 kind: SourceKind::Service,

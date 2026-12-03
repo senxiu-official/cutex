@@ -189,15 +189,15 @@ fn synchronize_ids_with_freeze(
             if let Err(e)=repository.record_projection_blocked(&binding.owner_id,&id,&blocker) {report.errors.push(format!("{e:#}"));}
             report.skip(repository,&binding.owner_id,&id,"earlierInput",Some(format!("waiting for {blocker}")));continue;
         }
-        let prepared=(||->anyhow::Result<Option<Envelope>> {
+        let prepared=(||->anyhow::Result<_> {
             if crate::management::v2::input_disposal::requested(&binding.owner_id,&id)? {return Ok(None);}
             let meta=repository.message_meta(&id)?;
             let envelope=super::bus_bridge::owner_carry_envelope(&message,binding,meta.as_ref(),None)?;
             ensure!(envelope.owner_id==binding.owner_id && envelope.thread_id==binding.thread_id
                 && envelope.runtime_generation==binding.runtime_generation && envelope.message.delivery==Delivery::Passive,"passive note binding or delivery changed");
-            Ok(Some(envelope))
+            Ok(Some((envelope, meta)))
         })();
-        let envelope = match prepared {
+        let (envelope, meta) = match prepared {
             Ok(None)=>continue,
             Ok(Some(envelope))=>envelope,
             Err(error)=>{
@@ -210,6 +210,17 @@ fn synchronize_ids_with_freeze(
         let size=match serde_json::to_vec(&envelope) {Ok(v)=>v.len(),Err(e)=>{report.skip(repository,&binding.owner_id,&id,"projection",Some(e.to_string()));continue;}};
         if size>budget.bytes.min(MAX_TRANSPORT_BYTES).saturating_sub(bytes) {
             bytes=budget.bytes.min(MAX_TRANSPORT_BYTES);report.skip(repository,&binding.owner_id,&id,"nextBoundaryBudget",None);continue;
+        }
+        let authorization = crate::agent_bus::contact_delivery::admit(&message, meta.as_ref());
+        if let Err(error) = authorization {
+            match super::bus_bridge::quarantine_revoked_contact(repository, &binding.owner_id, &message, &error) {
+                Ok(true) => continue,
+                Err(failure) => report.errors.push(format!("{id}: {failure:#}")),
+                Ok(false) => {}
+            }
+            fence.failed(&message);
+            report.skip(repository, &binding.owner_id, &id, "projection", Some(format!("{error:#}")));
+            continue;
         }
         bytes+=size;
         // This original projection is now valid. Do not let a former FIFO
@@ -251,7 +262,7 @@ fn synchronize_ids_with_freeze(
 mod tests {
     use super::*;
     use serde_json::json;
-    use crate::management::v2::agent_bus_state::AgentBusQueuedMessage;
+    use crate::management::v2::agent_bus_state::{AgentBusMessageMeta, AgentBusQueuedMessage};
 
     struct Fixture { root:std::path::PathBuf, repository:AgentBusMessageRepository, binding:ExternalInputBinding }
     impl Fixture {
@@ -264,15 +275,23 @@ mod tests {
             self.note_from(id,"cutex.private-sender",false,&format!("NOTE {id} @literal-path"));
         }
         fn note_from(&self,id:&str,sender:&str,bad:bool,content:&str) {
+            self.note_with_meta(id, sender, bad, content, None);
+        }
+        fn note_with_meta(&self,id:&str,sender:&str,bad:bool,content:&str, meta: Option<AgentBusMessageMeta>) {
             let message=serde_json::from_value(json!({"id":id,"kind":"message","to":"private-runtime",
                 "from":if bad {"AgentManagementSystem"} else {sender},
                 "controlType":if bad {Some("cutex.agent_management.notice.v1")} else {None},
                 "fromCutexSessionId":sender,"toCutexSessionId":self.binding.owner_id,"content":content,
                 "deliveryMode":"passive","triggerTurn":false,"createdAtEpochSecs":1,"senderKind":"agent"})).unwrap();
-            self.repository.record_queued_isolated(AgentBusQueuedMessage {owner_cutex_session_id:sender.into(),message_id:id.into(),
+            let queued = AgentBusQueuedMessage {owner_cutex_session_id:sender.into(),message_id:id.into(),
                 from_cutex_session_id:Some(sender.into()),to_cutex_session_id:self.binding.owner_id.clone(),from_runtime_agent_id:None,
                 to_runtime_agent_id:Some("private-runtime".into()),delivery_mode:"passive".into(),content:content.into(),
-                queued_at:chrono::Utc::now(),canonical_envelope:message,semantic_sha256:"a".repeat(64)}).unwrap();
+                queued_at:chrono::Utc::now(),canonical_envelope:message,semantic_sha256:"a".repeat(64)};
+            if let Some(meta) = meta {
+                self.repository.record_queued_with_meta(queued, meta).unwrap();
+            } else {
+                self.repository.record_queued_isolated(queued).unwrap();
+            }
         }
         fn accepted(envelope:&Envelope) -> Status {
             serde_json::from_value(json!({"messageId":envelope.message.id,"semanticSha256":envelope.semantic_sha256,
@@ -280,6 +299,30 @@ mod tests {
         }
     }
     impl Drop for Fixture {fn drop(&mut self) {let _=std::fs::remove_dir_all(&self.root);}}
+
+    #[test]
+    fn grant_contact_revocation_does_not_block_the_next_note_from_the_same_sender() {
+        let _home = crate::config::paths::test_home_env_lock();
+        let f = Fixture::new();
+        let mut meta = AgentBusMessageMeta::default();
+        meta.facts.mention_grant_contact = true;
+        f.note_with_meta("revoked", "cutex.private-sender", false, "withheld body", Some(meta));
+        f.note("unrelated");
+        let report = synchronize(&f.repository, &f.binding, |envelope| {
+            assert_eq!(envelope.message.id, "unrelated");
+            Ok(Fixture::accepted(envelope))
+        });
+        assert_eq!(report.admitted, ["unrelated"]);
+        let revoked = f.repository.snapshot_by_message_id("revoked").unwrap().unwrap();
+        assert_eq!(revoked.state, "quarantined");
+        assert_eq!(revoked.error.unwrap()["code"], "grantRevoked");
+        assert!(revoked.external_input.is_none());
+        let accepted = f.repository.canonical_message("unrelated").unwrap();
+        assert!(!super::super::bus_bridge::quarantine_revoked_contact(
+            &f.repository, &f.binding.owner_id, &accepted,
+            &super::super::bus_bridge::grant_revoked_delivery_error(),
+        ).unwrap(), "native acceptance retains custody after a denial");
+    }
 
     #[test]
     fn passive_barrier_admits_durable_notes_without_a_live_bus_queue_before_every_trigger() {

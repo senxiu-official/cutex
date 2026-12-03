@@ -30,7 +30,7 @@ impl cutex::asks::scheduler::AskRuntime for SteerStartRuntime<'_> {
         }
     }
     fn interrupt_keep_gate(&self,_:&str,_:&str)->anyhow::Result<()>{panic!("no interrupt")}
-    fn resume_gate(&self,_:&str)->anyhow::Result<()>{panic!("no resume")}
+    fn resume_gate(&self, _: &str, _: &str) -> bool {panic!("no resume")}
     fn read_turn(&self,_:&str,_:&str)->Option<Value>{panic!("no terminal history fallback")}
     fn respond_question(&self,_:&str,_:u64,_:&str,_:&Value,_:cutex::asks::scheduler::QuestionResponse<'_>)->cutex::asks::scheduler::RespondOutcome {panic!("no question")}
 }

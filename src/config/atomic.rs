@@ -42,6 +42,10 @@ pub fn write_private_bytes_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()
         .with_context(|| format!("Failed to write private file: {}", path.display()))
 }
 
+pub(crate) fn copy_private_file_atomic(path: &Path, source: &mut fs::File) -> anyhow::Result<()> {
+    write_atomic(path, true, |file| io::copy(source, file).map(|_| ()))
+}
+
 pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     write_bytes_atomic_with_privacy(path, data, false)
 }
@@ -50,6 +54,14 @@ fn write_bytes_atomic_with_privacy(
     path: &Path,
     data: &[u8],
     owner_only: bool,
+) -> anyhow::Result<()> {
+    write_atomic(path, owner_only, |file| file.write_all(data))
+}
+
+fn write_atomic(
+    path: &Path,
+    owner_only: bool,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> anyhow::Result<()> {
     #[cfg(not(any(unix, windows)))]
     let _ = owner_only;
@@ -98,7 +110,7 @@ fn write_bytes_atomic_with_privacy(
             .with_context(|| format!("Failed to create temp file: {}", tmp_path.display()))?;
         #[cfg(test)]
         test_hook::stage(test_hook::Stage::Created, &tmp_path);
-        file.write_all(data)
+        write(&mut file)
             .with_context(|| format!("Failed to write temp file: {}", tmp_path.display()))?;
         file.sync_all()
             .with_context(|| format!("Failed to sync temp file: {}", tmp_path.display()))?;

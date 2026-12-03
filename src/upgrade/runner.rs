@@ -212,7 +212,7 @@ fn host_dependent(feature: &str) -> bool {
     HOST_DEPENDENT_CAPABILITIES.contains(&feature)
 }
 
-fn verify(plan: &Plan, before: &Snapshot, host: &dyn Host, expect_online: &BTreeSet<String>) -> Result<(), String> {
+fn verify(plan: &Plan, before: &Snapshot, host: &dyn Host, expect_online: &BTreeSet<String>) -> Result<Snapshot, String> {
     let deadline = host.now() + online_converge(expect_online.len());
     loop {
         let after = host.snapshot().map_err(|e| format!("snapshot after start: {e:#}"))?;
@@ -244,7 +244,7 @@ fn verify(plan: &Plan, before: &Snapshot, host: &dyn Host, expect_online: &BTree
         let offline: Vec<&String> = expect_online.difference(&after.online).collect();
         let only_online = problems.is_empty() && !offline.is_empty();
         if problems.is_empty() && offline.is_empty() {
-            return Ok(());
+            return Ok(after);
         }
         if !only_online || host.now() >= deadline {
             if !offline.is_empty() {
@@ -381,6 +381,9 @@ pub fn apply(run: &mut Run, plan: &Plan, host: &dyn Host) {
             }
         }
     };
+    if before.runs_release(&from) {
+        run.extra.insert("fromCapabilities".into(), serde_json::json!(before.features));
+    }
     let expect_online: BTreeSet<String> = before.online.clone();
     // stop
     run.enter(Phase::Stopping, None);
@@ -470,7 +473,8 @@ pub fn apply(run: &mut Run, plan: &Plan, host: &dyn Host) {
     run.enter(Phase::Verifying, None);
     host.record(run);
     match verify(plan, &before, host, &expect_online) {
-        Ok(()) => {
+        Ok(after) => {
+            run.extra.insert("toCapabilities".into(), serde_json::json!(after.features));
             let mut detail = format!("{from} → {}", plan.to_release);
             for note in &component_notes {
                 detail.push_str("; ");
@@ -569,6 +573,7 @@ pub fn rollback(run: &mut Run, plan: &Plan, host: &dyn Host) {
     host.record(run);
     match host.snapshot() {
         Ok(snapshot) if snapshot.runs_release(&plan.to_release) => {
+            run.extra.insert("toCapabilities".into(), serde_json::json!(snapshot.features));
             run.enter(Phase::Committed, Some(format!("rolled back to {}", plan.to_release)));
             host.record(run);
         }
@@ -611,6 +616,7 @@ pub(crate) mod fake {
         /// Exercise production store preparation without controlling real services.
         pub prepare_stores: Option<Box<dyn Fn(&Path, &str) -> anyhow::Result<Vec<String>>>>,
         pub rollback_guard: Option<Box<dyn Fn(&str) -> anyhow::Result<()>>>,
+        pub swap_layout: Option<crate::upgrade::layout::Layout>,
     }
 
     impl FakeHost {
@@ -635,6 +641,7 @@ pub(crate) mod fake {
                 drop_on_swap: RefCell::new(Vec::new()),
                 prepare_stores: None,
                 rollback_guard: None,
+                swap_layout: None,
             }
         }
         fn step(&self, name: &'static str) -> anyhow::Result<()> {
@@ -722,6 +729,9 @@ pub(crate) mod fake {
                 for f in self.drop_on_swap.borrow().iter() {
                     self.features.borrow_mut().remove(f);
                 }
+            }
+            if let Some(layout) = &self.swap_layout {
+                crate::upgrade::swap::activate(layout, release)?;
             }
             Ok(self.running.replace(release.to_string()))
         }

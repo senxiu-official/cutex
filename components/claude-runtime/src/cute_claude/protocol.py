@@ -136,7 +136,7 @@ class Server:
         engine.metrics = RuntimeMetrics(engine)
         self.r8 = R8Protocol(self)
         self.skills = ManagedSkills(settings)
-        self.external_inputs = ExternalInputService(self)
+        self.external_inputs = engine.external_inputs = ExternalInputService(self)
         self.busy_delivery = engine.busy_delivery = BusyDelivery(self)
         self.safety_grants = engine.safety_grants = SafetyGrants(self)
         self.side_chats = engine.side_chats = SideChats(self)
@@ -276,6 +276,7 @@ class Server:
         features = dict(FEATURES["features"])
         features['externalInput'] = bool(self.settings.external_owner_id is not None
                                          and self.settings.external_runtime_generation is not None)
+        features.pop('externalInputImagesSidecar', None)  # Package support is distinct from the bound runtime capability.
         if self.settings.backend != "subscription":
             native = {"imageInput", "reasoning", "commandItems", "fileChangeItems", "turnDiff", "approvals",
                       "userInputRequests", "userInputOptions", "agentTurnQuestions", "planMode", "planChecklist", "compact", "effort", "rateLimits",
@@ -855,6 +856,7 @@ class Server:
             require(isinstance(metadata, dict), "metadata must be an object")
             require(not {'automaticInputOrder', 'automaticNoteBatch', 'automaticBatchMember',
                          'automaticNoteStartOnly'} & metadata.keys(), "automatic batch metadata is reserved")
+            require('externalAttachmentUnavailable' not in metadata, "attachment status metadata is reserved")
             require(len(dump(metadata).encode()) <= 8192, "metadata too large")
             payload = {"source": source, "eventType": text(params.get("eventType", "message"), "eventType", limit=256),
                        "text": text(params.get("text"), "text"), "metadata": metadata}

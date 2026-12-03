@@ -30,7 +30,7 @@ struct Fixture {
     _setup_listener: TcpListener,
 }
 impl Fixture {
-    fn new(port: u16) -> Self {
+    fn new(port: Option<u16>) -> Self {
         let root = crate::config::paths::home_dir()
             .unwrap()
             .join(format!("relay-view-{}", uuid::Uuid::new_v4()));
@@ -75,7 +75,7 @@ impl Fixture {
             .register(
                 RegisterRequest {
                     slug: "demo".into(),
-                    port: Some(port),
+                    port,
                     ..Default::default()
                 },
                 &Caller::Owner,
@@ -189,7 +189,7 @@ fn head(socket: &mut TcpStream) -> String {
 #[test]
 fn grants_bind_every_authority_and_expire_and_cannot_replay() {
     let _lock = crate::config::paths::test_home_env_lock();
-    let f = Fixture::new(39487);
+    let f = Fixture::new(None);
     let binding = f.policy().binding;
     for field in 0..8 {
         let ticket = issue(binding.clone()).unwrap()["ticket"]
@@ -245,7 +245,7 @@ fn grants_bind_every_authority_and_expire_and_cannot_replay() {
 #[test]
 fn service_authorization_rejects_scope_identity_origin_and_reserved_paths() {
     let _lock = crate::config::paths::test_home_env_lock();
-    let f = Fixture::new(39487);
+    let f = Fixture::new(None);
     let policy = f.policy();
     for raw in [
         "GET / HTTP/1.1\r\nHost: other.localhost:40123\r\n\r\n",
@@ -283,7 +283,7 @@ fn service_authorization_rejects_scope_identity_origin_and_reserved_paths() {
 fn service_http_streams_and_sanitizes_cookies_csp_and_headers() {
     let _lock = crate::config::paths::test_home_env_lock();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-    let f = Fixture::new(upstream.local_addr().unwrap().port());
+    let f = Fixture::new(Some(upstream.local_addr().unwrap().port()));
     let backend = std::thread::spawn(move || {
         let (mut s, _) = upstream.accept().unwrap();
         let h = head(&mut s);
@@ -317,7 +317,7 @@ fn service_websocket_binary_stream_uses_the_same_authorization() {
     use tungstenite::client::IntoClientRequest;
     let _lock = crate::config::paths::test_home_env_lock();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-    let f = Fixture::new(upstream.local_addr().unwrap().port());
+    let f = Fixture::new(Some(upstream.local_addr().unwrap().port()));
     let backend = std::thread::spawn(move || {
         let (s, _) = upstream.accept().unwrap();
         let mut ws = tungstenite::accept(s).unwrap();
@@ -349,7 +349,7 @@ fn existing_sse_channel_closes_on_certificate_token_scope_binding_and_service_re
     let _lock = crate::config::paths::test_home_env_lock();
     for revoke in 0..5 {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-        let f = Fixture::new(upstream.local_addr().unwrap().port());
+        let f = Fixture::new(Some(upstream.local_addr().unwrap().port()));
         let backend = std::thread::spawn(move || {
             let (mut s, _) = upstream.accept().unwrap();
             s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
@@ -471,7 +471,7 @@ fn round2_csp_list_cookie_attributes_and_egress_hints_are_closed() {
 }
 #[test]
 fn round2_service_cannot_register_management_or_bus_targets() {
-    let _lock=crate::config::paths::test_home_env_lock();let f=Fixture::new(39487);
+    let _lock=crate::config::paths::test_home_env_lock();let f=Fixture::new(None);
     for port in [24270,24260] {
         assert!(f.services.register(RegisterRequest{slug:format!("control-{port}"),port:Some(port),..Default::default()},&Caller::Owner).is_err(),"control target {port} must be refused before any connection");
     }

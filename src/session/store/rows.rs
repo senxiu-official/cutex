@@ -29,6 +29,7 @@ pub(crate) use super::sqlite::FormalName as FormalNameReceipts;
 pub(crate) use super::sqlite::HumanAdoption as HumanAdoptionReceipts;
 pub(crate) use super::sqlite::LaunchTombstone as ExplicitLaunchTombstones;
 pub(crate) use super::sqlite::NativeStop as NativeStopReceipts;
+pub(crate) use super::sqlite::PaSelfEffect as PaSelfEffectReceipts;
 pub(crate) use super::sqlite::QuickChatPromotion as QuickChatPromotionReceipts;
 
 /// The store as seen by one row-level writer: the committed snapshot at
@@ -160,6 +161,7 @@ impl<'a> SessionRows<'a> {
                 && store.human_adoption_receipts.is_empty()
                 && store.agent_archive_receipts.is_empty()
                 && store.formal_name_receipts.is_empty()
+                && store.pa_self_effect_receipts.is_empty()
                 && store.explicit_launch_tombstones.is_empty(),
             "a sessions-only copy cannot carry receipts; use insert_receipt"
         );

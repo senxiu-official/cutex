@@ -60,6 +60,7 @@ struct LiveCode {
     /// `None` = owner, as before).
     user: Option<String>,
     scope: DeviceScope,
+    owner_peer_epoch: Option<(String, uuid::Uuid)>,
     expires: Instant,
     /// r290 P10 (b): issued while the host-wide lock was on (the owner's
     /// override): a later host-wide lock never voids it; the per-source
@@ -88,6 +89,7 @@ pub struct Redeemed {
     /// `None` = owner.
     pub user: Option<String>,
     pub scope: DeviceScope,
+    pub(crate) owner_peer_epoch: Option<(String, uuid::Uuid)>,
 }
 
 fn pairs_owner(user: Option<&str>) -> bool {
@@ -211,6 +213,23 @@ impl PairingState {
         scope: DeviceScope,
         now: Instant,
     ) -> Option<IssuedCode> {
+        self.issue_bound(label, user, scope, None, now)
+    }
+
+    /// Full Management owner enrollment for a direct same-owner peer.
+    /// Retain the epoch locally with the one-use invitation until redemption.
+    pub(crate) fn issue_owner_peer(&self, label: Option<String>, peer_id: &str, now: Instant) -> Option<IssuedCode> {
+        self.issue_bound(label, Some(crate::management::users::OWNER.into()), DeviceScope::Full, Some((peer_id.to_owned(), uuid::Uuid::new_v4())), now)
+    }
+
+    fn issue_bound(
+        &self,
+        label: Option<String>,
+        user: Option<String>,
+        scope: DeviceScope,
+        owner_peer_epoch: Option<(String, uuid::Uuid)>,
+        now: Instant,
+    ) -> Option<IssuedCode> {
         let ttl = if pairs_owner(user.as_deref()) { OWNER_CODE_TTL } else { CODE_TTL };
         let mut inner = self.lock();
         inner.codes.retain(|code| code.expires > now);
@@ -231,6 +250,7 @@ impl PairingState {
             label: label.clone(),
             user,
             scope,
+            owner_peer_epoch,
             expires: now + ttl,
             lock_override,
         });
@@ -325,7 +345,7 @@ impl PairingState {
         match matched {
             Some(index) => {
                 let live = inner.codes.remove(index);
-                Ok(Redeemed { label: live.label, user: live.user, scope: live.scope })
+                Ok(Redeemed { label: live.label, user: live.user, scope: live.scope, owner_peer_epoch: live.owner_peer_epoch })
             }
             None => {
                 inner.failures.push((now, source));
@@ -574,7 +594,7 @@ pub(crate) fn handle_pair_with(
         }
     };
     let source = stream.peer_addr().ok().map(|addr| addr.ip());
-    let Redeemed { label, user, scope } = match state.redeem_code(&body.code, source, Instant::now()) {
+    let Redeemed { label, user, scope, .. } = match state.redeem_code(&body.code, source, Instant::now()) {
         Ok(redeemed) => redeemed,
         Err(PairError::InvalidCode) => {
             return error(
@@ -706,6 +726,25 @@ mod tests {
     }
 
     #[test]
+    fn owner_pair_invites_bind_one_instance_and_rotate_the_epoch() {
+        let state = PairingState::new();
+        let now = Instant::now();
+        let id = "ci-11111111111111111111111111111111";
+        let ordinary = state.issue_for(None, Some(crate::management::users::OWNER.into()), now).unwrap();
+        assert!(state.redeem_code(&ordinary.code, ip(1), now).unwrap().owner_peer_epoch.is_none());
+        let mut epochs = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let code = state.issue_owner_peer(None, id, now).unwrap().code;
+            let redeemed = state.redeem_code(&code, ip(1), now).unwrap();
+            assert_eq!(redeemed.user.as_deref(), Some(crate::management::users::OWNER));
+            let (bound, epoch) = redeemed.owner_peer_epoch.unwrap();
+            assert_eq!(bound, id);
+            assert!(epochs.insert(epoch));
+            assert_eq!(state.redeem_code(&code, ip(1), now), Err(PairError::InvalidCode));
+        }
+    }
+
+    #[test]
     fn a_code_carries_the_user_its_redeemer_is_bound_to() {
         let state = PairingState::new();
         let now = Instant::now();
@@ -766,7 +805,7 @@ mod tests {
             let owner = state.issue_scoped(None, user.clone(), DeviceScope::Chat, now).unwrap();
             assert_eq!(
                 state.redeem_code(&owner.code, ip(1), now + OWNER_CODE_TTL - Duration::from_secs(1)),
-                Ok(Redeemed { label: None, user, scope: DeviceScope::Chat })
+                Ok(Redeemed { label: None, user, scope: DeviceScope::Chat, owner_peer_epoch: None })
             );
             assert_eq!(state.redeem(&owner.code, ip(1), now), Err(PairError::InvalidCode));
         }

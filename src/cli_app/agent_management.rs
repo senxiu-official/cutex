@@ -32,7 +32,7 @@ use cutex::session::model::{
     CutexSessionRuntimeBackend,
 };
 use cutex::session::service::{
-    adopt_cutex_session, coding_registration_from_cutex_session_record,
+    coding_registration_from_cutex_session_record,
     cutex_session_key_for_user_id_including_retired, cutex_session_launch_cwd,
     persist_cutex_session_store_and_im_record, CutexSessionAdoptOptions, CutexSessionEnsureSeed,
 };
@@ -178,7 +178,25 @@ pub(crate) fn handle_agent_management(
     invocation: AgentManagementInvocation,
     request: AgentManagementRequest,
 ) -> anyhow::Result<serde_json::Value> {
-    Ok(execute_agent_management(state, invocation, request, None))
+    Ok(execute_agent_management(state, invocation, request, None, None))
+}
+
+pub(crate) fn handle_personal_assistant_project_helper(
+    state: &std::sync::Arc<std::sync::Mutex<cutex::agent_bus::store::AgentBusState>>,
+    caller: &cutex::personal_assistants::project_admin::VerifiedCaller,
+    request: &cutex::personal_assistants::project_admin::Request,
+) -> anyhow::Result<serde_json::Value> {
+    let store = cutex::personal_assistants::Store::open_default()?;
+    let provider = super::management_context::management_agent_provider()?
+        .with_phase_observer(std::sync::Arc::new(ManagementPhasePublisher));
+    let lifecycle = CutexAgentLifecycle { state: std::sync::Arc::clone(state) };
+    let execute = || provider.execute_project_helper(&store,caller,request,&lifecycle,
+        &mut management_archive::StoppingArchiveRuntime);
+    if matches!(request.operation, cutex::personal_assistants::project_admin::Operation::CreateHelper { .. }) {
+        execute()
+    } else {
+        cutex::agent_management::with_archive_fence_first(None,execute)
+    }
 }
 
 /// Internal root-authenticated scheduler request. The persisted delegation is
@@ -210,7 +228,7 @@ pub(crate) fn handle_automatic_managed_online(
         caller_runtime_agent_id: "internal-asks-scheduler".into(),
     };
     let _model_scope = cutex::profiles::model_check::RequestScope::enter(false);
-    let response = execute_agent_management(state, invocation, request, Some(context.clone()));
+    let response = execute_agent_management(state, invocation, request, Some(context.clone()), None);
     // The execution finished even if the management HTTP client disappeared.
     // Presence was refreshed by the shared path before releasing the slot.
     cutex::asks::store::AskStore::open_default()?.with_state(|asks| {
@@ -229,11 +247,29 @@ pub(crate) fn handle_automatic_managed_online(
     Ok(response)
 }
 
+pub(crate) fn handle_pa_director_runtime(
+    state: &std::sync::Arc<std::sync::Mutex<cutex::agent_bus::store::AgentBusState>>,
+    authority: cutex::personal_assistants::director_runtime::Authorization,
+) -> anyhow::Result<serde_json::Value> {
+    let invocation = authority.invocation().clone();
+    let request = authority.core_request()?;
+    let _model_scope = cutex::profiles::model_check::RequestScope::enter(false);
+    if let cutex::agent_management::AgentOperation::Online { cutex_session_id, .. }
+        | cutex::agent_management::AgentOperation::Restart { cutex_session_id, .. } = &request.operation
+    {
+        if let Err(detail) = cutex::profiles::model_check::check_runtime_start(cutex_session_id.as_str(), false) {
+            return Ok(serde_json::json!({"outcome":{"status":"no_write","code":"invalid_model","detail":detail}}));
+        }
+    }
+    Ok(execute_agent_management(state, invocation, request, None, Some(authority)))
+}
+
 fn execute_agent_management(
     state: &std::sync::Arc<std::sync::Mutex<cutex::agent_bus::store::AgentBusState>>,
     invocation: AgentManagementInvocation,
     request: AgentManagementRequest,
     automatic: Option<cutex::agent_management::AutomaticManagedOnline>,
+    pa_director: Option<cutex::personal_assistants::director_runtime::Authorization>,
 ) -> serde_json::Value {
     let started = std::time::Instant::now();
     super::agent_start_message::clear_effort_fallback();
@@ -245,6 +281,10 @@ fn execute_agent_management(
             let provider = provider.with_phase_observer(publisher.clone());
             let provider = match automatic {
                 Some(context) => provider.with_automatic_online(context),
+                None => provider,
+            };
+            let provider = match pa_director {
+                Some(authority) => provider.with_pa_director_runtime(authority),
                 None => provider,
             };
             let response = provider.execute(
@@ -823,6 +863,86 @@ struct CutexAgentLifecycle {
 }
 
 impl CutexAgentLifecycle {
+    fn configure_adopted_session(
+        &self,
+        cutex_session_id: &CutexSessionId,
+        native_session_id: &str,
+        spec: &ManagedAgentSpec,
+        owner_approved_workspace: bool,
+    ) -> Result<(), LifecycleFailure> {
+        let mut store =
+            load_cutex_session_store().map_err(definite("session_store_unavailable"))?;
+        let before = store.clone();
+        let key =
+            cutex_session_key_for_user_id_including_retired(&store, cutex_session_id.as_str())
+                .ok_or_else(|| {
+                    LifecycleFailure::definite("session_not_found", "adopted Agent missing")
+                })?;
+        let record = store.sessions.get_mut(&key).ok_or_else(|| {
+            LifecycleFailure::definite("session_not_found", "adopted Agent disappeared")
+        })?;
+        if cutex::agent_management::agent_execution_blocked(&record) || record.app_server_thread_id() != Some(native_session_id) {
+            return Err(LifecycleFailure::definite(
+                "session_identity_conflict",
+                "adopted Agent does not bind the captured native session",
+            ));
+        }
+        record.thread_name = Some(spec.name.clone());
+        record.display_name_hint = Some(spec.name.clone());
+        if record.formal_agent_name.is_none() {
+            record.formal_agent_name = Some(spec.name.clone());
+        }
+        record.memory_injection = spec.memory_injection;
+        record.managed_cwd = Some(spec.cwd.clone());
+        record.profile = spec.profile.clone();
+        record.runtime_backend = if record.claude_session.is_some() {
+            CutexSessionRuntimeBackend::ClaudeSubscription
+        } else if record.explicit_launch.is_some() {
+            // Adoption installs a native host contract even for a legacy create
+            // specification. Do not put its migrated record back on cute-alden.
+            CutexSessionRuntimeBackend::Host
+        } else {
+            parse_cutex_session_runtime_backend(&spec.runtime_backend)
+                .map_err(definite("invalid_runtime_backend"))?
+        };
+        record.agent_enabled = true;
+        record.agent_groups = spec.groups.clone();
+        record.registration_class = AgentRegistrationClass::Persistent;
+        // `expose_to_im` is retired (`im-exposure-retired`): always set, so
+        // older binaries list the agent after a rollback too.
+        record.exposed_to_backend = true;
+        record.quick_action = if spec.pin {
+            CutexSessionQuickActionMode::Pinned
+        } else {
+            CutexSessionQuickActionMode::Auto
+        };
+        record.permission_defaults = Some(spec.permissions.clone());
+        record.approval_policy = Some(spec.approval_policy.clone());
+        record.sandbox_mode = Some(spec.sandbox_mode.clone());
+        record.model_defaults = Some(spec.model.clone());
+        record.reasoning_defaults = Some(spec.reasoning.clone());
+        if record.runtime_backend == CutexSessionRuntimeBackend::Host && record.reasoning_resolution.is_none() {
+            match cutex::launch::stock::local_bootstrap_configuration(spec) {
+                Ok(configuration) => record.reasoning_resolution = configuration.reasoning_resolution,
+                Err(error) if cutex::asks::pause_admission::is_deferred(&error) => {
+                    return Err(definite("admission_busy")(error));
+                }
+                Err(_) => {}
+            }
+        }
+        if owner_approved_workspace {
+            cutex::agent_management::creator_paths::owner_reapprove(record)
+                .map_err(definite("project_workspace_changed"))?;
+        }
+        record
+            .bump_durable_revision()
+            .map_err(definite("session_revision_failed"))?;
+        record.updated_at = chrono::Utc::now().to_rfc3339();
+        cutex::session::store::save_cutex_session_record(&before, &store, &key)
+            .and_then(|_| cutex::session::im_bridge::persist_cutex_session_im_record(&store, &key))
+            .map_err(unknown("session_configuration_persistence_unknown"))
+    }
+
     fn historical_runtime_occurrence(
         &self,
         cutex_session_id: &CutexSessionId,
@@ -1479,7 +1599,7 @@ impl AgentLifecycle for CutexAgentLifecycle {
         let mut store =
             load_cutex_session_store().map_err(definite("session_store_unavailable"))?;
         let before = store.clone();
-        let outcome = adopt_cutex_session(
+        let outcome = cutex::session::service::adopt_cutex_session_for_lifecycle(
             &mut store,
             native_session_id,
             CutexSessionEnsureSeed {
@@ -1515,69 +1635,7 @@ impl AgentLifecycle for CutexAgentLifecycle {
         native_session_id: &str,
         spec: &ManagedAgentSpec,
     ) -> Result<(), LifecycleFailure> {
-        let mut store =
-            load_cutex_session_store().map_err(definite("session_store_unavailable"))?;
-        let before = store.clone();
-        let key =
-            cutex_session_key_for_user_id_including_retired(&store, cutex_session_id.as_str())
-                .ok_or_else(|| {
-                    LifecycleFailure::definite("session_not_found", "adopted Agent missing")
-                })?;
-        let record = store.sessions.get_mut(&key).ok_or_else(|| {
-            LifecycleFailure::definite("session_not_found", "adopted Agent disappeared")
-        })?;
-        if cutex::agent_management::agent_execution_blocked(&record) || record.app_server_thread_id() != Some(native_session_id) {
-            return Err(LifecycleFailure::definite(
-                "session_identity_conflict",
-                "adopted Agent does not bind the captured native session",
-            ));
-        }
-        record.thread_name = Some(spec.name.clone());
-        record.display_name_hint = Some(spec.name.clone());
-        if record.formal_agent_name.is_none() {
-            record.formal_agent_name = Some(spec.name.clone());
-        }
-        record.memory_injection = spec.memory_injection;
-        record.managed_cwd = Some(spec.cwd.clone());
-        record.profile = spec.profile.clone();
-        record.runtime_backend = if record.claude_session.is_some() {
-            CutexSessionRuntimeBackend::ClaudeSubscription
-        } else if record.explicit_launch.is_some() {
-            // Adoption installs a native host contract even for a legacy create
-            // specification. Do not put its migrated record back on cute-alden.
-            CutexSessionRuntimeBackend::Host
-        } else {
-            parse_cutex_session_runtime_backend(&spec.runtime_backend)
-                .map_err(definite("invalid_runtime_backend"))?
-        };
-        record.agent_enabled = true;
-        record.agent_groups = spec.groups.clone();
-        record.registration_class = AgentRegistrationClass::Persistent;
-        // `expose_to_im` is retired (`im-exposure-retired`): always set, so
-        // older binaries list the agent after a rollback too.
-        record.exposed_to_backend = true;
-        record.quick_action = if spec.pin {
-            CutexSessionQuickActionMode::Pinned
-        } else {
-            CutexSessionQuickActionMode::Auto
-        };
-        record.permission_defaults = Some(spec.permissions.clone());
-        record.approval_policy = Some(spec.approval_policy.clone());
-        record.sandbox_mode = Some(spec.sandbox_mode.clone());
-        record.model_defaults = Some(spec.model.clone());
-        record.reasoning_defaults = Some(spec.reasoning.clone());
-        if record.runtime_backend == CutexSessionRuntimeBackend::Host && record.reasoning_resolution.is_none() {
-            if let Ok(configuration) = cutex::launch::stock::local_bootstrap_configuration(spec) {
-                record.reasoning_resolution = configuration.reasoning_resolution;
-            }
-        }
-        record
-            .bump_durable_revision()
-            .map_err(definite("session_revision_failed"))?;
-        record.updated_at = chrono::Utc::now().to_rfc3339();
-        cutex::session::store::save_cutex_session_record(&before, &store, &key)
-            .and_then(|_| cutex::session::im_bridge::persist_cutex_session_im_record(&store, &key))
-            .map_err(unknown("session_configuration_persistence_unknown"))
+        self.configure_adopted_session(cutex_session_id, native_session_id, spec, false)
     }
 
     fn recover_runtime(
@@ -2528,6 +2586,71 @@ fn online_failure_code(error: &anyhow::Error) -> &'static str {
 
 fn unknown<E: std::fmt::Display>(code: &'static str) -> impl FnOnce(E) -> LifecycleFailure {
     move |error| LifecycleFailure::outcome_unknown(code, error.to_string())
+}
+
+/// Prepare the exact Director session without adopting it into the roster or
+/// starting a persistent runtime. The project commit seats it separately.
+pub(super) fn prepare_pa_project_director(
+    request: cutex::personal_assistants::project_admin::ProjectDirectorPreparation<'_>,
+    capture: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<CutexSessionId> {
+    use cutex::session::{creation_identity, model::SessionCreatedBy, store::owned_session_by_native};
+
+    let lifecycle = CutexAgentLifecycle {
+        state: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+    };
+    let failure = |error: LifecycleFailure| anyhow::anyhow!("{}: {}", error.code, error.detail);
+    let spec = request.spec;
+    let effective = lifecycle.effective_create_spec(spec).map_err(failure)?;
+    let creator = SessionCreatedBy::Agent { cutex_session_id: request.requester.clone(), role: None };
+    creation_identity::with_action(request.creation_action, || {
+        let mut native = request.native_session_id.map(str::to_owned);
+        if native.is_none() && !request.fresh {
+            let current = Rfc3339::new(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            match lifecycle.reconcile_interrupted_native_bootstrap(&effective, request.started_at, &current)
+                .map_err(failure)?
+            {
+                NativeBootstrapIdentityReconciliation::Exact { native_session_id, .. } => {
+                    capture(&native_session_id)?;
+                    native = Some(native_session_id);
+                }
+                NativeBootstrapIdentityReconciliation::Absent { .. } => {}
+                NativeBootstrapIdentityReconciliation::Ambiguous { reason }
+                | NativeBootstrapIdentityReconciliation::Unavailable { reason } => {
+                    anyhow::bail!("project Director creation needs reconciliation: {reason}");
+                }
+            }
+        }
+        let native = match native {
+            Some(native) => native,
+            None if is_claude_spec(&effective)? => {
+                let native = lifecycle.bootstrap_native_with_creator(&effective, Some(&creator)).map_err(failure)?;
+                capture(&native)?;
+                native
+            }
+            None => {
+                let configuration = cutex::launch::stock::local_bootstrap_configuration(&effective)?;
+                let mut recorded = Ok(());
+                let result = super::light_new::create_native(Path::new(&spec.cwd), &configuration, |native| {
+                    recorded = capture(native);
+                });
+                recorded?;
+                result?
+            }
+        };
+        let session = if let Some(existing) = owned_session_by_native(&native)? {
+            anyhow::ensure!(existing.creation_action.as_deref() == Some(request.creation_action),
+                "the captured Director thread is already bound to a different creation");
+            CutexSessionId::new(existing.cutex_session_id.clone()).map_err(|error| anyhow::anyhow!("{error}"))?
+        } else {
+            lifecycle.adopt_native_with_creator(&native, &effective, Some(&creator)).map_err(failure)?
+        };
+        lifecycle
+            .configure_adopted_session(&session, &native, &effective, request.owner_approved_workspace)
+            .map_err(failure)?;
+        Ok(session)
+    })
 }
 
 /// Test hook for the cross-path creation matrix (management_context tests):

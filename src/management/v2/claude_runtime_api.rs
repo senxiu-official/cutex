@@ -26,6 +26,7 @@ use std::net::TcpStream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::components::claude_runtime::{self, DisplayVersion};
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use crate::runtime::claude::ClaudeDeployment;
 use crate::runtime::claude_pin::{self, PendingPin, RepinOutcome, RepinReport, PENDING_FILE};
@@ -74,6 +75,16 @@ pub fn release_of(deployment: &ClaudeDeployment) -> String {
     super::runtimes_api::claude_runtime_label(&deployment.adapter_source.to_string_lossy())
 }
 
+pub(super) fn display_of(deployment: &ClaudeDeployment) -> DisplayVersion {
+    claude_runtime::display_version(&deployment.adapter_source, &release_of(deployment))
+}
+
+fn version_view(deployment: &ClaudeDeployment) -> Value {
+    let mut value = json!(display_of(deployment));
+    value["release"] = json!(release_of(deployment));
+    value
+}
+
 /// `upgrade` / `downgrade` by release number, `change` when the labels are
 /// equal but the pin differs (another CLI or TUI), `none` when nothing would
 /// change.
@@ -117,21 +128,28 @@ fn read_pending(record: &CutexSessionRecord) -> Option<PendingPin> {
 /// decide whether to offer the upgrade without this route.
 pub const SESSION_FIELD_CAPABILITY: &str = "session-claude-runtime";
 
-/// `runtime.claudeRuntime` of a Claude session's resource: `{release,
-/// pendingRelease}` (pending = a deferred repin waiting for the next fresh
-/// start; null when none or stale). None for other sessions.
-pub fn session_pin_json(record: &CutexSessionRecord) -> Option<Value> {
+/// The pin and advisory display data. A pending repin waits for a fresh start.
+pub(super) fn session_pin_json(
+    record: &CutexSessionRecord,
+    display: impl Fn(&ClaudeDeployment) -> DisplayVersion,
+) -> Option<Value> {
     let session = record.claude_session.as_ref()?;
-    let pending = read_pending(record)
-        .filter(|pending| pending.previous == session.deployment)
-        .map(|pending| release_of(&pending.deployment));
-    Some(json!({"release": release_of(&session.deployment), "pendingRelease": pending}))
+    let pending = read_pending(record).filter(|pending| pending.previous == session.deployment);
+    let mut value = json!(display(&session.deployment));
+    value["release"] = json!(release_of(&session.deployment));
+    value["pendingRelease"] = json!(pending.as_ref().map(|pin| release_of(&pin.deployment)));
+    value["pendingDisplayVersion"] = json!(pending.as_ref().map(|pin| display(&pin.deployment).display_version));
+    Some(value)
 }
 
 /// The `claudeRuntime` block of `GET /v2/sessions`: the release the host
 /// uses for new Claude sessions (null when none is installed or usable).
 pub fn host_selected_json() -> Value {
-    json!({"selectedRelease": ClaudeDeployment::selected().ok().map(|deployment| release_of(&deployment))})
+    let selected = ClaudeDeployment::selected().ok();
+    json!({
+        "selectedRelease": selected.as_ref().map(release_of),
+        "selectedDisplayVersion": selected.as_ref().map(|deployment| display_of(deployment).display_version),
+    })
 }
 
 /// A refused request: HTTP status, error code, message.
@@ -171,14 +189,17 @@ pub fn view(record: &CutexSessionRecord, selected: &anyhow::Result<ClaudeDeploym
     let session = record.claude_session.as_ref().expect("claude session");
     let current = release_of(&session.deployment);
     let pending = read_pending(record).filter(|pending| pending.previous == session.deployment);
-    let pending_json = pending.as_ref().map(|pending| json!({
-        "release": release_of(&pending.deployment),
-        "requestedAt": pending.requested_at,
-    }));
+    let pending_json = pending.as_ref().map(|pending| {
+        let mut value = version_view(&pending.deployment);
+        value["requestedAt"] = json!(pending.requested_at);
+        value
+    });
+    let mut current_view = version_view(&session.deployment);
+    current_view["missing"] = json!(!session.deployment.adapter_source.is_dir());
     let mut body = json!({
         "cutexSessionId": record.cutex_session_id,
         "name": crate::session::metadata::cutex_session_presented_name(record),
-        "current": {"release": current, "missing": !session.deployment.adapter_source.is_dir()},
+        "current": current_view,
         "pending": pending_json,
         "selected": null,
         "selectedError": null,
@@ -194,7 +215,7 @@ pub fn view(record: &CutexSessionRecord, selected: &anyhow::Result<ClaudeDeploym
         }
     };
     let target_release = release_of(target);
-    body["selected"] = json!({"release": target_release});
+    body["selected"] = version_view(target);
     let next = claude_pin::plan_pin(&session.deployment, &claude_pin::for_session(&session.deployment, target))
         .ok()
         .flatten();

@@ -12,8 +12,8 @@
 #
 #   bash .github/ci/build-cutex.sh <platform> <release> <out-dir>
 #
-# <platform>: linux-x64 | windows-x64 (Git Bash on Windows, MSVC on PATH as on GitHub's runners).
-# <release>: the release label, [A-Za-z0-9._-], e.g. 0.1.0 (the manifest's tag is cutex-<release>).
+# <platform>: linux-x64 | windows-x64 | darwin-arm64 (Git Bash on Windows, MSVC on PATH as on GitHub's runners).
+# <release>: the stable product version, e.g. 0.1.0 (the manifest's tag is cutex-<release>).
 # Runs in a clean checkout and builds an LF `git archive` export of HEAD (the committed bytes: the
 # embedded schemas are hashed byte for byte) under BUILD_ROOT/cutex. The binary keeps that path in one
 # place (a development fallback built from CARGO_MANIFEST_DIR), so CI uses a neutral BUILD_ROOT such
@@ -21,15 +21,16 @@
 # (remapped to /cargo), RUST_TOOLCHAIN (default 1.95.0), LEAK_POLICY fail (default) | warn.
 set -euo pipefail
 
-platform="${1:?platform: linux-x64 | windows-x64}"
+platform="${1:?platform: linux-x64 | windows-x64 | darwin-arm64}"
 release="${2:?release label}"
 out="${3:?out dir}"
 case "$platform" in
+  darwin-arm64) [[ "$(uname -sm)" == "Darwin arm64" ]] || exit 2; target=aarch64-apple-darwin; exe="" ;;
   linux-x64) target=x86_64-unknown-linux-gnu; exe="" ;;
   windows-x64) target=x86_64-pc-windows-msvc; exe=".exe" ;;
   *) echo "unknown platform $platform" >&2; exit 2 ;;
 esac
-if ! [[ "$release" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || [ "$release" = . ] || [ "$release" = .. ]; then
+if ! [[ "$release" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || [ "${#release}" -gt 64 ]; then
   echo "invalid release label: $release" >&2
   exit 2
 fi
@@ -89,6 +90,13 @@ stage="$build_root/cutex-stage-$platform"
 rm -rf "${stage:?}"
 mkdir -p "$stage"
 cp "$src/target/release/cutex$exe" "$src/target/release/cutex-mcp$exe" "$stage/"
+if [ "$platform" = darwin-arm64 ]; then
+  for binary in "$stage/cutex" "$stage/cutex-mcp"; do
+    lipo "$binary" -verify_arch arm64
+    codesign --force --sign - "$binary"
+    codesign --verify --strict "$binary"
+  done
+fi
 if [ "$platform" = windows-x64 ]; then py=python; else py=python3; fi
 # License files: the project's LICENSE and NOTICE, and the notices of every third-party crate compiled
 # into the binaries (from Cargo.lock and the downloaded crate sources; no network, deterministic).
@@ -102,10 +110,12 @@ done
   --out "$(winpath "$stage/THIRD_PARTY_NOTICES.md")"
 chmod 0644 "$stage/LICENSE" "$stage/NOTICE" "$stage/THIRD_PARTY_NOTICES.md"
 line="$("$stage/cutex$exe" --version)"
-case "$line" in
-  *"($release, ${commit:0:7})"*) echo "$line" ;;
-  *) echo "cutex --version does not name $release / ${commit:0:7}: $line" >&2; exit 1 ;;
-esac
+expected_line="cutex $release ($release, ${commit:0:7})"
+if [ "$line" != "$expected_line" ]; then
+  echo "expected '$expected_line' from cutex --version, got '$line'" >&2
+  exit 1
+fi
+echo "$line"
 
 # The build's capability list (featureList of `cutex management schema export`, no daemon needed;
 # host-dependent ones such as job-external are absent here). upgrade-manifest.py diffs it against the
@@ -116,7 +126,20 @@ rm -rf "${schema_dir:?}" "${build_root:?}/cutex-schema-home-$platform"
 mkdir -p "$build_root/cutex-schema-home-$platform"
 HOME="$build_root/cutex-schema-home-$platform" USERPROFILE="$(winpath "$build_root/cutex-schema-home-$platform")" \
   "$stage/cutex$exe" management schema export --out "$(winpath "$schema_dir")" > /dev/null
-capabilities="$("$py" -c 'import json,sys; print(json.dumps(sorted(json.load(open(sys.argv[1], encoding="utf-8"))["capabilities"])))' "$(winpath "$schema_dir/index.json")")"
+capabilities="$("$py" - "$(winpath "$schema_dir/index.json")" "$release" "$commit" <<'PY'
+import json
+import sys
+
+path, version, commit = sys.argv[1:]
+with open(path, encoding="utf-8") as stream:
+    index = json.load(stream)
+build = index["cutexBuild"]
+expected = {"version": version, "release": version, "commit": commit}
+if any(build.get(field) != value for field, value in expected.items()):
+    sys.exit("management schema disagrees with the planned cutex version, release or commit")
+print(json.dumps(sorted(index["capabilities"])))
+PY
+)"
 [ "$capabilities" != "[]" ] || { echo "the schema export lists no capabilities" >&2; exit 1; }
 
 # Leak check: no path of the checkout, cargo's home, the toolchain or the user's home in the binaries.
@@ -141,6 +164,7 @@ rustc_version="$(rustc "+$toolchain" --version)"
 cat > "$out/BUILD-INFO-$platform.json" <<EOF
 {
   "release": "$release",
+  "version": "$release",
   "commit": "$commit",
   "channel": "release",
   "builtAt": "$CUTEX_BUILD_TIME",

@@ -219,6 +219,7 @@ fn quick_chat_promote_project_assignment_is_replayable_and_keeps_scratch_cwd() {
                     updated_at: super::super::now(),
                     archived_at: None,
                     workspace_root: None,
+                    allow_director_ultrafast: false,
                     last_director_epoch: None,
                 },
             );

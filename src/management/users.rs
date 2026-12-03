@@ -408,6 +408,39 @@ impl Principal {
 
 thread_local! {
     static CURRENT: RefCell<Option<Principal>> = const { RefCell::new(None) };
+    static AUTHENTICATED_OWNER_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AUTHENTICATED_OWNER_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct OwnerRequestScope(bool);
+impl Drop for OwnerRequestScope {
+    fn drop(&mut self) {
+        AUTHENTICATED_OWNER_REQUEST.with(|value| value.set(self.0));
+    }
+}
+
+/// The HTTP dispatcher installs this only after checking the owner credential.
+/// Internal/background calls with no principal do not inherit owner authorship.
+pub(crate) fn authenticated_owner_request(verified_owner: bool) -> OwnerRequestScope {
+    OwnerRequestScope(AUTHENTICATED_OWNER_REQUEST.with(|value| value.replace(verified_owner)))
+}
+
+pub(crate) fn caller_is_explicit_owner() -> bool {
+    match current_principal() {
+        Some(principal) => principal.is_owner(),
+        None => AUTHENTICATED_OWNER_REQUEST.with(std::cell::Cell::get),
+    }
+}
+
+pub(crate) struct OwnerInputScope(bool);
+impl Drop for OwnerInputScope {
+    fn drop(&mut self) { AUTHENTICATED_OWNER_INPUT.with(|value|value.set(self.0)); }
+}
+pub(crate) fn authenticated_owner_input(verified_owner_input:bool)->OwnerInputScope {
+    OwnerInputScope(AUTHENTICATED_OWNER_INPUT.with(|value|value.replace(verified_owner_input && caller_is_explicit_owner())))
+}
+pub(crate) fn owner_input_is_authenticated()->bool {
+    caller_is_explicit_owner() && AUTHENTICATED_OWNER_INPUT.with(std::cell::Cell::get)
 }
 
 /// The principal of the request the current thread serves. `None` outside a

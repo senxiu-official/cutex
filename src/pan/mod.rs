@@ -23,6 +23,23 @@ pub struct Error {
     pub code: String,
     pub message: String,
     pub retryable: bool,
+    #[serde(default, skip_serializing_if = "ErrorDetails::is_empty")]
+    details: ErrorDetails,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ErrorDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errno: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+}
+impl ErrorDetails {
+    fn is_empty(&self) -> bool {
+        self.stage.is_none() && self.errno.is_none() && self.request_id.is_none()
+    }
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,7 +53,17 @@ impl Error {
             code: code.into(),
             message: message.into(),
             retryable,
+            details: ErrorDetails::default(),
         }
+    }
+    fn at_stage(mut self, stage: &str) -> Self {
+        self.details.stage = Some(stage.into());
+        self
+    }
+    fn with_provider_reply(mut self, reply: &Value) -> Self {
+        self.details.errno = provider_errno(reply);
+        self.details.request_id = provider_integer(&reply["request_id"]).map(|id| id.to_string());
+        self
     }
     pub fn invalid(message: &str) -> Self {
         Self::new("invalid_request", message, false)
@@ -60,6 +87,22 @@ impl Error {
             _ => 409,
         }
     }
+}
+fn provider_integer(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let digits = value.as_str()?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    })
+}
+fn provider_errno(reply: &Value) -> Option<i64> {
+    let errno = reply.get("errno").or_else(|| reply.get("error_code"))?;
+    errno.as_i64().or_else(|| errno.as_str()?.parse().ok())
+}
+fn provider_file_id(item: &Value) -> Option<u64> {
+    provider_integer(item.get("fs_id").or_else(|| item.get("fsid"))?)
 }
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -219,7 +262,13 @@ impl Service {
         if !(1..=1000).contains(&limit) || start > 9_007_199_254_740_000 {
             return Err(Error::invalid("invalid list bounds"));
         }
-        let v = self.call(
+        let v = self.list_page(dir, start, limit)?;
+        let files = parse_files(&v)?;
+        let more = files.len() as u64 == limit;
+        Ok(json!({"files":files,"hasMore":more,"nextStart":if more {Some(start+limit)}else{None}}))
+    }
+    fn list_page(&self, dir: &str, start: u64, limit: u64) -> Result<Value> {
+        self.call(
             "/rest/2.0/xpan/file",
             &[
                 ("method", "list".into()),
@@ -227,10 +276,7 @@ impl Service {
                 ("start", start.to_string()),
                 ("limit", limit.to_string()),
             ],
-        )?;
-        let files = parse_files(&v)?;
-        let more = files.len() as u64 == limit;
-        Ok(json!({"files":files,"hasMore":more,"nextStart":if more {Some(start+limit)}else{None}}))
+        )
     }
     pub fn search(&self, dir: &str, key: &str, recursive: bool) -> Result<Value> {
         remote_path(dir)?;
@@ -249,38 +295,72 @@ impl Service {
         Ok(json!({"files":parse_files(&v)?,"hasMore":v["has_more"].as_u64()==Some(1)}))
     }
     pub fn meta(&self, path: &str) -> Result<File> {
-        Ok(self.metadata(path)?.0)
+        Ok(self.metadata(path, None)?.0)
     }
-    fn metadata(&self, path: &str) -> Result<(File, Option<String>)> {
-        remote_path(path)?;
-        let v = self.call(
-            "/rest/2.0/xpan/file",
-            &[
-                ("method", "meta".into()),
-                ("path", path.into()),
-                ("dlink", "1".into()),
-            ],
-        )?;
-        let item = v
-            .get("info")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .or_else(|| {
-                v.get("list")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-            })
-            .or_else(|| v.get("data").filter(|x| x.get("fs_id").is_some()))
-            .unwrap_or(&v);
-        let file = File::from_value(item)?;
-        if file.path != path {
-            return Err(Error::new(
-                "pan_provider_error",
-                "Provider returned a different file path",
-                false,
-            ));
+    fn resolve_file_id(&self, path: &str) -> Result<u64> {
+        const LIMIT: u64 = 100;
+        let (parent, _) = path.rsplit_once('/').expect("validated absolute path");
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let mut start = 0;
+        loop {
+            let reply = self.list_page(parent, start, LIMIT)?;
+            let list = provider_file_list(&reply).map_err(|e| e.with_provider_reply(&reply))?;
+            if let Some(item) = list.iter().find(|item| item["path"].as_str() == Some(path)) {
+                return provider_file_id(item).ok_or_else(|| {
+                    Error::new(
+                        "pan_provider_error",
+                        "Provider returned an invalid file id",
+                        false,
+                    )
+                    .with_provider_reply(&reply)
+                });
+            }
+            let has_more = reply["has_more"]
+                .as_u64()
+                .map_or(list.len() as u64 == LIMIT, |more| more == 1);
+            if list.is_empty() || !has_more {
+                return Err(Error::new("pan_not_found", "Netdisk file not found", false)
+                    .with_provider_reply(&reply));
+            }
+            start += list.len() as u64;
         }
-        Ok((file, item["dlink"].as_str().map(str::to_string)))
+    }
+    fn metadata(&self, path: &str, link_stage: Option<&str>) -> Result<(File, Option<String>)> {
+        remote_path(path)?;
+        let id = self
+            .resolve_file_id(path)
+            .map_err(|e| e.at_stage("resolvePath"))?;
+        let stage = link_stage.unwrap_or("fileMetadata");
+        let mut args = vec![("method", "filemetas".into()), ("fsids", format!("[{id}]"))];
+        if link_stage.is_some() {
+            args.push(("dlink", "1".into()));
+        }
+        let reply = self
+            .call("/rest/2.0/xpan/multimedia", &args)
+            .map_err(|e| e.at_stage(stage))?;
+        let parse_reply = || {
+            let item = provider_file_list(&reply)?
+                .first()
+                .ok_or_else(|| Error::new("pan_not_found", "Netdisk file not found", false))?;
+            if item["path"].as_str() != Some(path) || provider_file_id(item) != Some(id) {
+                return Err(Error::new(
+                    "pan_provider_error",
+                    "Provider returned a different file",
+                    false,
+                ));
+            }
+            let file = File::from_value(item)?;
+            let link = item["dlink"].as_str().filter(|link| !link.is_empty());
+            if link_stage.is_some() && !file.is_dir && file.size > 0 && link.is_none() {
+                return Err(Error::new(
+                    "pan_provider_error",
+                    "Provider omitted the download address",
+                    false,
+                ));
+            }
+            Ok((file, link.map(str::to_string)))
+        };
+        parse_reply().map_err(|e| e.with_provider_reply(&reply).at_stage(stage))
     }
     pub fn downloads(&self, limit: usize) -> Result<Vec<Download>> {
         self.list_tasks(limit)
@@ -293,16 +373,21 @@ impl Service {
     }
 }
 fn parse_files(v: &Value) -> Result<Vec<File>> {
-    let list = v
-        .get("list")
+    provider_file_list(v)?
+        .iter()
+        .map(File::from_value)
+        .collect()
+}
+fn provider_file_list(v: &Value) -> Result<&[Value]> {
+    v.get("list")
         .or_else(|| v.get("data").and_then(|d| d.get("list")))
         .and_then(Value::as_array)
+        .map(Vec::as_slice)
         .ok_or_else(|| {
             Error::new(
                 "pan_provider_error",
                 "Provider returned no file list",
                 false,
             )
-        })?;
-    list.iter().map(File::from_value).collect()
+        })
 }

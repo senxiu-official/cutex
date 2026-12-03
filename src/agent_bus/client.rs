@@ -89,7 +89,14 @@ impl AgentBusHttpClient {
     }
 
     pub fn register(&self, request: &AgentBusRegisterRequest) -> anyhow::Result<()> {
-        let body = serde_json::to_vec(request)?;
+        let ticket = super::ready_reconnect::sending_ticket(request)?;
+        let body = if let Some(ticket) = &ticket {
+            let mut body = serde_json::to_value(request)?;
+            body["readyReconnectTicket"] = serde_json::to_value(ticket.id)?;
+            serde_json::to_vec(&body)?
+        } else {
+            serde_json::to_vec(request)?
+        };
         let response = agent_bus_http_json_with_timeout(
             &self.base_url,
             "POST",
@@ -583,6 +590,20 @@ pub fn submit_mcp_control(
     submit_mcp_control_with_wait(port, token, sender, fence, path, body, None)
 }
 
+/// Fixed PA command-hook route, with a bounded read budget shorter than Native's
+/// hook timeout. It never waits for an owner decision or executes a file write.
+pub fn submit_pa_write_check(port: u16, token: &str, sender: &RuntimeAgentId,
+    fence: &crate::agent_bus::mcp::CallerFence, arguments: &Value) -> anyhow::Result<Value> {
+    let body = serde_json::to_vec(&serde_json::json!({"tool":"pa_file_write_check","arguments":arguments}))?;
+    anyhow::ensure!(body.len() <= 64 * 1024, "PA hook request too large");
+    let response = submit_authenticated_agent_control_with_fence(port, token, sender,
+        crate::personal_assistants::tools::PATH, &body, "PA explicit file check",
+        Duration::from_secs(5), Some(fence))?;
+    let response: Value = serde_json::from_slice(&response)?;
+    anyhow::ensure!(response["ok"] == true && response["result"].is_object(), "PA file check refused");
+    Ok(response["result"].clone())
+}
+
 /// A façade call that may hold on the Agent Bus for the owner's decision
 /// (approval-wait): seconds to hold and the calling turn, when known.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -611,6 +632,8 @@ fn mcp_response_timeout(path: &str, wait: Option<&ApprovalWaitRequest>) -> Durat
         // Fixed native Management wrapper budget; timeout is uncertain,
         // never permission to issue a replacement action identity.
         AGENT_MANAGEMENT_ACTION_TIMEOUT
+    } else if path == crate::management::v2::member_settings::BUS_PATH {
+        Duration::from_secs(30)
     } else if path == crate::asks::short_ids::PATH {
         // Bound read-only preflight separately from action execution.
         Duration::from_secs(10)
@@ -741,6 +764,7 @@ fn submit_authenticated_agent_control_with_headers(
     let mut response = Vec::new();
     let bounded_mcp = fence.is_some()
         && (path == "/api/agent-management/v1/actions"
+            || path == crate::management::v2::member_settings::BUS_PATH
             || path == crate::agent_bus::agent_auth::MCP_AGENT_LIST_PATH);
     // Native Management adapter limit: 1 MiB body. Bound framing too before allocating
     // an unbounded response; other existing callers retain their limits.

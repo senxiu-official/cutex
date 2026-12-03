@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use serde_json::json;
 use serde_json::Value;
 
-use crate::http::server::require_service_bridge_token;
+use super::server::authenticated_root_request;
 use crate::http::server::write_json_response;
 use crate::http::server::SimpleHttpRequest;
 use crate::management::server::ManagementRequestContext;
@@ -257,7 +257,7 @@ pub fn handle(
     root_token: Option<&str>,
     context: ManagementRequestContext,
 ) -> anyhow::Result<()> {
-    if !is_authorized(request, root_token) {
+    if !authenticated_root_request(request, root_token) {
         return write_error(
             stream,
             &WorkspaceError::new(
@@ -304,12 +304,6 @@ fn non_owner_root_allowed_with(root: &ResolvedRoot, protected: &[PathBuf]) -> Wo
         ));
     }
     Ok(())
-}
-
-/// Only a configured, non-empty Management root credential is accepted.
-fn is_authorized(request: &SimpleHttpRequest, root_token: Option<&str>) -> bool {
-    root_token.is_some_and(|token| !token.is_empty())
-        && require_service_bridge_token(request, root_token, "Management workspace").is_ok()
 }
 
 /// Route an authenticated workspace request; `resolve` maps a scope to
@@ -606,12 +600,12 @@ mod tests {
     #[test]
     fn only_the_root_credential_is_accepted() {
         let get = |auth| request("GET", "/v2/terminals", auth);
-        assert!(!is_authorized(&get(None), None));
-        assert!(!is_authorized(&get(Some("x")), None));
-        assert!(!is_authorized(&get(Some("x")), Some("")));
-        assert!(!is_authorized(&get(None), Some("root")));
-        assert!(!is_authorized(&get(Some("wrong")), Some("root")));
-        assert!(is_authorized(&get(Some("root")), Some("root")));
+        assert!(!authenticated_root_request(&get(None), None));
+        assert!(!authenticated_root_request(&get(Some("x")), None));
+        assert!(!authenticated_root_request(&get(Some("x")), Some("")));
+        assert!(!authenticated_root_request(&get(None), Some("root")));
+        assert!(!authenticated_root_request(&get(Some("wrong")), Some("root")));
+        assert!(authenticated_root_request(&get(Some("root")), Some("root")));
     }
 
     /// Serve one raw HTTP request through `dispatch`; the returned client

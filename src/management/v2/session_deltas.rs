@@ -23,7 +23,10 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest,
     repository: &super::repository::EventRepository,
 ) -> anyhow::Result<()> {
     match resource_body(&request.path, Some((context.load_registry, context.load_runtime_status, repository))).map(with_host_metadata) {
-        Ok(value) => write_json_response(stream, 200, "OK", &value),
+        Ok(mut value) => {
+            super::session_avatars::project_list(&mut value, super::session_avatars::accepts_pictures(request));
+            super::session_avatars::write_resource(stream, &value)
+        }
         Err(error) => match crate::store::StoreError::from(error) {
             crate::store::StoreError::Invalid(message) => super::server::write_v2_error(
                 stream,

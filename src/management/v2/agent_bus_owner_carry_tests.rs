@@ -86,7 +86,7 @@ fn envelope(message: &AgentBusMessage) -> anyhow::Result<Envelope> {
         owner_id: SESSION.into(),
         thread_id: "native-thread".into(),
         runtime_generation: 7,
-        message: Message {
+        message: Message { images:vec![],
             id: message.id.clone(),
             source: Source {
                 kind: SourceKind::Agent,

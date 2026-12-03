@@ -14,7 +14,7 @@ use crate::profiles::{
     store::account_by_key,
 };
 
-use super::{Candidate, Failure};
+use super::{Candidate, Failure, ModelPrompt};
 
 mod providers;
 mod scratch;
@@ -39,7 +39,7 @@ pub(super) struct Answer {
 #[serde(deny_unknown_fields)]
 struct Job {
     profile: Profile,
-    message: String,
+    prompt: ModelPrompt,
     work: PathBuf,
 }
 
@@ -59,6 +59,7 @@ pub(super) fn family(profile: &Candidate<'_>) -> &'static str {
         CliKind::Claude => "claude",
         CliKind::Dsh => "dsh",
         CliKind::Kimi => "kimi",
+        CliKind::Antigravity => "antigravity",
     }
 }
 
@@ -148,7 +149,7 @@ impl Drop for Running {
 
 pub(super) fn run(
     profile: &Candidate<'_>,
-    message: &str,
+    prompt: ModelPrompt,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> Result<Answer, Failure> {
@@ -158,7 +159,7 @@ pub(super) fn run(
             Candidate::Agent(account) => Profile::Agent(account.id.clone()),
             Candidate::Feature(id) => Profile::Feature(id.clone()),
         },
-        message: message.into(),
+        prompt,
         work: work.path().to_path_buf(),
     })
     .map_err(|_| Failure::Upstream)?;
@@ -243,13 +244,13 @@ pub(super) fn entry() -> i32 {
                     .map_err(|_| Failure::ProfileUnavailable)?
                     .filter(|profile| profile.id == id)
                     .ok_or(Failure::ProfileUnavailable)?;
-                providers::run(&profile, &request.message, work.path())
+                providers::run(&profile, &request.prompt, work.path())
             }
             Profile::Feature(id) => {
                 let profile = crate::management::v2::feature_profiles::provider(&id)
                     .map_err(|_| Failure::ProfileUnavailable)?
                     .ok_or(Failure::ProfileUnavailable)?;
-                providers::run_feature(profile, &request.message)
+                providers::run_feature(profile, &request.prompt)
             }
         }
     })();

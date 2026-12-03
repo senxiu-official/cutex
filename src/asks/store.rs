@@ -86,6 +86,9 @@ pub struct AgentPause {
     pub requested_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_at: Option<String>,
+    /// Older builds did not issue an opaque ID for a whole-agent pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_id: Option<String>,
     pub by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_cutex_session_id: Option<String>,
@@ -231,7 +234,7 @@ pub struct AskState {
     #[serde(default)]
     pub next_seq: u64,
     #[serde(default)]
-    pub asks: super::shared::Shared<BTreeMap<String, super::shared::Shared<AskRecord>>>,
+    pub asks: super::shared::Shared<crate::agent_management::roster_map::RosterMap<String, super::shared::Shared<AskRecord>>>,
     #[serde(default)]
     pub answers: super::shared::Shared<BTreeMap<String, AnswerRecord>>,
     #[serde(default)]
@@ -254,7 +257,7 @@ pub struct AskState {
     #[serde(default)]
     pub pauses: BTreeMap<String, AdmissionPause>,
     #[serde(default)]
-    pub artifacts: super::shared::Shared<BTreeMap<String, ArtifactRecord>>,
+    pub artifacts: super::shared::Shared<crate::agent_management::roster_map::RosterMap<String, ArtifactRecord>>,
     #[serde(default)]
     pub waits: super::shared::Shared<BTreeMap<String, WaitRecord>>,
     /// Session → wait cancel epoch (owner steer / interrupt / input).
@@ -262,7 +265,7 @@ pub struct AskState {
     pub wait_cancel: BTreeMap<String, u64>,
     /// `<caller>\u{1f}<action_id>` → idempotency record.
     #[serde(default)]
-    pub actions: super::shared::Shared<BTreeMap<String, ActionRecord>>,
+    pub actions: super::shared::Shared<crate::agent_management::roster_map::RosterMap<String, ActionRecord>>,
     #[serde(default)]
     pub commands: Vec<QueuedCommand>,
     #[serde(default)]
@@ -316,9 +319,9 @@ fn persisted_state_equal(before: &AskState, after: &AskState) -> anyhow::Result<
         || answers != &after.answers || questions != &after.questions
         || deliveries != &after.deliveries || events != &after.events
         || leases != &after.leases || next_step_leases != &after.next_step_leases
-        || pauses != &after.pauses || artifacts != &after.artifacts
+        || pauses != &after.pauses || !after.artifacts.diff(artifacts).is_empty()
         || waits != &after.waits || wait_cancel != &after.wait_cancel
-        || actions != &after.actions || commands != &after.commands
+        || !after.actions.diff(actions).is_empty() || commands != &after.commands
         || notices != &after.notices || auto_turns != &after.auto_turns
         || presence != &after.presence || owner_offline != &after.owner_offline
         || woken != &after.woken || owner_action != &after.owner_action
@@ -327,15 +330,10 @@ fn persisted_state_equal(before: &AskState, after: &AskState) -> anyhow::Result<
     {
         return Ok(false);
     }
-    // Copy-on-write: an untouched draft collection is the committed one.
-    if super::shared::Shared::ptr_eq(asks, &after.asks) {
-        return Ok(true);
-    }
-    for (id, previous) in asks {
-        let Some(current) = after.asks.get(id) else { return Ok(false); };
-        if previous == current {
-            continue;
-        }
+    use crate::agent_management::roster_map::Delta;
+    for delta in after.asks.diff(asks) {
+        let Delta::Put(id, current) = delta else { return Ok(false); };
+        let Some(previous) = asks.get(id) else { return Ok(false); };
         let has_peer = |ask: &AskRecord| ask.remote.is_some() || ask.peer_inbound.is_some();
         if (!has_peer(previous) && !has_peer(current))
             || serde_json::to_vec(previous)? != serde_json::to_vec(current)?
@@ -358,13 +356,11 @@ fn canonicalize_changed_peer_asks(
     before: &AskState,
     after: &mut AskState,
 ) -> anyhow::Result<()> {
-    let changed = after
-        .asks
-        .iter()
-        .filter(|(id, ask)| {
-            (ask.remote.is_some() || ask.peer_inbound.is_some())
-                && before.asks.get(*id) != Some(*ask)
-        })
+    use crate::agent_management::roster_map::Delta;
+    let changed = after.asks.diff(&before.asks).into_iter().filter_map(|delta| match delta {
+        Delta::Put(id, ask) if ask.remote.is_some() || ask.peer_inbound.is_some() => Some((id, ask)),
+        _ => None,
+    })
         .map(|(id, ask)| Ok((id.clone(), serde_json::to_vec(ask)?)))
         .collect::<anyhow::Result<Vec<_>>>()?;
     for (id, bytes) in changed {
@@ -939,17 +935,19 @@ impl AskState {
         let mut orphaned = Vec::new();
         let asks = &self.asks;
         let answers = &self.answers;
-        self.artifacts.retain(|artifact_id, record| {
+        let attempt_artifacts: std::collections::HashSet<&str> = asks.values()
+            .flat_map(|ask| ask.attempts.iter().filter_map(|attempt| attempt.event_artifact.as_deref()))
+            .collect();
+        self.artifacts.for_each_value_mut(|artifact_id, record| {
             record.asks.retain(|ask| asks.contains_key(ask));
             let referenced = !record.asks.is_empty()
+                || attempt_artifacts.contains(artifact_id.as_str())
                 || answers.values().any(|answer| answer.artifact_id.as_deref() == Some(artifact_id));
             // Fresh unattached uploads get a day to be attached.
             let fresh = parse_time(&record.created_at).is_some_and(|created| created + chrono::Duration::days(1) > now);
-            if !referenced && !fresh {
-                orphaned.push(artifact_id.clone());
-            }
-            referenced || fresh
+            if !referenced && !fresh { orphaned.push(artifact_id.clone()); }
         });
+        for id in &orphaned { self.artifacts.remove(id); }
         orphaned
     }
 }
@@ -958,10 +956,10 @@ fn encode_row<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
     serde_json::to_vec(value).context("serialize ask SQLite row")
 }
 
-fn map_rows<T: Serialize>(
+fn map_rows<'a, T: Serialize + 'a>(
     rows: &mut crate::management::v2::hot_store::Rows,
     collection: &str,
-    values: &BTreeMap<String, T>,
+    values: impl IntoIterator<Item = (&'a String, &'a T)>,
 ) -> anyhow::Result<()> {
     for (key, value) in values {
         rows.insert((collection.into(), key.clone()), encode_row(value)?);
@@ -1088,10 +1086,10 @@ pub(crate) fn ask_state_from_owned_rows(mut rows: crate::management::v2::hot_sto
     anyhow::ensure!(rows.is_empty(), "unknown ask SQLite row collection");
     Ok(AskState {
         routing, project_control, lineage,
-        peer_cancellations, revision, next_seq, asks: asks.into(), answers: answers.into(),
+        peer_cancellations, revision, next_seq, asks: asks.into_iter().collect(), answers: answers.into(),
         questions: questions.into(), deliveries: deliveries.into(), events: events.into(),
-        leases, next_step_leases, pauses, artifacts: artifacts.into(), waits: waits.into(),
-        wait_cancel, actions: actions.into(), commands, notices, auto_turns, presence: presence.into(),
+        leases, next_step_leases, pauses, artifacts: artifacts.into_iter().collect(), waits: waits.into(),
+        wait_cancel, actions: actions.into_iter().collect(), commands, notices, auto_turns, presence: presence.into(),
         owner_offline, woken, owner_action, owner_action_told, facades,
     })
 }
@@ -1126,6 +1124,23 @@ fn diff_map<T: Serialize + PartialEq>(
     Ok(())
 }
 
+fn diff_persistent_map<T: Clone + Serialize + PartialEq>(
+    changes: &mut Vec<crate::management::v2::hot_store::RowChange>,
+    collection: &str,
+    before: &crate::agent_management::roster_map::RosterMap<String, T>,
+    after: &crate::agent_management::roster_map::RosterMap<String, T>,
+) -> anyhow::Result<()> {
+    use crate::agent_management::roster_map::Delta;
+    use crate::management::v2::hot_store::RowChange;
+    for delta in after.diff(before) {
+        changes.push(match delta {
+            Delta::Put(key, value) => RowChange::Put { collection: collection.into(), key: key.clone(), value: encode_row(value)? },
+            Delta::Delete(key) => RowChange::Delete { collection: collection.into(), key: key.clone() },
+        });
+    }
+    Ok(())
+}
+
 fn diff_singleton<T: Serialize + PartialEq>(
     changes: &mut Vec<crate::management::v2::hot_store::RowChange>,
     key: &str,
@@ -1150,11 +1165,13 @@ pub(crate) fn ask_state_changes(
     macro_rules! maps {
         ($($field:ident),+ $(,)?) => { $(diff_map(&mut changes, stringify!($field), &before.$field, &after.$field)?;)+ };
     }
-    maps!(
-        peer_cancellations, asks, answers, questions, deliveries, events, leases,
-        next_step_leases, pauses, artifacts, waits, wait_cancel, actions,
-        auto_turns, presence, woken, owner_action, owner_action_told, facades,
-    );
+    maps!(peer_cancellations);
+    diff_persistent_map(&mut changes, "asks", &before.asks, &after.asks)?;
+    maps!(answers, questions, deliveries, events, leases, next_step_leases, pauses);
+    diff_persistent_map(&mut changes, "artifacts", &before.artifacts, &after.artifacts)?;
+    maps!(waits, wait_cancel);
+    diff_persistent_map(&mut changes, "actions", &before.actions, &after.actions)?;
+    maps!(auto_turns, presence, woken, owner_action, owner_action_told, facades);
     let keys = before.owner_offline.iter().chain(after.owner_offline.iter()).collect::<std::collections::BTreeSet<_>>();
     for key in keys {
         match (before.owner_offline.contains(key), after.owner_offline.contains(key)) {
@@ -1223,10 +1240,43 @@ impl Drop for HistoryDecodePermit {
     }
 }
 
+fn refresh_sessions<'a>(before: Option<&AskState>, after: &AskState,
+    keys: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> std::collections::BTreeSet<String> {
+    let mut sessions = std::collections::BTreeSet::new();
+    for (collection, key) in keys {
+        match collection {
+            "asks" => {
+                let old = before.and_then(|s| s.asks.get(key));
+                let new = after.asks.get(key);
+                if old != new {
+                    for ask in old.into_iter().chain(new) { sessions.insert(ask.target_cutex_session_id.clone()); }
+                }
+            }
+            "deliveries" => {
+                let old = before.and_then(|s| s.deliveries.get(key));
+                let new = after.deliveries.get(key);
+                if old != new {
+                    for delivery in old.into_iter().chain(new) {
+                        sessions.insert(delivery.requester_cutex_session_id.clone());
+                        sessions.extend(delivery.routed_to.clone());
+                    }
+                }
+            }
+            "pauses" if before.and_then(|s| s.pauses.get(key)) != after.pauses.get(key) => { sessions.insert(key.into()); }
+            "presence" if before.and_then(|s| s.presence.get(key)).and_then(|p| p.agent_pause.as_ref())
+                != after.presence.get(key).and_then(|p| p.agent_pause.as_ref()) => { sessions.insert(key.into()); }
+            "leases" if before.and_then(|s| s.leases.get(key)) != after.leases.get(key) => { sessions.insert(key.into()); }
+            _ => {}
+        }
+    }
+    sessions
+}
+
 /// The store on disk.
 static WHOLE_STATE_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-// One store only; the optional raw-row companion is capped at 64 MiB/100k rows.
-type AskStateCache = Option<(PathBuf, u64, std::sync::Arc<AskState>, Option<crate::management::v2::hot_store::Rows>)>;
+// One verified store with its committed incremental position.
+type AskStateCache = Option<(PathBuf, u64, std::sync::Arc<AskState>, Option<crate::management::v2::hot_store::ask_changes::Position>)>;
 
 #[path = "store_diagnostics.rs"]
 pub mod diagnostics;
@@ -1808,115 +1858,85 @@ impl AskStore {
     }
 
     fn read_state_shared(&self) -> anyhow::Result<(std::sync::Arc<AskState>, u64)> {
+        use crate::management::v2::hot_store::{self, ask_changes::{self, Snapshot}};
         let database = self.database_path();
-        let generation = self.store_generation()?;
-        if let Some(generation) = generation {
-            let cache = ASK_STATE_CACHE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((cached_path, cached_generation, state, _)) = cache.as_ref() {
-                if cached_path == &database && cached_generation == &generation {
-                    return Ok((std::sync::Arc::clone(state), generation));
-                }
+        let cached_position = ASK_STATE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref().filter(|(path, _, _, _)| path == &database)
+            .and_then(|(_, generation, state, position)| {
+                position.clone().map(|position| (*generation, std::sync::Arc::clone(state), position))
+            });
+        if let Some((generation, state, position)) = cached_position {
+            if ask_changes::current(&database)?.as_ref() == Some(&position) {
+                return Ok((state, generation));
             }
         }
-        let refresh_wait = diagnostics::stage(diagnostics::Stage::RefreshWait);
-        let _refresh = ASK_STATE_REFRESH
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        drop(refresh_wait);
-        // Another reader may have installed this generation while we waited.
-        // Probe again rather than reusing an earlier observation (presentation
-        // snapshots can refresh without holding a shared file lock).
-        if let Some(generation) = self.store_generation()? {
-            let cache = ASK_STATE_CACHE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((cached_path, cached_generation, state, _)) = cache.as_ref() {
-                if cached_path == &database && cached_generation == &generation {
-                    return Ok((std::sync::Arc::clone(state), generation));
-                }
-            }
-        }
-        let sqlite_read = diagnostics::stage(diagnostics::Stage::SqliteSnapshot);
-        let loaded = crate::management::v2::hot_store::load_or_migrate(
-            &database,
-            "asks",
-            &self.state_path(),
-            |bytes| {
+        let wait = diagnostics::stage(diagnostics::Stage::RefreshWait);
+        let _refresh = ASK_STATE_REFRESH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(wait);
+        let cached = ASK_STATE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref().filter(|(path, _, _, _)| path == &database)
+            .map(|(_, _, state, position)| (std::sync::Arc::clone(state), position.clone()));
+        let cursor = cached.as_ref().and_then(|(_, position)| position.as_ref());
+        let read = diagnostics::stage(diagnostics::Stage::SqliteSnapshot);
+        let mut snapshot = ask_changes::read(&database, cursor)?;
+        if snapshot.is_none() {
+            let loaded = hot_store::load_or_migrate(&database, "asks", &self.state_path(), |bytes| {
                 let state: AskState = serde_json::from_slice(bytes).context("ask store is corrupt")?;
                 ask_state_rows(&state)
-            },
-            |rows| ask_state_from_rows(rows).map(|_| ()),
-        )?;
-        drop(sqlite_read);
-        let decode = diagnostics::stage(diagnostics::Stage::Decode);
-        // Take only the companion bytes; readers can still acquire the parsed
-        // Arc while we decode/compare outside the publication mutex. The rows
-        // and parsed state always belong to the SAME previously committed generation.
-        let (before, prior_rows) = {
-            let mut cache = ASK_STATE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match cache.as_mut() {
-                Some((path, generation, state, rows)) if path == &database && *generation <= loaded.generation =>
-                    (Some(std::sync::Arc::clone(state)), rows.take()),
-                _ => (None, None),
+            }, |rows| ask_state_from_rows(rows).map(|_| ()))?;
+            if !loaded.exists {
+                return Ok((std::sync::Arc::new(ask_state_from_owned_rows(loaded.rows)?), loaded.generation));
             }
-        };
-        let previous = before.as_deref().zip(prior_rows.as_ref());
-        let (state, rows) = if row_reuse::fits(&loaded.rows) {
-            (row_reuse::decode(&loaded.rows, previous)?, Some(loaded.rows))
-        } else {
-            // Oversized stores keep the original consuming decoder and no
-            // additional retained bytes (also frees raw rows progressively).
-            (ask_state_from_owned_rows(loaded.rows)?, None)
-        };
-        let state = std::sync::Arc::new(state);
-        drop(prior_rows);
-        drop(decode);
-        if loaded.exists {
-            let before = before.as_deref();
-            let mut sessions = std::collections::BTreeSet::new();
-            for (id, ask) in &state.asks {
-                if before.and_then(|before| before.asks.get(id)) != Some(ask) { sessions.insert(ask.target_cutex_session_id.clone()); }
-            }
-            for (id, delivery) in &state.deliveries {
-                if before.and_then(|before| before.deliveries.get(id)) != Some(delivery) {
-                    sessions.insert(delivery.requester_cutex_session_id.clone());
-                    if let Some(to) = &delivery.routed_to { sessions.insert(to.clone()); }
-                }
-            }
-            if let Some(before) = before {
-                for (id, ask) in &before.asks {
-                    if !state.asks.contains_key(id) { sessions.insert(ask.target_cutex_session_id.clone()); }
-                }
-                for (id, delivery) in &before.deliveries {
-                    if !state.deliveries.contains_key(id) { sessions.insert(delivery.requester_cutex_session_id.clone()); }
-                }
-                for session in state.pauses.keys().chain(before.pauses.keys())
-                    .chain(state.presence.keys()).chain(before.presence.keys())
-                    .chain(state.leases.keys()).chain(before.leases.keys()) {
-                    if state.pauses.get(session) != before.pauses.get(session)
-                        || state.presence.get(session).and_then(|p| p.agent_pause.as_ref())
-                            != before.presence.get(session).and_then(|p| p.agent_pause.as_ref())
-                        || state.leases.get(session) != before.leases.get(session) { sessions.insert(session.clone()); }
-                }
-            }
-            let publication = diagnostics::stage(diagnostics::Stage::CachePublish);
-            let replaced = {
-                let mut cache = ASK_STATE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Presentation reads may overlap a writer. Never replace its
-                // newer published generation with this earlier complete snapshot.
-                if cache.as_ref().is_some_and(|(path, generation, _, _)| path == &database && *generation > loaded.generation) {
-                    None
-                } else {
-                    cache.replace((database, loaded.generation, std::sync::Arc::clone(&state), rows))
-                }
-            };
-            drop(publication);
-            drop(replaced); // potentially large deallocation is outside the mutex
-            for session in sessions { crate::management::v2::admission::changed(&session); }
+            snapshot = ask_changes::read(&database, None)?;
         }
-        Ok((state, loaded.generation))
+        drop(read);
+        let decode = diagnostics::stage(diagnostics::Stage::Decode);
+        let before = cached.as_ref().map(|(state, _)| state.as_ref());
+        let (state, position, sessions) = match snapshot.context("verified AskStore has no change feed")? {
+            Snapshot::Changed(position, changes) => {
+                let base = &cached.as_ref().expect("delta has base state").0;
+                if changes.is_empty() && cursor == Some(&position) {
+                    return Ok((std::sync::Arc::clone(base), position.generation));
+                }
+                let mut state = (**base).clone();
+                row_reuse::apply_delta(&mut state, &changes)?;
+                let sessions = refresh_sessions(before, &state,
+                    changes.iter().map(|((collection, key), _)| (collection.as_str(), key.as_str())));
+                (state, position, sessions)
+            }
+            Snapshot::Full(position, rows) => {
+                let state = ask_state_from_owned_rows(rows)?;
+                let mut sessions = std::collections::BTreeSet::new();
+                for view in std::iter::once(&state).chain(before) {
+                    let keys = view.asks.keys().map(|key| ("asks", key.as_str()))
+                        .chain(view.deliveries.keys().map(|key| ("deliveries", key.as_str())))
+                        .chain(view.pauses.keys().map(|key| ("pauses", key.as_str())))
+                        .chain(view.presence.keys().map(|key| ("presence", key.as_str())))
+                        .chain(view.leases.keys().map(|key| ("leases", key.as_str())));
+                    sessions.extend(refresh_sessions(before, &state, keys));
+                }
+                (state, position, sessions)
+            }
+        };
+        drop(decode);
+        let state = std::sync::Arc::new(state);
+        let generation = position.generation;
+        let publish = diagnostics::stage(diagnostics::Stage::CachePublish);
+        let replaced = {
+            let mut cache = ASK_STATE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.as_ref().is_some_and(|(path, current, _, old)| {
+                path == &database && *current > generation
+                    && old.as_ref().is_none_or(|old| old.same_epoch(&position))
+            }) {
+                None
+            } else {
+                cache.replace((database, generation, std::sync::Arc::clone(&state), Some(position)))
+            }
+        };
+        drop(publish);
+        drop(replaced);
+        for session in sessions { crate::management::v2::admission::changed(&session); }
+        Ok((state, generation))
     }
 
     /// Like [`Self::snapshot`] but never creates anything: `None` when the
@@ -2204,23 +2224,12 @@ impl AskStore {
                     collection:"state".into(),key:"routing".into(),value:encode_row(&state.routing)?,
                 });
             }
-            let prior_rows = {
-                let mut cache = ASK_STATE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.as_mut().filter(|(path, cached_generation, _, _)|
-                    path == &self.database_path() && *cached_generation == generation)
-                    .and_then(|(_, _, _, rows)| rows.take())
-            };
-            // Reuse the exact bytes committed by hot_store. On a failed commit
-            // discard the companion; the last published parsed state is untouched.
-            let rows = prior_rows.and_then(|rows| row_reuse::changed(rows, &changes));
             drop(diff);
             let commit = diagnostics::stage(diagnostics::Stage::SqliteCommit);
-            let next = crate::management::v2::hot_store::commit(
-                &self.database_path(),
-                "asks",
-                generation,
-                changes,
+            let position = crate::management::v2::hot_store::commit_asks(
+                &self.database_path(), generation, changes,
             )?;
+            let next = position.generation;
             drop(commit);
             // Committed: queue in commit order (still under the store lock).
             super::ledger::enqueue(ledger_jobs);
@@ -2231,7 +2240,7 @@ impl AskStore {
                 self.database_path(),
                 next,
                 std::sync::Arc::new(reclaim.draft.take().expect("committed draft")),
-                rows,
+                Some(position),
             ));
         }
         // Owner sync -> SQLite commit -> cache publication remain serialized.
@@ -2536,6 +2545,7 @@ pub(crate) mod tests {
         let mut state = AskState::default();
         let (mut ask, _) = state.create_ask(new_ask("peer-equality", "hello"), Utc::now()).unwrap();
         let request = peer::Create {
+            mention_grant_id: None,
             requester: peer::Requester { cutex_session_id: REQUESTER.into(), name: Some("Worker Name".into()), caps: Default::default() },
             target: TARGET.into(), title: "hello".into(), text: "hello".into(),
             options: ask.options.clone(), hops: 0, request_sha256: String::new(),
@@ -2596,7 +2606,8 @@ pub(crate) mod tests {
         real_peer_change.asks.get_mut("peer-outbound").unwrap().remote.as_mut().unwrap().sync.accepted = true;
         assert_persisted_comparison(&before, &real_peer_change, false);
         let mut local_change = normalized.clone();
-        local_change.asks.values_mut().find(|ask| ask.remote.is_none() && ask.peer_inbound.is_none()).unwrap().title.push('!');
+        let local = local_change.asks.iter().find(|(_, ask)| ask.remote.is_none() && ask.peer_inbound.is_none()).unwrap().0.clone();
+        local_change.asks.get_mut(&local).unwrap().title.push('!');
         assert_persisted_comparison(&before, &local_change, false);
         let mut non_ask_change = normalized;
         non_ask_change.presence.insert(TARGET.into(), Presence { online: true, ..Default::default() });
@@ -2643,7 +2654,8 @@ pub(crate) mod tests {
         let bytes = serde_json::to_vec(&before).unwrap().len();
         assert!(bytes >= 14_000_000);
         let mut real_change = before.clone();
-        real_change.asks.values_mut().find(|ask| ask.remote.is_none() && ask.peer_inbound.is_none()).unwrap().title.push('!');
+        let local = real_change.asks.iter().find(|(_, ask)| ask.remote.is_none() && ask.peer_inbound.is_none()).unwrap().0.clone();
+        real_change.asks.get_mut(&local).unwrap().title.push('!');
         let mut normalized_noop = before.clone();
         normalized_noop.asks.get_mut("peer-outbound").unwrap().remote.as_mut().unwrap().sync.last_error = Some(" temporary\n failure ".into());
         for (label, after) in [("real-local-change", &real_change), ("peer-normalization-noop", &normalized_noop), ("unchanged", &before)] {

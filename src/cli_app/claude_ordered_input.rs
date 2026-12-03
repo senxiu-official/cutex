@@ -8,7 +8,7 @@ use cutex::app_server::external_input::automatic_batch::{
 };
 use cutex::app_server::external_input::size::{ReceiverLimit, TRANSPORT_TEXT_MAX};
 use cutex::app_server::pre_turn_notes::{Budget as StartBudget, Report};
-use cutex::asks::{directory::Directory, store::AskStore};
+use cutex::asks::{directory::Directory, pause_admission::{self, Gate}, store::AskStore};
 use cutex::launch::stock::ExternalInputBinding;
 use cutex::management::v2::{
     admission,
@@ -101,6 +101,10 @@ fn drive_at_boundary(
         generation,
         Utc::now(),
         rides_start,
+        || Ok(manager().status(session)?.is_some_and(|status| {
+            status.connected && status.runtime_generation == generation
+                && status.thread_id == thread && status.active_turn_id.is_some()
+        })),
         || {
             let Some(status) = manager().status(session)?.filter(|status| {
                 status.connected
@@ -109,18 +113,21 @@ fn drive_at_boundary(
             }) else {
                 return Ok(None);
             };
-            if cutex::asks::pause_admission::is_held(&store, session)? {
+            let active = status.active_turn_id.is_some();
+            let gate = pause_admission::gate(&store, session)?;
+            let pausing_tells = gate == Gate::Paused && active && !rides_start
+                && pause_admission::delivery_gate(&store, session, true)? == Gate::Open;
+            if gate != Gate::Open && !pausing_tells {
                 return Ok(None);
             }
             let Some((state, mut candidates)) =
-                queue.coherent_pending(session, &store, bus, rides_start)?
+                queue.coherent_pending(session, &store, bus, rides_start, pausing_tells)?
             else {
                 return Ok(None);
             };
             if cutex::asks::control::stop_held(&state, session) {
                 return Ok(None);
             }
-            let active = status.active_turn_id.is_some();
             if (rides_start && active)
                 || (!rides_start
                     && state.leases.get(session).is_some_and(|lease| {
@@ -165,6 +172,7 @@ fn drive_at_boundary(
                 cutex::agent_bus::delivery::wake_busy_wait(),
                 active,
                 true,
+                pausing_tells,
                 now,
                 startup,
                 passive,
@@ -226,8 +234,8 @@ fn drive_at_boundary(
                                 true,
                             )?;
                             Member {
-                                envelope: super::super::claude_ingress::envelope(
-                                    session, thread, generation, &payload,
+                                envelope: super::super::claude_ingress::envelope_for_runtime(
+                                    session, thread, generation, &payload, super::super::asks_claude::adapter_capabilities(session,generation).is_some_and(|c|c["externalInputImagesV1"]==true),
                                 )?,
                                 origin: Origin::Bus { canonical_digest },
                             }
@@ -361,6 +369,7 @@ mod tests {
                 Some(Duration::ZERO),
                 true,
                 true,
+                false,
                 now,
                 None,
                 StartBudget::default(),
@@ -376,7 +385,7 @@ mod tests {
                             owner_id: "receiver".into(),
                             thread_id: "thread".into(),
                             runtime_generation: 7,
-                            message: Message {
+                            message: Message { images:vec![],
                                 id: candidate.id.clone(),
                                 source: Sender {
                                     kind: SourceKind::Agent,

@@ -399,6 +399,8 @@ fn recommended_event_preset_matches_section_2_1() {
         ("system.idleDelegation", Level::Record),
         ("system.turnAuthFailed", Level::Inform),
         ("system.assistantTemplateNeedsReview", Level::NeedsYou),
+        ("system.assistantRecurringFailed", Level::Inform),
+        ("system.assistantRecurringRecovered", Level::Inform),
         ("delegation.deliveryFailed", Level::Record),
         ("agentBus.messageFailed", Level::Record),
         ("job.completed.agent", Level::Record),

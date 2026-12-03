@@ -102,6 +102,8 @@ pub const OWNER_PERSON_UNSET_SOURCES: &[&str] = &["local", "keyRemoved", "undete
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerPerson {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_keys: Vec<String>,
     #[serde(default)]
     pub public_key: Option<String>,
     #[serde(default)]
@@ -180,7 +182,7 @@ impl State {
         let now = crate::management::instance::now_utc();
         self.add_key(OWNER, key, &now);
         if first {
-            self.owner_person = Some(OwnerPerson { public_key: Some(key.to_string()), set_at: now, source: source.into() });
+            self.owner_person = Some(OwnerPerson { also_keys: Vec::new(), public_key: Some(key.to_string()), set_at: now, source: source.into() });
         }
     }
 
@@ -194,8 +196,8 @@ impl State {
         }
         let now = crate::management::instance::now_utc();
         self.owner_person = Some(match infer_owner_person(self, audit_dir) {
-            Some(key) => OwnerPerson { public_key: Some(key), set_at: now, source: "audit".into() },
-            None => OwnerPerson { public_key: None, set_at: now, source: "undetermined".into() },
+            Some(key) => OwnerPerson { also_keys: Vec::new(), public_key: Some(key), set_at: now, source: "audit".into() },
+            None => OwnerPerson { also_keys: Vec::new(), public_key: None, set_at: now, source: "undetermined".into() },
         });
     }
 
@@ -208,10 +210,16 @@ impl State {
             .is_some_and(|key| !self.keys_of(OWNER).iter().any(|k| k.public_key == key));
         if removed {
             self.owner_person = Some(OwnerPerson {
+                also_keys: Vec::new(),
                 public_key: None,
                 set_at: crate::management::instance::now_utc(),
                 source: "keyRemoved".into(),
             });
+        } else {
+            let keys: HashSet<String> = self.keys_of(OWNER).iter().map(|key| key.public_key.clone()).collect();
+            if let Some(person) = &mut self.owner_person {
+                person.also_keys.retain(|key| keys.contains(key));
+            }
         }
     }
 
@@ -459,38 +467,73 @@ impl UserStore {
     /// displayName, else the owner user's name; `fingerprint` / `source` are
     /// null while unconfirmed. Best effort (store errors read as unconfirmed).
     pub fn owner_view(&self) -> Value {
-        let person = self.owner_person();
+        let state = self.persons_snapshot().ok();
+        let person = state.as_ref().and_then(|state| effective_owner_person(state, self.dir()));
+        let aliases: Vec<_> = state.as_ref().and_then(|state| state.owner_person.as_ref())
+            .filter(|owner| person.as_ref().is_some_and(|(key, _)| owner.public_key.as_ref() == Some(key)))
+            .into_iter().flat_map(|owner| &owner.also_keys).map(|key| fingerprint(key)).collect();
         let display_name = crate::management::user_profiles::ProfileStore::at(self.dir())
             .profile(OWNER)
             .display_name
             .or_else(|| self.snapshot().ok().and_then(|state| state.user(OWNER).map(|user| user.name.clone())));
-        json!({
+        let mut view = json!({
             "displayName": display_name,
             "fingerprint": person.as_ref().map(|(key, _)| fingerprint(key)),
             "confirmed": person.is_some(),
             "source": person.map(|(_, source)| source),
-        })
+        });
+        if !aliases.is_empty() {
+            view["alsoKeyFingerprints"] = json!(aliases);
+        }
+        view
     }
 
     /// Set the owner person locally (`PUT /v2/users/owner-person` from the
     /// root credential on loopback, or the CLI): `public_key` must already be
     /// one of owner's keys (400 `not_an_owner_key`). Source `local`.
     pub fn set_owner_person(&self, public_key: &str, actor: &str) -> Result<(), UserError> {
+        self.set_owner_person_keys(public_key, None, actor)
+    }
+
+    pub fn set_owner_person_keys(
+        &self,
+        public_key: &str,
+        also_keys: Option<Vec<String>>,
+        actor: &str,
+    ) -> Result<(), UserError> {
         let key = normalize_public_key(public_key)
             .ok_or_else(|| UserError::new(400, "invalid_public_key", "publicKey must be base64 / base64url of a 32-byte Ed25519 key"))?;
         self.with_persons_as(actor, |_, persons| {
-            if !persons.keys_of(OWNER).iter().any(|k| k.public_key == key) {
+            let registered = |key: &str| persons.keys_of(OWNER).iter().any(|item| item.public_key == key);
+            if !registered(&key) {
                 let mut error = UserError::new(400, "not_an_owner_key", "publicKey is not one of the owner's person keys");
                 error.details = json!({ "publicKey": key });
                 return Err(error);
             }
-            let unchanged = persons
-                .owner_person
-                .as_ref()
-                .is_some_and(|p| p.public_key.as_deref() == Some(key.as_str()) && p.source == "local");
-            if !unchanged {
+            let previous = persons.owner_person.as_ref().filter(|person| person.public_key.as_deref() == Some(&key));
+            let aliases = match also_keys {
+                None => previous.map(|person| person.also_keys.clone()).unwrap_or_default(),
+                Some(keys) => {
+                    if keys.len() >= MAX_KEYS_PER_USER {
+                        return Err(UserError::invalid("alsoKeys exceeds the owner key limit"));
+                    }
+                    let mut aliases = Vec::new();
+                    for alias in keys {
+                        let alias = normalize_public_key(&alias)
+                            .ok_or_else(|| UserError::invalid("invalid alsoKeys public key"))?;
+                        if alias == key || !registered(&alias) || aliases.contains(&alias) {
+                            return Err(UserError::invalid("alsoKeys must contain distinct registered owner keys other than publicKey"));
+                        }
+                        aliases.push(alias);
+                    }
+                    aliases.sort();
+                    aliases
+                }
+            };
+            if !previous.is_some_and(|person| person.also_keys == aliases && person.source == "local") {
                 persons.owner_person = Some(OwnerPerson {
                     public_key: Some(key.clone()),
+                    also_keys: aliases,
                     set_at: crate::management::instance::now_utc(),
                     source: "local".into(),
                 });
@@ -505,6 +548,7 @@ impl UserStore {
         self.with_persons_as(actor, |_, persons| {
             if !persons.owner_person.as_ref().is_some_and(|p| p.public_key.is_none()) {
                 persons.owner_person = Some(OwnerPerson {
+                    also_keys: Vec::new(),
                     public_key: None,
                     set_at: crate::management::instance::now_utc(),
                     source: "local".into(),

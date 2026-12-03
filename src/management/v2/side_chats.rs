@@ -43,6 +43,7 @@ fn write_error(stream: &mut TcpStream, error: &SideChatError) -> anyhow::Result<
         409 => "Conflict",
         429 => "Too Many Requests",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     write_json_response(
@@ -50,7 +51,7 @@ fn write_error(stream: &mut TcpStream, error: &SideChatError) -> anyhow::Result<
         error.status,
         reason,
         &json!({"contractVersion":2,"error":{
-            "source":"cutex","code":error.code,"message":error.message,"retryable":false,"details":error.details
+            "source":"cutex","code":error.code,"message":error.message,"retryable":error.code == "side_runtime_unreachable","details":error.details
         }}),
     )
 }
@@ -153,6 +154,28 @@ mod tests {
             "/v2/sessions/a/side-chats/b/messages/extra",
         ] {
             assert!(parse_path(path).is_none());
+        }
+    }
+
+    #[test]
+    fn unreachable_runtime_is_retryable_but_offline_is_not() {
+        use std::io::Read;
+        for (status, code, retryable) in [
+            (503, "side_runtime_unreachable", true),
+            (409, "side_runtime_offline", false),
+        ] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            write_error(&mut server, &SideChatError::new(status, code, "runtime unavailable")).unwrap();
+            drop(server);
+
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+            let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["retryable"], retryable);
         }
     }
 

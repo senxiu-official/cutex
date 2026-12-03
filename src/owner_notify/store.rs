@@ -142,6 +142,8 @@ pub struct OwnerNotification {
     pub system_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_review: Option<TemplateReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurring_health: Option<crate::personal_assistants::recurring_health::HealthNotice>,
     /// A runtime safety check the agent's runtime declined under full
     /// access (`systemKind: safetyBlock`, capability
     /// `claude-safety-grants`, docs/safety-grants.md). Its `state` decides
@@ -541,6 +543,7 @@ impl OwnerNotifyState {
             system_kind: if origin == Origin::System { system_kind.map(str::to_string) } else { None },
             safety_block: None,
             template_review: None,
+            recurring_health: None,
         };
         self.notifications.insert(record.notification_id.clone(), record.clone());
         self.notice(super::CREATED_EVENT, &record);

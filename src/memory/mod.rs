@@ -4,7 +4,7 @@
 //! with YAML frontmatter plus a `MEMORY.md` one-line-per-memory index. It is
 //! scoped per Agent Management project and stored under
 //! `~/.cutex/projects/<project-key>/memory/`. Agents write the files with their
-//! own file tools; cutex only resolves the directory, injects the `# Memory`
+//! own file tools; cutex generates the index, injects the `# Memory`
 //! instruction section at launch, and serves the files over Management v2.
 
 pub mod harness;

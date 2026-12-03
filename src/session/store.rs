@@ -25,20 +25,21 @@ pub use sqlite::indexed::{
 pub use rows::compare_and_swap_session_row;
 pub use rows::load_session_row;
 pub(crate) use rows::update_receipt_row;
+pub(crate) use sqlite::pa_self_effect_receipt_at;
 pub use rows::update_session_row;
 pub use rows::with_locked_session_rows;
 pub use rows::SessionRowConflict;
 pub use rows::SessionRows;
 pub(crate) use sqlite::indexed::reference_cursor_at;
 pub(crate) use sqlite::indexed::pending_quick_chat_promotions_at;
-pub(crate) use sqlite::indexed::{archive_receipt_at, stock_temp_stop_at};
+pub(crate) use sqlite::indexed::{adoption_evidence_at, archive_receipt_at, stock_evidence_at, stock_temp_stop_at};
 pub(crate) use sqlite::indexed::session_exists_in_catalog_at;
-pub(crate) use sqlite::indexed::{runtime_references_at, runtime_references_from_store, RuntimeReferenceSnapshot};
+pub(crate) use sqlite::indexed::{runtime_references_at, runtime_references_locked_at, RuntimeReferenceSnapshot};
 // Every receipt map, for row-level writers (not all have one yet).
 #[allow(unused_imports)]
 pub(crate) use rows::{
     AgentArchiveReceipts, ExplicitLaunchReceipts, ExplicitLaunchTombstones, FormalNameReceipts,
-    HumanAdoptionReceipts, NativeStopReceipts, QuickChatPromotionReceipts,
+    HumanAdoptionReceipts, NativeStopReceipts, PaSelfEffectReceipts, QuickChatPromotionReceipts,
 };
 
 pub use sqlite::is_sentinel as is_session_store_sentinel;
@@ -474,6 +475,25 @@ pub(crate) fn with_session_store_lock<T>(
     FileExt::lock_exclusive(&lock)?;
     operation()
 }
+
+/// Try the session writer fence without waiting or loading the store.
+pub(crate) fn try_with_session_store_lock<T>(
+    path: &Path,
+    operation: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let parent = path.parent().context("session store has no parent")?;
+    fs::create_dir_all(parent)?;
+    let lock = open_store_lock(&parent.join(CUTEX_SESSIONS_LOCK_FILE))?;
+    match FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => operation().map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) use sqlite::indexed::runtime_references_from_store;
 
 /// Caller must hold `with_locked_session_store`; never reacquire its lock.
 /// Still a compare-and-swap on the store revision (the lock makes a

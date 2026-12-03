@@ -26,6 +26,9 @@
           "required": ["release", "missing"],
           "properties": {
             "release": { "$ref": "#/$defs/release" },
+            "displayVersion": { "type": "string" },
+            "cliVersion": { "type": "string" },
+            "sdkVersion": { "type": "string" },
             "missing": { "type": "boolean", "description": "The pinned adapter source no longer exists." }
           }
         },
@@ -33,13 +36,13 @@
           "type": ["object", "null"],
           "description": "A change saved for the next fresh runtime start (null when none or stale).",
           "required": ["release", "requestedAt"],
-          "properties": { "release": { "$ref": "#/$defs/release" }, "requestedAt": { "type": "string" } }
+          "properties": { "release": { "$ref": "#/$defs/release" }, "displayVersion": { "type": "string" }, "cliVersion": { "type": "string" }, "sdkVersion": { "type": "string" }, "requestedAt": { "type": "string" } }
         },
         "selected": {
           "type": ["object", "null"],
           "description": "The runtime the host uses for new Claude sessions; null when none is installed or it is unusable (selectedError).",
           "required": ["release"],
-          "properties": { "release": { "$ref": "#/$defs/release" } }
+          "properties": { "release": { "$ref": "#/$defs/release" }, "displayVersion": { "type": "string" }, "cliVersion": { "type": "string" }, "sdkVersion": { "type": "string" } }
         },
         "selectedError": { "type": ["string", "null"] },
         "direction": { "enum": ["upgrade", "downgrade", "change", "none"], "description": "Selected vs current by release number; change = same label, different pin; none = nothing would change." },

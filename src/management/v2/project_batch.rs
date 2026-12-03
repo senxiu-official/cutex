@@ -88,6 +88,18 @@ fn execute_item(
     item: &Item,
     mutate: impl FnOnce(&HumanManagementProjectMutationRequest) -> Result<Value, AgentManagementError>,
 ) -> Value {
+    execute_item_checked(receipts, batch, item, || {
+        crate::personal_assistants::boundaries::individual_project(item.project_id.as_str())
+    }, mutate)
+}
+
+fn execute_item_checked(
+    receipts: &RequestIdempotencyRepository,
+    batch: &Batch,
+    item: &Item,
+    check: impl FnOnce() -> anyhow::Result<()>,
+    mutate: impl FnOnce(&HumanManagementProjectMutationRequest) -> Result<Value, AgentManagementError>,
+) -> Value {
     let id = &item.project_id;
     let fail = |status: u16, code: &str, message: &str, retryable: bool| {
         error(id, status, code, message, retryable)
@@ -154,26 +166,54 @@ fn execute_item(
         expected_project_revision: Some(item.expected_revision),
         operation: batch.action.operation(),
     };
-    let response = match mutate(&request) {
-        Ok(result) => json!({"projectId":id,"status":200,"result":result}),
-        // Persistence or external errors may follow a committed write. Keep
-        // the claim unresolved, just as archive-batch does for unknown effects.
-        Err(
-            AgentManagementError::PersistenceUnavailable
-            | AgentManagementError::External(_)
-            | AgentManagementError::InvalidStore,
-        ) => {
-            let _ = receipts.mark_outcome_unknown(&claim);
-            return unknown();
-        }
-        Err(error) => {
-            let (status, _, retryable, details) =
-                super::server::agent_management_control_error_parts(&error);
-            let mut response = fail(status, error.code(), &error.to_string(), retryable);
-            response["error"]["details"] = details;
-            response
-        }
-    };
+    let response =
+        if let Err(e) = check() {
+            let (status, code) = crate::personal_assistants::error_status(&e);
+            if status == 503 {
+                // The boundary refused before dispatch. Let this requestId
+                // retry after storage recovers instead of caching the outage.
+                if receipts.release_before_forward(&claim).is_err() {
+                    let _ = receipts.mark_outcome_unknown(&claim);
+                    return unknown();
+                }
+                return fail(status, code, &e.to_string(), true);
+            }
+            fail(status, code, &e.to_string(), status == 503)
+        } else {
+            match mutate(&request) {
+                Ok(result) => json!({"projectId":id,"status":200,"result":result}),
+                // Persistence or external errors may follow a committed write. Keep
+                // the claim unresolved, just as archive-batch does for unknown effects.
+                Err(
+                    AgentManagementError::PersistenceUnavailable
+                    | AgentManagementError::External(_)
+                    | AgentManagementError::InvalidStore,
+                ) => {
+                    let _ = receipts.mark_outcome_unknown(&claim);
+                    return unknown();
+                }
+                Err(error @ AgentManagementError::HostBusy(_)) => {
+                    // HostBusy is an admission refusal, before the provider's
+                    // mutation. The deterministic inner action ID is retained.
+                    if receipts.release_before_forward(&claim).is_err() {
+                        let _ = receipts.mark_outcome_unknown(&claim);
+                        return unknown();
+                    }
+                    let (_, _, retryable, details) =
+                        super::server::agent_management_control_error_parts(&error);
+                    let mut response = fail(503, error.code(), &error.to_string(), retryable);
+                    response["error"]["details"] = details;
+                    return response;
+                }
+                Err(error) => {
+                    let (status, _, retryable, details) =
+                        super::server::agent_management_control_error_parts(&error);
+                    let mut response = fail(status, error.code(), &error.to_string(), retryable);
+                    response["error"]["details"] = details;
+                    response
+                }
+            }
+        };
     let status = response["status"].as_u64().unwrap() as u16;
     if receipts
         .complete(
@@ -363,6 +403,65 @@ mod tests {
         drop(repo);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn project_batch_retries_boundary_outage_without_repeating_committed_items() {
+        let root = root();
+        let repo = RequestIdempotencyRepository::open(&root, "process-a".into()).unwrap();
+        let batch = batch_request("archive", json!([
+            {"projectId":"temporary","expectedRevision":0},
+            {"projectId":"committed","expectedRevision":0}
+        ]));
+        let unavailable = execute_item_checked(&repo, &batch, &batch.items[0],
+            || anyhow::bail!("boundary storage unavailable"),
+            |_| panic!("boundary refusal must not dispatch"));
+        assert_eq!(unavailable["status"], 503);
+        assert_eq!(unavailable["error"]["retryable"], true);
+        let calls = Cell::new(0);
+        let committed = execute_item_checked(&repo, &batch, &batch.items[1], || Ok(()), |_| {
+            calls.set(calls.get() + 1);
+            Ok(json!({"project_revision":1}))
+        });
+        drop(repo);
+        let repo = RequestIdempotencyRepository::open(&root, "process-b".into()).unwrap();
+        let recovered = execute_item_checked(&repo, &batch, &batch.items[0], || Ok(()), |_| {
+            calls.set(calls.get() + 1);
+            Ok(json!({"project_revision":1}))
+        });
+        assert_eq!(recovered["status"], 200);
+        assert_eq!(execute_item_checked(&repo, &batch, &batch.items[1],
+            || panic!("completed item must not recheck"),
+            |_| panic!("completed item must not redispatch")), committed);
+        assert_eq!(execute_item_checked(&repo, &batch, &batch.items[0],
+            || panic!("recovered item must replay"),
+            |_| panic!("recovered item must not redispatch")), recovered);
+        assert_eq!(calls.get(), 2);
+        drop(repo);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_batch_retries_busy_admission_with_same_inner_action_id() {
+        let root = root();
+        let repo = RequestIdempotencyRepository::open(&root, "process-a".into()).unwrap();
+        let batch = batch_request("restore", json!([{"projectId":"p","expectedRevision":1}]));
+        let mut action = None;
+        let refused = execute_item_checked(&repo, &batch, &batch.items[0], || Ok(()), |request| {
+            action = Some(request.action_id.clone());
+            Err(AgentManagementError::HostBusy("held admission fence".into()))
+        });
+        assert_eq!(refused["status"], 503);
+        assert_eq!(refused["error"]["retryable"], true);
+        let recovered = execute_item_checked(&repo, &batch, &batch.items[0], || Ok(()), |request| {
+            assert_eq!(Some(&request.action_id), action.as_ref());
+            Ok(json!({"project_revision":2}))
+        });
+        assert_eq!(recovered["status"], 200);
+        assert_eq!(execute_item_checked(&repo, &batch, &batch.items[0],
+            || panic!("recovered item must replay"), |_| panic!("no redispatch")), recovered);
+        drop(repo);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn project_batch_unknown_and_in_progress_never_repeat_the_single_mutation() {
         let root = root();

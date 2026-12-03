@@ -55,7 +55,7 @@ mod external;
 mod frozen_recipient;
 pub use frozen_recipient::durable_inter_agent_params;
 pub(crate) use external::publish_director_changed_review;
-pub use external::owner_carry_envelope;
+pub use external::{owner_carry_envelope,owner_carry_envelope_for_runtime};
 
 /// Job Service notices for a runtime without the Codex bridge (the Claude
 /// observer, C3 S10): which of the polled notices wait for their batch to
@@ -179,6 +179,19 @@ pub fn quarantine_terminal_external_input(
 /// Never use this for transport, storage or uncertain submission failures.
 pub fn quarantine_invalid_external_projection(owner:&str,message:&AgentBusMessage,detail:&str)->anyhow::Result<bool> {
     external::quarantine_projection(owner,message,detail)
+}
+
+pub(crate) fn grant_revoked_delivery_error() -> anyhow::Error {
+    external::grant_revoked_delivery_error()
+}
+
+pub(super) fn quarantine_revoked_contact(
+    repository: &crate::management::v2::agent_bus_state::AgentBusMessageRepository,
+    owner: &str,
+    message: &AgentBusMessage,
+    error: &anyhow::Error,
+) -> anyhow::Result<bool> {
+    external::quarantine_revoked_contact(repository, owner, message, error)
 }
 
 /// r219: finishes the durable record of a polled legacy Task Service message
@@ -488,6 +501,7 @@ impl InterAgentMessageSubmitter for AppServerCommands {
 
 #[derive(Debug, Clone)]
 pub struct AppServerAgentBusBridgeOptions {
+    pub image_model: Option<fn(&str,&str,u64)->Option<String>>,
     /// Stock outbound-only prototype: maintain registration, never poll/ack.
     pub registration_only: bool,
     /// Trusted launcher only; client still proves exact pinned occurrence.
@@ -507,6 +521,7 @@ impl AppServerAgentBusBridgeOptions {
     pub fn new(registration: AgentBusRegisterRequest, thread_id: impl Into<String>) -> Self {
         let thread_id = thread_id.into();
         Self {
+            image_model: None,
             registration_only: false,
             external_input_generation: None,
             job_v2_model_text: false,
@@ -1025,6 +1040,12 @@ fn deliver_polled_messages_with(
         if pending_acks.contains(&message.id) {
             continue;
         }
+        if agent_bus_message_repository()?.suppress_native_delivery(cutex_session_id, &message.id)? {
+            let acked = bus.ack(runtime_agent_id, &[message.id])?;
+            mark_acknowledged(status, acked, pending_acks.len());
+            outcome.made_progress = true;
+            continue;
+        }
         if message.is_removed_task_service_message() {
             // r219: a Task Service message an older daemon queued is never
             // submitted and raises no owner notice: finish its record, ACK.
@@ -1080,7 +1101,18 @@ fn deliver_polled_messages_with(
                     }
                     continue;
                 }
-                prepared.push((message, params, digest));
+                let mut params = params;
+                if let Some(meta) = agent_bus_message_repository()?.message_meta(&message.id)?
+                    .filter(|meta| !meta.facts.owner_image_refs.is_empty()) {
+                    crate::management::v2::owner_images::append_unavailable_images(&mut params.content, &meta.facts.owner_image_refs);
+                    if params.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::Soon {
+                        params.delivery_mode = crate::agent_bus::delivery::AgentDeliveryMode::AfterTurn;
+                    }
+                    let projected_digest = inter_agent_semantic_sha256(&params);
+                    prepared.push((message, params, projected_digest));
+                } else {
+                    prepared.push((message, params, digest));
+                }
             }
             Err(error) => {
                 let quarantined = quarantine_or_audit_live_message(
@@ -1135,9 +1167,19 @@ fn deliver_polled_messages_with(
                 }
                 Err(error) => return Err(error.into()),
             };
-            if crate::asks::pause_admission::is_held(&crate::asks::store::AskStore::open_default()?, cutex_session_id)? {
-                outcome.retained_pending = true;
-                continue;
+            {
+                use crate::asks::pause_admission::{self, Gate};
+                let asks = crate::asks::store::AskStore::open_default()?;
+                let gate = pause_admission::gate(&asks, cutex_session_id)?;
+                let joins_current = gate == Gate::Paused
+                    && crate::agent_bus::delivery::is_passive_tell(message)
+                    && !params.delivery_mode.trigger_turn()
+                    && pause_admission::delivery_gate(&asks, cutex_session_id, true)? == Gate::Open
+                    && submitter.thread_busy(thread_id)?;
+                if gate != Gate::Open && !joins_current {
+                    outcome.retained_pending = true;
+                    continue;
+                }
             }
             if agent_bus_message_repository()?.owner_delivery_blocked(cutex_session_id, &message.id)? {
                 outcome.retained_pending = true;
@@ -1153,6 +1195,32 @@ fn deliver_polled_messages_with(
                 }
             }
             if starts_turn { super::pre_turn_notes::before_start(cutex_session_id, thread_id, None).attach_to_input(cutex_session_id,&message.id); }
+            let repository = agent_bus_message_repository()?;
+            let meta = repository.message_meta(&message.id)?;
+            let authorization = if crate::agent_bus::contact_delivery::requires_check(message, meta.as_ref()) {
+                repository.canonical_message(&message.id)
+                    .and_then(|canonical| crate::agent_bus::contact_delivery::admit(&canonical, meta.as_ref()))
+            } else { Ok(()) };
+            let authorization = authorization.and_then(|()| {
+                if let Some(meta) = meta.as_ref().filter(|meta| !meta.facts.owner_image_refs.is_empty()) {
+                    crate::management::v2::owner_images::authorized_images(
+                        message.from_cutex_session_id.as_deref().unwrap_or_default(),
+                        cutex_session_id, &meta.facts.owner_image_refs)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = authorization {
+                if quarantine_terminal_external_input(cutex_session_id, message, &error)? {
+                    malformed.insert(message.id.clone());
+                    let acked = bus.ack(runtime_agent_id, &[message.id.clone()])?;
+                    mark_acknowledged(status, acked, pending_acks.len());
+                    outcome.made_progress = true;
+                } else {
+                    repository.record_external_input_error(&message.id, &error.to_string())?;
+                    outcome.retained_pending = true;
+                }
+                continue;
+            }
             let prepared_turn = starts_turn.then(|| crate::management::v2::admission::prepare_turn(cutex_session_id, "delivery", None));
             // 054 §2.9: native IO starts now (A2 submission next).
             agent_bus_message_repository()?.input_ledger_sending(cutex_session_id, &message.id);
@@ -1428,6 +1496,15 @@ pub fn inter_agent_params(
         Some(RegistryParticipantMetadataResolver.resolve(recipient_cutex_session_id));
     if message.sender_kind.is_alarm_system() {
         return alarm_inter_agent_params(thread_id, recipient_cutex_session_id, message);
+    }
+    if crate::services::change_notice::is_notice(message) {
+        use crate::services::change_notice::{model_text, SOURCE};
+        return Ok(ThreadInterAgentMessageParams {
+            thread_id: thread_id.into(), message_id: model_visible_message_id(&message.id),
+            author: agent_path_for_bus_label(SOURCE), author_metadata: Some(system_participant(SOURCE)),
+            recipient: "/root".into(), recipient_metadata, other_recipients: Vec::new(),
+            content: model_text(message)?, delivery_mode: message.delivery_mode.clone(),
+        });
     }
     if crate::agent_bus::rename_notice::is_notice(message) {
         let content=crate::agent_bus::rename_notice::model_text(message)?;

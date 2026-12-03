@@ -808,6 +808,37 @@ fn auth_path(a: &StoredAccount) -> anyhow::Result<PathBuf> {
         .join(&a.id)
         .join("auth.json"))
 }
+fn quota_auth(a: &StoredAccount, config: &Config) -> anyhow::Result<Vec<u8>> {
+    use super::runtime_variants::{credential_source, Source};
+    use super::stored_keys::{self, SecretKey};
+
+    if !matches!(config.auth, Auth::ProfileApiKey | Auth::ProfileApiKeyRaw) {
+        return Ok(Vec::new());
+    }
+    if a.cli_kind == super::model::CliKind::Dsh {
+        // The DSH Profile key has separate custody. Only release it to the
+        // provider's fixed balance endpoint, never to a custom gauge URL.
+        if config.url != DEEPSEEK_BALANCE.url || config.auth != Auth::ProfileApiKey {
+            return Ok(Vec::new());
+        }
+        let key = match credential_source(a) {
+            Source::Stored => stored_keys::read_for_account(a).ok(),
+            Source::Env if stored_keys::validate_env_source_name(&a.options.dsh.api_key_env).is_ok() => {
+                std::env::var(&a.options.dsh.api_key_env)
+                    .ok()
+                    .and_then(|value| SecretKey::new(&value).ok())
+            }
+            _ => None,
+        };
+        return match key {
+            Some(key) => Ok(serde_json::to_vec(&serde_json::json!({
+                "OPENAI_API_KEY": key.expose(),
+            }))?),
+            None => Ok(Vec::new()),
+        };
+    }
+    Ok(std::fs::read(auth_path(a)?).unwrap_or_default())
+}
 #[cfg(test)]
 fn fetch(c: &Config, auth: &[u8], now: i64) -> anyhow::Result<Display> {
     parse(c, &fetch_json(c, auth)?, now)
@@ -942,11 +973,7 @@ fn read_resolved_cached(
     fetch: impl FnOnce(&Config, &[u8], i64) -> anyhow::Result<Display>,
 ) -> anyhow::Result<Display> {
     c.validate()?;
-    let auth = if matches!(c.auth, Auth::ProfileApiKey | Auth::ProfileApiKeyRaw) {
-        std::fs::read(auth_path(a)?).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let auth = quota_auth(a, c)?;
     let fingerprint = cache_fingerprint(c, &auth)?;
     std::fs::create_dir_all(dir)?;
     let id = uuid::Uuid::parse_str(&a.id).context("Invalid profile ID")?;
@@ -1130,7 +1157,7 @@ pub fn cached_gauges(a: &StoredAccount) -> anyhow::Result<Vec<Gauge>> {
     for (index,config) in resolve_extras(a) {configs.push((format!("extra-{index}"),config?));}
     let mut out=Vec::new();
     for (id,c) in configs {
-        let auth=if matches!(c.auth,Auth::ProfileApiKey|Auth::ProfileApiKeyRaw){std::fs::read(auth_path(a)?).unwrap_or_default()}else{Vec::new()};
+        let auth=quota_auth(a,&c)?;
         let fingerprint=cache_fingerprint(&c,&auth)?;
         let profile=uuid::Uuid::parse_str(&a.id)?;
         let stem=if id=="primary" {profile.to_string()}else{format!("{profile}-x{}",&fingerprint[..16])};
@@ -1642,6 +1669,38 @@ mod tests {
         // Custom is untouched.
         let custom = Config { url: "https://example.com/q".into(), ..Config::default() };
         assert_eq!(custom.resolve(Choice::Custom, Some("https://api.z.ai/v4")).unwrap(), custom);
+    }
+
+    #[test]
+    fn dsh_balance_uses_its_profile_key_only_at_the_fixed_endpoint() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let created = crate::management::v2::profiles_api::create_from_body(
+            br#"{"name":"DSH balance","kind":"dsh","apiKey":"synthetic-balance-key"}"#,
+        ).unwrap();
+        let id = created["profile"]["id"].as_str().unwrap();
+        let mut account = find_profile(id).unwrap().unwrap();
+        let config = Config::default().resolve(Choice::Reader(Reader::DeepseekBalance), None).unwrap();
+        assert!(!auth_path(&account).unwrap().exists());
+
+        let original = quota_auth(&account, &config).unwrap();
+        let auth: Value = serde_json::from_slice(&original).unwrap();
+        assert_eq!(super::super::api_key::from_auth(&auth), Some("synthetic-balance-key"));
+
+        let custom = Config { url: "https://example.com/quota".into(), ..config.clone() };
+        assert!(quota_auth(&account, &custom).unwrap().is_empty());
+        let raw = Config { auth: Auth::ProfileApiKeyRaw, ..config.clone() };
+        assert!(quota_auth(&account, &raw).unwrap().is_empty());
+
+        let rotated = super::super::stored_keys::SecretKey::new("synthetic-balance-rotated").unwrap();
+        super::super::stored_keys::write(id, &rotated, 2).unwrap();
+        assert_ne!(
+            cache_fingerprint(&config, &original).unwrap(),
+            cache_fingerprint(&config, &quota_auth(&account, &config).unwrap()).unwrap(),
+        );
+
+        account.variants.credential_source = Some("env".into());
+        account.options.dsh.api_key_env = format!("DSH_BALANCE_TEST_{}", uuid::Uuid::new_v4().simple());
+        assert!(quota_auth(&account, &config).unwrap().is_empty());
     }
 
     #[test]

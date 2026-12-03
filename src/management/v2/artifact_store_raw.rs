@@ -162,6 +162,7 @@ fn prepare(host: &dyn ArtifactHost, path: &str) -> Result<Download, RouteError> 
         .clone()
         .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
     let external = version.storage == "external";
+    let workspace = external.then(|| crate::artifacts::paths::PrivateWorkspace::published(&version)).flatten();
     let path = if external {
         PathBuf::from(&version.source_path)
     } else if version.storage == "blob" {
@@ -172,13 +173,21 @@ fn prepare(host: &dyn ArtifactHost, path: &str) -> Result<Download, RouteError> 
     } else {
         return Err(unavailable("unknown artifact storage"));
     };
+    let source_error = |e| {
+        if workspace.as_ref().is_some_and(|workspace| workspace.contains(&path))
+            && crate::artifacts::paths::PrivateWorkspace::sharing_conflict(&e) {
+            error(503, "persistence_unavailable", "the artifact source is busy; retry after its writer releases it")
+        } else {
+            io_source(e, external)
+        }
+    };
     if external {
         crate::artifacts::paths::validate_local_path(&path).map_err(|_| changed())?;
         let canonical = std::fs::canonicalize(&path)
             .map(crate::artifacts::paths::strip_verbatim)
-            .map_err(|e| io_source(e, true))?;
+            .map_err(source_error)?;
         if crate::artifacts::paths::key(&canonical) != crate::artifacts::paths::key(&path)
-            || crate::artifacts::paths::forbidden_reason(&canonical).is_some()
+            || crate::artifacts::paths::forbidden_reason_with_workspace(&canonical, workspace.as_ref()).is_some()
         {
             return Err(changed());
         }
@@ -187,8 +196,11 @@ fn prepare(host: &dyn ArtifactHost, path: &str) -> Result<Download, RouteError> 
         super::super::host_files::refuse_root_credential_file(&path)
             .map_err(|denied| error(denied.status, denied.code, denied.message))?;
     }
-    let file = open_file(&path).map_err(|e| io_source(e, external))?;
-    let stamp = SourceStamp::of(&file).map_err(|e| io_source(e, external))?;
+    let file = match workspace.as_ref().filter(|workspace| workspace.contains(&path)) {
+        Some(workspace) => workspace.open(&path),
+        None => open_file(&path),
+    }.map_err(source_error)?;
+    let stamp = SourceStamp::of(&file).map_err(source_error)?;
     if stamp.bytes != version.bytes {
         return Err(changed());
     }

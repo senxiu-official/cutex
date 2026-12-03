@@ -89,7 +89,7 @@ impl Hook {
             owner_id: self.session.clone(),
             thread_id: self.thread.clone(),
             runtime_generation: self.generation,
-            message: Message {
+            message: Message { images: vec![],
                 id: pending.id.clone(),
                 source: Source {
                     kind: SourceKind::Service,
@@ -394,7 +394,7 @@ pub fn install(handle: &AppServerHandle, session: &str, thread: &str, generation
         };
         let route = if matches!(
             record.runtime_backend,
-            CutexSessionRuntimeBackend::Dsh | CutexSessionRuntimeBackend::Kimi
+            CutexSessionRuntimeBackend::Dsh | CutexSessionRuntimeBackend::Kimi | CutexSessionRuntimeBackend::Antigravity
         ) {
             Route::Legacy
         } else if handle

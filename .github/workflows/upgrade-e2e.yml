@@ -519,7 +519,7 @@ jobs:
         run: |
           set -euo pipefail
           failure_cases=()
-          if [ "$FROM_RELEASE" = 0.2.5 ] && [ "$TO_RELEASE" = 0.2.6 ]; then failure_cases+=(--one-way-failure-cases); fi
+          if [[ "$FROM_RELEASE/$TO_RELEASE" = 0.2.5/0.2.6 || "$FROM_RELEASE/$TO_RELEASE" = 0.2.6/0.2.7 ]]; then failure_cases+=(--one-way-failure-cases); fi
           "$E2E_PYTHON" .github/ci/upgrade-e2e.py formal-assets \
             --build-assets "$RUNNER_TEMP/formal-build" --signed-assets "$RUNNER_TEMP/formal-sign" \
             --old-assets "$RUNNER_TEMP/formal-old" --native-assets "$RUNNER_TEMP/formal-native" \

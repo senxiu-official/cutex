@@ -22,6 +22,30 @@ pub struct ExportedSchema {
 
 pub const SCHEMAS: &[ExportedSchema] = &[
     ExportedSchema {
+        name: "personal-assistant-project-creation", title: "Personal Assistant project creation",
+        routes: &["GET|PATCH /v2/personal-assistants/{id}", "GET /v2/approvals",
+            "POST /v2/approvals/{id}/approve", "POST /v2/approvals/{id}/deny",
+            "pa_project_manage createProject", "pa_project_action_status"],
+        text: include_str!("schema/export/personal-assistant-project-creation.json"),
+    },
+    ExportedSchema {
+        name: "personal-assistant-project-rules", title: "Personal Assistant project rules",
+        routes: &["GET|PUT /v2/personal-assistants/{id}/project-rules",
+            "GET /v2/personal-assistants/{id}/project-rules/resolution",
+            "POST /v2/personal-assistants/{id}/project-rules/preview",
+            "POST /v2/personal-assistants/{id}/project-rules/migration/confirm",
+            "GET /v2/personal-assistants/{id}/project-rules/migration/rollback/preview",
+            "POST /v2/personal-assistants/{id}/project-rules/migration/rollback",
+            "POST /v2/personal-assistants/project-folders/preview"],
+        text: include_str!("schema/export/personal-assistant-project-rules.json"),
+    },
+    ExportedSchema {
+        name: "mention-grants", title: "Owner mention grants",
+        routes: &["GET /v2/mention-grants", "GET /v2/mention-grants/{id}", "POST /v2/mention-grants/{id}/revoke",
+            "POST /v2/mention-grants/resolve", "GET /v2/mention-grants/submissions/{messageId}"],
+        text: include_str!("schema/export/mention-grants.json"),
+    },
+    ExportedSchema {
         name:"project-table",title:"Project table summaries and owner lifecycle batches",
         routes:&["GET /v2/agent-management/projects?includeTableSummary=true", "GET /v2/agent-management/projects/{id}?includeTableSummary=true", "GET /v2/summary?includeTableSummary=true", "POST /v2/agent-management/projects/archive-batch"],
         text:include_str!("schema/export/project-table.json"),
@@ -30,10 +54,16 @@ pub const SCHEMAS: &[ExportedSchema] = &[
     ExportedSchema {name:"board",title:"Host project board",routes:&["GET /v2/board", "If-None-Match / ETag"],text:include_str!("schema/export/board.json")},
     ExportedSchema {
         name: "feature-profiles", title: "Owner Feature Profiles",
-        routes: &["GET|POST /v2/feature-profiles", "GET|PATCH|DELETE /v2/feature-profiles/{id}"],
+        routes: &["GET|POST /v2/feature-profiles", "GET|PATCH|DELETE /v2/feature-profiles/{id}", "POST /v2/feature-profiles/test"],
         text: include_str!("schema/export/feature-profiles.json"),
     },
     ExportedSchema { name:"text-rewrite", title:"One-shot composer text rewrite", routes:&["POST /v2/text-rewrite"], text:include_str!("schema/export/text-rewrite.json") },
+    ExportedSchema {
+        name: "text-rewrite-v2", title: "Structured text rewrite and template settings",
+        routes: &["POST /v2/text-rewrite/structured", "GET|POST /v2/text-rewrite/templates",
+                  "PATCH|DELETE /v2/text-rewrite/templates/{id}"],
+        text: include_str!("schema/export/text-rewrite-v2.json"),
+    },
     // r290 P13
     ExportedSchema {
         name: "model-context-settings", title: "Unified Profile model and context settings",
@@ -170,7 +200,8 @@ pub const SCHEMAS: &[ExportedSchema] = &[
     ExportedSchema {
         name: "sessions",
         title: "Sessions",
-        routes: &["GET /v2/sessions", "GET /v2/sessions/{id}", "POST /v2/human/agents memoryInjection"],
+        routes: &["GET /v2/sessions", "GET /v2/sessions/{id}", "POST /v2/human/agents memoryInjection",
+            "GET|PUT /v2/sessions/{id}/avatar"],
         text: include_str!("schema/export/sessions.json"),
     },
     ExportedSchema {
@@ -237,6 +268,17 @@ pub const SCHEMAS: &[ExportedSchema] = &[
             "POST /v2/summary/read",
         ],
         text: include_str!("schema/export/summary.json"),
+    },
+    ExportedSchema {
+        name: "attention",
+        title: "Personal attention and read state",
+        routes: &[
+            "GET /v2/attention",
+            "POST /v2/attention/read",
+            "POST /v2/attention/dismiss",
+            "summary event cutex/summary/attentionChanged",
+        ],
+        text: include_str!("schema/export/attention.json"),
     },
     ExportedSchema {
         name: "project-events",
@@ -341,6 +383,7 @@ pub const SCHEMAS: &[ExportedSchema] = &[
     super::host_info::EXPORTED_SCHEMA,
     super::alarms_api::EXPORTED_SCHEMA,
     super::skills_archive::EXPORTED_SCHEMA,
+    super::runtime_skills::EXPORTED_SCHEMA,
     super::runtime_restore_api::EXPORTED_SCHEMA,
     super::quota_continue::EXPORTED_SCHEMA,
     super::claude_runtime_api::EXPORTED_SCHEMA,
@@ -394,6 +437,8 @@ pub const SCHEMAS: &[ExportedSchema] = &[
             "POST /v2/peers/invites",
             "PATCH|DELETE /v2/peers/{peerId}",
             "GET /v2/peers/{peerId}/agents",
+            "GET /v2/peers/{peerId}/agents/{id}/avatar?version=",
+            "GET /peer/v1/agents/{id}/avatar/{version}",
             "GET /v2/peers/{peerId}/inflight",
             "GET /v2/peers/{peerId}/audit?limit=",
             "POST /peer/v1/pair",
@@ -539,7 +584,7 @@ mod tests {
         assert!(!validator("sessions", "newAgentMemoryInjection").unwrap().is_valid(&json!({"memoryInjection":null})));
         use sha2::{Digest,Sha256};
         for (name,expected) in [
-            ("sessions","2a1df2f56cacb7c17432fd9761ae67ff1051fe6f3f75c76cc6cae62e063a8c6e".to_string()),
+            ("sessions","130e6d55f96513cc2b51d9b85df17c82a25d8df771bf09913ecc808e7ba6b155".to_string()),
             ("events","8896b6e8967e149d6445abe47a5af4f3b52435993660e10c877e7a27261abe45".to_string()),
         ] {
             let text=SCHEMAS.iter().find(|s|s.name==name).unwrap().text;
@@ -613,11 +658,23 @@ mod tests {
     fn browser_schema_snapshot_and_strict_owner_model_boundaries() {
         use sha2::{Digest,Sha256};
         let schema=SCHEMAS.iter().find(|s|s.name=="browser").unwrap();
-        assert_eq!(format!("{:x}",Sha256::digest(schema.text.as_bytes())),"d282fb3671e8fb2d9cc5c8e6b05003e4170c22dd87e03028703885227be91c05");
+        assert_eq!(format!("{:x}",Sha256::digest(schema.text.as_bytes())),"d881e40eaa30ca44e7c96775abb785e3ed045601946f55db67a077f4cb610c45");
         assert_valid("browser","heartbeatRequest",&json!({"ownerActivity":true}));
         assert_valid("browser","heartbeatRequest",&json!({}));
         assert!(!validator("browser","heartbeatRequest").unwrap().is_valid(&json!({"ownerActivity":true,"timestamp":1})));
         assert_valid("browser","registration",&json!({"deviceId":"d","hostId":"local","providerId":"browser","executor":"inApp"}));
+        let registration = json!({"deviceId":"d","hostId":"local","providerId":"browser","executor":"inApp",
+            "capabilities":["browser-identities-v1","future.feature"]});
+        assert_valid("browser", "registration", &registration);
+        let mut duplicate = registration;
+        duplicate["capabilities"] = json!(["browser-identities-v1", "browser-identities-v1"]);
+        assert!(!validator("browser", "registration").unwrap().is_valid(&duplicate));
+        assert_valid("browser", "agentCommand", &json!({"requestId":"list","tool":"browser_identities","arguments":{}}));
+        assert_valid("browser", "actor", &json!({"kind":"director","projectId":"private-project"}));
+        assert_valid("browser", "grant", &json!({"deviceId":"d","guestId":"g","cutexSessionId":"s","title":"Page",
+            "url":"about:blank","source":{"kind":"agent-claim","requestId":"claim"}}));
+        assert_valid("browser", "providerResult", &json!({"kind":"tabs.claim","tab":{"guestId":"g","url":"about:blank",
+            "title":"Page","pageGeneration":1,"identity":{"kind":"owner","name":"Work"}}}));
         assert_valid("browser","agentCommand",&json!({"requestId":"r","tool":"browser_act","arguments":{"title":"Submit","guestId":"g","action":{"kind":"click","ref":"r1"}}}));
         assert!(!validator("browser","agentCommand").unwrap().is_valid(&json!({"requestId":"r","tool":"browser_read","arguments":{"title":"Observe","guestId":"g","leaseId":"spoof"}})));
         assert!(!validator("browser","grant").unwrap().is_valid(&json!({"deviceId":"d","guestId":"g","cutexSessionId":"s","title":"Page","url":"about:blank","source":{"kind":"owner","partition":"spoof"}})));
@@ -787,6 +844,7 @@ mod tests {
             "summary",
             "pair",
             "runtime-packages",
+            "personal-assistant-project-rules",
         ] {
             assert!(names.contains(&expected), "{expected}");
             assert!(dir.join(format!("{expected}.json")).is_file());
@@ -803,7 +861,7 @@ mod tests {
     fn real_resources_match_their_schemas() {
         let asks=SCHEMAS.iter().find(|s|s.name=="asks").unwrap();
         assert!(!asks.text.contains('\r'));
-        { use sha2::{Digest,Sha256}; assert_eq!(format!("{:x}",Sha256::digest(asks.text.as_bytes())),"3ecc61bc381599273a971c04fb05898dea8091efb33016ec33622705fc8685e3"); }
+        { use sha2::{Digest,Sha256}; assert_eq!(format!("{:x}",Sha256::digest(asks.text.as_bytes())),"fbb22d2f0c7c7d3406bee69d69332ed3f2e700eecd4ad38e107b75e934f063eb"); }
         use crate::management::v2::model::{
             EventCorrelation, EventEnvelope, EventSource, NativeMessage, NativeMessageKind,
         };

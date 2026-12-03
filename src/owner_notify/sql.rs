@@ -10,6 +10,7 @@ const ID: &str = "owner-notify";
 const TOPIC: &str = "owner-notify.notice";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS notification_template_reviews(schedule_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS notification_recurring_health(source_key TEXT PRIMARY KEY, event_sequence INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS notifications (
  id TEXT PRIMARY KEY, agent TEXT NOT NULL, origin TEXT NOT NULL, created TEXT NOT NULL, created_ms INTEGER,
  pending INTEGER NOT NULL, alerting INTEGER NOT NULL, state TEXT NOT NULL,
@@ -623,6 +624,32 @@ impl OwnerNotifyStore {
             trim_notices(tx)?;
             prune(tx, now)?;
             tx.sql().execute("UPDATE notification_meta SET revision=revision+1 WHERE id=1", [])?;
+            Ok(true)
+        })
+    }
+
+    /// The receipt remains after deleting or expiring the visible notification.
+    pub(crate) fn recurring_health_once(
+        &self, health: &crate::personal_assistants::recurring_health::HealthNotice,
+        new: NewNotification, settings: &crate::config::owner_notify::OwnerNotifySettings,
+        evaluator: &crate::notification_levels::Evaluator, now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        self.database()?.write(|tx| {
+            let changed=tx.sql().execute("INSERT INTO notification_recurring_health(source_key,event_sequence) VALUES(?1,?2)
+                ON CONFLICT(source_key) DO UPDATE SET event_sequence=excluded.event_sequence
+                WHERE event_sequence<excluded.event_sequence",params![health.source_key,i64::try_from(health.event_sequence)?])?;
+            if changed==0 { return Ok(false); }
+            let mut state=OwnerNotifyState::default();
+            state.selected_rows=true;
+            let mut record=state.create_decided(new,Origin::System,Some(health.kind()),settings,evaluator,None,now);
+            record.recurring_health=Some(health.clone());
+            state.notices.clear();
+            state.notice(super::CREATED_EVENT,&record);
+            put(tx,&record)?;
+            for notice in &state.notices { enqueue(tx,notice)?; }
+            trim_notices(tx)?;
+            prune(tx,now)?;
+            tx.sql().execute("UPDATE notification_meta SET revision=revision+1 WHERE id=1",[])?;
             Ok(true)
         })
     }

@@ -250,7 +250,7 @@ impl Service {
             return Ok(());
         }
         verify_target_directory(&task.target_dir)?;
-        let (meta, link) = self.metadata(&task.remote)?;
+        let (meta, link) = self.metadata(&task.remote, Some("downloadLink"))?;
         if fingerprint(&meta) != task.fingerprint {
             return Err(Error::new(
                 "pan_source_changed",
@@ -359,7 +359,7 @@ impl Service {
                 // OAuth refresh or spinning on account/permission failures.
                 if !renewed_link {
                     renewed_link = true;
-                    let (current, fresh) = self.metadata(&task.remote)?;
+                    let (current, fresh) = self.metadata(&task.remote, Some("refreshDownloadLink"))?;
                     if fingerprint(&current) != task.fingerprint {
                         return Err(Error::new(
                             "pan_source_changed",

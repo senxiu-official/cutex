@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     config::proxy_outbound::OutboundProxy,
@@ -15,8 +15,8 @@ use crate::{
     runtime::claude::ClaudeDeployment,
 };
 
-use super::super::{isolated_command, MAX_WIRE};
-use super::{Answer, Failure, INSTRUCTIONS};
+use super::super::{MAX_WIRE, isolated_command};
+use super::{Answer, Failure, ModelPrompt};
 
 struct Transport {
     child: Child,
@@ -121,7 +121,7 @@ fn native_error(error: &Value) -> Failure {
 
 pub(super) fn native(
     profile: &StoredAccount,
-    draft: &str,
+    prompt: &ModelPrompt,
     work: &Path,
     proxy: &OutboundProxy,
 ) -> Result<Answer, Failure> {
@@ -154,7 +154,7 @@ pub(super) fn native(
             "project_doc_max_bytes=0",
         ])
         .args(args);
-    native_turn(command, "openai", draft, work)
+    native_turn(command, "openai", prompt, work)
 }
 
 const NATIVE_LOG_DB: &str = "logs_2.sqlite";
@@ -163,10 +163,10 @@ const NATIVE_STATE_DB: &str = "state_5.sqlite";
 fn native_turn(
     mut command: Command,
     model_provider: &str,
-    draft: &str,
+    prompt: &ModelPrompt,
     work: &Path,
 ) -> Result<Answer, Failure> {
-    const MODEL: &str = "gpt-5.6-luna";
+    let model = prompt.model.as_deref().unwrap_or("gpt-5.6-luna");
     // r67 opens diagnostics separately from the required state databases.
     // SQLite cannot open a directory as a writable database. Native degrades
     // to no diagnostic log pool, while keeping the rest of the app-server live.
@@ -226,10 +226,10 @@ fn native_turn(
     let started = runtime.request(
         2,
         "thread/start",
-        json!({"cwd":work,"model":MODEL,"modelProvider":model_provider,
+        json!({"cwd":work,"model":model,"modelProvider":model_provider,
         "ephemeral":true,"approvalPolicy":"never","sandbox":"read-only","environments":[],
         "runtimeWorkspaceRoots":[],"dynamicTools":[],"selectedCapabilityRoots":[],
-        "baseInstructions":INSTRUCTIONS,"config":config}),
+        "baseInstructions":prompt.system,"config":config}),
     )?;
     if started.pointer("/thread/ephemeral") != Some(&Value::Bool(true))
         || started.pointer("/sandbox/type").and_then(Value::as_str) != Some("readOnly")
@@ -246,7 +246,7 @@ fn native_turn(
     let thread = started["thread"]["id"].as_str().ok_or(Failure::Upstream)?;
     let startup_ms = Some(start.elapsed().as_millis());
     let turn = runtime.request(3, "turn/start",
-        json!({"threadId":thread,"input":[{"type":"text","text":draft,"text_elements":[]}],"effort":"low"}))?;
+        json!({"threadId":thread,"input":[{"type":"text","text":prompt.draft,"text_elements":[]}],"effort":"low"}))?;
     let turn_id = turn["turn"]["id"].as_str().ok_or(Failure::Upstream)?;
     let mut last_text = None;
     loop {
@@ -276,7 +276,7 @@ fn native_turn(
                 return Ok(Answer {
                     text: last_text.ok_or(Failure::InvalidOutput)?,
                     model: started["model"].as_str().map(str::to_owned),
-                    requested_model: MODEL.into(),
+                    requested_model: model.into(),
                     provider: "openai".into(),
                     startup_ms,
                 });
@@ -314,7 +314,7 @@ fn credential_path(home: &Path) -> Option<PathBuf> {
 pub(super) fn claude(
     deployment: &ClaudeDeployment,
     home: &Path,
-    draft: &str,
+    prompt: &ModelPrompt,
     work: &Path,
     proxy: &OutboundProxy,
 ) -> Result<Answer, Failure> {
@@ -354,8 +354,7 @@ pub(super) fn claude(
         .map_err(|_| Failure::ProfileUnavailable)?;
     let result = (|| {
         let input = child.stdin.take().expect("piped stdin");
-        serde_json::to_writer(input, &json!({"system":INSTRUCTIONS,"draft":draft}))
-            .map_err(|_| Failure::Upstream)?;
+        serde_json::to_writer(input, &prompt).map_err(|_| Failure::Upstream)?;
         let mut bytes = Vec::new();
         child
             .stdout
@@ -440,9 +439,10 @@ mod tests {
             assert_eq!(request.path, "/v1/responses");
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             assert!(body["input"].to_string().contains(DRAFT));
-            assert!(body
-                .get("tools")
-                .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+            assert!(
+                body.get("tools")
+                    .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+            );
             let part = json!({"type":"output_text","text":response,"annotations":[]});
             let item =
                 json!({"type":"message","id":"msg_fixture","role":"assistant","content":[part]});
@@ -490,7 +490,12 @@ mod tests {
                 "--listen",
                 "stdio://",
             ]);
-        let answer = native_turn(command, "fixture", DRAFT, &home.0);
+        let answer = native_turn(
+            command,
+            "fixture",
+            &ModelPrompt::new(super::super::super::super::INSTRUCTIONS, DRAFT, None),
+            &home.0,
+        );
         upstream.join().unwrap();
         assert_eq!(answer.unwrap().text, text);
         assert!(home.0.join(NATIVE_LOG_DB).is_dir());

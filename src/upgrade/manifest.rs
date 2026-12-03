@@ -52,7 +52,7 @@ impl ChannelPointer {
             "channel pointer is for channel `{}`, expected `{channel}`",
             self.channel
         );
-        ensure_label(&self.release, "release")?;
+        ensure_migration_release(&self.release, "release")?;
         ensure_label(&self.tag(), "release tag")?;
         ensure!(is_sha256(&self.manifest_sha256), "channel pointer manifestSha256 malformed");
         Ok(())
@@ -310,17 +310,17 @@ impl ReleaseManifest {
             "release manifest is for channel `{}`, expected `{channel}`",
             self.channel
         );
-        ensure_label(&self.cutex.release, "release")?;
+        ensure_migration_release(&self.cutex.release, "release")?;
         ensure!(
             self.cutex.commit.len() >= 7 && self.cutex.commit.bytes().all(|b| b.is_ascii_hexdigit()),
             "release commit malformed"
         );
         if let Some(floor) = &self.cutex.upgrade_floor {
-            ensure_label(floor, "upgrade floor")?;
+            ensure_migration_release(floor, "upgrade floor")?;
         }
         for migration in &self.cutex.migrations {
             ensure_label(&migration.id, "migration id")?;
-            ensure_label(&migration.since, "migration release")?;
+            ensure_migration_release(&migration.since, "migration release")?;
             for store in &migration.new_stores {
                 ensure!(safe_relative(store), "migration {} new store `{store}` is not a safe relative path", migration.id);
             }
@@ -376,12 +376,23 @@ pub fn safe_relative(path: &str) -> bool {
         && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// Compare release labels by their numbers: `r99 < r233 < r233h1 < r240`.
-pub fn compare_releases(a: &str, b: &str) -> Ordering {
+fn ensure_migration_release(label: &str, field: &str) -> anyhow::Result<()> {
+    ensure_label(label, field)?;
+    let version = label.strip_prefix('v').unwrap_or(label);
+    ensure!(
+        !semver::Version::parse(version).is_ok_and(|version| !version.pre.is_empty()),
+        "{field} {label:?} is a product pre-release; use its release identifier"
+    );
+    Ok(())
+}
+
+/// Compare validated migration release labels: `r99 < r233 < r233h1 < r240`.
+fn compare_releases(a: &str, b: &str) -> Ordering {
     natural_key(a).cmp(&natural_key(b))
 }
 
-fn natural_key(value: &str) -> Vec<(u64, String)> {
+/// Key for natural ordering of legacy release labels and component version labels.
+pub(crate) fn natural_key(value: &str) -> Vec<(u64, String)> {
     let mut out = Vec::new();
     let mut digits = String::new();
     let mut text = String::new();
@@ -425,8 +436,18 @@ pub struct Classification {
 
 /// `installed` = release label running now (None: unknown / dev, no
 /// migrations are skipped: every listed migration applies).
-pub fn classify(manifest: &ReleaseManifest, installed: Option<&str>, runtime_changes: bool) -> Classification {
+pub fn classify(manifest: &ReleaseManifest, installed: Option<&str>, runtime_changes: bool) -> anyhow::Result<Classification> {
     let target = manifest.cutex.release.as_str();
+    ensure_migration_release(target, "target release")?;
+    if let Some(installed) = installed {
+        ensure_migration_release(installed, "installed release")?;
+    }
+    if let Some(floor) = &manifest.cutex.upgrade_floor {
+        ensure_migration_release(floor, "upgrade floor")?;
+    }
+    for migration in &manifest.cutex.migrations {
+        ensure_migration_release(&migration.since, "migration release")?;
+    }
     let mut migrations: Vec<Migration> = manifest
         .cutex
         .migrations
@@ -442,7 +463,7 @@ pub fn classify(manifest: &ReleaseManifest, installed: Option<&str>, runtime_cha
         _ => None,
     };
     let mode = if runtime_changes || class != MigrationClass::ReloadSafe { Mode::Full } else { manifest.mode };
-    Classification { class, migrations, mode: mode.max(manifest.mode), below_floor }
+    Ok(Classification { class, migrations, mode: mode.max(manifest.mode), below_floor })
 }
 
 /// Parse a channel pointer document.
@@ -478,7 +499,7 @@ pub fn check_release_label(release: &str) -> anyhow::Result<()> {
     if !valid_label(release) {
         bail!("invalid release `{release}`");
     }
-    Ok(())
+    ensure_migration_release(release, "release")
 }
 
 #[cfg(test)]
@@ -546,6 +567,28 @@ mod tests {
     }
 
     #[test]
+    fn classification_rejects_product_prereleases_in_release_fields() {
+        let version = "0.2.7-r308";
+        let mut m = manifest("r308", 15);
+        m.cutex.migrations = vec![migration("storage", "r308", MigrationClass::OneWay)];
+        assert_eq!(classify(&m, Some("r306"), false).unwrap().class, MigrationClass::OneWay);
+        assert!(classify(&m, Some(version), false).unwrap_err().to_string().contains("installed release"));
+
+        assert!(check_release_label("v0.2.7-r308").is_err());
+        m.cutex.release = version.into();
+        assert!(classify(&m, Some("r306"), false).unwrap_err().to_string().contains("target release"));
+        assert!(m.validate("release").is_err());
+        m.cutex.release = "r308".into();
+
+        m.cutex.upgrade_floor = Some(version.into());
+        assert!(classify(&m, Some("r306"), false).unwrap_err().to_string().contains("upgrade floor"));
+        m.cutex.upgrade_floor = None;
+
+        m.cutex.migrations[0].since = version.into();
+        assert!(classify(&m, Some("r306"), false).unwrap_err().to_string().contains("migration release"));
+    }
+
+    #[test]
     fn classification_takes_the_strictest_migration_in_the_interval() {
         let mut m = manifest("r240", 41);
         m.cutex.migrations = vec![
@@ -553,27 +596,27 @@ mod tests {
             migration("workflows-v1", "r235", MigrationClass::RollbackSafe),
             migration("future", "r241", MigrationClass::OneWay),
         ];
-        let from_r233 = classify(&m, Some("r233"), false);
+        let from_r233 = classify(&m, Some("r233"), false).unwrap();
         assert_eq!(from_r233.class, MigrationClass::RollbackSafe);
         assert_eq!(from_r233.migrations.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["workflows-v1"]);
         assert_eq!(from_r233.mode, Mode::Full, "a migration needs a full upgrade");
-        let from_r230 = classify(&m, Some("r230"), false);
+        let from_r230 = classify(&m, Some("r230"), false).unwrap();
         assert_eq!(from_r230.class, MigrationClass::OneWay);
         assert_eq!(from_r230.migrations.len(), 2);
-        let from_r235 = classify(&m, Some("r235"), false);
+        let from_r235 = classify(&m, Some("r235"), false).unwrap();
         assert_eq!(from_r235.class, MigrationClass::ReloadSafe);
         assert_eq!(from_r235.mode, Mode::Reload);
-        assert_eq!(classify(&m, Some("r235"), true).mode, Mode::Full, "a runtime change raises reload to full");
-        assert_eq!(classify(&m, None, false).class, MigrationClass::OneWay);
+        assert_eq!(classify(&m, Some("r235"), true).unwrap().mode, Mode::Full, "a runtime change raises reload to full");
+        assert_eq!(classify(&m, None, false).unwrap().class, MigrationClass::OneWay);
     }
 
     #[test]
     fn floor_is_reported() {
         let mut m = manifest("r240", 41);
         m.cutex.upgrade_floor = Some("r233".into());
-        assert_eq!(classify(&m, Some("r230"), false).below_floor.as_deref(), Some("r233"));
-        assert_eq!(classify(&m, Some("r233"), false).below_floor, None);
-        assert_eq!(classify(&m, None, false).below_floor, None);
+        assert_eq!(classify(&m, Some("r230"), false).unwrap().below_floor.as_deref(), Some("r233"));
+        assert_eq!(classify(&m, Some("r233"), false).unwrap().below_floor, None);
+        assert_eq!(classify(&m, None, false).unwrap().below_floor, None);
     }
 
     #[test]

@@ -131,7 +131,7 @@ pub fn prepare_apply(layout: &Layout, keys: &[PublicKey], request: &ApplyRequest
         return Err(upgrade_error(409, "downgrade_refused", format!("{} is not newer than {}", staged.release, installed.release)));
     }
     let local = LocalRuntimes::read();
-    let classification = manifest::classify(&target, Some(&installed.release), stage::runtime_changes(&target, &local));
+    let classification = manifest::classify(&target, Some(&installed.release), stage::runtime_changes(&target, &local))?;
     if let Some(floor) = &classification.below_floor {
         return Err(blocked("below_floor", format!("{} cannot upgrade straight to {}; install {floor} first", installed.release, staged.release)));
     }
@@ -203,12 +203,14 @@ fn settle_rollback_target(layout: &Layout, run: &Run) -> anyhow::Result<()> {
 }
 
 /// The migrations a rollback from `from` to `to` undoes, from `from`'s manifest.
-fn rollback_migrations(layout: &Layout, from: &str, to: &str) -> Vec<Migration> {
-    std::fs::read(layout.release_dir(from).join(MANIFEST_FILE))
+fn rollback_migrations(layout: &Layout, from: &str, to: &str) -> anyhow::Result<Vec<Migration>> {
+    let manifest = std::fs::read(layout.release_dir(from).join(MANIFEST_FILE))
         .ok()
-        .and_then(|bytes| ReleaseManifest::parse(&bytes).ok())
-        .map(|m| manifest::classify(&m, Some(to), false).migrations)
-        .unwrap_or_default()
+        .and_then(|bytes| ReleaseManifest::parse(&bytes).ok());
+    match manifest {
+        Some(manifest) => Ok(manifest::classify(&manifest, Some(to), false)?.migrations),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The backup taken by the committed apply `to` → `from` (its selection files).
@@ -231,7 +233,7 @@ pub fn prepare_rollback(layout: &Layout, request: &RollbackRequest) -> anyhow::R
     let Some(to) = request.to.clone().or(record.previous_release.clone()) else {
         return Err(upgrade_error(409, "no_rollback_target", "there is no previous release to roll back to"));
     };
-    super::layout::ensure_label(&to, "release").map_err(|e| upgrade_error(400, "invalid_request", format!("{e:#}")))?;
+    manifest::check_release_label(&to).map_err(|e| upgrade_error(400, "invalid_request", format!("{e:#}")))?;
     if to == from {
         return Err(upgrade_error(409, "no_rollback_target", format!("{to} is already active")));
     }
@@ -250,7 +252,7 @@ pub fn prepare_rollback(layout: &Layout, request: &RollbackRequest) -> anyhow::R
             json!({ "reason": "newer_than_installed" }),
         ));
     }
-    let migrations = rollback_migrations(layout, &from, &to);
+    let migrations = rollback_migrations(layout, &from, &to)?;
     let class = migrations.iter().map(|m| m.class).max().unwrap_or(MigrationClass::ReloadSafe);
     let selection = selection_backup(layout, &from, &to);
     let new_stores: Vec<&String> = migrations.iter().flat_map(|m| m.new_stores.iter()).collect();
@@ -479,7 +481,7 @@ fn plan_for(layout: &Layout, keys: &[PublicKey], run: &Run) -> anyhow::Result<Pl
     match run.kind {
         RunKind::Apply => {
             let target = stage::staged_manifest(layout, keys, &run.to_release)?;
-            let classification = manifest::classify(&target, Some(&run.from_release), false);
+            let classification = manifest::classify(&target, Some(&run.from_release), false)?;
             Ok(Plan {
                 to_release: run.to_release.clone(),
                 to_commit: Some(target.cutex.commit.clone()),
@@ -500,7 +502,7 @@ fn plan_for(layout: &Layout, keys: &[PublicKey], run: &Run) -> anyhow::Result<Pl
             to_commit: None,
             mode: run.mode,
             class: run.class,
-            migrations: rollback_migrations(layout, &run.from_release, &run.to_release),
+            migrations: rollback_migrations(layout, &run.from_release, &run.to_release)?,
             capabilities_added: Vec::new(),
             capabilities_removed: Vec::new(),
             package_run: PackageRun::None,

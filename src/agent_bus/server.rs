@@ -125,11 +125,26 @@ pub fn notify_agent_bus_message_available() {
 
 #[derive(Clone, Copy)]
 pub struct AgentBusRequestHandlers {
+    pub pa_read_accepts_images: fn(&str,&str,u64)->bool,
+    pub personal_assistant_project_activity: crate::personal_assistants::project_activity::Loader,
+    pub personal_assistant_runtime_status: fn(&str) -> anyhow::Result<Option<crate::app_server::manager::AppServerManagedRuntimeStatus>>,
+    pub personal_assistant_director_runtime: fn(
+        &Arc<Mutex<AgentBusState>>,
+        crate::personal_assistants::director_runtime::Authorization,
+    ) -> anyhow::Result<Value>,
+    pub plan_pa_project_director: crate::personal_assistants::project_admin::ProjectDirectorPlanner,
+    pub personal_assistant_standalone_archive: crate::personal_assistants::standalone::ArchiveExecutor,
+    pub personal_assistant_project_helper: fn(
+        &Arc<Mutex<AgentBusState>>,
+        &crate::personal_assistants::project_admin::VerifiedCaller,
+        &crate::personal_assistants::project_admin::Request,
+    ) -> anyhow::Result<Value>,
     pub managed_archive: fn(&AgentManagementInvocation, &crate::agent_management::ManagedAgentArchiveRequest)
         -> Result<crate::agent_management::AgentArchiveReceipt, crate::agent_management::AgentManagementError>,
     pub reconcile_registration_agent: fn(
         &mut AgentBusAgent,
         &mut RegistrationCommit<'_>,
+        Option<&super::ready_reconnect::ReadyReconnect>,
     ) -> anyhow::Result<RegistrationDisposition>,
     pub reconcile_agent: fn(&AgentBusAgent) -> anyhow::Result<()>,
     pub redrive_ordinary_messages: fn(&Arc<Mutex<AgentBusState>>) -> anyhow::Result<usize>,
@@ -139,6 +154,10 @@ pub struct AgentBusRequestHandlers {
         &Arc<Mutex<AgentBusState>>,
         AgentManagementInvocation,
         AgentManagementRequest,
+    ) -> anyhow::Result<Value>,
+    pub member_settings: fn(
+        AgentManagementInvocation,
+        crate::management::v2::member_settings::Args,
     ) -> anyhow::Result<Value>,
     pub automatic_managed_online: fn(
         &Arc<Mutex<AgentBusState>>,
@@ -255,7 +274,8 @@ pub fn handle_agent_bus_request(
             && path_only != crate::personal_assistants::tools::PATH
         {
             let record = crate::session::store::shared_session_row(&principal.cutex_session_id)?;
-            if crate::personal_assistants::host::assistant_session(&principal.cutex_session_id, record.as_deref()) {
+            if crate::personal_assistants::host::assistant_session(&principal.cutex_session_id, record.as_deref())
+                && !record.as_deref().is_some_and(crate::personal_assistants::runtime_policy::tools_enabled) {
                 return write_json_response(stream, 403, "Forbidden",
                     &serde_json::json!({"error":{"code":"assistant_route_denied"}}));
             }
@@ -268,11 +288,55 @@ pub fn handle_agent_bus_request(
             return write_json_response(stream, 403, "Forbidden",
                 &serde_json::json!({"error":{"code":"current_agent_required"}}));
         };
-        return match crate::personal_assistants::tools::call_body(caller, &request.body) {
-            Ok(value) => write_json_response(stream, 200, "OK", &serde_json::json!({"ok":true,"result":value})),
+        let invocation = verified.as_ref().expect("verified caller above");
+        let generation = request.headers.get(crate::agent_bus::mcp::GENERATION_HEADER)
+            .and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);
+        let thread = request.headers.get(crate::agent_bus::mcp::THREAD_HEADER).map(String::as_str).unwrap_or("");
+        return match crate::personal_assistants::tools::call_body_current(invocation, generation, thread, &request.body, handlers.personal_assistant_runtime_status, handlers.personal_assistant_project_activity,
+            handlers.plan_pa_project_director,
+            handlers.personal_assistant_standalone_archive,
+            |authority| (handlers.personal_assistant_director_runtime)(state, authority),
+            |caller, payload| {
+            if matches!(payload.operation, crate::personal_assistants::project_admin::Operation::CreateHelper { .. }) {
+                let core = crate::agent_management::project_helper_create_request(caller,payload)?;
+                let waiter = approval_waiter(&request,stream,invocation);
+                let mut approval_note = None;
+                if let Some(response) = agent_launch_policy_refusal(invocation,&core,waiter.as_ref(),&mut approval_note) {
+                    let mut value=serde_json::to_value(response)?;
+                    if let Some(note)=approval_note { value["approval"]=note; }
+                    return Ok(value);
+                }
+            }
+            (handlers.personal_assistant_project_helper)(state,caller,payload)
+        }) {
+            Ok(mut value) => {
+                let mut blocks=Vec::new();
+                if value["ownerImages"].as_array().is_some_and(|items|!items.is_empty()) {
+                    let call:Value=serde_json::from_slice(&request.body)?;
+                    if call["tool"]=="director_request_image_read" {
+                        let session=invocation.caller_cutex_session.as_str();
+                        if (handlers.pa_read_accepts_images)(session,thread,generation) {
+                            let mut read=crate::personal_assistants::crosshost_requests::director_images::read_for_director(
+                                &crate::personal_assistants::Store::open_default()?,session,
+                                call["arguments"]["requestId"].as_str().unwrap_or_default(),
+                                call["arguments"]["imageIndex"].as_u64().unwrap_or(u64::MAX) as usize,true)?;
+                            blocks=read["paImageBlocks"].as_array_mut().map(std::mem::take).unwrap_or_default();
+                        } else { value["imageStatus"]=serde_json::json!("此模型无法看图"); }
+                    } else if call["tool"]=="pa_communication_read" {
+                        let session=invocation.caller_cutex_session.as_str();
+                        if (handlers.pa_read_accepts_images)(session,thread,generation) {
+                            blocks=crate::personal_assistants::communications::read_image_blocks(session,
+                                call["arguments"]["communicationId"].as_str().unwrap_or_default())?;
+                        } else { value["imageStatus"]=serde_json::json!("此模型无法看图"); }
+                    }
+                }
+                let mut output=serde_json::json!({"ok":true,"result":value});
+                if !blocks.is_empty(){output["paImageBlocks"]=serde_json::Value::Array(blocks);}
+                write_json_response(stream,200,"OK",&output)
+            },
             Err(error) => {
-                let (status, code) = crate::personal_assistants::error_status(&error);
-                write_json_response(stream, status, "Personal Assistant request refused", &serde_json::json!({"error":{"code":code,"message":crate::personal_assistants::error_message(code)}}))
+                let (status, body) = crate::personal_assistants::tools::error_response(&error);
+                write_json_response(stream, status, "Personal Assistant request refused", &body)
             }
         };
     }
@@ -414,8 +478,9 @@ pub fn handle_agent_bus_request(
                                 let invocation = validate_mcp_caller_fence(&request,&state)?
                                     .ok_or_else(|| anyhow!("MCP occurrence no longer valid"))?;
                                 let facade = crate::asks::tools::facade_level(request.headers.get(crate::asks::tools::FACADE_HEADER).map(String::as_str));
-                                crate::agent_bus::mcp::action_receipts::dispatch::delegate(
-                                    invocation.caller_cutex_session.as_str(),&request.body,facade)
+                                let result = crate::agent_bus::mcp::action_receipts::dispatch::delegate(
+                                    invocation.caller_cutex_session.as_str(),&request.body,facade)?;
+                                Ok(attach_pa_director_start(&state, handlers, &request, &invocation, result))
                             });
                             return write_control_response(stream,&mut timing,&response);
                         }
@@ -497,7 +562,8 @@ pub fn handle_agent_bus_request(
                                 timing.stage(ControlStage::ContextRead);
                                 crate::asks::short_ids::handle(&ctx, &request.body)
                             } else {
-                                crate::asks::tools::handle(&ctx, &request.body)
+                                let result = crate::asks::tools::handle(&ctx, &request.body);
+                                attach_pa_director_start(state, handlers, &request, &invocation, result)
                             }
                         }
                         Err(_) => {
@@ -560,7 +626,14 @@ pub fn handle_agent_bus_request(
         }
         ("POST", "/api/agents/register") => {
             require_service_bridge_token(&request, token, "Agent Bus")?;
-            let payload: crate::agent_bus::model::AgentBusRegisterRequest =
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Registration {
+                #[serde(flatten)]
+                agent: crate::agent_bus::model::AgentBusRegisterRequest,
+                ready_reconnect_ticket: Option<uuid::Uuid>,
+            }
+            let Registration { agent: payload, ready_reconnect_ticket } =
                 serde_json::from_slice(&request.body)
                     .context("Failed to parse agent register JSON")?;
             // Claude owners require the full durable occurrence fence. Legacy
@@ -577,7 +650,9 @@ pub fn handle_agent_bus_request(
             let disposition = register_agent_transaction(
                 state,
                 agent,
-                handlers.reconcile_registration_agent,
+                |agent, commit| super::ready_reconnect::consume(ready_reconnect_ticket, |permit| {
+                    (handlers.reconcile_registration_agent)(agent, commit, permit)
+                }),
                 save_agent_bus_registry_locked,
             )?;
             if disposition == RegistrationDisposition::Deferred {
@@ -942,6 +1017,21 @@ pub fn handle_agent_bus_request(
             let context = serde_json::from_slice(&request.body)?;
             let response = (handlers.automatic_managed_online)(state, context)?;
             write_json_response(stream,200,"OK",&response)
+        }
+        ("POST", crate::management::v2::member_settings::BUS_PATH) => {
+            let mut timing = ControlTrace::new(control_request_path(&request.body, true));
+            timing.stage(ControlStage::Validation);
+            require_agent_management_bridge_token(&request, token)?;
+            if request.body.len() > 8192 {
+                return write_control_response(stream, &mut timing, &serde_json::json!({"ok":false,"code":"body_too_large"}));
+            }
+            let reply = match (validate_mcp_caller_fence(&request, state),
+                serde_json::from_slice::<crate::management::v2::member_settings::Args>(&request.body)) {
+                (Ok(Some(invocation)), Ok(args)) => (handlers.member_settings)(invocation, args),
+                (Ok(Some(_)), Err(_)) => Ok(serde_json::json!({"ok":false,"code":"invalid_arguments"})),
+                _ => Ok(serde_json::json!({"ok":false,"code":"unauthorized"})),
+            }?;
+            return write_control_response(stream, &mut timing, &reply);
         }
         ("POST", "/api/agent-management/v1/actions") => {
             let mut timing = ControlTrace::new(control_request_path(&request.body, true));
@@ -1573,6 +1663,14 @@ fn mcp_toolset_response(request: &crate::agent_bus::agent_auth::BusRequest) -> s
             let mut result=crate::agent_bus::tool_policy::toolset_response(&session,roles);
             if let Ok(Some(record))=crate::session::store::shared_session_row(&session) {
                 result["parentThreadId"]=serde_json::json!(record.app_server_thread_id());
+                match crate::personal_assistants::runtime_policy::normal_agent(&record) {
+                    Ok(true)=>match crate::personal_assistants::runtime_policy::for_record(&record).and_then(|row|crate::personal_assistants::runtime_policy::workspace(&row)) {
+                        Ok(path)=>result["personalAssistantWorkspace"]=serde_json::json!(path),
+                        Err(_)=>return serde_json::json!({"ok":false,"code":"assistant_identity_unavailable"}),
+                    },
+                    Ok(false)=>{},
+                    Err(_)=>return serde_json::json!({"ok":false,"code":"assistant_identity_unavailable"}),
+                }
             }
             result
         },
@@ -1652,6 +1750,52 @@ pub(crate) fn agent_profile_approval_request(
 
 /// `approval_note` receives the approved-after-wait note when the owner
 /// approved the launch while this call held for the decision.
+fn attach_pa_director_start(
+    state: &Arc<Mutex<AgentBusState>>,
+    handlers: AgentBusRequestHandlers,
+    request: &super::agent_auth::BusRequest,
+    invocation: &AgentManagementInvocation,
+    mut result: Value,
+) -> Value {
+    use crate::personal_assistants::{director_runtime, project_admin::VerifiedCaller};
+    if result["ok"] != true || result["state"] != "queued" || !result["remote"].is_null() {
+        return result;
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(&request.body) else { return result };
+    if body["tool"] != "agent_delegate" {
+        return result;
+    }
+    let (Some(target), Some(action)) = (result["target_id"].as_str(), result["action_id"].as_str())
+        else { return result };
+    let generation = request.headers.get(crate::agent_bus::mcp::GENERATION_HEADER)
+        .and_then(|value| value.parse().ok()).unwrap_or(0);
+    let thread = request.headers.get(crate::agent_bus::mcp::THREAD_HEADER)
+        .map(String::as_str).unwrap_or("");
+    let Ok(caller) = VerifiedCaller::verify(invocation.clone(), generation, thread)
+        else { return result };
+    let enabled = body["arguments"]["startDirector"].as_bool().unwrap_or(true);
+    let start = director_runtime::start_for_delegation(&caller, action, target, enabled,
+        |authority| (handlers.personal_assistant_director_runtime)(state, authority));
+    match start {
+        Ok(Some(receipt)) => {
+            result["detail"] = match receipt["status"].as_str() {
+                Some("started") => serde_json::json!("Delegation recorded. The project Director is now online."),
+                Some("alreadyOnline") => serde_json::json!("Delegation recorded. The project Director is online."),
+                Some("skipped") => serde_json::json!("Delegation recorded. Automatic Director start was disabled."),
+                _ => serde_json::json!("Delegation recorded. Director start was blocked; see directorRuntime for the reason."),
+            };
+            result["directorRuntime"] = receipt;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            let (_, code) = crate::personal_assistants::error_status(&error);
+            result["directorRuntime"] = serde_json::json!({"status":"blocked","code":code,
+                "detail":crate::personal_assistants::error_message(code)});
+        }
+    }
+    result
+}
+
 fn agent_launch_policy_refusal(
     invocation: &AgentManagementInvocation,
     request: &AgentManagementRequest,
@@ -2412,6 +2556,30 @@ mod tests {
         assert!(listing["agents"][0].get("external_grant").is_none());
         assert_eq!(listing["agents"][1]["external_grant"], true);
         assert!(listing["agents"][2].get("external_grant").is_none());
+    }
+
+    #[test]
+    fn directional_external_grants_do_not_authorize_fork_or_revert() {
+        const MEMBER: &str = "cutex.00000000-0000-0000-0000-0000000000a1";
+        const EXTERNAL: &str = "cutex.00000000-0000-0000-0000-000000000005";
+        let security = crate::config::agent_security::AgentSecurityConfig {
+            external_agents: vec![crate::config::agent_security::ExternalAgentGrant {
+                project: "alpha".into(), agent: EXTERNAL.into(),
+            }], ..Default::default()
+        };
+        let boundary = crate::agent_bus::boundary::AgentBoundary::new(&security,
+            [(MEMBER.into(), "alpha".into())].into_iter().collect(), Default::default());
+        for (caller, target) in [(MEMBER, EXTERNAL), (EXTERNAL, MEMBER)] {
+            assert!(boundary.may_message(caller, target), "the directional grant is effective for messaging");
+            let credential = crate::agent_bus::agent_auth::agent_credential("route-token", "runtime-external-grant", caller);
+            for (method, params) in [("cutex/session/fork", serde_json::json!({})),
+                ("cutex/session/history/revert", serde_json::json!({"beforeTurnId":"turn-1"}))] {
+                let body = serde_json::json!({"requestId":"external-grant-gate","method":method,"params":params}).to_string();
+                let path = format!("/v2/sessions/{target}/cutex/requests");
+                let response = invoke_route(raw_route_request(&path, &credential, "runtime-external-grant", body.as_bytes()), route_state());
+                assert!(response.starts_with(b"HTTP/1.1 403"), "{method}: {}", String::from_utf8_lossy(&response));
+            }
+        }
     }
     use std::fs;
     use std::io::{Read, Write};
@@ -3207,7 +3375,14 @@ mod tests {
     /// Management or the Job Service lane.
     fn route_test_handlers() -> AgentBusRequestHandlers {
         AgentBusRequestHandlers {
-            reconcile_registration_agent: |agent, commit| {
+            personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
+            pa_read_accepts_images: |_,_,_| false,
+            personal_assistant_runtime_status: |_| Ok(None),
+            personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
+            plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
+            personal_assistant_standalone_archive: |_, _| anyhow::bail!("unused PA standalone archive"),
+            personal_assistant_project_helper: |_,_,_| anyhow::bail!("unused PA helper fixture"),
+            reconcile_registration_agent: |agent, commit, _| {
                 counted_noop_reconcile(agent)?;
                 commit(agent)?;
                 Ok(RegistrationDisposition::Committed)
@@ -3216,6 +3391,7 @@ mod tests {
             redrive_ordinary_messages: |_| Ok(0),
             send_payload_response: counted_unreachable_send,
             agent_management: counted_unreachable_agent_management,
+            member_settings: |_,_| panic!("unexpected member settings"),
             automatic_managed_online: |_, _| anyhow::bail!("unexpected automatic online"),
             managed_archive: |_, _| panic!("unexpected managed archive"),
             job_service_completion: |_, _, _| anyhow::bail!("unreachable Job Service submit"),
@@ -3227,7 +3403,9 @@ mod tests {
     fn deferred_registration(
         _agent: &mut AgentBusAgent,
         _commit: &mut RegistrationCommit<'_>,
+        ready_reconnect: Option<&super::super::ready_reconnect::ReadyReconnect>,
     ) -> anyhow::Result<RegistrationDisposition> {
+        assert!(ready_reconnect.is_none());
         Ok(RegistrationDisposition::Deferred)
     }
 
@@ -3237,7 +3415,7 @@ mod tests {
         let before = route_no_write_observer(&state);
         let mut handlers = route_test_handlers();
         handlers.reconcile_registration_agent = deferred_registration;
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "id": "runtime-deferred",
             "name": "runtime-deferred",
             "sessionId": "018e0000-0000-7000-8000-0000b0009ae4",
@@ -3247,23 +3425,27 @@ mod tests {
             "hostId": "host",
             "groups": [],
             "registrationClass": "persistent"
-        })
-        .to_string();
-        let response = invoke_route_with_handlers(
-            raw_route_request(
-                "/api/agents/register",
-                "route-token",
-                "runtime-deferred",
-                body.as_bytes(),
-            ),
-            Arc::clone(&state),
-            handlers,
-        );
-        assert!(response.starts_with(b"HTTP/1.1 409 Conflict\r\n"));
-        let value = http_json(&response);
-        assert_eq!(value["ok"], false);
-        assert_eq!(value["error"]["code"], "registration_busy");
-        assert_route_no_write_observer(&state, &before, "deferred registration");
+        });
+        for ticket in [None, Some(uuid::Uuid::new_v4())] {
+            if let Some(ticket) = ticket {
+                body["readyReconnectTicket"] = serde_json::json!(ticket);
+            }
+            let response = invoke_route_with_handlers(
+                raw_route_request(
+                    "/api/agents/register",
+                    "route-token",
+                    "runtime-deferred",
+                    &serde_json::to_vec(&body).unwrap(),
+                ),
+                Arc::clone(&state),
+                handlers,
+            );
+            assert!(response.starts_with(b"HTTP/1.1 409 Conflict\r\n"));
+            let value = http_json(&response);
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["error"]["code"], "registration_busy");
+            assert_route_no_write_observer(&state, &before, "deferred registration");
+        }
     }
 
     /// In-memory bus state of a route test (no Task Service or other store).
@@ -3274,6 +3456,18 @@ mod tests {
 
     fn route_state() -> Arc<Mutex<AgentBusState>> {
         Arc::new(Mutex::new(AgentBusState::default()))
+    }
+
+    #[test]
+    fn member_settings_refuses_a_bridge_request_without_a_live_occurrence() {
+        let state = route_state();
+        let reply = invoke_route_with_handlers(
+            raw_route_request(
+                crate::management::v2::member_settings::BUS_PATH, "route-token", "runtime-director",
+                br#"{"action_id":"trial","target":"cutex.worker","serviceTier":"priority"}"#,
+            ), state, route_test_handlers(),
+        );
+        assert_eq!(http_json(&reply)["code"], "unauthorized");
     }
 
     #[test]

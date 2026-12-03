@@ -865,7 +865,7 @@ fn every_live_admission_guard_is_rechecked_after_ready() {
 }
 
 #[test]
-fn pause_retains_ready_and_never_renews_the_wall_clock_budget() {
+fn runtime_hold_does_not_count_as_a_stalled_wake() {
     let mut data = waiting();
     let paused = Guards {
         paused: true,
@@ -882,16 +882,10 @@ fn pause_retains_ready_and_never_renews_the_wall_clock_budget() {
     );
     assert_eq!(
         data.evaluate(paused, at(86_400), Some("director")),
-        Eligibility::Limited
+        Eligibility::Held
     );
-    assert_eq!(
-        data.current.as_ref().unwrap().limit_reason,
-        Some(LimitReason::Elapsed)
-    );
-    assert_eq!(
-        data.evaluate(idle(), at(86_401), Some("director")),
-        Eligibility::Limited
-    );
+    assert_eq!(data.current.as_ref().unwrap().empty_wakes, 0);
+    assert_eq!(data.evaluate(idle(), at(86_401), None), Eligibility::Ready);
     assert_eq!(data.stages.len(), 1);
 }
 
@@ -984,64 +978,53 @@ fn abnormal_end_never_turns_into_a_normal_yield() {
 }
 
 #[test]
-fn exactly_32_rounds_then_limited_never_completed() {
+fn progressing_wakes_continue_past_32_rounds_and_24_hours() {
     let mut data = waiting();
-    for n in 2..=32 {
-        let now = at(i64::from(n - 1) * 60);
+    for n in 2..=40 {
+        let now = at(i64::from(n - 1) * 3_600);
         admit(&mut data, n, now);
         assert_eq!(data.current.as_ref().unwrap().round_number, n);
         declare(&mut data, n, now);
         stage(&mut data, n, now);
+        data.record_wake_progress(true, None);
     }
-    let record = data.current.as_ref().unwrap();
-    assert_eq!(record.state, Phase::Limited);
-    assert_eq!(record.round_number, 32);
-    assert_eq!(record.limit_reason, Some(LimitReason::Rounds));
-    assert_eq!(data.stages.len(), 32);
-    assert_eq!(
-        data.evaluate(idle(), at(1980), Some("director")),
-        Eligibility::Limited
-    );
-    let record = data.current.as_ref().unwrap();
-    assert_eq!(
-        data.reserve_admission(
-            record.revision,
-            &record.wake.as_ref().unwrap().id.clone(),
-            "ask-a#33",
-            7,
-            "native-33",
-            idle(),
-            at(1980),
-            None
-        ),
-        Err(Error::Guarded)
-    );
+    assert_eq!(data.stages.len(), 40);
+    assert_eq!(data.current.as_ref().unwrap().state, Phase::Waiting);
+    assert_eq!(data.current.as_ref().unwrap().empty_wakes, 0);
+    assert_eq!(data.evaluate(idle(), at(144_000), None), Eligibility::Ready);
 }
 
 #[test]
-fn cap_while_running_allows_the_turn_to_finish_and_keep_its_stage() {
+fn stall_counts_consecutive_empty_wakes_and_preserves_the_plan() {
     let mut data = waiting();
-    admit(&mut data, 2, at(60));
-    assert_eq!(
-        data.evaluate(running(), at(86_400), Some("director")),
-        Eligibility::Limited
-    );
-    // No interrupt effect is returned, and the current attempt survives.
-    assert_eq!(
-        data.current.as_ref().unwrap().running_attempt.as_ref(),
-        Some(&context(2))
-    );
-    declare(&mut data, 2, at(86_401));
-    stage(&mut data, 2, at(86_402));
-    assert_eq!(data.current.as_ref().unwrap().state, Phase::Limited);
-    assert_eq!(data.stages.len(), 2);
-    assert_eq!(data.current.as_ref().unwrap().round_number, 2);
+    for n in 2..=STALL_WAKES * 2 {
+        let now = at(i64::from(n - 1) * 60);
+        admit(&mut data, n, now);
+        declare(&mut data, n, now);
+        stage(&mut data, n, now);
+        data.record_wake_progress(n == STALL_WAKES, Some("director"));
+        let record = data.current.as_ref().unwrap();
+        if n < STALL_WAKES * 2 {
+            assert_eq!(record.state, Phase::Waiting);
+        } else {
+            assert_eq!(record.state, Phase::Paused);
+            assert_eq!(record.limit_reason, Some(LimitReason::Stall));
+            assert_eq!(record.empty_wakes, STALL_WAKES);
+        }
+    }
+    assert_eq!(data.evaluate(idle(), at(2_000), None), Eligibility::Limited);
+    assert!(data.enqueue_limit_notice().is_some());
+    let revision = data.current.as_ref().unwrap().revision;
+    data.approve_budget(Authority{actor:&Actor::Owner,current_director:None},
+        &ResetRequest{action_id:"resume-stall".into(),expected_revision:revision}, at(2_000)).unwrap();
+    assert_eq!(data.current.as_ref().unwrap().empty_wakes, 0);
+    assert_eq!(data.evaluate(idle(), at(2_060), None), Eligibility::Ready);
 }
 
 #[test]
 fn one_durable_limit_notice_targets_owner_and_the_current_director() {
     let mut data = waiting();
-    data.evaluate(idle(), at(86_400), Some("new-director"));
+    data.pause(LimitReason::Stall, Some("new-director"));
     let notice = data.enqueue_limit_notice().unwrap();
     assert!(notice.owner);
     assert_eq!(notice.director_session_id.as_deref(), Some("new-director"));
@@ -1065,7 +1048,7 @@ fn one_durable_limit_notice_targets_owner_and_the_current_director() {
 
 fn limited() -> ContinuationData {
     let mut data = waiting();
-    data.evaluate(idle(), at(86_400), Some("director"));
+    data.pause(LimitReason::Stall, Some("director"));
     data.enqueue_limit_notice().unwrap();
     data
 }
@@ -1171,8 +1154,8 @@ fn only_owner_or_current_director_can_cas_reset_budget() {
         admit(&mut data, 2, at(86_461));
         assert_eq!(
             data.current.as_ref().unwrap().round_number,
-            1,
-            "first admission of the reset epoch is round 1"
+            2,
+            "resuming counts the new accepted wake and preserves the prior round total"
         );
         assert_eq!(data.stages.len(), 1);
     }
@@ -1345,7 +1328,7 @@ fn a_continuation_can_never_resubmit_the_original_attempt() {
 }
 
 #[test]
-fn maximum_timer_hits_wall_clock_cap_instead_of_starting_an_extra_turn() {
+fn maximum_timer_still_becomes_ready_after_one_day() {
     let mut data = ContinuationData::default();
     let req = DeclareRequest {
         wake: Some(WakeCondition::After {
@@ -1370,7 +1353,7 @@ fn maximum_timer_hits_wall_clock_cap_instead_of_starting_an_extra_turn() {
     );
     assert_eq!(
         data.evaluate(idle(), at(86_400), None),
-        Eligibility::Limited
+        Eligibility::Ready
     );
     assert_eq!(data.current.as_ref().unwrap().round_number, 1);
 }
@@ -1422,7 +1405,7 @@ fn serialized_competing_claimants_produce_one_runtime_submission_permission() {
 #[test]
 fn reset_requires_the_old_notice_to_be_durably_enqueued_and_is_audited() {
     let mut data = waiting();
-    data.evaluate(idle(), at(86_400), Some("director"));
+    data.pause(LimitReason::Stall, Some("director"));
     let req = ResetRequest {
         action_id: "reset".into(),
         expected_revision: data.current.as_ref().unwrap().revision,

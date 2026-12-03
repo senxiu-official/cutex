@@ -40,6 +40,7 @@ CREATE INDEX IF NOT EXISTS approval_nonce_expiry ON approval_nonces(expires_ms,i
 CREATE INDEX IF NOT EXISTS approval_nonce_consumed ON approval_nonces(consumed,expires_ms,id);
 CREATE TABLE IF NOT EXISTS approval_overrides(id TEXT PRIMARY KEY,data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS approval_orphan_seen(id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS approval_pa_creation_receipts(id TEXT PRIMARY KEY,subject TEXT NOT NULL,digest TEXT NOT NULL);
 ";
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: Vec<u8>) -> anyhow::Result<T> {
@@ -174,6 +175,34 @@ fn approval_put(
         ChangeKind::Put,
         Some(&summary),
     )?;
+    if !importing
+        && record.kind == ApprovalKind::PersonalAssistantProjectCreation
+        && matches!(record.state, ApprovalState::Approved | ApprovalState::Denied)
+        && previous.as_ref().is_some_and(|seen| seen.state == ApprovalState::Pending)
+    {
+        tx.outbox(
+            store::spec(ID),
+            &store::OutboxItem {
+                topic: PA_PROJECT_CREATION_DECISION,
+                idem_key: record.approval_id.clone(),
+                payload: encode(record)?,
+            },
+        )?;
+    }
+    if !importing
+        && record.kind == ApprovalKind::PersonalAssistantProjectRoles
+        && record.state == ApprovalState::Approved
+        && previous.as_ref().is_none_or(|seen| seen.state == ApprovalState::Pending)
+    {
+        tx.outbox(
+            store::spec(ID),
+            &store::OutboxItem {
+                topic: PA_PROJECT_ROLES_DECISION,
+                idem_key: record.approval_id.clone(),
+                payload: encode(record)?,
+            },
+        )?;
+    }
     Ok(())
 }
 fn change(tx: &mut WriteTx<'_>, key: &str, kind: ChangeKind) -> anyhow::Result<()> {
@@ -181,6 +210,9 @@ fn change(tx: &mut WriteTx<'_>, key: &str, kind: ChangeKind) -> anyhow::Result<(
     tx.record_change(store::spec(ID), &Scope::Host, key, revision, kind, None)?;
     Ok(())
 }
+
+const PA_PROJECT_CREATION_DECISION: &str = "approvals.pa_project_creation_decision";
+const PA_PROJECT_ROLES_DECISION: &str = "approvals.pa_project_roles_decision";
 fn generic_put<T: Serialize>(
     tx: &mut WriteTx<'_>,
     table: &str,
@@ -231,6 +263,67 @@ fn read_rows<T: serde::de::DeserializeOwned>(
 }
 
 impl ApprovalStore {
+    pub(crate) fn sql_apply_pa_creation_rules(
+        &self, creation:&str, session:&str, digest:&str,
+        rule:Option<&crate::approval_rules::ApprovalRule>,
+        audit:&crate::approval_rules::ApprovalRuleAudit, maximum:usize,
+    )->anyhow::Result<Option<u64>> {
+        self.database()?.write(|tx| {
+            let prior:Option<(String,String)>=tx.sql().query_row(
+                "SELECT subject,digest FROM approval_pa_creation_receipts WHERE id=?1",[creation],
+                |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((subject,saved))=prior {
+                anyhow::ensure!(subject==session && saved==digest,"PA creation rule action conflict");
+                return Ok(None);
+            }
+            if let Some(rule)=rule {
+                let count:i64=tx.sql().query_row("SELECT n FROM approval_rule_count WHERE id=1",[],|r|r.get(0))?;
+                if count>=maximum as i64 {return Err(crate::approval_rules::ApprovalRulesFull.into());}
+                let exists:bool=tx.sql().query_row("SELECT EXISTS(SELECT 1 FROM approval_rules WHERE id=?1)",[&rule.rule_id],|r|r.get(0))?;
+                anyhow::ensure!(!exists,"PA creation rule action conflict");
+                rule_put(tx,rule)?;
+                tx.sql().execute("UPDATE approval_meta SET rules_revision=rules_revision+1 WHERE id=1",[])?;
+            }
+            generic_put(tx,"approval_audit",&audit.audit_id,audit)?;
+            prune_audit(tx)?;
+            tx.sql().execute("INSERT INTO approval_pa_creation_receipts(id,subject,digest) VALUES(?1,?2,?3)",params![creation,session,digest])?;
+            change(tx,&format!("pa-creation:{creation}"),ChangeKind::Put)?;
+            let revision:i64=tx.sql().query_row("SELECT rules_revision FROM approval_meta WHERE id=1",[],|r|r.get(0))?;
+            Ok(Some(u64::try_from(revision)?))
+        })
+    }
+
+    /// Compensate only our unchanged creation rule. An owner deletion or edit
+    /// keeps its permanent receipt so a retry cannot silently restore consent.
+    pub(crate) fn sql_cleanup_pa_creation_rules(
+        &self,creation:&str,kinds:&std::collections::BTreeSet<ApprovalKind>,selection:&Value,
+        audit:&crate::approval_rules::ApprovalRuleAudit,
+    )->anyhow::Result<Option<u64>> {
+        self.database()?.write(|tx| {
+            let prior:Option<(String,String)>=tx.sql().query_row(
+                "SELECT subject,digest FROM approval_pa_creation_receipts WHERE id=?1",[creation],
+                |r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let Some((session,digest))=prior else{return Ok(None)};
+            anyhow::ensure!(digest==request_digest(&json!([creation,&session,kinds,selection])),"PA creation rule action conflict");
+            let id=format!("aar-pa-{}",request_digest(&json!([creation,&session])));
+            let mut rules:Vec<crate::approval_rules::ApprovalRule>=read_rows(tx.sql(),"SELECT data FROM approval_rules WHERE id=?1",&[SqlValue::Text(id.clone())])?;
+            let Some(rule)=rules.pop() else{return Ok(None)};
+            if rule.subject.cutex_session_id!=session || rule.revision!=1 || !rule.enabled
+                || rule.source.as_deref()!=Some("paCreationDefault") || rule.created_by!="owner"
+                || rule.granted_by.as_deref()!=Some("owner") || rule.last_matched_at.is_some()
+                || rule.kinds!=*kinds {return Ok(None)}
+            tx.sql().execute("DELETE FROM approval_rules WHERE id=?1",[&id])?;
+            tx.sql().execute("DELETE FROM approval_pa_creation_receipts WHERE id=?1",[creation])?;
+            tx.sql().execute("UPDATE approval_meta SET rules_revision=rules_revision+1 WHERE id=1",[])?;
+            let mut row=audit.clone();row.requester_cutex_session_id=Some(session);row.rule_id=Some(id.clone());row.rule_revision=Some(rule.revision);
+            generic_put(tx,"approval_audit",&row.audit_id,&row)?;prune_audit(tx)?;
+            change(tx,&format!("rule:{id}"),ChangeKind::Delete)?;
+            change(tx,&format!("pa-creation:{creation}"),ChangeKind::Delete)?;
+            let revision:i64=tx.sql().query_row("SELECT rules_revision FROM approval_meta WHERE id=1",[],|r|r.get(0))?;
+            Ok(Some(u64::try_from(revision)?))
+        })
+    }
+
     /// Offline discovery must neither migrate nor expire state. `None` means
     /// no SQL authority exists yet, so the caller may inspect legacy JSON.
     pub fn existing_active_obligation(
@@ -556,6 +649,36 @@ impl ApprovalStore {
             mutate,
         )
     }
+    pub(crate) fn claim_pa_project_creation_decisions(
+        &self,
+    ) -> anyhow::Result<Vec<(i64, ApprovalRecord)>> {
+        let db = self.database()?;
+        store::outbox::claim(&db, PA_PROJECT_CREATION_DECISION, 8, std::time::Duration::from_secs(30))?
+            .into_iter()
+            .map(|item| Ok((item.id, decode(item.payload)?)))
+            .collect()
+    }
+
+    pub(crate) fn finish_pa_project_creation_decision(&self, id: i64, settled: bool) -> anyhow::Result<()> {
+        self.finish_pa_outbox_item(id, settled)
+    }
+
+    pub(crate) fn claim_pa_project_roles_decisions(&self) -> anyhow::Result<Vec<(i64, ApprovalRecord)>> {
+        let db = self.database()?;
+        store::outbox::claim(&db, PA_PROJECT_ROLES_DECISION, 8, std::time::Duration::from_secs(30))?
+            .into_iter()
+            .map(|item| Ok((item.id, decode(item.payload)?)))
+            .collect()
+    }
+
+    pub(crate) fn finish_pa_outbox_item(&self, id: i64, settled: bool) -> anyhow::Result<()> {
+        let db = self.database()?;
+        if settled {
+            store::outbox::ack(&db, &[id])
+        } else {
+            store::outbox::release(&db, &[id])
+        }
+    }
     pub(crate) fn edit_request<T>(
         &self,
         requester: &str,
@@ -641,9 +764,102 @@ impl ApprovalStore {
             })
         })
     }
+    /// Creation replies need the current rules for one new session, without
+    /// reading other agents' rules or the approval/audit history.
+    pub(crate) fn subject_rule_view(&self,subject:&str)->anyhow::Result<Value> {
+        self.database()?.read(|tx| {
+            let state=load(tx.sql(),"0",&[],Some(subject),None,false)?;
+            Ok(json!({"revision":state.rules_revision,"rules":state.approval_rules}))
+        })
+    }
     pub(crate) fn export_state(&self) -> anyhow::Result<StoreFile> {
         self.database()?
             .read(|tx| load(tx.sql(), "1", &[], Some("*"), Some("*"), true))
+    }
+
+    /// Stopped-writer compatibility export. New PA approvals/rules cannot be
+    /// decoded by r298. Retain the full original snapshot before removing only
+    /// those records; no old kind inherits a PA approval or automatic grant.
+    pub(crate) fn preflight_r298(path: &Path) -> anyhow::Result<()> {
+        if let Some(db) = existing_database(path)? {
+            if !existing_header(&db)? {
+                load(&db, "1", &[], Some("*"), Some("*"), true)?;
+                return Ok(());
+            }
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => { let _: StoreFile = serde_json::from_slice(&bytes)?; }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn export_r298(&self, displaced: &Path) -> anyhow::Result<bool> {
+        self.export_kind_for_older(displaced, ApprovalKind::PersonalAssistantWrite,
+            "personal_assistant_write", "older-stores/r299-pa-approvals.json")
+    }
+
+    pub(crate) fn export_r301(&self, displaced: &Path) -> anyhow::Result<bool> {
+        self.export_kind_for_older(displaced, ApprovalKind::PersonalAssistantSelfExpansion,
+            "personal_assistant_self_expansion", "older-stores/r302-pa-self-expansion-approvals.json")
+    }
+
+    pub(crate) fn export_r305_director_runtime(&self, displaced: &Path) -> anyhow::Result<bool> {
+        self.export_kind_for_older(displaced, ApprovalKind::PersonalAssistantDirectorRuntime,
+            "personal_assistant_director_runtime", "older-stores/r306-pa-director-runtime-approvals.json")
+    }
+
+    pub(crate) fn export_r306_project_creation(&self, displaced: &Path) -> anyhow::Result<bool> {
+        self.export_kind_for_older(
+            displaced, ApprovalKind::PersonalAssistantProjectCreation,
+            "personal_assistant_project_creation", "older-stores/r307-pa-project-creation-approvals.json",
+        )
+    }
+
+    pub(crate) fn export_project_role_approvals(&self, displaced: &Path) -> anyhow::Result<bool> {
+        self.export_kind_for_older(
+            displaced, ApprovalKind::PersonalAssistantProjectRoles,
+            "personal_assistant_project_roles", "older-stores/pa-project-role-approvals.json",
+        )
+    }
+
+    fn export_kind_for_older(&self, displaced:&Path, kind:ApprovalKind, wire_kind:&str, backup_name:&str)->anyhow::Result<bool> {
+        Self::preflight_r298(&self.path)?;
+        if !self.path.try_exists()? && !self.path.with_extension("sqlite3").try_exists()? {
+            return Ok(false);
+        }
+        self.database()?.write(|tx| {
+            let before = load(tx.sql(), "1", &[], Some("*"), Some("*"), true)?;
+            let mut after = before.clone();
+            after.approvals.retain(|row| row.kind != kind);
+            after.approval_rules.retain(|row| !row.kinds.contains(&kind) && !row.high_risk_kinds_explicit.contains(&kind));
+            after.approval_rule_audit.retain(|row| row.kind != Some(kind));
+            // Director rules never accept this owner-only kind. Refuse corrupt
+            // authority instead of dropping a mixed override and widening it.
+            let overrides = serde_json::to_value(&after.director_rule_overrides)?;
+            anyhow::ensure!(!overrides.to_string().contains(wire_kind), "unsupported PA Director override; keep the current build");
+            if before == after { return Ok(false); }
+            after.rules_revision = after.rules_revision.checked_add(1).context("approval rules revision overflow")?;
+            let backup = displaced.join(backup_name);
+            if backup.try_exists()? {
+                let existing: StoreFile = serde_json::from_slice(&std::fs::read(&backup)?)?;
+                anyhow::ensure!(existing == before, "PA approval export snapshot already differs");
+            } else {
+                crate::config::atomic::write_private_pretty_json_atomic(&backup, &before, "r299 PA approval compatibility snapshot")?;
+            }
+            for row in &before.approval_rule_audit {
+                if row.kind == Some(kind) { tx.sql().execute("DELETE FROM approval_audit WHERE id=?1", [&row.audit_id])?; }
+            }
+            tx.sql().execute("DELETE FROM store_outbox WHERE topic='approvals.orphan' AND json_extract(payload,'$.kind')=?1", [wire_kind])?;
+            persist(tx, &before, &after, false)?;
+            // The SQLite store stays authoritative. Keep a pre-existing legacy
+            // mirror readable too; its original is already in the snapshot.
+            if self.path.try_exists()? {
+                crate::config::atomic::write_private_pretty_json_atomic(&self.path, &after, "r298 approval mirror")?;
+            }
+            Ok(true)
+        })
     }
     #[cfg(test)]
     pub(crate) fn edit_all_fixture<T>(
