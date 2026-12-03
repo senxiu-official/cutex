@@ -1,298 +1,203 @@
-# cutex: build the release archives (cutex + cutex-mcp) for Linux x64 and Windows x64 and keep them as
-# workflow artifacts. Nothing is published from here and this build has no signing key. The separate
-# Sign release workflow checks and signs these artifacts with the release environment's minisign key,
-# then uploads everything to the GitHub Releases that cutex's backend updates read
-# (docs/backend-upgrade.md: tag cutex-<release>, channel-release).
-#
-# Release label: the `release` input, else the tag name without its leading `v` (v0.2.0 -> 0.2.0).
-#
-# Optional components (components/README.md): every components/<name>/component.json adds one build per
-# listed platform (`components/<name>/build.sh <platform> <version> <out>`), uploaded as the artifact
-# component-<name>-<platform>. Their files all start with `component-` (archives, SHA256SUMS-component-*,
-# BUILD-INFO-component-*), so the cutex-* globs of the release scripts never pick them up. The owner
-# publishes each component version once under the tag component-<name>-<version>.
-name: Build binaries
-
-on:
-  push:
-    tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      source_ref:
-        description: "Product source to build (0.2.0 repair: 9f73365d; empty = dispatched ref)"
-        required: false
-        default: ""
-        type: string
-      release:
-        description: "Release label baked into the binaries (cutex --version), e.g. 0.1.0; the manifest tag is cutex-<label>"
-        required: true
-        type: string
-
+name: Prepare Windows and Linux signing inputs
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: build-binaries-${{ github.ref }}
-  cancel-in-progress: false
-
+  actions: read
 jobs:
-  build:
-    name: cutex ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # 22.04: glibc 2.35, so the binaries also run on older distributions than the newest runner.
-          - platform: linux-x64
-            runner: ubuntu-22.04
-            leak_policy: fail
-          - platform: darwin-arm64
-            runner: macos-15
-            leak_policy: fail
-          - platform: windows-x64
-            runner: windows-2022
-            leak_policy: warn
-    defaults:
-      run:
-        shell: bash
+  project:
+    runs-on: ubuntu-24.04
     steps:
-      - name: Prepare ARM64 packaging tools
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          test "$(uname -m)" = arm64
-          brew install gnu-tar coreutils findutils
-          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix findutils)/libexec/gnubin" >> "$GITHUB_PATH"
-      - name: Keep LF line endings (embedded schemas are hashed byte for byte)
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ inputs.source_ref || github.ref }}
-          persist-credentials: false
-      - name: Release label
-        env:
-          INPUT_RELEASE: ${{ inputs.release }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          label="$INPUT_RELEASE"
-          if [ -z "$label" ] && [ "$REF_TYPE" = tag ]; then label="${REF_NAME#v}"; fi
-          [[ "$label" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "::error::no valid release label (got '$label')"; exit 1; }
-          echo "RELEASE_LABEL=$label" >> "$GITHUB_ENV"
-      - name: Neutral build directory (the binary keeps the source path in one place)
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then d=/c/build; mkdir -p "$d"; elif [ "$RUNNER_OS" = macOS ]; then d="$(mktemp -d /private/tmp/cutex-build.XXXXXX)"; else d=/build; sudo mkdir -p "$d"; sudo chown "$(id -u):$(id -g)" "$d"; fi
-          echo "BUILD_ROOT=$d" >> "$GITHUB_ENV"
-      - name: Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal && rustc +1.95.0 --version
-      - name: Build and pack
-        env:
-          LEAK_POLICY: ${{ matrix.leak_policy }}
-        run: bash .github/ci/build-cutex.sh "${{ matrix.platform }}" "$RELEASE_LABEL" "$RUNNER_TEMP/out"
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: cutex-${{ matrix.platform }}
-          path: ${{ runner.temp }}/out/
-          if-no-files-found: error
-          retention-days: 30
-
-  component-matrix:
-    name: Component matrix
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.m.outputs.matrix }}
-      any: ${{ steps.m.outputs.any }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ inputs.source_ref || github.ref }}
-          persist-credentials: false
-      - id: m
-        name: Read components/*/component.json
-        run: |
-          set -euo pipefail
-          matrix="$(python3 .github/ci/components.py matrix)"
-          echo "$matrix"
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          if [ "$(printf '%s' "$matrix" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["include"]))')" = 0 ]; then
-            echo "any=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "any=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  component:
-    name: component ${{ matrix.name }} ${{ matrix.platform }}
-    needs: component-matrix
-    if: needs.component-matrix.outputs.any == 'true'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.component-matrix.outputs.matrix) }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Prepare ARM64 packaging tools
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          test "$(uname -m)" = arm64
-          brew install gnu-tar coreutils findutils
-          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix findutils)/libexec/gnubin" >> "$GITHUB_PATH"
-      - name: Keep LF line endings
-        run: git config --global core.autocrlf false
-      # Full history: job-service's archive mtime is the last commit of its sources (components/
-      # job-service/build.sh), so an unchanged component version rebuilds byte for byte in a later release.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ inputs.source_ref || github.ref }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Reviewed CI helpers (separate from product source)
-        if: matrix.name == 'claude-runtime' && matrix.version == 'claude-r32' && matrix.platform == 'linux-x64'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.sha }}
-          path: ci
-          persist-credentials: false
-      - name: Neutral build directory (the binaries keep the source path in one place)
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then d=/c/build; mkdir -p "$d"; elif [ "$RUNNER_OS" = macOS ]; then d="$(mktemp -d /private/tmp/cutex-build.XXXXXX)"; else d=/build; sudo mkdir -p "$d"; sudo chown "$(id -u):$(id -g)" "$d"; fi
-          echo "BUILD_ROOT=$d" >> "$GITHUB_ENV"
-      - name: Rust 1.95.0
-        run: rustup toolchain install 1.95.0 --profile minimal && rustc +1.95.0 --version
-      - name: Python 3.12 from the runner's tool cache (the system Python 3.10 cannot build the pinned wheels)
-        run: bash .github/ci/component-e2e-pythons.sh
-      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
-        with:
-          node-version: "24.21.0"
-      - name: Build and pack
-        env:
-          LEAK_POLICY: ${{ matrix.leak_policy }}
-          NAME: ${{ matrix.name }}
-          VERSION: ${{ matrix.version }}
-          PLATFORM: ${{ matrix.platform }}
-        run: PYTHON="$E2E_PYTHON" bash "components/$NAME/build.sh" "$PLATFORM" "$VERSION" "$RUNNER_TEMP/out"
-      - name: Check the output
-        env:
-          NAME: ${{ matrix.name }}
-          VERSION: ${{ matrix.version }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          # GitHub's Windows images have `python`, not `python3`.
-          if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
-          "$py" .github/ci/components.py check "$NAME" "$VERSION" "$PLATFORM" "$RUNNER_TEMP/out" --commit "$(git rev-parse HEAD)"
-      - name: Compare Claude r32 with the existing immutable runtime bytes
-        if: matrix.name == 'claude-runtime' && matrix.version == 'claude-r32'
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -euo pipefail
-          case "$PLATFORM" in
-            linux-x64) expected=c210c9fc5a9f87b48b5dd2ec87cb2ac7777863b34288d1febb90ca8246c5dde2 ;;
-            windows-x64) expected=a17df7ad4ec6b8d9f0f812380effa2c60c5eaedee0cf8d9967906b400f993112 ;;
-            *) exit 1 ;;
-          esac
-          archive="$RUNNER_TEMP/out/component-claude-runtime-claude-r32-$PLATFORM.tar.gz"
-          got="$(sha256sum < "$archive" | cut -d' ' -f1)"
-          [ "$got" = "$expected" ] || { echo "Claude r32 immutable archive mismatch: $got != $expected" >&2; exit 1; }
-      - name: Compare unchanged Job Service with its immutable published archive
-        if: matrix.name == 'job-service' && matrix.version == '0.1.1'
-        env:
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          name=component-job-service-0.1.1-linux-x64.tar.gz
-          d="$RUNNER_TEMP/published-job-service"
-          mkdir -p "$d"
-          # Upstream 0.12 release, independently verified with its published signing key.
-          tool_archive="$d/minisign-0.12-linux.tar.gz"
-          curl -fsSL --retry 3 -o "$tool_archive" https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
-          expected=9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
-          got="$(sha256sum < "$tool_archive" | cut -d' ' -f1)"
-          [ "$got" = "$expected" ] || { echo 'Pinned minisign archive checksum mismatch' >&2; exit 1; }
-          tar -xzf "$tool_archive" -C "$d" minisign-linux/x86_64/minisign
-          minisign="$d/minisign-linux/x86_64/minisign"
-          "$minisign" -v
-          base="https://github.com/$REPO/releases/download/component-job-service-0.1.1"
-          curl -fsSL --retry 3 -o "$d/$name" "$base/$name"
-          curl -fsSL --retry 3 -o "$d/$name.minisig" "$base/$name.minisig"
-          "$minisign" -V -p .github/ci/cutex-release.pub -m "$d/$name"
-          cmp "$RUNNER_TEMP/out/$name" "$d/$name"
-          echo 'Job Service 0.1.1 is byte-identical to its verified published archive'
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: component-${{ matrix.name }}-${{ matrix.platform }}
-          path: ${{ runner.temp }}/out/
-          if-no-files-found: error
-          retention-days: 30
-
-  sums:
-    name: SHA256SUMS
-    needs: [build, component-matrix, component]
-    # Runs when the cutex builds passed and the component builds passed or there were none.
-    if: >-
-      always() && needs.build.result == 'success' && needs.component-matrix.result == 'success' &&
-      (needs.component.result == 'success' || (needs.component.result == 'skipped' && needs.component-matrix.outputs.any == 'false'))
-    runs-on: ubuntu-latest
-    steps:
-      - if: inputs.release == '0.2.7' || github.ref == 'refs/tags/v0.2.7'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ inputs.source_ref || github.ref }}
-          persist-credentials: false
-      - name: Verify and stage original signed components
-        if: inputs.release == '0.2.7' || github.ref == 'refs/tags/v0.2.7'
+      - name: Verify canonical build source and selected job conclusions
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q minisign
-          mkdir -p artifacts
-          python3 .github/ci/fetch-retained-components.py artifacts/retained-components .github/ci/cutex-release.pub
-      - if: inputs.release == '0.2.7' || github.ref == 'refs/tags/v0.2.7'
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: retained-components
-          path: artifacts/retained-components/
-          if-no-files-found: error
-          retention-days: 30
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          path: artifacts
-          pattern: cutex-*
-      - if: needs.component-matrix.outputs.any == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          path: artifacts
-          pattern: component-*
-      - name: Check and combine the per-platform sums
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "senxiu-official/cutex"
+          gh api repos/senxiu-official/cutex/actions/runs/47098103973 | jq -e '.head_sha == "64395275b3671389ffff8a759da91238d2fe0674" and .path == ".github/workflows/build-binaries.yml"' > /dev/null
+          gh api repos/senxiu-official/cutex/actions/runs/47098103973/jobs --paginate --jq '.jobs[]|select(.conclusion=="success")|.name' > passed-jobs
+          grep -Fxq "cutex windows-x64" passed-jobs
+          grep -Fxq "cutex linux-x64" passed-jobs
+          grep -Fxq "component claude-runtime windows-x64" passed-jobs
+          grep -Fxq "component claude-runtime linux-x64" passed-jobs
+          grep -Fxq "component dsh-runtime windows-x64" passed-jobs
+          grep -Fxq "component dsh-runtime linux-x64" passed-jobs
+          grep -Fxq "component kimi-runtime windows-x64" passed-jobs
+          grep -Fxq "component kimi-runtime linux-x64" passed-jobs
+          grep -Fxq "SHA256SUMS" passed-jobs
+      - name: Verify and retain retained-components
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
+          gh api repos/senxiu-official/cutex/actions/artifacts/15718825753/zip > selected.zip
+          echo "778877c8d7ad94a161b28422b7df22a02afcc483b6d334ab82d71095084d144b  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/retained-components"
+          unzip -q selected.zip -d "inputs/retained-components"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: retained-components
+          path: inputs/retained-components/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify and retain cutex-windows-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/senxiu-official/cutex/actions/artifacts/15716040396/zip > selected.zip
+          echo "955d91f7bb235717063926bc626b2a6f0ba4ef80139ba55235160b420d69ef64  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/cutex-windows-x64"
+          unzip -q selected.zip -d "inputs/cutex-windows-x64"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: cutex-windows-x64
+          path: inputs/cutex-windows-x64/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify and retain cutex-linux-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/senxiu-official/cutex/actions/artifacts/15714188288/zip > selected.zip
+          echo "56bcbd4e2179910a4880e44f098cc7cab5a86ee5f61e1d1903afefba552ff4ad  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/cutex-linux-x64"
+          unzip -q selected.zip -d "inputs/cutex-linux-x64"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: cutex-linux-x64
+          path: inputs/cutex-linux-x64/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify and retain component-claude-runtime-windows-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/senxiu-official/cutex/actions/artifacts/15714901220/zip > selected.zip
+          echo "7417e1163a302a93425f0d13bad2d73ce45162e71138e5266166c585abe03d8d  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/component-claude-runtime-windows-x64"
+          unzip -q selected.zip -d "inputs/component-claude-runtime-windows-x64"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: component-claude-runtime-windows-x64
+          path: inputs/component-claude-runtime-windows-x64/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify and retain component-claude-runtime-linux-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/senxiu-official/cutex/actions/artifacts/15713459971/zip > selected.zip
+          echo "3955a358b57e557168e93442a6b732f924e38b762e78b134e013b80104a7a86c  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/component-claude-runtime-linux-x64"
+          unzip -q selected.zip -d "inputs/component-claude-runtime-linux-x64"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: component-claude-runtime-linux-x64
+          path: inputs/component-claude-runtime-linux-x64/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify and retain component-dsh-runtime-windows-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/senxiu-official/cutex/actions/artifacts/15713897382/zip > selected.zip
+          echo "241e60c7ef3b704a4d75aae71b840173716353c66081422262647eb37d9ce705  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/component-dsh-runtime-windows-x64"
+          unzip -q selected.zip -d "inputs/component-dsh-runtime-windows-x64"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: component-dsh-runtime-windows-x64
+          path: inputs/component-dsh-runtime-windows-x64/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify and retain component-dsh-runtime-linux-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/senxiu-official/cutex/actions/artifacts/15714566428/zip > selected.zip
+          echo "341edf98611a56962f484a7c3c191babbed9a8fb8a8e3b7a19854ce545cfec4b  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/component-dsh-runtime-linux-x64"
+          unzip -q selected.zip -d "inputs/component-dsh-runtime-linux-x64"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: component-dsh-runtime-linux-x64
+          path: inputs/component-dsh-runtime-linux-x64/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify and retain component-kimi-runtime-windows-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/senxiu-official/cutex/actions/artifacts/15714590980/zip > selected.zip
+          echo "c8994daf1f6c5952fcf876d00090282c02a6e183bf0d12c4474ddafbfb98cde2  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/component-kimi-runtime-windows-x64"
+          unzip -q selected.zip -d "inputs/component-kimi-runtime-windows-x64"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: component-kimi-runtime-windows-x64
+          path: inputs/component-kimi-runtime-windows-x64/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify and retain component-kimi-runtime-linux-x64
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/senxiu-official/cutex/actions/artifacts/15714081350/zip > selected.zip
+          echo "1b675835e7405ffd47bd2a67085c532bb79819e15a0196abd5e4b2a4177e6027  selected.zip" | sha256sum --check --strict -
+          mkdir -p "inputs/component-kimi-runtime-linux-x64"
+          unzip -q selected.zip -d "inputs/component-kimi-runtime-linux-x64"
+          rm selected.zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: component-kimi-runtime-linux-x64
+          path: inputs/component-kimi-runtime-linux-x64/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Check per-platform sums and bind product identity
+        run: |
+          set -euo pipefail
           mkdir out
-          for d in artifacts/cutex-* artifacts/component-* artifacts/retained-components/*; do
-            (cd "$d" && sha256sum --check SHA256SUMS-*)
-            cat "$d"/SHA256SUMS-* >> out/SHA256SUMS
-          done
-          sort -k2 -o out/SHA256SUMS out/SHA256SUMS
-          cat out/SHA256SUMS
-          {
-            echo '### cutex release archives and component archives'
-            echo '```'
-            cat out/SHA256SUMS
-            echo '```'
-            echo 'Unsigned: the owner signs the manifest and archives offline (minisign) before they are attached to a release.'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          roots=Path("inputs")
+          expected={"windows-x64","linux-x64"}
+          records=list(roots.rglob("BUILD-INFO-*.json"))
+          assert records
+          for p in records:
+              info=json.loads(p.read_bytes())
+              assert info["platform"] in expected
+              if "retained-components" not in p.parts:
+                  assert info["commit"] == "64395275b3671389ffff8a759da91238d2fe0674"
+          archives={a.name:a for a in roots.rglob("*.tar.gz")}
+          sums={}
+          for p in roots.rglob("SHA256SUMS-*"):
+              for line in p.read_text().splitlines():
+                  digest,name=line.split()
+                  name=name.removeprefix("*")
+                  assert name not in sums and name in archives and archives[name].parent==p.parent
+                  with archives[name].open("rb") as stream:
+                      assert hashlib.file_digest(stream,"sha256").hexdigest()==digest
+                  sums[name]=digest
+          assert sums and sums.keys()==archives.keys()
+          Path("out/SHA256SUMS").write_text("".join(f"{sums[n]}  {n}\n" for n in sorted(sums)))
+          PY
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: SHA256SUMS
           path: out/SHA256SUMS
