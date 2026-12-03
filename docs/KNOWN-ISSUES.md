@@ -1,38 +1,38 @@
-# Release availability / 发行范围
+# Known issues — cutex 0.2.7
 
-The first batch provides Windows x64 and Linux x64 host packages. Apple silicon downloads and install instructions are coming shortly.
+The public batch provides Windows x64 and Linux x64 host packages with Native 0.172.0-r74.
+Apple silicon packages and installation instructions are coming shortly.
 
-首批提供 Windows x64 和 Linux x64 后端安装包。Apple 芯片 Mac 的下载和安装说明随后提供。
+## One-way upgrade from 0.2.6
 
-# Known issues — 0.2.6
+Upgrading cutex 0.2.6 to 0.2.7 crosses a one-way data migration. Older backends cannot read
+staged images, attachment records, appearance fields, or personal assistant roles written by 0.2.7.
+The managed updater blocks rollback across this boundary. Keep a complete, consistent offline
+backup from before the upgrade and retain the upgrade backup. To return to 0.2.6, restore the
+pre-upgrade data together with the matching 0.2.6 binaries. See the [backend upgrade guide](backend-upgrade.md).
 
-> **0.2.6 upgrade boundary:** after 0.2.6 starts, rollback to 0.2.5 is unsupported. Keep a complete, consistent offline backup from before upgrading and the upgrade-run backup. The old 0.2.5 managed backup excludes personal-assistant and schedule stores; preserve consistent snapshots separately for data created by 0.2.6. Older rollback instructions below describe earlier release boundaries.
->
-> **0.2.6 升级边界：**0.2.6 启动后，不支持退回 0.2.5。请保留升级前完整且一致的离线备份和升级程序备份；旧版备份不含个人助理与任务日程存储，0.2.6 新增数据须另留这两份存储的一致快照。下文旧版回退步骤仅描述更早的版本边界。
+cutex 从 0.2.6 升至 0.2.7 会跨过单向数据迁移。旧版无法读取 0.2.7 写入的图片暂存、附件记录、外观字段或个人助理角色。托管更新器会阻止跨越这条边界的回退。升级前请保留完整且一致的离线备份，并保留升级备份。如需退回 0.2.6，请一并恢复升级前的数据和对应的 0.2.6 程序。详见[后端升级指南](backend-upgrade.md)。
 
+## Linux Native sandbox requirements
 
-For cutex 0.2.6, the public Native runtime is 0.172.0-r70. On Linux it requires a capable system `bwrap`, `pidfd_open` (Linux 5.3 or newer), and a host policy permitting sandbox startup. It does not bundle bubblewrap. AppArmor restrictions on user namespaces can prevent transparent TCP proxy startup. Missing capabilities refuse startup without silently weakening sandboxing.
+The Linux Native 0.172.0-r74 package requires system bubblewrap (`bwrap`), `pidfd_open`
+(Linux 5.3 or newer), and a host policy that permits sandbox startup. AppArmor rules that block
+user namespaces can prevent transparent TCP proxy mode from starting.
 
+## Job Service and NCI remote jobs require Linux
 
-# Known issues — cutex 0.2.4
+Job Service remains Linux-only. Job Service 0.1.2 cannot read records written by 0.1.3 that
+contain unconfirmed jobs. Keep a backup and avoid downgrading that store.
 
-## Worker records require the new backend
+## Phone pairing and push notifications unavailable
 
-The new `worker` service runtime is stored in the service registry. Older versions
-cannot read these records. This release therefore declares a one-way record-format
-boundary. Keep a backup and explicitly confirm the upgrade; do not downgrade a store
-containing worker registrations to an older backend. Removing user records to force a
-downgrade is not an upgrade or recovery procedure.
+Phone pairing and mobile push require a publicly available mobile app.
 
-## External model transport failures
+<details>
+<summary>Older versions</summary>
 
-Runtime recovery fixes do not establish or resolve the cause of model failures with
-no HTTP response. Check host connectivity and provider status before retrying.
+The upgrade from cutex 0.2.5 to 0.2.6 was also one-way. The 0.2.5 managed backup excluded
+personal assistant and schedule stores. See the [0.2.6 changelog](../CHANGELOG.md#026-beautiful-world)
+for that boundary.
 
-## Host and phone availability
-
-The 0.2.4 release provided Windows x64 and Linux x64 hosts. For current availability, see the [README](../README.md#install). Phone pairing and push require a public phone app.
-
-## Manual return to 0.2.3
-
-On a manual return to 0.2.3, dismissals still waiting to apply are not applied there; dismiss those rows again in that version. The records are retained and used again after returning to 0.2.4.
+</details>
