@@ -1,0 +1,55 @@
+name: Prepare signed manual Apple silicon supplement
+on: workflow_dispatch
+permissions:
+  contents: read
+  actions: read
+concurrency: sign-release
+jobs:
+  prepare:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Check reviewed hosted inputs
+        env:
+          BACKEND_READ: ${{ github.token }}
+          NATIVE_READ: ${{ secrets.NATIVE_ARTIFACTS_TOKEN }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+          python3 .github/ci/test-manual-mac-inputs.py
+          python3 .github/ci/manual-mac-inputs.py
+      - name: Prepare detached signatures and review metadata
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          temp=$(mktemp -d "$RUNNER_TEMP/manual.XXXXXX")
+          trap 'rm -f "$temp/key"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$temp/key"
+          unset MINISIGN_SECRET_KEY
+          files=(backend/cutex-0.2.7-darwin-arm64.tar.gz native/native-0.172.0-r74-darwin-arm64.tar.gz
+                 claude/component-claude-runtime-claude-r66-darwin-arm64.tar.gz backend/SHA256SUMS native/SHA256SUMS)
+          mkdir review
+          cp manual-provenance.json review/
+          for f in "${files[@]}"; do
+            printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$temp/key" -m "manual-input/$f"
+            minisign -Vq -p .github/ci/cutex-release.pub -m "manual-input/$f"
+            mkdir -p "review/$(dirname "$f")"
+            cp "manual-input/$f.minisig" "review/$f.minisig"
+          done
+          cp manual-input/backend/SHA256SUMS review/backend/
+          cp manual-input/native/SHA256SUMS review/native/
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: manual-macos-review
+          path: review/
+          if-no-files-found: error
+          retention-days: 1
