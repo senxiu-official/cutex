@@ -24,7 +24,7 @@ Clients talk to it through the Management v2 HTTP / SSE API. The main client is 
 [desktop app](https://github.com/senxiu-official/cutex-desktop). There is also a command line
 (`cutex …`) and a session TUI (`cutex` with no arguments).
 
-The first release batch supports Linux x64 and Windows x64 hosts. Apple silicon packages and installation instructions are coming shortly.
+The backend supports Linux x64 and Windows x64 hosts. On macOS, Cutex Desktop connects to a compatible remote host running cutex. The local macOS backend and Native runtime will be available after the fix.
 
 ## Features
 

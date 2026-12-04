@@ -22,7 +22,7 @@ Profile 和用量。
 [桌面端](https://github.com/senxiu-official/cutex-desktop)，另外还有命令行（`cutex …`）和会话 TUI
 （不带参数运行 `cutex`）。
 
-后端首批提供 Linux x64 和 Windows x64。Apple 芯片 Mac 的安装包和安装说明随后提供。
+后端支持 Linux x64 和 Windows x64 主机。macOS 目前仅提供 Cutex Desktop，用于连接运行 cutex 的兼容远端主机。macOS 本地后端和 Native 运行时将在修复后提供。
 
 ## 功能
 

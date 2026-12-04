@@ -1,7 +1,9 @@
 # Known issues — cutex 0.2.7
 
 The public batch provides Windows x64 and Linux x64 host packages with Native 0.172.0-r74.
-Apple silicon packages and installation instructions are coming shortly.
+On macOS, Cutex Desktop connects to a compatible remote host running cutex. The local macOS backend and Native runtime will be available after the fix.
+
+macOS 目前仅提供 Cutex Desktop，用于连接运行 cutex 的兼容远端主机。macOS 本地后端和 Native 运行时将在修复后提供。
 
 ## One-way upgrade from 0.2.6
 
