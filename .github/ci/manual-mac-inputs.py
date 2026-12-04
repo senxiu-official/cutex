@@ -44,9 +44,9 @@ def extend(previous, old_digest, name, checksum):
     return previous + f"{checksum}  {name}\n".encode("ascii")
 
 
-def github(repo, endpoint, output=subprocess.PIPE):
+def github(repo, endpoint, output=subprocess.PIPE, *, binary=False):
     env = dict(os.environ, GH_TOKEN=os.environ["NATIVE_READ" if repo == NATIVE else "BACKEND_READ"])
-    return subprocess.run(["gh", "api", f"repos/{repo}/{endpoint}"], env=env,
+    return subprocess.run(["gh", "api", "--method", "GET", *(["-H", "Accept: application/octet-stream"] if binary else []), f"repos/{repo}/{endpoint}"], env=env,
                           check=True, stdout=output).stdout
 
 
@@ -82,13 +82,42 @@ def fetch(repo, run_id, aid, artifact_name, member, expected, dest):
             "name": member, "sha256": expected}
 
 
+def collect_hosted(plan, native, tmp, records):
+    run = plan["run"]
+    workflow_sha, job = NATIVE_RUNS[run]
+    verify_build(NATIVE, run, workflow_sha, job, "natives darwin-arm64")
+    records.append(fetch(NATIVE, run, plan["artifactId"], "natives-darwin-arm64", NATIVE_NAME,
+                         plan["archiveSha256"], native/NATIVE_NAME))
+    symbols = "native-private-symbols.tar.gpg"
+    records.append(fetch(NATIVE, run, plan["symbolsId"], "encrypted-native-private-symbols-darwin-arm64",
+                         symbols, plan["cipherSha256"], tmp/symbols))
+    log = github(NATIVE, f"actions/jobs/{job}/logs").decode()
+    for exe, row in plan["pairs"].items():
+        require(re.fullmatch(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}", row["uuid"])
+                and all(re.fullmatch("[a-f0-9]{64}", row[k]) for k in ("exeSha256","dwarfSha256")),
+                "invalid UUID receipt")
+        expected = " ".join([exe,row["uuid"],row["exeSha256"],row["dwarfSha256"]])
+        require(any(line.endswith(" "+expected) for line in log.splitlines()), "missing job UUID receipt")
+    require(set(plan["pairs"]) == {"codex","codex-app-server","codex-code-mode-host","codex-exec-server"},
+            "incomplete UUID set")
+    with tarfile.open(native/NATIVE_NAME) as tar:
+        info = json.load(tar.extractfile("cute-codex-build.json"))
+        require((info["commit"],info["version"],info["platform"],info["target"]) ==
+                (SOURCE,"0.172.0-r74","darwin-arm64","aarch64-apple-darwin"), "wrong embedded build identity")
+        for name,row in plan["pairs"].items():
+            matches=[m for m in tar if m.name==name and m.isfile()]
+            require(len(matches)==1,"missing executable")
+            with tar.extractfile(matches[0]) as stream:
+                require(hashlib.file_digest(stream,"sha256").hexdigest()==row["exeSha256"],"EXE mismatch")
+    return {"hostedSource":SOURCE,"workflowSha":workflow_sha,"nativeJob":job}
+
+
 def main():
     plan_path = Path(".github/ci/manual-mac-native-input.json")
     require(plan_path.is_file(), "missing reviewed Native run, artifact IDs, SHA-256 values and four UUID pairs")
     plan = json.loads(plan_path.read_bytes())
-    run = plan["run"]
-    workflow_sha, job = NATIVE_RUNS[run]
-    verify_build(NATIVE, run, workflow_sha, job, "natives darwin-arm64")
+    mode = plan.get("provenance", "github-hosted")
+    require(mode in ("github-hosted", "owner-mac-ssh"), "unknown provenance")
     records = []
     out = Path("manual-input")
     out.mkdir()
@@ -102,31 +131,13 @@ def main():
         records.append(fetch(BACKEND, 47098103973, aid, artifact_name, archive, checksum, folder/archive))
     native = out / "native"
     native.mkdir()
-    records.append(fetch(NATIVE, run, plan["artifactId"], "natives-darwin-arm64", NATIVE_NAME,
-                         plan["archiveSha256"], native/NATIVE_NAME))
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        symbols = "native-private-symbols.tar.gpg"
-        records.append(fetch(NATIVE, run, plan["symbolsId"], "encrypted-native-private-symbols-darwin-arm64",
-                             symbols, plan["cipherSha256"], tmp/symbols))
-        log = github(NATIVE, f"actions/jobs/{job}/logs").decode()
-        for exe, row in plan["pairs"].items():
-            require(re.fullmatch(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}", row["uuid"])
-                    and all(re.fullmatch("[a-f0-9]{64}", row[k]) for k in ("exeSha256","dwarfSha256")),
-                    "invalid UUID receipt")
-            expected = " ".join([exe,row["uuid"],row["exeSha256"],row["dwarfSha256"]])
-            require(any(line.endswith(" "+expected) for line in log.splitlines()), "missing job UUID receipt")
-        require(set(plan["pairs"]) == {"codex","codex-app-server","codex-code-mode-host","codex-exec-server"},
-                "incomplete UUID set")
-        with tarfile.open(native/NATIVE_NAME) as tar:
-            info = json.load(tar.extractfile("cute-codex-build.json"))
-            require((info["commit"],info["version"],info["platform"],info["target"]) ==
-                    (SOURCE,"0.172.0-r74","darwin-arm64","aarch64-apple-darwin"), "wrong embedded build identity")
-            for name,row in plan["pairs"].items():
-                matches=[m for m in tar if m.name==name and m.isfile()]
-                require(len(matches)==1,"missing executable")
-                with tar.extractfile(matches[0]) as stream:
-                    require(hashlib.file_digest(stream,"sha256").hexdigest()==row["exeSha256"],"EXE mismatch")
+        if mode == "owner-mac-ssh":
+            from manual_mac_owner import collect_owner
+            provenance = collect_owner(plan, native/NATIVE_NAME, tmp, metadata, github, records)
+        else:
+            provenance = collect_hosted(plan, native, tmp, records)
         for group,repo,tag,name,old in (("backend",BACKEND,"v0.2.7",CORE_NAME,CORE_SUM),
                                          ("native",NATIVE,"cute-codex-v0.172.0-r74",NATIVE_NAME,NATIVE_SUM)):
             for file in ("SHA256SUMS","SHA256SUMS.minisig"):
@@ -135,8 +146,7 @@ def main():
             subprocess.run(["minisign","-Vq","-p",".github/ci/cutex-release.pub","-m",str(tmp/"SHA256SUMS")],check=True)
             folder=out/group
             (folder/"SHA256SUMS").write_bytes(extend((tmp/"SHA256SUMS").read_bytes(),old,name,digest(folder/name)))
-    Path("manual-provenance.json").write_text(json.dumps({"hostedSource":SOURCE,"workflowSha":workflow_sha,
-        "nativeJob":job,"pairs":plan["pairs"],"artifacts":records},indent=2)+"\n")
+    Path("manual-provenance.json").write_text(json.dumps({**provenance,"pairs":plan["pairs"],"artifacts":records},indent=2)+"\n")
 
 
 if __name__ == "__main__":
