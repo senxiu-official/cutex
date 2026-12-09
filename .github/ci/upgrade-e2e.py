@@ -1597,8 +1597,8 @@ def formal_old_matches(actual, expected, defaults=None) -> bool:
     return actual == expected
 
 
-def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, bytes]) -> dict:
-    """Read and validate the persisted 0.2.1 baseline, without trusting arbitrary changes.
+def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, bytes], from_release: str) -> dict:
+    """Read and validate the persisted old release baseline.
 
     The missing target can reconcile the pending seed exactly once: pendingReview/rev1
     -> failed/rev2/closed(completed). No attempt or answer is created. All other seed
@@ -1640,6 +1640,13 @@ def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, byt
         require(valid_time and pending.get("updatedAt") == closed_at, "invalid old reconciliation timestamps")
         expected_pending.update(execution="failed", revision=original["revision"] + 1,
                                 closed="completed", closedAt=closed_at, updatedAt=closed_at)
+        if from_release in {"0.2.6", "0.2.7"}:
+            cause = {"reason": "recipient_not_found", "actor": {"kind": "system", "component": "scheduler"}}
+            expected_pending["terminalCause"] = cause
+            expected_pending["terminalNotices"] = [{
+                **cause, "refId": "terminal@2", "revision": 2, "at": closed_at,
+                "attempt": None, "execution": "failed", "closed": "completed",
+            }]
     revision = baseline.get("revision")
     # Original signed 0.2.1 reaches seed+3 during startup reconciliation and
     # notice publication. The exact five retained collections are checked below;
@@ -1654,8 +1661,10 @@ def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, byt
         for key, expected in fixture[collection].items():
             if collection == "asks" and key == "ask-formal-pending":
                 expected = expected_pending
-            require(formal_old_matches(actual_rows[key], expected, _FORMAL_OLD_DEFAULTS.get(collection)),
-                    f"invalid old baseline {collection}/{key}: immutable content or lifecycle changed")
+            actual = actual_rows[key]
+            if not formal_old_matches(actual, expected, _FORMAL_OLD_DEFAULTS.get(collection)):
+                raise ValueError(f"invalid old baseline {collection}/{key}: immutable content or lifecycle changed; "
+                                 f"actual seeded fixture row: {json.dumps(actual, ensure_ascii=True, sort_keys=True)}")
     for name, expected in blobs.items():
         require((state_dir / "runtime/asks/artifacts" / name).read_bytes() == expected,
                 "old baseline answer artifact bytes changed")
@@ -1665,7 +1674,7 @@ def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, byt
 def wait_formal_baseline(host: "FormalHost", fixture: dict, blobs: dict[str, bytes]) -> dict:
     deadline = time.monotonic() + 30
     while True:
-        baseline = capture_formal_baseline(host.home / ".cutex", fixture, blobs)
+        baseline = capture_formal_baseline(host.home / ".cutex", fixture, blobs, host.args.from_release)
         if baseline["asks"]["ask-formal-pending"]["execution"] == "failed":
             return baseline
         require(time.monotonic() < deadline, "old missing-target reconciliation did not settle before upgrade")
