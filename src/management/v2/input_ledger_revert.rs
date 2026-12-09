@@ -22,6 +22,7 @@
 //!
 //! Both need a non-empty `removedTurnIds`.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -225,7 +226,7 @@ fn read_json(path: &Path) -> Option<Value> {
 /// state directory. Unreadable or other receipts are skipped.
 pub fn receipts(runtime_dir: &Path, sessions: &[SessionView]) -> Vec<Receipt> {
     let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(runtime_dir.join("history-reverts")) {
+    if let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(runtime_dir.join("history-reverts"))) {
         let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
         dirs.sort();
         for dir in dirs {
@@ -236,7 +237,7 @@ pub fn receipts(runtime_dir: &Path, sessions: &[SessionView]) -> Vec<Receipt> {
     }
     for session in sessions {
         let Some(state_dir) = &session.claude_state_dir else { continue };
-        let Ok(entries) = std::fs::read_dir(state_dir.join("session-operations")) else { continue };
+        let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(state_dir.join("session-operations"))) else { continue };
         let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|entry| entry.path())

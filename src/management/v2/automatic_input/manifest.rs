@@ -1367,7 +1367,7 @@ mod tests {
                 Member {
                     envelope: envelope("result", Delivery::Soon),
                     origin: Origin::Result(PreparedResult {
-                        source: store.shared().unwrap().deliveries[&result_id].clone(),
+                        delegation_source_v1: false, source: store.shared().unwrap().deliveries[&result_id].clone(),
                         native_message_id: "result".into(),
                         artifact_id: store
                             .put_artifact(b"text of result", "text/plain", &[], None, now)
@@ -1557,7 +1557,7 @@ mod tests {
             Ok(Some(Member {
                 envelope: envelope(&id, Delivery::Passive),
                 origin: Origin::Result(PreparedResult {
-                    source: pending.deliveries[&id].clone(),
+                    delegation_source_v1: false, source: pending.deliveries[&id].clone(),
                     native_message_id: id.clone(),
                     artifact_id,
                     view: json!({"id": id}),

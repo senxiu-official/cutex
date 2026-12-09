@@ -30,6 +30,7 @@
 //! 5. when adoption gave the fork a home of its own, delete the copy native
 //!    left in the source's home: it is no session's history, but it kept the
 //!    source's rollouts referenced, so deleting the source was refused.
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::catalog::{CatalogEndpoint, CatalogError};
 use cutex::management::control_plane::HumanManagementPrincipal;
 use cutex::management::v2::session_fork::{default_fork_name, SessionForkRequest};
@@ -381,7 +382,7 @@ fn follow_up(id: &str, method: &str, extra: Value) -> Result<(), String> {
                         || error.message.contains("store revision conflict")) =>
             {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50 * attempt)));
             }
             Err(error) => return Err(error.message),
         }

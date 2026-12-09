@@ -1082,6 +1082,8 @@ fn apply(request: SettingsRequest) -> anyhow::Result<(CodezConfig, bool)> {
         }
     }
     let (config, (changed, cors_changed)) = update_codez_config(|config| {
+    let links_before = request.agent_security.as_ref().and_then(|security| security.links.as_ref())
+        .map(|_| config.agent_security.links.iter().map(|link| link.canonical()).collect::<std::collections::BTreeSet<_>>());
     patch.proxy = match &request.proxy {
         None => ConfigValueUpdate::Unchanged,
         Some(None) => ConfigValueUpdate::Clear,
@@ -1123,6 +1125,35 @@ fn apply(request: SettingsRequest) -> anyhow::Result<(CodezConfig, bool)> {
         patch.documents = Some(config.documents.patched(documents).map_err(|message| anyhow::anyhow!(message))?);
     }
     let mut changed = apply_global_config_patch(config, &patch)?;
+    if let Some(before) = links_before {
+        use crate::agent_bus::operation_notices::{Actor, Change, Fact, RETENTION_SECONDS};
+        use crate::config::agent_security::DomainKey;
+        let after = config.agent_security.links.iter().map(|link| link.canonical()).collect::<std::collections::BTreeSet<_>>();
+        let at = chrono::Utc::now().timestamp();
+        let mut version = config.operation_link_facts.last()
+            .and_then(|fact| fact["version"].as_u64()).unwrap_or_default();
+        if before != after {
+            config.operation_link_facts.retain(|fact|
+                fact["at"].as_i64().is_some_and(|time| time > at - RETENTION_SECONDS));
+        }
+        for ((left, right), change) in after.difference(&before).map(|pair| (pair, Change::ProjectLinkAdded))
+            .chain(before.difference(&after).map(|pair| (pair, Change::ProjectLinkRemoved))) {
+            let mut project_ids = std::collections::BTreeSet::new();
+            let mut agents = Vec::new();
+            for endpoint in [left, right] {
+                match endpoint {
+                    DomainKey::Project(project) => { project_ids.insert(project.clone()); }
+                    DomainKey::Agent(agent) => agents.push(agent.clone()),
+                }
+            }
+            version = version.saturating_add(1);
+            let fact = Fact { id: format!("project-link-{}", uuid::Uuid::new_v4()), at,
+                version: Some(version), actor: Actor::Owner, change,
+                subject: agents.pop(), other_subject: agents.pop(), projects: project_ids, settings_summary: None,
+                operator_change: None };
+            config.operation_link_facts.push(serde_json::to_value(fact)?);
+        }
+    }
     if let Some(listen) = request.listen {
         changed |= config.management_listen != listen;
         config.management_listen = listen;

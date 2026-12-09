@@ -218,6 +218,7 @@ impl Fixture {
                 receipt: None,
                 last_error: None,
                 system_notice_data: None,
+                retirement: None,
             }],
         };
         Self {

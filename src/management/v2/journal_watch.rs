@@ -1,5 +1,6 @@
 //! Forward events committed by another daemon process to Management's live SSE
 //! subscribers. The journal, not the process that happened to append, is truth.
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     path::Path,
     time::{Duration, SystemTime},
@@ -34,7 +35,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                             eprintln!("shared journal watcher open: {error:#}");
                         }
                         opening_failed = true;
-                        std::thread::sleep(Duration::from_secs(1));
+                        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
                     }
                 }
             };
@@ -60,7 +61,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                 } else {
                     previous = None;
                 }
-                std::thread::sleep(INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(INTERVAL));
             }
         })?;
     Ok(())

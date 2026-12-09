@@ -2,6 +2,7 @@
 //! preflight). Neither changes what runs: staging only adds an immutable
 //! `releases/<release>/` (and `natives/<version>/`) and records `staged`.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context};
@@ -271,12 +272,12 @@ fn rename_into_place(from: &Path, to: &Path) -> anyhow::Result<()> {
 /// Run `exe args…` with a timeout; stdout on success.
 pub fn run_probe(exe: &Path, args: &[&str], timeout: std::time::Duration) -> anyhow::Result<String> {
     let spawn = || {
-        std::process::Command::new(exe)
+        checked_operation!(ProcessStart, std::process::Command::new(exe)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .spawn())
     };
     // A just-unpacked executable can be briefly "busy" (ETXTBSY) while a
     // child forked by another thread still holds the writer's descriptor.
@@ -293,7 +294,7 @@ pub fn run_probe(exe: &Path, args: &[&str], timeout: std::time::Duration) -> any
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
-            let output = child.wait_with_output()?;
+            let output = checked_operation!(ProcessWait, child.wait_with_output())?;
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             ensure!(
                 status.success(),
@@ -305,8 +306,8 @@ pub fn run_probe(exe: &Path, args: &[&str], timeout: std::time::Duration) -> any
             return Ok(stdout);
         }
         if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             bail!("{} {} timed out", exe.display(), args.join(" "));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));

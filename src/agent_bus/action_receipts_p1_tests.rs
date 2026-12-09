@@ -123,7 +123,7 @@ fn concurrent_child_inflight_is_unknown_then_parent_read_converges(){
  ready.recv_timeout(Duration::from_secs(10)).unwrap();
  let (world,_)=crate::asks::scheduler::tests::world("receipt-child-race");
  let mut response=json!({"outcome":{"status":"complete","receipt":{"result":{"kind":"created","agent":{"cutex_session_id":TARGET}}}}});
- crate::asks::create_task::attach_with(&mut response,&asks,&world,REQUESTER,"private child task",create_id,false,crate::asks::tools::FACADE_DIRECTOR_ADDRESS);
+ crate::asks::create_task::attach_with(&mut response,&asks,&world,REQUESTER,"private child task",None,create_id,false,crate::asks::tools::FACADE_DIRECTOR_ADDRESS);
  let child=&response["outcome"]["receipt"]["result"]["delegation"];
  assert_eq!(child["status"],"response_uncertain","{response}");assert_eq!(child["outcomeUnknown"],true);assert_eq!(child["action_id"],child_id);
  assert!(!child["note"].as_str().unwrap().contains("never got"));assert!(!child["note"].as_str().unwrap().contains("agent_delegate(target"));
@@ -150,7 +150,7 @@ fn colliding_display_id_does_not_redirect_child_action_recovery_or_resend() {
  let child_id=crate::asks::create_task::delegation_action_id(create_id);
  let mut response=json!({"outcome":{"status":"complete","receipt":{"result":{"kind":"created","agent":{"cutex_session_id":TARGET}}}}});
  // Real tool creation first: capture exactly the selector the model received.
- crate::asks::create_task::attach_with(&mut response,&asks,&world,REQUESTER,"original child",create_id,false,crate::asks::tools::FACADE_DIRECTOR_ADDRESS);
+ crate::asks::create_task::attach_with(&mut response,&asks,&world,REQUESTER,"original child",None,create_id,false,crate::asks::tools::FACADE_DIRECTOR_ADDRESS);
  let displayed=response["outcome"]["receipt"]["result"]["delegation"]["delegation"].as_str().unwrap().to_owned();
  let original=asks.snapshot().unwrap().asks.values().next().unwrap().clone();
  assert_eq!(original.action_id,child_id);

@@ -418,10 +418,12 @@ pub fn check_options(args: &Value) -> std::result::Result<(), AskError> {
             }
             "wake" if object[key].is_boolean() => {}
             "wake" => return Err(crate::asks::tools::invalid("wake: true or false")),
+            "delegation" | "supersedes" if object[key].is_null() => {}
             "delegation" | "supersedes" => return Err(unsupported("delegation revisions are unavailable across hosts (remote brief revisions are unsupported)")),
             "attachments" if args["attachments"].as_array().is_some_and(|items|items.iter().any(|v|v.as_str().is_some_and(|s|s.starts_with("cutex:attachment/")))) =>
                 return Err(AskError::new("attachmentForwardDenied","不能把图片转给其他主机上的成员")),
             "attachments" => return Err(unsupported("cross-host tells carry inline text only (no attachments)")),
+            "arguments" => return Err(crate::asks::tools::tell_argument_error("unknown field `arguments`")),
             other => return Err(crate::asks::tools::invalid(format!("unknown field `{other}`"))),
         }
     }
@@ -441,10 +443,10 @@ pub fn send(
     let text = object
         .get("text")
         .and_then(Value::as_str)
-        .ok_or_else(|| crate::asks::tools::invalid("text: 1 byte to 16 KiB"))?
+        .ok_or_else(|| crate::asks::tools::tell_argument_error("text must be a string"))?
         .to_string();
     if text.trim().is_empty() || text.len() > TEXT_MAX {
-        return Err(crate::asks::tools::invalid("text: 1 byte to 16 KiB"));
+        return Err(crate::asks::tools::tell_argument_error("text must be 1 byte to 16 KiB and nonempty after trimming"));
     }
     let wake = object.get("wake").and_then(Value::as_bool).unwrap_or(false);
     let scope = object.get("targetScope").map(|v| serde_json::from_value::<crate::agent_names::NameScope>(v.clone()))

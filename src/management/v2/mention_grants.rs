@@ -13,7 +13,59 @@ pub(super) fn matches(path: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
-type Failure = (u16, &'static str);
+#[derive(Debug, PartialEq)]
+struct Failure {
+    status: u16,
+    code: &'static str,
+    retryable: bool,
+    details: Value,
+}
+
+impl From<(u16, &'static str)> for Failure {
+    fn from((status, code): (u16, &'static str)) -> Self {
+        Self {
+            status,
+            code,
+            retryable: status == 503,
+            details: json!({}),
+        }
+    }
+}
+
+impl Failure {
+    fn peer(host: &str, source: &anyhow::Error) -> Self {
+        let failure = grants::peer::failure(source);
+        Self {
+            status: failure.status,
+            code: failure.code,
+            retryable: failure.retryable,
+            details: failure.details(host),
+        }
+    }
+
+    fn grant(source: &anyhow::Error) -> Self {
+        let failure = grants::peer::failure(source);
+        Self {
+            status: failure.status,
+            code: failure.code,
+            retryable: failure.retryable,
+            details: failure.diagnostic(),
+        }
+    }
+
+    fn authority(source: crate::asks::store::AskError) -> Self {
+        let status = match source.code {
+            "resourceNotFound" => 404,
+            "director_state_unavailable" => 503,
+            _ => 500,
+        };
+        let mut failure = Self::from((status, source.code));
+        if !source.extra.is_null() {
+            failure.details = source.extra;
+        }
+        failure
+    }
+}
 
 const INVALID_FIELDS: &str = "invalidFields";
 const TARGET_HOST_MISMATCH: &str = "targetHostMismatch";
@@ -40,7 +92,7 @@ fn invalid_request_body(body: &[u8], resource_path: &str) -> Failure {
         .ok()
         .and_then(|value| value.pointer(resource_path).map(invalid_resource_fields))
         .unwrap_or(INVALID_FIELDS);
-    (400, reason)
+    (400, reason).into()
 }
 
 /// The management daemon accepts ordinary and grant-bearing owner inputs on
@@ -218,6 +270,12 @@ pub(super) fn submit(
         }
         error
     };
+    let reservation_error = |source: anyhow::Error| {
+        let failure = grants::peer::failure(&source);
+        let mut error = err(failure.code, failure.retryable);
+        error.details["cause"] = Value::from(failure.cause);
+        error
+    };
     if !full_owner {
         return Err(err("ownerRequired", false));
     }
@@ -308,8 +366,7 @@ pub(super) fn submit(
                 .map_err(|_| err("receiptPending", true))?
                 .ok_or_else(|| err("receiptPending", true))
                 .and_then(|value| replay(value, message)),
-            Err(e) if e.to_string() == "actionConflict" => Err(err("actionConflict", false)),
-            Err(_) => Err(err("persistenceUnavailable", true)),
+            Err(e) => Err(reservation_error(e)),
         };
     }
     if super::input_ledger_owner::result_input(session, message).is_some() {
@@ -330,19 +387,25 @@ pub(super) fn submit(
     };
     for item in &envelope.items {
         let intent = &item.intent;
-        if grants::peer::resource_host(intent) != recipient.host_id {
-            grants::peer::resolve_pair(grants::peer::resource_host(intent))
+        let host = grants::peer::resource_host(intent);
+        if host != recipient.host_id {
+            grants::peer::resolve_pair(host)
                 .and_then(|peer| grants::peer::require_rights(&peer, intent.right_mask()))
-                .map_err(|e| {
-                    let (status, code) = grants::peer::failure(&e);
-                    chip_error(&intent.chip_id, code, status == 503)
-                })?;
+                .map_err(|e| peer_submission_error(&intent.chip_id, host, &e))?;
             continue;
         }
         let body = serde_json::to_vec(&json!({"recipient":recipient,"resource":intent.resource}))
             .map_err(|_| err("invalidIntent", false))?;
         let preview = resolve(&db, &body, chrono::Utc::now().timestamp_millis())
-            .map_err(|(status, code)| chip_error(&intent.chip_id, code, status == 503))?;
+            .map_err(|failure| {
+                let mut error = chip_error(&intent.chip_id, failure.code, failure.retryable);
+                if let (Some(details), Value::Object(extra)) =
+                    (error.details.as_object_mut(), failure.details)
+                {
+                    details.extend(extra);
+                }
+                error
+            })?;
         let rights =
             serde_json::to_value(&intent.rights).map_err(|_| err("invalidIntent", false))?;
         if !rights.as_array().is_some_and(|rights| {
@@ -365,24 +428,25 @@ pub(super) fn submit(
         Ok(grants::delivery::Reservation::New) => (),
         Ok(grants::delivery::Reservation::Finished(result)) => return replay(result, message),
         Ok(grants::delivery::Reservation::Pending) => return Err(err("receiptPending", true)),
-        Err(e) if e.to_string() == "actionConflict" => return Err(err("actionConflict", false)),
-        Err(_) => return Err(err("persistenceUnavailable", true)),
+        Err(e) => return Err(reservation_error(e)),
     }
     for item in &envelope.items {
-        if grants::peer::resource_host(&item.intent) != recipient.host_id {
+        let host = grants::peer::resource_host(&item.intent);
+        if host != recipient.host_id {
             if let Err(error) = grants::peer::reserve_remote(&db, message, item) {
                 // No input was dispatched. A remote commitment has no usable
                 // recipient-side grant. Preserve the failed reservation.
-                let (status, code) = grants::peer::failure(&error);
+                let error = peer_submission_error(&item.intent.chip_id, host, &error);
                 grants::delivery::fail_item(
                     &mut db,
                     session,
                     message,
-                    code,
+                    &error.code,
                     Some(&item.intent.chip_id),
+                    Some(&error.details),
                 )
                 .map_err(|_| err("receiptPending", true))?;
-                return Err(chip_error(&item.intent.chip_id, code, status == 503));
+                return Err(error);
             }
         }
     }
@@ -442,12 +506,32 @@ pub(super) fn submit(
     .map_err(|_| err("receiptPending", true))
 }
 
+fn peer_submission_error(
+    chip: &str,
+    host: &str,
+    source: &anyhow::Error,
+) -> super::user_input::UserInputExecutionError {
+    let Failure {
+        code,
+        retryable,
+        details,
+        ..
+    } = Failure::peer(host, source);
+    let mut error = super::input_ledger::route_error(code, code.into(), retryable);
+    error.details = details;
+    error.details["chipId"] = Value::from(chip);
+    error
+}
+
 fn failed_receipt(message: &str, outcome: &Value) -> Value {
     let mut receipt = json!({"messageId":message,"state":"failed","grantIds":[]});
     if let Some(code) = outcome.get("mentionGrantFailure") {
         receipt["error"] = json!({"code":code,"messageId":message,"retryable":false});
         if let Some(chip) = outcome.get("chipId") {
             receipt["error"]["chipId"] = chip.clone();
+        }
+        if let Some(details) = outcome.get("details") {
+            receipt["error"]["details"] = details.clone();
         }
     }
     receipt
@@ -464,7 +548,12 @@ fn replay(
                 "Original grant-bearing submission failed".into(),
                 false,
             );
-            error.details = json!({"messageId":message});
+            error.details = value
+                .get("details")
+                .filter(|details| details.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            error.details["messageId"] = Value::from(message);
             if let Some(chip) = value.get("chipId") {
                 error.details["chipId"] = chip.clone();
             }
@@ -477,17 +566,20 @@ fn replay(
 pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Result<()> {
     let result = crate::config::paths::runtime_dir()
         .and_then(|dir| grants::open(&dir.join("mention-grants")))
-        .map_err(|_| (503, "persistenceUnavailable"))
+        .map_err(|_| Failure::from((503, "persistenceUnavailable")))
         .and_then(|mut db| dispatch(&mut db, request));
     match result {
         Ok(body) => write_json_response(stream, 200, "OK", &body),
-        Err((status, code)) => {
+        Err(Failure { status, code, retryable, mut details }) => {
             let (code, details) = match code {
                 INVALID_FIELDS | TARGET_HOST_MISMATCH | INVALID_ARTIFACT_LOCATOR => {
                     ("invalidIntent", invalid_intent_details(code))
                 }
-                "invalidIntent" => (code, invalid_intent_details(INVALID_FIELDS)),
-                _ => (code, json!({})),
+                "invalidIntent" => {
+                    details["reasonCode"] = Value::from(INVALID_FIELDS);
+                    (code, details)
+                }
+                _ => (code, details),
             };
             super::server::write_v2_error(
                 stream,
@@ -495,7 +587,7 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> any
                 super::server::http_reason_for(status),
                 code,
                 code,
-                status == 503,
+                retryable,
                 details,
             )
         }
@@ -515,10 +607,11 @@ fn dispatch(db: &mut Connection, request: &SimpleHttpRequest) -> Result<Value, F
         ("POST", ["prepare"]) if query.is_empty() => {
             let input = serde_json::from_slice(&request.body)
                 .map_err(|_| invalid_request_body(&request.body, "/intent/resource"))?;
-            grants::peer::prepare(db, &input, now).map_err(|e| grants::peer::failure(&e))
+            grants::peer::prepare(db, &input, now)
+                .map_err(|e| Failure::peer(&input.intent.recipient.host_id, &e))
         }
         ("GET", ["projects", project, "reshare-authority"]) if query.is_empty() => {
-            grants::reshare::authority(db, project).map_err(|_| unavailable)
+            grants::reshare::authority(db, project).map_err(|e| Failure::grant(&e))
         }
         ("PUT", ["projects", project, "reshare-authority"]) if query.is_empty() => {
             let change: grants::reshare::AuthorityChange =
@@ -544,40 +637,17 @@ fn dispatch(db: &mut Connection, request: &SimpleHttpRequest) -> Result<Value, F
                             && !crate::peers::names::full_session_id(&b.recipient.session_id))
                 })
             {
-                return Err((404, "resourceNotFound"));
+                return Err((404, "resourceNotFound").into());
             }
             crate::director_address::with_role_action(|roster, _| {
                 use crate::asks::store::AskError;
                 if !crate::memory::project_is_known(roster, &id) {
                     return Err(AskError::new("resourceNotFound", "Unknown project"));
                 }
-                grants::reshare::set_authority(db, project, &change).map_err(|e| {
-                    match e.to_string().as_str() {
-                        "actionConflict" => AskError::new(
-                            "actionConflict",
-                            "An action ID identifies a different change",
-                        ),
-                        "staleRevision" => {
-                            AskError::new("staleRevision", "The authority has changed")
-                        }
-                        "invalidIntent" => {
-                            AskError::new("invalidIntent", "Invalid authority change")
-                        }
-                        _ => AskError::new("persistenceUnavailable", "Could not store authority"),
-                    }
-                })
+                Ok(grants::reshare::set_authority(db, project, &change)
+                    .map_err(|e| Failure::grant(&e)))
             })
-            .map_err(|e| {
-                (
-                    match e.code {
-                        "actionConflict" | "staleRevision" => 409,
-                        "resourceNotFound" => 404,
-                        "invalidIntent" => 400,
-                        _ => 503,
-                    },
-                    e.code,
-                )
-            })
+            .map_err(Failure::authority)?
         }
         ("POST", ["resolve"]) if query.is_empty() => resolve(db, &request.body, now),
         ("GET", []) => {
@@ -597,15 +667,15 @@ fn dispatch(db: &mut Connection, request: &SimpleHttpRequest) -> Result<Value, F
                     !matches!(s.as_str(), "pending" | "active" | "expired" | "revoked")
                 })
             {
-                return Err(invalid);
+                return Err(invalid.into());
             }
             grants::views::page(db, parent.as_deref(), state.as_deref(), &after, limit, now)
-                .map_err(|_| unavailable)
+                .map_err(|e| Failure::grant(&e.into()))
         }
         ("GET", ["submissions", message]) if !message.is_empty() => {
             let session = query.remove("sessionId");
             if !query.is_empty() {
-                return Err(invalid);
+                return Err(invalid.into());
             }
             let session = match session {
                 Some(session) => session,
@@ -622,8 +692,8 @@ fn dispatch(db: &mut Connection, request: &SimpleHttpRequest) -> Result<Value, F
                         .map_err(|_| unavailable)?;
                     match rows.as_slice() {
                         [s] => s.clone(),
-                        [] => return Err((404, "submissionNotFound")),
-                        _ => return Err((409, "sessionRequired")),
+                        [] => return Err((404, "submissionNotFound").into()),
+                        _ => return Err((409, "sessionRequired").into()),
                     }
                 }
             };
@@ -658,7 +728,7 @@ fn dispatch(db: &mut Connection, request: &SimpleHttpRequest) -> Result<Value, F
         }
         ("GET", [id]) if !id.is_empty() && query.is_empty() => grants::views::detail(db, id, now)
             .map_err(|_| unavailable)?
-            .ok_or((404, "grantNotFound")),
+            .ok_or((404, "grantNotFound").into()),
         ("POST", [id, "revoke"]) if !id.is_empty() && query.is_empty() => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -669,18 +739,12 @@ fn dispatch(db: &mut Connection, request: &SimpleHttpRequest) -> Result<Value, F
             let body: Revoke = serde_json::from_slice(&request.body).map_err(|_| invalid)?;
             if body.action_id.is_empty() || body.action_id.len() > 128 || body.expected_revision < 1
             {
-                return Err(invalid);
+                return Err(invalid.into());
             }
-            grants::revoke(db, id, &body.action_id, body.expected_revision, now).map_err(
-                |e| match e.to_string().as_str() {
-                    "grantNotFound" => (404, "grantNotFound"),
-                    "actionConflict" => (409, "actionConflict"),
-                    "staleRevision" => (409, "staleRevision"),
-                    _ => unavailable,
-                },
-            )
+            grants::revoke(db, id, &body.action_id, body.expected_revision, now)
+                .map_err(|e| Failure::grant(&e))
         }
-        _ => Err((404, "routeNotFound")),
+        _ => Err((404, "routeNotFound").into()),
     }
 }
 
@@ -744,7 +808,7 @@ fn resolve_preview(
             version,
         } => {
             if *version < 1 || !crate::artifacts::is_artifact_id(artifact_id) {
-                return Err((400, INVALID_ARTIFACT_LOCATOR));
+                return Err((400, INVALID_ARTIFACT_LOCATOR).into());
             }
             (host_id, "artifact", artifact_id, *version, "read")
         }
@@ -765,7 +829,7 @@ fn resolve_preview(
         rights
     };
     if request.recipient.host_id != local && resource_host != local {
-        return Err((400, TARGET_HOST_MISMATCH));
+        return Err((400, TARGET_HOST_MISMATCH).into());
     }
     let directory =
         crate::asks::directory::Directory::load().map_err(|_| (503, "persistenceUnavailable"))?;
@@ -775,12 +839,12 @@ fn resolve_preview(
         // Resource-host preview is authenticated by this host's owner. No
         // resource metadata travels through the peer channel.
         let peer = grants::peer::resolve_pair(&request.recipient.host_id)
-            .map_err(|e| grants::peer::failure(&e))?;
+            .map_err(|e| Failure::peer(&request.recipient.host_id, &e))?;
         let (label, binary, rights) = match &request.resource {
             Resource::Agent { agent } => {
                 let target = active(&agent.session_id).ok_or((404, "resourceNotFound"))?;
                 if !crate::peers::policy::visible(&peer, target) {
-                    return Err((403, "peerPolicyDenied"));
+                    return Err((403, "peerPolicyDenied").into());
                 }
                 let mut rights = supported(&peer, crate::peers::policy::can_deliver(&peer, target));
                 if crate::personal_assistants::boundaries::is_assistant_session(&agent.session_id)
@@ -822,11 +886,14 @@ fn resolve_preview(
     let recipient = active(session).ok_or((404, "resourceNotFound"))?;
     if resource_host != local {
         let pair = grants::peer::resolve_pair(resource_host);
-        let state = match pair.as_ref().err().map(|e| grants::peer::failure(e).1) {
+        let state = match pair.as_ref().err().map(|e| Failure::peer(resource_host, e)) {
             None => "ready",
-            Some("featureUnsupported") => "unsupported",
-            Some("peerPolicyDenied") => "denied",
-            _ => "offline",
+            Some(failure) => match failure.code {
+                "featureUnsupported" => "unsupported",
+                "peerPolicyDenied" => "denied",
+                "peerUnavailable" => "offline",
+                _ => return Err(failure),
+            },
         };
         let rights = pair
             .as_ref()
@@ -890,7 +957,7 @@ fn resolve_preview(
     let (label, existing, allowed, binary) = match &request.resource {
         Resource::Agent { agent } => {
             if agent.session_id == *session {
-                return Err((400, INVALID_FIELDS));
+                return Err((400, INVALID_FIELDS).into());
             }
             let id = &agent.session_id;
             let target = active(id).ok_or((404, "resourceNotFound"))?;
@@ -919,7 +986,7 @@ fn resolve_preview(
             version,
         } => {
             if *version < 1 || !crate::artifacts::is_artifact_id(artifact_id) {
-                return Err((400, INVALID_ARTIFACT_LOCATOR));
+                return Err((400, INVALID_ARTIFACT_LOCATOR).into());
             }
             let (artifact, v) = ArtifactStore::open_default()
                 .and_then(|s| s.version(artifact_id, Which::Version(*version as u64)))
@@ -959,6 +1026,139 @@ fn resolve_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreachable_peer_is_reported_and_kept_in_the_receipt() -> anyhow::Result<()> {
+        use grants::delivery::{self, Reservation};
+
+        let source = anyhow::Error::new(crate::peers::Error::new("peer_unreachable", 503))
+            .context("could not check the remote commitment");
+        let failure = Failure::peer("remote-sample", &source);
+        assert_eq!(failure.status, 503);
+        assert_eq!(failure.code, "peerUnavailable");
+        assert_eq!(failure.details, json!({"peerHostId":"remote-sample","cause":"peer_unreachable"}));
+        let error = peer_submission_error("chip", "remote-sample", &source);
+        assert_eq!(error.code, "peerUnavailable");
+        assert!(error.retryable);
+        assert_eq!(error.details["chipId"], "chip");
+
+        let mut db = Connection::open_in_memory()?;
+        grants::migrate(&mut db)?;
+        let payload = json!({});
+        assert!(matches!(
+            delivery::reserve(&mut db, "recipient", "message", "digest", &payload)?,
+            Reservation::New
+        ));
+        delivery::fail_item(
+            &mut db, "recipient", "message", &error.code, Some("chip"), Some(&error.details),
+        )?;
+        let Reservation::Finished(outcome) =
+            delivery::reserve(&mut db, "recipient", "message", "digest", &payload)?
+        else {
+            panic!("missing failed submission outcome");
+        };
+        let receipt = failed_receipt("message", &outcome);
+        assert_eq!(receipt["error"]["details"], error.details);
+        let replayed = replay(outcome, "message").unwrap_err();
+        assert_eq!(replayed.code, error.code);
+        assert_eq!(replayed.details["messageId"], "message");
+        assert_eq!(replayed.details["chipId"], "chip");
+        assert_eq!(replayed.details["peerHostId"], "remote-sample");
+        assert_eq!(replayed.details["cause"], "peer_unreachable");
+        Ok(())
+    }
+
+    #[test]
+    fn persistence_failures_stay_distinct_from_unknown_peer_errors() -> anyhow::Result<()> {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let store = crate::peers::store::Store::open()?;
+        let sqlite = Connection::open(store.dir.join("missing-parent").join("grants.sqlite3"))
+            .unwrap_err();
+        let failure = Failure::peer("remote-sample", &anyhow::Error::new(sqlite).context("opening grants"));
+        assert_eq!((failure.status, failure.code), (503, "persistenceUnavailable"));
+        assert_eq!(failure.details, json!({"peerHostId":"remote-sample","cause":"sqlite:14"}));
+        assert!(failure.retryable);
+
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE grants (id INTEGER UNIQUE); INSERT INTO grants VALUES (1)")?;
+        let sqlite = db
+            .execute("INSERT INTO grants VALUES (1)", [])
+            .unwrap_err();
+        let failure = Failure::peer(
+            "remote-sample",
+            &anyhow::Error::new(sqlite).context("reserving grant"),
+        );
+        assert_eq!((failure.status, failure.code), (500, "internal"));
+        assert_eq!(failure.details, json!({"peerHostId":"remote-sample","cause":"sqlite:2067"}));
+        assert!(!failure.retryable);
+
+        for (cause, upstream_status, status, code, retryable) in [
+            ("persistence_unavailable", 503, 503, "persistenceUnavailable", true),
+            ("receiptPending", 503, 503, "receiptPending", true),
+            ("peer_rate_limited", 429, 503, "peerUnavailable", true),
+            ("peer_unavailable", 503, 503, "peerUnavailable", true),
+            ("peer_not_found", 404, 503, "peerUnavailable", false),
+            ("remote_credential_refused", 401, 403, "peerPolicyDenied", false),
+            ("identity_changed", 409, 403, "peerPolicyDenied", false),
+            ("peer_protocol_error", 502, 409, "featureUnsupported", false),
+            ("peer_unsupported", 502, 409, "featureUnsupported", false),
+            ("invalid_request", 400, 400, "invalidIntent", false),
+            ("unrecognized_error", 503, 500, "internal", false),
+        ] {
+            let typed = crate::peers::Error::new(cause, upstream_status);
+            let failure = Failure::peer("remote-sample", &typed.into());
+            assert_eq!((failure.status, failure.code), (status, code));
+            assert_eq!(failure.retryable, retryable);
+            assert_eq!(failure.details, json!({"peerHostId":"remote-sample","cause":cause}));
+        }
+        let failure = Failure::grant(&anyhow::anyhow!("unexpected local failure"));
+        assert_eq!((failure.status, failure.code), (500, "internal"));
+        assert_eq!(failure.details, json!({"cause":"internal"}));
+        Ok(())
+    }
+
+    #[test]
+    fn mention_grant_reports_remote_http_failure_separately_from_connect_failure() {
+        let mut typed = crate::peers::Error::new("peer_unreachable", 500);
+        typed.details["remoteStatus"] = json!(500);
+        let error = peer_submission_error("chip", "remote-sample", &typed.into());
+        assert_eq!(error.code, "peerUnavailable");
+        assert!(error.retryable);
+        assert_eq!(
+            error.details,
+            json!({"peerHostId":"remote-sample","chipId":"chip","cause":"peer_server_error","remoteStatus":500})
+        );
+    }
+
+    #[test]
+    fn local_peer_store_errors_have_their_own_code() -> anyhow::Result<()> {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let dir = crate::peers::store::Store::open()?.dir;
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("peers.json");
+        std::fs::write(&path, b"corrupt")?;
+        let source = grants::peer::resolve_pair("remote-sample").unwrap_err();
+        let failure = Failure::peer("remote-sample", &source);
+        assert_eq!((failure.status, failure.code), (503, "peerStoreUnavailable"));
+        assert_eq!(failure.details["cause"], "peer_store_corrupt");
+
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        let source = grants::peer::resolve_pair("remote-sample").unwrap_err();
+        let failure = Failure::peer("remote-sample", &source);
+        assert_eq!((failure.status, failure.code), (503, "peerStoreUnavailable"));
+        assert_eq!(failure.details["cause"], "persistence_unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn authority_directory_failure_stays_retryable() {
+        use crate::asks::store::AskError;
+
+        let failure = Failure::authority(AskError::new("director_state_unavailable", "roster"));
+        assert_eq!((failure.status, failure.code), (503, "director_state_unavailable"));
+        assert!(failure.retryable);
+    }
 
     fn request(method: &str, path: &str, body: Value) -> SimpleHttpRequest {
         SimpleHttpRequest {
@@ -1088,7 +1288,7 @@ mod tests {
         );
         assert_eq!(
             dispatch(&mut db, &request("GET", "?limit=0", Value::Null)),
-            Err((400, "invalidIntent"))
+            Err((400, "invalidIntent").into())
         );
     }
 }

@@ -145,7 +145,9 @@ impl AgentManagementProvider {
                 runtime_generation: 0,
             },
         };
-        let before = lifecycle.observe(id).map_err(lifecycle_error)?;
+        let before = super::super::archive::archive_effect("archive observe", || {
+            lifecycle.observe(id).map_err(lifecycle_error)
+        })??;
         self.validate_current_managed_observation(&agent, &before)?;
         let blockers = self.agent_archive_blockers(id)?;
         if !blockers.is_empty() {
@@ -158,8 +160,20 @@ impl AgentManagementProvider {
             id,
             fence,
         };
-        let receipt =
-            self.execute_agent_archive_under_locks(&path, &archive_request, &mut runtime, None)?;
+        let recheck = |_, state: &AgentManagementSnapshot, _: &CutexSessionId, _| {
+            if request.helper.is_some() {
+                return request.revalidate_helper(self);
+            }
+            let action = state.actions.get(&request.action_id).ok_or(AgentManagementError::InvalidStore)?;
+            let (project, _) = authorize_new_request(state, &action.caller_cutex_session, request.request)?;
+            if project != request.project_id {
+                return Err(AgentManagementError::Unauthorized);
+            }
+            Ok(())
+        };
+        let receipt = self.execute_agent_archive_under_locks_rechecked(
+            &path, &archive_request, &mut runtime, None, Some(&recheck), None,
+        )?;
         if receipt.stage != AgentArchiveStage::Committed {
             return Err(AgentManagementError::OwnerActionRequired(
                 receipt
@@ -167,10 +181,12 @@ impl AgentManagementProvider {
                     .unwrap_or_else(|| "archive_outcome_uncertain".into()),
             ));
         }
-        if let Some(record) = receipt.result.as_ref() {
-            lifecycle.archive_committed(record);
-        }
-        let mut after = lifecycle.observe(id).map_err(lifecycle_error)?;
+        let mut after = super::super::archive::archive_effect("archive observe committed", || {
+            if let Some(record) = receipt.result.as_ref() {
+                lifecycle.archive_committed(record);
+            }
+            lifecycle.observe(id).map_err(lifecycle_error)
+        })??;
         validate_identity_preserved(&before, &after)?;
         // The committed durable transaction is the lifecycle authority, even
         // when an adapter's observation cache still reports active.

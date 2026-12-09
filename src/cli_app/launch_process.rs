@@ -24,6 +24,7 @@ pub(crate) fn run_codex_process(
     agent_mode: bool,
     agent_groups: Vec<String>,
 ) -> anyhow::Result<()> {
+    cutex::platform::lock_accounting::check_slow_operation(cutex::platform::lock_accounting::SlowOperation::ProcessStart);
     if account.cli_kind == CliKind::Claude {return super::claude_profile::run(account,&codex_args,agent_mode);}
     let program = cli_program(&account.cli_kind);
     let base_codex_args = combined_profile_cli_args(account, codex_args);

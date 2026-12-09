@@ -1,3 +1,9 @@
+## 0.2.8 "Beautiful World"
+
+Keeps Claude message delivery responsive while the adapter recovers receipts. Reduces management CPU use and fixes Director handoff and initial session loading.
+
+修复 Claude 收据恢复期间的消息积压，降低管理服务 CPU 占用，并修复主管交接和会话首屏加载。
+
 ## 0.2.7 "Beautiful World"
 
 Adds macOS Apple silicon release builds, ordered image delivery and personal assistant communications. Ships Native 0.172.0-r74, Claude r66, DSH r6 and Kimi r5. Job Service uses the original signed 0.1.3 package.

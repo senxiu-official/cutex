@@ -32,6 +32,7 @@
 //! short cutex message through the alarm scheduler (`after_turn`, busy-aware;
 //! capability `approval-decision-notice`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::path::Path;
@@ -235,7 +236,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
         .spawn(|| {
             let mut failing = false;
             loop {
-                std::thread::sleep(WATCH_INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
                 match poll(false) {
                     Ok(()) => failing = false,
                     Err(error) => {

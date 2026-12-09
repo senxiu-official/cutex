@@ -49,5 +49,6 @@ pub(crate) fn assert_disabled(text: &str) {
     assert!(text.contains("unless the owner personally and explicitly asks."));
     assert!(!text.contains("## Current MEMORY.md"));
     assert!(!text.contains("How to save a memory"));
+    assert!(!text.contains(super::instructions::MEMORY_FILE_EDITING_INSTRUCTION));
     assert!(!text.contains("Before relying on memory, read the full index"));
 }

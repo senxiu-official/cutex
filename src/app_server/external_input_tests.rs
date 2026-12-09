@@ -336,3 +336,26 @@ fn image_digest_matches_independent_framing_and_ignores_local_transport_path() {
     e.semantic_sha256=e.digest();
     assert!(e.validate().is_err());
 }
+#[test]
+fn occurrence_evidence_rechecks_revision_after_unlocked_verification() {
+    use crate::session::store::{try_with_session_store_lock, with_locked_session_rows, with_session_store_lock};
+
+    let work = std::env::temp_dir().join(format!("external-occurrence-{}", uuid::Uuid::new_v4()));
+    let path = work.join("cutex-sessions.json");
+    let (check, evidence) = super::prepare_occurrence_revision(&path, |_| {
+        assert!(try_with_session_store_lock(&path, || Ok(()))?.is_some());
+        Ok("verified before either business fence")
+    }).unwrap();
+    assert_eq!(evidence, "verified before either business fence");
+    with_locked_session_rows(&path, |rows| {
+        let id = format!("cutex.{}", uuid::Uuid::new_v4());
+        rows.insert_session(&id, crate::session::model::CutexSessionRecord::new(
+            id.clone(), None, "host".into(), "/workspace".into(), None,
+        )?);
+        rows.commit()
+    }).unwrap();
+    assert!(with_session_store_lock(&path, check).unwrap_err().to_string().contains("durable occurrence changed"));
+    let (replay, ()) = super::prepare_occurrence_revision(&path, |_| Ok(())).unwrap();
+    with_session_store_lock(&path, replay).unwrap();
+    std::fs::remove_dir_all(work).unwrap();
+}

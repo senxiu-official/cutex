@@ -64,7 +64,15 @@ pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:
         && legacy["source"]["kind"] == "service" && legacy["source"]["id"] == cutex::services::change_notice::SOURCE
         && matches!(legacy["metadata"]["deliveryMode"].as_str(), Some("passive" | "after-turn" | "soon"))
         && legacy.get("view").is_none();
-    let service_without_view = management || rename_notice || service_change;
+    let operation_notice = legacy["eventType"] == cutex::agent_bus::operation_notices::EVENT_TYPE
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == cutex::agent_bus::operation_notices::SOURCE
+        && legacy["metadata"]["deliveryMode"] == "passive" && legacy.get("view").is_none();
+    let quota_notice = legacy["eventType"] == cutex::agent_bus::quota_notice::EVENT
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == cutex::agent_bus::quota_notice::SOURCE
+        && legacy["metadata"]["deliveryMode"] == "passive" && legacy.get("view").is_none();
+    let service_without_view = management || rename_notice || operation_notice || service_change || quota_notice;
     ensure!(
         legacy["threadId"] == thread
             && (legacy["eventType"] == "agent_message"

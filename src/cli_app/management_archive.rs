@@ -117,6 +117,7 @@ impl CutexSessionArchiveTransaction for ManagementArchiveTransaction {
         &mut self,
         record: &CutexSessionRecord,
     ) -> Result<(), CutexSessionArchiveError> {
+        cutex::platform::lock_accounting::check_slow_operation(cutex::platform::lock_accounting::SlowOperation::RuntimeStop);
         if record.dsh_session.is_some() {
             cutex::runtime::dsh::close(&record.cutex_session_id, record.runtime_generation)
                 .map_err(|error| CutexSessionArchiveError::RuntimeStopFailed { detail: format!("{error:#}") })?;

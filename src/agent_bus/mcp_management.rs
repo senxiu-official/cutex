@@ -447,6 +447,7 @@ const LEGACY_FIELDS: &[&str] = &["spec", "start_mode", "frozen_message"];
 const AGENT_FIELDS: &[&str] = &[
     "memoryInjection",
     "name",
+    "scope",
     "profile",
     "model",
     "reasoning",
@@ -523,7 +524,7 @@ fn invoke_sparse(args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>)
     };
     let refuse = |code: &str, reason: String| invalid(&action_id, code, &reason);
     let top: &[&str] = if operation == "create" {
-        &["task", "task_mode", "bootstrap_intent"]
+        &["task", "title", "task_mode", "bootstrap_intent"]
     } else {
         &["predecessor_cutex_session_id", "policy", "successor", "task", "task_mode", "bootstrap_intent"]
     };
@@ -547,7 +548,7 @@ fn invoke_sparse(args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>)
         Value::Object(
             object
                 .iter()
-                .filter(|(field, value)| AGENT_FIELDS.contains(&field.as_str()) && !value.is_null())
+                .filter(|(field, value)| AGENT_FIELDS.contains(&field.as_str()) && (field.as_str() == "scope" || !value.is_null()))
                 .map(|(field, value)| (field.clone(), value.clone()))
                 .collect(),
         )
@@ -560,7 +561,7 @@ fn invoke_sparse(args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>)
                 Value::Object(
                     successor
                         .iter()
-                        .filter(|(_, value)| !value.is_null())
+                        .filter(|(field, value)| field.as_str() == "scope" || !value.is_null())
                         .map(|(field, value)| (field.clone(), value.clone()))
                         .collect(),
                 )
@@ -583,7 +584,7 @@ fn invoke_sparse(args: Value, post: impl FnMut(&Value) -> anyhow::Result<Value>)
         "action_id": action_id,
         "operation": operation,
     });
-    for field in ["project_id", "task", "task_mode", "bootstrap_intent", "predecessor_cutex_session_id", "policy"] {
+    for field in ["project_id", "task", "title", "task_mode", "bootstrap_intent", "predecessor_cutex_session_id", "policy"] {
         if let Some(value) = object.get(field).filter(|value| !value.is_null()) {
             body[field] = value.clone();
         }
@@ -730,6 +731,7 @@ fn agent_fields(name: &str) -> serde_json::Map<String, Value> {
     let mut fields = serde_json::Map::new();
     fields.insert("memoryInjection".into(), json!({"type":"boolean","default":true,"description":"Inject project memory instructions, index and idle reminders. Default true. False supplies only a one-line instruction to leave project memory alone unless the owner personally and explicitly asks; AGENTS.md still applies. This is an instruction, not filesystem isolation."}));
     fields.insert("name".into(), string(name));
+    fields.insert("scope".into(), json!({"type":["string","null"],"maxLength":80,"description":"Recommended for Directors. One line on what this member is for when routing work. Only the current Director can set it. It grants no permissions."}));
     fields.insert("profile".into(), string("Profile (name or id) it runs on, or \"auto:<provider>\" (e.g. auto:anthropic) to pick the opted-in profile of that provider with the most quota left. Default: yours."));
     fields.insert("model".into(), string("Model. Default: the profile's default model. A model the profile's model list does not show is refused (invalid_model) with the allowed models; a unique short form of a listed model (e.g. \"astra\" for gpt-6-astra) is used and reported as model_resolved, and a name that is also a profile or model here gets a name_warning."));
     fields.insert("reasoning".into(), string("Reasoning effort. Default: the profile's default. An effort the model does not support is refused with the allowed list."));
@@ -761,15 +763,16 @@ pub(super) fn tools() -> Vec<Value> {
     let create_authority = "Your authority comes from your runtime, never from arguments. After response_uncertain, query action_status first; any explicit retry must keep the identical action_id and payload.";
     let mut create = agent_fields(name);
     create.insert("task".into(), task.clone());
+    create.insert("title".into(), json!({"type":"string","maxLength":80,"description":"Short title for the delegation created from task. Defaults to the brief’s first line."}));
     create.insert("task_mode".into(), task_mode.clone());
     for (field, schema) in [("action_id", &action_id), ("project_id", &project_id), ("bootstrap_intent", &bootstrap_intent)] {
         create.insert(field.into(), schema.clone());
     }
     let successor = json!({"type":"object","properties":agent_fields("Name of the successor agent (it may reuse the old name with close_before_create)."),
         "required":["name"],"additionalProperties":false,
-        "description":"The new agent: name, plus any field to change from your defaults (as in agent_create)."});
+        "description":"The new agent: name, plus any field to change from your defaults (as in agent_create). Scope defaults to the predecessor’s; the current Director can override it or clear it with null."});
     vec![
-        tool(AGENT_CREATE, format!("Example: {{\"name\":\"quokka\",\"task\":\"Review src/parser and report bugs\"}}. {DEFAULTS} (Director or operator) Create and start a persistent cutex agent in your project. The call waits up to 20 seconds and returns the finished result (the new agent and, with task, its delegation); a running receipt means it is still being handled: read action_status with tool=agent_create and the returned action_id; never submit a replacement action. It has its own conversation the owner can use. The profile, model and reasoning fields select its runtime configuration; omitted fields use the documented defaults. {create_limits} {create_authority}"),
+        tool(AGENT_CREATE, format!("Example: {{\"name\":\"quokka\",\"scope\":\"Parser bugs\",\"task\":\"Review src/parser and report bugs\"}}. Scope is optional and recommended for Directors. {DEFAULTS} (Director or operator) Create and start a persistent cutex agent in your project. The call waits up to 20 seconds and returns the finished result (the new agent and, with task, its delegation); a running receipt means it is still being handled: read action_status with tool=agent_create and the returned action_id; never submit a replacement action. It has its own conversation the owner can use. The profile, model and reasoning fields select its runtime configuration; omitted fields use the documented defaults. {create_limits} {create_authority}"),
             Value::Object(create),
             &["name"]),
         tool(AGENT_ARCHIVE, format!("(Director or operator) Soft archive a member of your project; agent_restore restores the same session and native thread offline. {AUTHORITY}"),
@@ -1125,7 +1128,7 @@ mod tests {
         let create = &tools[0];
         assert_eq!(create["inputSchema"]["required"], json!(["name"]));
         let description = create["description"].as_str().unwrap();
-        assert!(description.starts_with("Example: {\"name\":\"quokka\",\"task\":"), "{description}");
+        assert!(description.starts_with("Example: {\"name\":\"quokka\",\"scope\":\"Parser bugs\",\"task\":"), "{description}");
         assert!(description.contains("Leave the other fields empty unless needed"), "{description}");
         // Prompt revision A2: what it creates, not which work it is for.
         assert!(description.contains("Create and start a persistent cutex agent in your project. The call waits up to 20 seconds and returns the finished result (the new agent and, with task, its delegation); a running receipt means it is still being handled: read action_status with tool=agent_create and the returned action_id; never submit a replacement action. It has its own conversation the owner can use."), "{description}");

@@ -1,4 +1,6 @@
 //! Managed DSH ACP runtime. The debug-only spike entry remains isolated.
+use crate::platform::lock_accounting::checked_operation;
+mod controller;
 mod credential;
 mod product;
 mod windows_shell;
@@ -251,7 +253,7 @@ fn require_private_test() -> anyhow::Result<()> {
 }
 
 pub fn create(request: Create) -> anyhow::Result<CutexSessionRecord> {
-    let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
+    let _runtime_reference = crate::runtime::reference_guard::reserve_acp_lifecycle()?;
     require_spike()?;
     ensure!(
         !request.name.trim().is_empty() && request.name.len() <= 128,
@@ -320,7 +322,7 @@ pub fn create(request: Create) -> anyhow::Result<CutexSessionRecord> {
 }
 
 pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
-    let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
+    let _runtime_reference = crate::runtime::reference_guard::reserve_acp_lifecycle()?;
     let store = crate::session::store::load_cutex_session_store()?;
     let record = store
         .sessions
@@ -336,12 +338,11 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
         AcpFlavor::Antigravity => crate::runtime::antigravity::require_session(&record)?,
     }
     let startup_wait = startup_wait()?;
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(session.state_dir.join("controller.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock_file).context("DSH lifecycle busy")?;
+    let generation = record
+        .runtime_generation
+        .checked_add(1)
+        .context("generation overflow")?;
+    let controller = controller::ControllerClaim::acquire(&session.state_dir, generation)?;
     ensure!(
         !session.state_dir.join(REVERT_INTENT_FILE).exists(),
         "a DSH history revert of this agent is unfinished; start it through cutex/runtime/online, which finishes the swap first"
@@ -349,7 +350,7 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
     let latest = crate::session::store::load_cutex_session_store()?;
     ensure!(
         latest.sessions.get(id) == Some(&record),
-        "DSH record changed before lifecycle lock; retry after resync"
+        "DSH record changed before lifecycle claim; retry after resync"
     );
     let kimi = match flavor {
         AcpFlavor::Dsh | AcpFlavor::Antigravity => None,
@@ -369,13 +370,16 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
     );
     // A daemon may have died after spawn but before its binding CAS. The
     // session-owned scope still identifies that exact orphan occurrence.
-    let stopped = crate::runtime::process_scope::terminate_managed_agent_scope(id, true)?;
-    ensure!(stopped.stopped, "DSH previous process scope did not stop");
-    ensure!(crate::runtime::process_scope::managed_agent_scope_is_absent(id)?, "DSH previous process scope is still populated");
-    let generation = record
-        .runtime_generation
-        .checked_add(1)
-        .context("generation overflow")?;
+    crate::agent_management::verify_claim_outside_host_fence(
+        "retire previous ACP runtime scope",
+        || crate::session::store::shared_session_row(id),
+        || {
+            let stopped = crate::runtime::process_scope::terminate_managed_agent_scope(id, true)?;
+            ensure!(stopped.stopped, "DSH previous process scope did not stop");
+            ensure!(crate::runtime::process_scope::managed_agent_scope_is_absent(id)?, "DSH previous process scope is still populated");
+            Ok(())
+        },
+    )?;
     let runtime_id = format!("{}.{}", flavor.runtime_name(), uuid::Uuid::new_v4());
     let token = format!(
         "{}{}",
@@ -519,6 +523,10 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
         launch["model"] = json!((!session.model.is_empty()).then_some(&session.model));
         launch["reasoningEffort"] = json!(session.reasoning_effort);
         launch["mode"] = json!("default");
+        let (_, approval) = super::args::effective_runtime_permission_defaults(&record);
+        if approval.as_deref() == Some("never") {
+            launch["approvalPolicy"] = json!("never");
+        }
         launch["instructions"] = json!(antigravity_instructions);
         launch["instructionSources"] = json!(instruction_sources);
     } else if let Some(kimi) = &kimi {
@@ -584,121 +592,140 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
     // child gets an explicit environment without them; never in launch.json).
     let retired = retired_credentials_for_redaction(&record);
     if !retired.is_empty() { command.env("DSH_CUTEX_REDACT", serde_json::to_string(&retired)?); }
-    #[cfg(windows)]
-    let mut child = {
-        let job = create_reclaimed_job(id)?;
-        crate::platform::windows_spawn::spawn_detached_in_job(&command, &log, &job)?
-    };
-    #[cfg(target_os = "linux")]
-    let mut child = {
-        use crate::runtime::process_scope::{managed_agent_launch_plan, ManagedAgentProcessIsolation};
-        let mut launch = crate::launch::command::LaunchCommand::new(session.node.to_string_lossy().into_owned()).arg(session.adapter.to_string_lossy().into_owned());
-        for (key, value) in command.get_envs() {
-            launch = match value { Some(value) => launch.env(key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()), None => launch.env_remove(key.to_string_lossy().into_owned()) };
-        }
-        ensure!(matches!(managed_agent_launch_plan(id, launch.clone()).isolation, ManagedAgentProcessIsolation::SystemdScope { .. }), "DSH requires a usable systemd user scope on Linux");
-        crate::runtime::lifecycle::spawn_managed_agent_runtime_launch(id, &launch, &record.cwd, &session.state_dir.join("adapter.log"))?
-    };
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let mut child = command.spawn()?;
-    let mut scope_guard = LaunchScopeGuard {
-        id: id.into(),
-        armed: true,
-    };
-    let deadline = Instant::now() + startup_wait;
-    let ready: Value = loop {
-        if let Some(status) = child.try_wait()? {
-            anyhow::bail!("DSH adapter exited: {status}; see isolated adapter.log");
-        }
-        if let Ok(bytes) = std::fs::read(&ready_file) {
-            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                break value;
+    crate::agent_management::recheck_automatic_runtime_start(id)?;
+    // The controller claim excludes another start/close for this agent while
+    // the controller file lock is free. Recovery can retire an orphan through
+    // its owned scope.
+    let (mut child, mut scope_guard, facade, native, binding) = crate::agent_management::outside_host_fence(
+        "ACP runtime launch and readiness", || -> anyhow::Result<_> {
+        #[cfg(windows)]
+        let mut child = {
+            let job = create_reclaimed_job(id)?;
+            crate::platform::windows_spawn::spawn_detached_in_job(&command, &log, &job)?
+        };
+        #[cfg(target_os = "linux")]
+        let mut child = {
+            use crate::runtime::process_scope::{managed_agent_launch_plan, ManagedAgentProcessIsolation};
+            let mut launch = crate::launch::command::LaunchCommand::new(session.node.to_string_lossy().into_owned()).arg(session.adapter.to_string_lossy().into_owned());
+            for (key, value) in command.get_envs() {
+                launch = match value { Some(value) => launch.env(key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()), None => launch.env_remove(key.to_string_lossy().into_owned()) };
             }
-        }
-        if Instant::now() >= deadline {
-            let _ = crate::runtime::process_scope::terminate_managed_agent_scope(id, true);
-            #[cfg(not(windows))]
-            let _ = child.kill();
-            anyhow::bail!("DSH ready timeout");
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    };
-    let facade = ready["threadId"]
-        .as_str()
-        .context("DSH app-server thread id missing")?;
-    let native = ready["nativeSessionId"].as_str().unwrap_or(facade);
-    ensure!(
-        ready["pid"].as_u64() == Some(child.id() as u64) && ready["runtimeId"] == runtime_id,
-        "DSH ready occurrence mismatch"
-    );
-    ensure!(
-        (session.thread_id.is_empty() || session.thread_id == facade) && session.native_session_id.as_deref().is_none_or(|saved| saved == native),
-        "DSH app-server/native identity changed"
-    );
-    let endpoint = ready["endpoint"].as_str().context("DSH endpoint missing")?;
-    ensure!(
-        endpoint.starts_with("ws://127.0.0.1:") || (cfg!(target_os = "linux") && endpoint.starts_with("unix://")),
-        "DSH endpoint must be private loopback"
-    );
-    // Ephemeral connection capability follows the existing managed endpoint
-    // layout. Durable native/projection logs stay outside its cleanup scope.
-    crate::app_server::runtime::write_private_file(
-        &endpoint_dir.join("rpc-token"),
-        token.as_bytes(),
-    )?;
-    let started_at = crate::platform::process::process_started_at(child.id())?.to_rfc3339();
-    let binding = CutexAppServerRuntimeBinding {
-        transport: if endpoint.starts_with("unix://") { CutexAppServerTransport::UnixSocket } else { CutexAppServerTransport::LoopbackWebSocket },
-        endpoint: endpoint.into(),
-        pid: child.id(),
-        runtime_dir: endpoint_dir.to_string_lossy().into_owned(),
-        launched_profile: None,
-        launched_profile_id: None,
-        launch_profile_source: None,
-        linux_scope: false,
-        auth_token_path: Some(
-            endpoint_dir
-                .join("rpc-token")
+            ensure!(matches!(managed_agent_launch_plan(id, launch.clone()).isolation, ManagedAgentProcessIsolation::SystemdScope { .. }), "DSH requires a usable systemd user scope on Linux");
+            crate::runtime::lifecycle::spawn_managed_agent_runtime_launch(id, &launch, &record.cwd, &session.state_dir.join("adapter.log"))?
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let mut child = checked_operation!(ProcessStart, command.spawn())?;
+        let scope_guard = LaunchScopeGuard {
+            id: id.into(),
+            armed: true,
+        };
+        let deadline = Instant::now() + startup_wait;
+        let ready: Value = loop {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("DSH adapter exited: {status}; see isolated adapter.log");
+            }
+            if let Ok(bytes) = std::fs::read(&ready_file) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    break value;
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = crate::runtime::process_scope::terminate_managed_agent_scope(id, true);
+                #[cfg(not(windows))]
+                let _ = checked_operation!(ProcessStop, child.kill());
+                anyhow::bail!("DSH ready timeout");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let facade = ready["threadId"]
+            .as_str()
+            .context("DSH app-server thread id missing")?;
+        let native = ready["nativeSessionId"].as_str().unwrap_or(facade);
+        ensure!(
+            ready["pid"].as_u64() == Some(child.id() as u64) && ready["runtimeId"] == runtime_id,
+            "DSH ready occurrence mismatch"
+        );
+        ensure!(
+            (session.thread_id.is_empty() || session.thread_id == facade) && session.native_session_id.as_deref().is_none_or(|saved| saved == native),
+            "DSH app-server/native identity changed"
+        );
+        let endpoint = ready["endpoint"].as_str().context("DSH endpoint missing")?;
+        ensure!(
+            endpoint.starts_with("ws://127.0.0.1:") || (cfg!(target_os = "linux") && endpoint.starts_with("unix://")),
+            "DSH endpoint must be private loopback"
+        );
+        // Ephemeral connection capability follows the existing managed endpoint
+        // layout. Durable native/projection logs stay outside its cleanup scope.
+        crate::app_server::runtime::write_private_file(
+            &endpoint_dir.join("rpc-token"),
+            token.as_bytes(),
+        )?;
+        let started_at = crate::platform::process::process_started_at(child.id())?.to_rfc3339();
+        let binding = CutexAppServerRuntimeBinding {
+            transport: if endpoint.starts_with("unix://") { CutexAppServerTransport::UnixSocket } else { CutexAppServerTransport::LoopbackWebSocket },
+            endpoint: endpoint.into(),
+            pid: child.id(),
+            runtime_dir: endpoint_dir.to_string_lossy().into_owned(),
+            launched_profile: None,
+            launched_profile_id: None,
+            launch_profile_source: None,
+            linux_scope: false,
+            auth_token_path: Some(
+                endpoint_dir
+                    .join("rpc-token")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            diagnostic_journal_path: session
+                .state_dir
+                .join("diagnostics.jsonl")
                 .to_string_lossy()
                 .into_owned(),
-        ),
-        diagnostic_journal_path: session
-            .state_dir
-            .join("diagnostics.jsonl")
-            .to_string_lossy()
-            .into_owned(),
-        schema_version: match flavor { AcpFlavor::Dsh => "dsh-acp-v1".into(), AcpFlavor::Kimi => "kimi-acp-v1".into(), AcpFlavor::Antigravity => "antigravity-acp-v1".into() },
-        schema_sha256: match flavor {
-            AcpFlavor::Dsh => format!("{:x}", sha2::Sha256::digest(include_bytes!("dsh-contract.json"))),
-            AcpFlavor::Kimi => crate::runtime::kimi::contract_sha256(),
-            AcpFlavor::Antigravity => crate::runtime::antigravity::contract_sha256(),
-        },
-        started_at,
-    };
-    crate::session::store::with_locked_session_rows(
-        &crate::session::store::cutex_sessions_path()?,
-        |rows| {
-            let current = rows.session_mut(id).context("DSH session disappeared")?;
-            ensure!(
-                current.runtime_generation == record.runtime_generation
-                    && current.dsh_session == record.dsh_session,
-                "DSH lifecycle conflict"
-            );
-            current.dsh_session.as_mut().unwrap().thread_id = facade.into();
-            current.dsh_session.as_mut().unwrap().native_session_id = Some(native.into());
-            current.runtime_generation = generation;
-            current.current_runtime_agent_id = Some(runtime_id);
-            current.runtime_pid = Some(binding.pid);
-            current.app_server_runtime = Some(binding);
-            rows.commit().map(drop)
-        },
-    )?;
+            schema_version: match flavor { AcpFlavor::Dsh => "dsh-acp-v1".into(), AcpFlavor::Kimi => "kimi-acp-v1".into(), AcpFlavor::Antigravity => "antigravity-acp-v1".into() },
+            schema_sha256: match flavor {
+                AcpFlavor::Dsh => format!("{:x}", sha2::Sha256::digest(include_bytes!("dsh-contract.json"))),
+                AcpFlavor::Kimi => crate::runtime::kimi::contract_sha256(),
+                AcpFlavor::Antigravity => crate::runtime::antigravity::contract_sha256(),
+            },
+            started_at,
+        };
+        Ok((child, scope_guard, facade.to_owned(), native.to_owned(), binding))
+    })??;
+    let committed = (|| -> anyhow::Result<()> {
+        controller.check_generation(generation)?;
+        crate::agent_management::recheck_automatic_runtime_start(id)?;
+        crate::agent_management::ensure_agent_not_permanently_retired(&record)?;
+        crate::session::store::with_locked_session_rows(
+            &crate::session::store::cutex_sessions_path()?,
+            |rows| {
+                let current = rows.session_mut(id).context("DSH session disappeared")?;
+                ensure!(
+                    current.runtime_generation == record.runtime_generation
+                        && current.dsh_session == record.dsh_session
+                        && current.app_server_runtime == record.app_server_runtime
+                        && !current.is_retired(),
+                    "DSH lifecycle conflict"
+                );
+                current.dsh_session.as_mut().unwrap().thread_id = facade.into();
+                current.dsh_session.as_mut().unwrap().native_session_id = Some(native.into());
+                current.runtime_generation = generation;
+                current.current_runtime_agent_id = Some(runtime_id);
+                current.runtime_pid = Some(binding.pid);
+                current.app_server_runtime = Some(binding);
+                rows.commit().map(drop)
+            },
+        )
+    })();
+    if let Err(error) = committed {
+        crate::agent_management::outside_host_fence("discard uncommitted ACP scope", || drop(scope_guard))?;
+        return Err(error);
+    }
     scope_guard.armed = false;
     // The adapter is this process's child (a systemd scope execs in place):
     // reap it when it exits, so a stopped adapter never lingers as a zombie
     // that still answers `kill(pid, 0)`.
     #[cfg(unix)]
-    std::thread::spawn(move || { let _ = child.wait(); });
+    std::thread::spawn(move || { let _ = checked_operation!(ProcessWait, child.wait()); });
     crate::session::store::load_cutex_session_store()?
         .sessions
         .get(id)
@@ -707,6 +734,7 @@ pub fn start(id: &str) -> anyhow::Result<CutexSessionRecord> {
 }
 
 pub fn close(id: &str, expected_generation: u64) -> anyhow::Result<()> {
+    crate::runtime::reference_guard::convert_held_acp_lifecycle()?;
     let store = crate::session::store::load_cutex_session_store()?;
     let record = store.sessions.get(id).context("DSH session missing")?;
     match record.dsh_session.as_ref().map(|session| session.flavor) {
@@ -719,12 +747,7 @@ pub fn close(id: &str, expected_generation: u64) -> anyhow::Result<()> {
         "DSH generation conflict"
     );
     let session = record.dsh_session.as_ref().unwrap();
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(session.state_dir.join("controller.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock_file).context("DSH lifecycle busy")?;
+    let controller = controller::ControllerClaim::acquire(&session.state_dir, expected_generation)?;
     ensure!(
         crate::session::store::load_cutex_session_store()?
             .sessions
@@ -757,6 +780,7 @@ pub fn close(id: &str, expected_generation: u64) -> anyhow::Result<()> {
     let stopped = crate::runtime::process_scope::terminate_managed_agent_scope(id, true)?;
     ensure!(stopped.stopped, "DSH process scope not stopped");
     ensure!(crate::runtime::process_scope::managed_agent_scope_is_absent(id)?, "DSH process scope is still populated");
+    controller.check_generation(expected_generation)?;
     crate::session::store::with_locked_session_rows(
         &crate::session::store::cutex_sessions_path()?,
         |rows| {

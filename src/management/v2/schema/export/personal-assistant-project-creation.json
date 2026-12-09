@@ -5,6 +5,7 @@
   "anyOf": [
     {"$ref":"#/$defs/CreateAction"},
     {"$ref":"#/$defs/CreationPolicyPatch"},
+    {"$ref":"#/$defs/AssistantCreateWithProjectCreation"},
     {"$ref":"#/$defs/ApprovalCard"},
     {"$ref":"#/$defs/ApproveProject"},
     {"$ref":"#/$defs/ProjectCreationActionStatus"}
@@ -41,6 +42,9 @@
       "properties":{"actionId":{"type":"string"},"expectedRevision":{"$ref":"#/$defs/Revision"},
         "change":{"type":"object","additionalProperties":false,"required":["kind","policy"],"properties":{
           "kind":{"const":"projectCreation"},"policy":{"$ref":"#/$defs/CreationPolicyInput"}}}}},
+    "AssistantCreateWithProjectCreation": {"type":"object","required":["actionId","config"],"properties":{
+      "actionId":{"type":"string"},"config":{"type":"object"},
+      "projectCreation":{"anyOf":[{"$ref":"#/$defs/CreationPolicyInput"},{"type":"null"}]}}},
     "DirectoryAnchor": {"type":"object","required":["path","identity"],"properties":{
       "path":{"type":"string"},"identity":{"type":"string","description":"Opaque directory identity."}}},
     "CreationPolicyView": {"type":"object","required":["autoConfirm","allowedWorkspaceRoots"],"properties":{
@@ -54,7 +58,9 @@
         {"type":"object","required":["kind","parent","directoryName"],"properties":{"kind":{"const":"new"},
           "parent":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}},
         {"type":"object","required":["kind","hostHome","directoryName"],"properties":{"kind":{"const":"managedRootNew"},
-          "hostHome":{"$ref":"#/$defs/DirectoryAnchor"},"existingRoot":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}}]},
+          "hostHome":{"$ref":"#/$defs/DirectoryAnchor"},"existingRoot":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}},
+        {"type":"object","required":["kind","root","directoryName"],"properties":{"kind":{"const":"hostRootNew"},
+          "root":{"type":"string"},"existingRoot":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}}]},
       "director":{"type":"object","required":["name","profile","model","reasoning","cwd","runtime_backend"],"properties":{
         "name":{"type":"string"},"profile":{"type":"string"},"model":{"type":"string"},"reasoning":{"type":"string"},
         "cwd":{"type":"string"},"runtime_backend":{"enum":["host","claude_subscription"]}}},

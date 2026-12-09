@@ -110,8 +110,8 @@ fn the_owner_rotation_rebind_effect_prepares_finalizes_notifies_and_hands_over()
         *calls.lock().unwrap(),
         vec![
             "owner-scope p1 None->Some(\"cutex.a\")".to_string(),
-            "event Some(\"cutex.a\")->Some(\"cutex.b\") cleared=false".into(),
             "handover p1 cutex.a->cutex.b trusted=false".into(),
+            "event Some(\"cutex.a\")->Some(\"cutex.b\") cleared=false".into(),
         ]
     );
     // a stale rotation (epoch fence) changes nothing and prepares nothing

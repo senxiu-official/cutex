@@ -4,6 +4,7 @@
 //! particular it never reads `CUTEX_AGENT_ID` and never submits an Agent
 //! occurrence as a Human TUI caller.
 
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::agent_management::{CutexProjectWorkspace, ProjectId, ProjectPresentationSettings};
 use cutex::management::control_plane::{
     HumanManagementOperatorActionRequest, HumanManagementOperatorReceipt,
@@ -243,7 +244,7 @@ impl ManagementControlClient {
                     if status.state != "in_progress" || std::time::Instant::now() >= deadline {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(500)));
                 }
                 Err(_) => break,
             }

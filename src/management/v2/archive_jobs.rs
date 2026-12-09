@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fs, io,
     net::TcpStream,
@@ -20,11 +21,13 @@ use super::{
     archive_records::{self as records, Location, Record, Side, STATE},
     archive_transfer as transfer, storage_cleanup_fs as files,
 };
+use crate::runtime::reference_guard::{self, RuntimeReferenceBusy};
 
 const RUN: &str = "/v2/storage/archive-migrations";
 const JOB_BUDGET: usize = 100;
 const PREVIEW_LIFETIME_SECONDS: i64 = 600;
 const FINISHED_HISTORY: usize = 100;
+const DEFERRED_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,7 +121,7 @@ fn automatic_item(job: &Job) -> Option<&Item> {
 }
 
 fn visit_jobs(home: &Path, mut visit: impl FnMut(Job) -> anyhow::Result<()>) -> anyhow::Result<()> {
-    let entries = match fs::read_dir(home.join(STATE).join("jobs")) {
+    let entries = match checked_operation!(DirectoryScan, fs::read_dir(home.join(STATE).join("jobs"))) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -413,17 +416,29 @@ fn spawn(home: PathBuf) -> anyhow::Result<()> {
     let worker = std::thread::Builder::new()
         .name("archive-migration".into())
         .spawn(move || loop {
-            if let Err(error) = drain(&home) {
+            let deferred = drain(&home).unwrap_or_else(|error| {
                 eprintln!("archive migration worker: {error:#}");
-            }
+                false
+            });
             let mut state = WORKER
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if *state == Some(true) {
                 *state = Some(false);
-            } else {
+            } else if !deferred {
                 *state = None;
                 break;
+            }
+            drop(state);
+            if deferred {
+                // Poll admission without reopening and hashing every retained
+                // rollout while the same runtime operation still owns a claim.
+                loop {
+                    checked_operation!(RetrySleep, std::thread::sleep(DEFERRED_RETRY));
+                    if !matches!(reference_guard::try_exclusive(), Ok(None)) {
+                        break;
+                    }
+                }
             }
         });
     worker?;
@@ -539,15 +554,16 @@ pub fn after_archive(session_id: &str, revision: u64) {
     }
 }
 
-fn drain(home: &Path) -> anyhow::Result<()> {
+fn drain(home: &Path) -> anyhow::Result<bool> {
     // Serialize each job with retries and other worker processes. Wait for
     // the shard so contention on an unrelated job cannot strand this key.
     let directory = home.join(STATE).join("queue");
-    let entries = match fs::read_dir(directory) {
+    let entries = match checked_operation!(DirectoryScan, fs::read_dir(directory)) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
+    let mut deferred = false;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -570,9 +586,12 @@ fn drain(home: &Path) -> anyhow::Result<()> {
                 job.active = Some(index);
                 save_job(home, &job)?;
                 let item = &mut job.items[index];
-                match process_item(home, job.id, &job.location, item) {
+                let result = process_item(home, job.id, &job.location, item);
+                let busy = result.as_ref().is_err_and(|error| error.is::<RuntimeReferenceBusy>());
+                match result {
                     Ok(()) if item.result.is_none() => item.result = Some("moved".into()),
                     Ok(()) => {}
+                    Err(_) if busy => deferred = true,
                     Err(error) => {
                         item.result = Some("failed".into());
                         item.error = Some(format!("{error:#}"));
@@ -580,10 +599,15 @@ fn drain(home: &Path) -> anyhow::Result<()> {
                 }
                 job.active = None;
                 save_job(home, &job)?;
+                if busy {
+                    break;
+                }
             }
-            job.state = State::Finished;
-            job.finished_at = Some(chrono::Utc::now().timestamp());
-            save_job(home, &job)?;
+            if job.items.iter().all(|item| item.result.is_some()) {
+                job.state = State::Finished;
+                job.finished_at = Some(chrono::Utc::now().timestamp());
+                save_job(home, &job)?;
+            }
         }
         if job.state == State::Finished {
             match fs::remove_file(entry.path()) {
@@ -594,7 +618,7 @@ fn drain(home: &Path) -> anyhow::Result<()> {
         }
     }
     prune_best_effort(home);
-    Ok(())
+    Ok(deferred)
 }
 
 fn process_item(
@@ -707,6 +731,10 @@ fn migrate(home: &Path, job: Uuid, location: &Location, item: &Item) -> anyhow::
         side: Side::Archive,
     };
     if let Err(error) = cutover(home, &record, &value, true) {
+        if error.is::<RuntimeReferenceBusy>() {
+            // The next pass verifies and reuses this copy before switching authority.
+            return Err(error);
+        }
         if let Err(cleanup) = remove_unreferenced_copy(home, &value) {
             eprintln!(
                 "archive migration orphan cleanup for {}: {cleanup:#}",
@@ -745,7 +773,7 @@ fn cutover(
 ) -> anyhow::Result<()> {
     // Open the reference lock before capturing directory metadata. Its first
     // creation would otherwise invalidate the runtime directory observation.
-    drop(crate::runtime::reference_guard::acquire_shared()?);
+    reference_guard::ensure_lock_file()?;
     let (evidence, rollout) = super::storage_cleanup_homes::prepare_archive_cutover(home, record)?;
     ensure!(
         rollout.relative_path == value.manifest.relative_path
@@ -755,7 +783,7 @@ fn cutover(
     // Close warm history before acquiring the host reference fence. The reader
     // opener must use a try lock, so it cannot deadlock with this session lock.
     let _reader = super::history::fence_offline_reader(&value.session_id);
-    let _references = crate::runtime::reference_guard::acquire_exclusive()?;
+    let _references = reference_guard::try_exclusive()?.ok_or(RuntimeReferenceBusy)?;
     let _lifecycle = crate::session::lifecycle_gate::try_lock_for_cleanup()?;
     evidence.verify(home)?;
     verify_cutover(home, record, value)?;
@@ -949,6 +977,35 @@ mod tests {
             .path
             .join(records::archive_path(job.id, SESSION, "rollout.jsonl"))
             .exists());
+    }
+
+    #[test]
+    fn archive_drain_defers_while_acp_starts_and_reuses_the_copy_after_release() {
+        let _test_home = crate::config::paths::test_home_env_lock();
+        let fixture = Fixture::new();
+        let (job, original) = fixture.prepare();
+        let home = fixture.0.join("home");
+        let claim = reference_guard::reserve_test_acp_reference().unwrap();
+        let deferred = std::thread::scope(|scope| scope.spawn(|| drain(&home)).join().unwrap());
+        assert!(deferred.unwrap());
+
+        let pending = load_job(&home, job.id).unwrap();
+        assert_eq!(pending.state, State::Queued);
+        assert!(pending.active.is_none() && pending.finished_at.is_none());
+        assert!(pending.items[0].result.is_none() && pending.items[0].error.is_none());
+        assert!(queue_path(&home, job.id).is_file());
+        assert!(records::record(&home, SESSION).unwrap().is_none());
+        let destination = job.location.path.join(records::archive_path(job.id, SESSION, "rollout.jsonl"));
+        let copied = fs::read(&destination).unwrap();
+        assert_eq!(copied, fs::read(&original).unwrap());
+
+        drop(claim);
+        assert!(!drain(&home).unwrap());
+        let finished = load_job(&home, job.id).unwrap();
+        assert_eq!(finished.state, State::Finished);
+        assert_eq!(finished.items[0].result.as_deref(), Some("moved"));
+        assert!(!queue_path(&home, job.id).exists() && !original.exists());
+        assert_eq!(fs::read(destination).unwrap(), copied);
     }
 
     #[test]

@@ -173,96 +173,53 @@ impl AgentManagementProvider {
             cwd: request.cwd.clone(),
             profile: requested_profile.clone(),
         };
+        use crate::launch::local_deployment::LocalDeployment;
+        use crate::session::{service, store};
+
+        // A legacy import must finish before either authority or session
+        // locks enclose the adoption evidence and receipt transaction.
+        store::prepare_session_store(path)?;
+        let local_host = crate::platform::host::current_host_name();
+        let read_evidence = || store::adoption_evidence_at(
+            path, &request.native_id, request.action_id.as_str(),
+        );
+        let mut prepared_home = None;
         let mut adopted = {
             let _locks = self.fence_locks("saved native adoption")?.register(self.store());
-            let roster = self.store().snapshot()?;
-            let read_evidence = || crate::session::store::adoption_evidence_at(
-                path, &request.native_id, request.action_id.as_str(),
-            );
-            let initial = match read_evidence()? {
-                Some(initial) if crate::launch::local_deployment::LocalDeployment::selected()?.is_some() => Some(initial),
-                _ => None,
-            };
-            let prepared = if let Some(mut initial) = initial {
+            let mut selected = None;
+            let plan = if let Some(mut initial) = read_evidence()? {
                 let observed = initial.sessions.clone();
-                let key = crate::session::service::ensure_cutex_session_record_for_user_id(
+                anyhow::ensure!(!initial.sessions.values().any(|r| {
+                    r.codex_session_id.as_deref() == Some(request.native_id.as_str())
+                        && (r.registration_class == crate::agent_bus::model::AgentRegistrationClass::Persistent
+                            || r.is_retired())
+                }), "native identity already has a managed record; use existing Agent/import/Restore");
+
+                let key = service::ensure_cutex_session_record_for_user_id(
                     &mut initial, &request.native_id, seed.clone(),
                 )?;
-                let mut candidate = initial.sessions[&key].clone();
+                let record = initial.sessions.get_mut(&key).expect("ensured adoption record");
                 if let Some(defaults) = &request.creation_defaults {
-                    apply_creation_defaults(&mut candidate, defaults)?;
-                } else if candidate.profile.is_none() {
-                    candidate.profile = requested_profile.clone();
+                    apply_creation_defaults(record, defaults)?;
+                } else if record.profile.is_none() {
+                    record.profile = requested_profile.clone();
                 }
-                if request.session_only {
-                    candidate.agent_enabled = false;
-                    candidate.registration_class = crate::agent_bus::model::AgentRegistrationClass::LocalOnly;
-                    if let Some(source) = fork_source {
-                        crate::session::fork::inherit_fork_preferences(source, &mut candidate);
-                    }
-                }
-                self.prepare_stock_probes(
-                    |catalog| crate::launch::stock::migration_configuration(&candidate, catalog).map(drop),
-                    || {
-                        Ok(read_evidence()?.is_some_and(|latest| latest.sessions == observed))
-                    },
-                )?
-            } else {
-                None
-            };
-            let catalog = crate::profiles::native_models::StockCatalogRead::Locked(prepared.as_ref());
-            crate::session::store::with_locked_session_store(path, |sessions| {
-                if let Some(receipt) = sessions
-                    .human_adoption_receipts
-                    .get(request.action_id.as_str())
-                {
-                    anyhow::ensure!(
-                        receipt.matches_request(request),
-                        "adoption_action_payload_conflict"
-                    );
-                    return Ok(receipt.clone());
-                }
-                anyhow::ensure!(!sessions.sessions.values().any(|r| r.codex_session_id.as_deref() == Some(request.native_id.as_str()) && (r.registration_class == crate::agent_bus::model::AgentRegistrationClass::Persistent || r.is_retired())), "native identity already has a managed record; use existing Agent/import/Restore");
-                // The record exists (possibly already, unmanaged) and carries the
-                // requested profile / model / permissions before deployment
-                // adoption validates its configuration against them.
-                let key = crate::session::service::ensure_cutex_session_record_for_user_id(
-                    sessions, &request.native_id, seed.clone(),
-                )?;
-                {
-                    let record = sessions.sessions.get_mut(&key).expect("ensured adoption record");
-                    match &request.creation_defaults {
-                        Some(defaults) => apply_creation_defaults(record, defaults)?,
-                        None => {
-                            if record.profile.is_none() {
-                                record.profile = requested_profile;
-                            }
-                        }
-                    }
-                }
-                let key = if request.session_only {
-                    key
+
+                let needs_local = if request.session_only {
+                    true
                 } else {
-                    crate::session::service::adopt_cutex_session_from_with_catalog(
-                        sessions, &request.native_id, seed,
-                        crate::session::service::CutexSessionAdoptOptions {
+                    let (_, newly_managed) = service::set_adoption_defaults(
+                        &mut initial, &request.native_id, seed.clone(),
+                        &service::CutexSessionAdoptOptions {
                             display_name: Some(request.formal_name.as_str()),
                             managed_cwd: None, groups: Vec::new(), expose_to_im: false, pin: false,
-                            model_defaults: None,
-                            reasoning_defaults: None,
+                            model_defaults: None, reasoning_defaults: None,
                         },
-                        history_home,
-                        catalog,
-                    )?.key
+                    )?;
+                    cfg!(any(target_os = "linux", target_os = "macos", windows))
+                        && service::needs_local_adoption(&initial.sessions[&key], newly_managed, &local_host)
                 };
-                anyhow::ensure!(
-                    !roster.agents.keys().any(|id| id.as_str() == key),
-                    "existing roster identity cannot be readopted"
-                );
-                let record = sessions
-                    .sessions
-                    .get_mut(&key)
-                    .expect("adoption created exact record");
+                let record = initial.sessions.get_mut(&key).expect("ensured adoption record");
                 record.formal_agent_name = (!request.session_only).then(|| request.formal_name.clone());
                 if request.session_only {
                     anyhow::ensure!(record.explicit_launch.is_none(), "session runtime already registered; resume existing session");
@@ -270,21 +227,69 @@ impl AgentManagementProvider {
                     record.agent_enabled = false;
                     record.registration_class = crate::agent_bus::model::AgentRegistrationClass::LocalOnly;
                 }
-                if let Some(defaults) = &request.creation_defaults {
-                    apply_creation_defaults(record, defaults)?;
-                }
                 if let Some(source) = fork_source {
                     crate::session::fork::inherit_fork_preferences(source, record);
                 }
                 record.stamp_created_by_at_creation(created_by)?;
-                let mut candidate=record.clone();
-                if request.session_only {
-                    crate::launch::local_deployment::LocalDeployment::selected()?
-                        .ok_or_else(|| anyhow::anyhow!("Local runtime deployment required"))?
-                        .adopt_from_with_catalog(&mut candidate, sessions, history_home, catalog)?;
-                    candidate.bump_durable_revision()?;
-                    sessions.sessions.insert(candidate.cutex_session_id.clone(), candidate.clone());
+                let mut candidate = record.clone();
+
+                if needs_local {
+                    let deployment = LocalDeployment::selected()?;
+                    anyhow::ensure!(!request.session_only || deployment.is_some(), "Local runtime deployment required");
+                    let unchanged = || Ok(read_evidence()?.is_some_and(|latest| latest.sessions == observed)
+                        && LocalDeployment::selected()? == deployment);
+                    if let Some(deployment) = &deployment {
+                        candidate = self.prepare_stock_effect(
+                            "verify saved native adoption",
+                            || {
+                                let (candidate, home) = deployment.prepare_adoption(
+                                    &candidate, &initial, history_home,
+                                )?;
+                                // Owned outside the fence so a stale plan can discard
+                                // its private directory after the guards are gone.
+                                prepared_home = Some(home);
+                                Ok(candidate)
+                            },
+                            &unchanged,
+                        )?;
+                    }
+                    selected = Some(deployment);
                 }
+                candidate.bump_durable_revision()?;
+                if !request.session_only {
+                    candidate.updated_at = chrono::Utc::now().to_rfc3339();
+                }
+                Some((observed, candidate))
+            } else {
+                None
+            };
+
+            let roster = self.store().snapshot_shared()?;
+            store::with_locked_session_store(path, |sessions| {
+                if let Some(receipt) = sessions.human_adoption_receipts.get(request.action_id.as_str()) {
+                    anyhow::ensure!(receipt.matches_request(request), "adoption_action_payload_conflict");
+                    return Ok(receipt.clone());
+                }
+                let (observed, candidate) = plan.ok_or(crate::asks::pause_admission::Deferred)?;
+                if !read_evidence()?.is_some_and(|latest| latest.sessions == observed)
+                    || (!observed.contains_key(&candidate.cutex_session_id)
+                        && sessions.sessions.contains_key(&candidate.cutex_session_id))
+                {
+                    return Err(crate::asks::pause_admission::Deferred.into());
+                }
+                if let Some(selected) = selected {
+                    if LocalDeployment::selected()? != selected {
+                        return Err(crate::asks::pause_admission::Deferred.into());
+                    }
+                }
+                anyhow::ensure!(
+                    !roster.agents.keys().any(|id| id.as_str() == candidate.cutex_session_id),
+                    "existing roster identity cannot be readopted"
+                );
+                if let Some(home) = &prepared_home {
+                    home.publish()?;
+                }
+                sessions.sessions.insert(candidate.cutex_session_id.clone(), candidate.clone());
                 let mut receipt_request = request.clone();
                 let creation_reasoning_resolution =
                     take_creation_reasoning_resolution(&mut receipt_request);
@@ -294,13 +299,12 @@ impl AgentManagementProvider {
                     import_request: None,
                     creation_reasoning_resolution,
                 };
-                sessions
-                    .human_adoption_receipts
-                    .insert(request.action_id.to_string(), receipt.clone());
-                crate::session::store::save_locked_session_store(path, sessions)?;
+                sessions.human_adoption_receipts.insert(request.action_id.to_string(), receipt.clone());
+                store::save_locked_session_store(path, sessions)?;
                 Ok(receipt)
             })?
         };
+        drop(prepared_home);
         if request.session_only {
             return Ok(HumanAdoptResult{adopted, imported:None, error:None});
         }
@@ -905,6 +909,56 @@ mod tests {
             "no-default",
             provider.adopt_saved_native(&principal, &path, &request("no-default", &native, true), &host),
         );
+
+        if reviewable {
+            use crate::launch::local_deployment::LocalDeployment;
+            use crate::session::service::{ensure_cutex_session_record_for_user_id, CutexSessionEnsureSeed};
+
+            let native = uuid::Uuid::new_v4().to_string();
+            write_rollout(&native_home, &native);
+            let mut sessions = crate::session::model::CutexSessionStore::default();
+            let key = ensure_cutex_session_record_for_user_id(
+                &mut sessions,
+                &native,
+                CutexSessionEnsureSeed {
+                    host_id: host.clone(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    profile: Some("B".into()),
+                },
+            ).unwrap();
+            let record = sessions.sessions.get_mut(&key).unwrap();
+            apply_creation_defaults(record, request("staged", &native, true).creation_defaults.as_ref().unwrap()).unwrap();
+            let deployment = LocalDeployment::selected().unwrap().unwrap();
+            let prepare = || deployment.prepare_adoption(
+                &sessions.sessions[&key], &sessions, None,
+            ).unwrap();
+            let (candidate, first) = prepare();
+            let (_, second) = prepare();
+            let contract = candidate.explicit_launch.as_ref().unwrap();
+            assert!(!contract.native_home.exists());
+            first.publish().unwrap();
+            assert!(second.publish().unwrap_err()
+                .to_string().contains("destination changed"));
+
+            // The process can stop after publishing the home but before the
+            // receipt. A fresh preparation recovers it and keeps the rollout.
+            let (candidate, retry) = prepare();
+            retry.publish().unwrap();
+            let recovered = candidate.explicit_launch.as_ref().unwrap();
+            assert_eq!(recovered, contract);
+            crate::launch::stock::StockBundle::load(recovered).unwrap();
+            let (_, stale) = prepare();
+            let template_config = native_home.join("config.toml");
+            let original_config = std::fs::read(&template_config).unwrap();
+            std::fs::write(&template_config, "model = \"different\"\n").unwrap();
+            assert!(stale.publish().unwrap_err()
+                .to_string().contains("inputs changed"));
+            std::fs::write(template_config, original_config).unwrap();
+            crate::launch::stock::StockBundle::load(recovered).unwrap();
+            let original = crate::launch::native_history::current(&native_home, &native).unwrap();
+            let adopted = crate::launch::native_history::current(&recovered.native_home, &native).unwrap();
+            assert_eq!(std::fs::read(original).unwrap(), std::fs::read(adopted).unwrap());
+        }
 
         // 2. Default A (unavailable) + explicit B: B is validated, not A.
         let mut config = crate::config::store::load_codez_config_checked().unwrap();

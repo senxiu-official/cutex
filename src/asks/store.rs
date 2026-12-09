@@ -952,6 +952,18 @@ impl AskState {
     }
 }
 
+fn read_ask_row(
+    db: &rusqlite::Connection,
+    rows: &mut crate::management::v2::hot_store::Rows,
+    collection: &str,
+    key: &str,
+) -> anyhow::Result<()> {
+    if let Some(bytes) = crate::management::v2::hot_store::verified_row(db, "asks", collection, key)? {
+        rows.insert((collection.to_owned(), key.to_owned()), bytes);
+    }
+    Ok(())
+}
+
 fn encode_row<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
     serde_json::to_vec(value).context("serialize ask SQLite row")
 }
@@ -1353,6 +1365,23 @@ pub struct AskStore {
 }
 
 /// One [`AskStore::rolling_archive_pass`].
+#[derive(Debug)]
+pub struct ArchiveBatchContended;
+
+impl std::fmt::Display for ArchiveBatchContended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ask archive changed or its commit locks are busy; a later batch will retry")
+    }
+}
+
+impl std::error::Error for ArchiveBatchContended {}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_FIXED_ARCHIVE_COMMIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RollingArchiveReport {
@@ -1427,8 +1456,7 @@ impl AskStore {
         })
     }
 
-    /// Warm the short-ID indexes before serving requests. The same exclusive
-    /// lock used by ask writes also fences preparation on a lookup miss.
+    /// A lookup miss can wait for the writer lock before preparing the indexes.
     pub fn prepare_short_id_indexes(&self) -> anyhow::Result<()> {
         use crate::management::v2::hot_store;
 
@@ -1440,9 +1468,30 @@ impl AskStore {
         let lock = self.lock_file()?;
         let _lock = diagnostics::LockGuard::acquire(lock, diagnostics::Operation::Write, diagnostics::Mode::Exclusive)
             .context("ask short-ID index preparation lock")?;
-        // A migration or rollback may have changed verification while we waited.
-        if hot_store::generation(&database, "asks")?.is_some() {
-            hot_store::prepare_ask_short_id_indexes(&database)?;
+        Self::prepare_short_id_indexes_locked(&database)
+    }
+
+    /// Startup warming is opportunistic. A reader or writer holding the Ask
+    /// lock can leave preparation to the next warm-up or lookup miss.
+    pub fn try_prepare_short_id_indexes(&self) -> anyhow::Result<()> {
+        let database = self.database_path();
+        if !database.try_exists()? {
+            return Ok(());
+        }
+        let Some(_lock) = diagnostics::LockGuard::try_acquire_exclusive(
+            self.lock_file()?, diagnostics::Operation::Write,
+        ).context("ask short-ID index preparation lock")? else {
+            return Ok(());
+        };
+        Self::prepare_short_id_indexes_locked(&database)
+    }
+
+    fn prepare_short_id_indexes_locked(database: &Path) -> anyhow::Result<()> {
+        use crate::management::v2::hot_store;
+
+        // A migration or rollback may have changed verification before locking.
+        if hot_store::generation(database, "asks")?.is_some() {
+            hot_store::prepare_ask_short_id_indexes(database)?;
         }
         Ok(())
     }
@@ -1468,26 +1517,20 @@ impl AskStore {
     /// Explicit history access. Scheduler, admission and summary must use
     /// hot snapshots; only history/detail/search combine permanent cold rows.
     pub fn history_snapshot(&self) -> anyhow::Result<AskState> {
-        std::fs::create_dir_all(&self.dir)?;
-        let lock = self.lock_file()?;
-        let _lock = diagnostics::LockGuard::acquire(lock, diagnostics::Operation::History, diagnostics::Mode::Shared).context("ask history lock")?;
-        let (hot, generation) = self.read_state_shared()?;
-        let mut state = (*hot).clone(); // copy-on-write: no deep copy
         let database = self.database_path();
-        if super::archive::persisted_cutoff(&database)?.is_none() {
-            return Ok(state);
+        if crate::management::v2::hot_store::generation(&database, "asks")?.is_none() {
+            // Preserve lazy recovery for legacy callers. Modern history uses
+            // SQLite's read transaction, with no Ask writer exclusion.
+            std::fs::create_dir_all(&self.dir)?;
+            let lock = self.lock_file()?;
+            let _lock = diagnostics::LockGuard::acquire(lock, diagnostics::Operation::History, diagnostics::Mode::Shared)
+                .context("ask history initialization lock")?;
+            let (hot, generation) = self.read_state_shared()?;
+            if generation == 0 {
+                return Ok((*hot).clone());
+            }
         }
-        // The shared file lock excludes hot/cold moves until we return.
-        if let Some(merged) = cached_merged_history(&database, generation) {
-            return Ok(merged);
-        }
-        let _decode = history_decode_permit();
-        if let Some(merged) = cached_merged_history(&database, generation) {
-            return Ok(merged);
-        }
-        merge_cold_rows(&mut state, super::archive::archived_rows(&database)?)?;
-        remember_merged_history(&database, generation, &state);
-        Ok(state)
+        self.readonly_history_snapshot()
     }
 
     /// Presentation-only history read. Never migrate/recover, create a lock or
@@ -1656,60 +1699,172 @@ impl AskStore {
     }
 
     /// First startup and later incremental sweeps share one persisted cutoff.
-    /// None means the first activation day's local midnight, not a rolling age.
-    pub fn archive_before(&self, requested: Option<chrono::DateTime<Utc>>, now: chrono::DateTime<Utc>) -> anyhow::Result<super::archive::MoveReport> {
+    /// Full callers drain bounded commits; the scheduler does one batch.
+    pub fn archive_before(&self, requested: Option<DateTime<Utc>>, now: DateTime<Utc>) -> anyhow::Result<super::archive::MoveReport> {
+        self.archive_fixed(requested, now, false)
+    }
+
+    pub fn archive_before_incremental(&self, now: DateTime<Utc>) -> anyhow::Result<super::archive::MoveReport> {
+        match self.archive_before_batch(None, now) {
+            Err(error) if error.is::<ArchiveBatchContended>() => Ok(Default::default()),
+            result => result,
+        }
+    }
+
+    /// Best-effort startup batch. Let the caller report contention and start
+    /// admission while the periodic worker finishes draining the fixed cutoff.
+    pub fn archive_before_batch(&self, requested: Option<DateTime<Utc>>, now: DateTime<Utc>) -> anyhow::Result<super::archive::MoveReport> {
+        self.archive_fixed(requested, now, true)
+    }
+
+    fn archive_fixed(&self, requested: Option<DateTime<Utc>>, now: DateTime<Utc>, single_batch: bool)
+        -> anyhow::Result<super::archive::MoveReport>
+    {
         if self.host_queue {
-            let runtime=self.dir.parent().context("asks runtime directory missing")?;
-            let roster=crate::agent_management::AgentManagementStore::open(runtime.join("agent-management/v1")).map_err(anyhow::Error::new)?;
-            let sidecar=crate::director_address::Store::at(runtime.join("director-address"));
-            return self.archive_before_with_authority(&roster,&sidecar,requested,now);
+            let runtime = self.dir.parent().context("asks runtime directory missing")?;
+            let roster = crate::agent_management::AgentManagementStore::open(runtime.join("agent-management/v1"))
+                .map_err(anyhow::Error::new)?;
+            let sidecar = crate::director_address::Store::at(runtime.join("director-address"));
+            return self.archive_before_inner(Some((&roster, &sidecar)), requested, now, single_batch);
         }
-        self.archive_before_inner(requested,now,&std::collections::BTreeSet::new())
+        self.archive_before_inner(None, requested, now, single_batch)
     }
 
-    /// Standalone service/offline entry. Never use with_role_action here:
-    /// its optional maintenance itself takes the asks lock. Raw lock order
-    /// is authority mutation fence -> asks exclusive -> SQLite writer.
-    pub(crate) fn archive_before_with_authority(&self,roster:&crate::agent_management::AgentManagementStore,
-        sidecar:&crate::director_address::Store,requested:Option<chrono::DateTime<Utc>>,now:chrono::DateTime<Utc>) -> anyhow::Result<super::archive::MoveReport> {
-        let authority=roster.lock_mutations().map_err(anyhow::Error::new)?;
-        self.archive_before_guarded(&authority,sidecar,requested,now)
+    #[cfg(test)]
+    pub(crate) fn archive_before_with_authority(&self, roster: &crate::agent_management::AgentManagementStore,
+        sidecar: &crate::director_address::Store, requested: Option<DateTime<Utc>>, now: DateTime<Utc>)
+        -> anyhow::Result<super::archive::MoveReport>
+    {
+        self.archive_before_inner(Some((roster, sidecar)), requested, now, false)
     }
 
-    /// Guard-aware entry for a caller already holding the non-reentrant
-    /// authority fence. Sidecar errors retain every record, never mean empty.
-    pub(crate) fn archive_before_guarded(&self,_authority:&crate::platform::lock_accounting::FileGuard,sidecar:&crate::director_address::Store,
-        requested:Option<chrono::DateTime<Utc>>,now:chrono::DateTime<Utc>) -> anyhow::Result<super::archive::MoveReport> {
-        let ownership=sidecar.snapshot().map_err(|error|anyhow::anyhow!("{error}"))?;
-        self.archive_before_inner(requested,now,&super::archive::sidecar_roots(&ownership))
-    }
-
-    fn archive_before_inner(&self,requested:Option<chrono::DateTime<Utc>>,now:chrono::DateTime<Utc>,
-        sidecar:&std::collections::BTreeSet<String>) -> anyhow::Result<super::archive::MoveReport> {
-        std::fs::create_dir_all(&self.dir)?;
-        let lock = self.lock_file()?;
-        let _lock = diagnostics::LockGuard::acquire(lock, diagnostics::Operation::Archive, diagnostics::Mode::Exclusive).context("ask archive lock")?;
-        let (initial,initial_generation)=self.read_state_shared()?;
-        if self.archive_configured()? {
-            let missing:Vec<&str>=sidecar.iter().filter(|id|!initial.asks.contains_key(*id)).map(String::as_str).collect();
-            if initial_generation!=0&&!missing.is_empty() {
-                super::archive::promote_many(&self.database_path(),initial_generation,&missing)?;
-            }
-        }
-        let (hot,generation)=self.read_state_shared()?;
-        let persisted=super::archive::persisted_cutoff(&self.database_path())?;
-        let cutoff=match (persisted,requested) {
-            (Some(old),Some(new)) => {anyhow::ensure!(old==new,"ask archive cutoff is fixed; explicit stopped reconfiguration required");old},
-            (Some(old),None) => old,
-            (None,Some(new)) => new,
-            (None,None) => super::archive::activation_cutoff(now,None)?,
+    fn lock_fixed_archive_commit(
+        &self,
+        roster: Option<&crate::agent_management::AgentManagementStore>,
+        try_only: bool,
+    ) -> anyhow::Result<(diagnostics::LockGuard, Option<crate::platform::lock_accounting::FileGuard>)> {
+        let fence = match roster {
+            Some(roster) if try_only => Some(roster.try_lock_delivery_mutations().map_err(anyhow::Error::new)?
+                .ok_or(ArchiveBatchContended)?),
+            Some(roster) => Some(roster.lock_mutations().map_err(anyhow::Error::new)?),
+            None => None,
         };
-        if generation==0 {
-            super::archive::initialize_empty_policy(&self.database_path(),cutoff)?;
-            return Ok(super::archive::MoveReport::default());
+        let file = self.lock_file()?;
+        let writer = if try_only {
+            diagnostics::LockGuard::try_acquire_exclusive(file, diagnostics::Operation::Archive)?
+                .ok_or(ArchiveBatchContended)?
+        } else {
+            diagnostics::LockGuard::acquire(file, diagnostics::Operation::Archive, diagnostics::Mode::Exclusive)
+                .context("ask fixed archive commit lock")?
+        };
+        // Drop the Ask writer before releasing authority.
+        Ok((writer, fence))
+    }
+
+    /// Plan from committed snapshots. In the commit section the order is
+    /// authority, then the Ask writer, then SQLite. If either snapshot has
+    /// moved, discard the plan without hashing or walking history under locks.
+    fn archive_before_inner(
+        &self,
+        authority: Option<(&crate::agent_management::AgentManagementStore, &crate::director_address::Store)>,
+        requested: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        single_batch: bool,
+    ) -> anyhow::Result<super::archive::MoveReport> {
+        use super::archive::{FIXED_BATCH_ASKS, FixedCutoffMismatch};
+        const MAX_CONFLICTS: usize = 3;
+        let database = self.database_path();
+        let mut total = super::archive::MoveReport::default();
+        let mut conflicts = 0;
+        std::fs::create_dir_all(&self.dir)?;
+        loop {
+            let fallback = conflicts >= MAX_CONFLICTS;
+            let roster = authority.map(|(roster, _)| roster);
+            let mut commit = if fallback {
+                if single_batch { return Err(ArchiveBatchContended.into()); }
+                // Explicit full archives must progress under sustained writes.
+                // Plan only this batch under locks; the next one is optimistic.
+                Some(self.lock_fixed_archive_commit(roster, false)?)
+            } else { None };
+            let (hot, generation) = if fallback {
+                self.read_state_shared()?
+            } else {
+                let guard = diagnostics::LockGuard::acquire(self.lock_file()?, diagnostics::Operation::History, diagnostics::Mode::Shared)
+                    .context("ask fixed archive snapshot lock")?;
+                let snapshot = self.read_state_shared()?;
+                drop(guard);
+                snapshot
+            };
+            let ownership = authority.map(|(_, sidecar)| sidecar.snapshot())
+                .transpose().map_err(|error| anyhow::anyhow!("{error}"))?;
+            let roots = ownership.as_ref().map(|state| super::archive::sidecar_roots(state)).unwrap_or_default();
+            let persisted = super::archive::persisted_cutoff(&database)?;
+            let cutoff = match (persisted, requested) {
+                (Some(old), Some(new)) if old != new => {
+                    return Err(FixedCutoffMismatch { persisted: old, requested: new }.into());
+                }
+                (Some(old), Some(_)) => old,
+                (Some(old), None) => old,
+                (None, Some(new)) => new,
+                (None, None) => super::archive::activation_cutoff(now, None)?,
+            };
+            let missing: Vec<_> = roots.iter().filter(|id| !hot.asks.contains_key(*id)).map(String::as_str).collect();
+            let promote = if persisted.is_some() && generation != 0 && !missing.is_empty() {
+                super::archive::matching_rows(&database, &missing)?.into_keys()
+                    .filter(|(kind, key)| kind == "asks" && roots.contains(key))
+                    .map(|(_, id)| id).take(FIXED_BATCH_ASKS).collect::<Vec<_>>()
+            } else { Vec::new() };
+            let (prepared, deferred) = if generation == 0 || !promote.is_empty() {
+                (Vec::new(), 0)
+            } else {
+                let (keys, deferred) = super::archive::plan_rolling(&hot, cutoff, &roots, FIXED_BATCH_ASKS)?;
+                match super::archive::prepare_move(&database, generation, &keys) {
+                    Ok(rows) => (rows, deferred),
+                    Err(_error) if !fallback && self.store_generation()? != Some(generation) => {
+                        conflicts += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            if prepared.is_empty() && promote.is_empty() && persisted.is_some() {
+                total.generation = generation;
+                return Ok(total);
+            }
+            if !fallback {
+                #[cfg(test)]
+                BEFORE_FIXED_ARCHIVE_COMMIT.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().as_mut() { hook(); }
+                });
+                commit = Some(self.lock_fixed_archive_commit(roster, single_batch)?);
+                if self.store_generation()?.unwrap_or_default() != generation
+                    || authority.zip(ownership.as_ref()).is_some_and(|((_, sidecar), expected)| !sidecar.snapshot_is_current(expected))
+                {
+                    conflicts += 1;
+                    continue;
+                }
+            }
+            let _commit = commit;
+            if generation == 0 {
+                super::archive::initialize_empty_policy(&database, cutoff)?;
+                return Ok(total);
+            }
+            if !promote.is_empty() {
+                let ids: Vec<_> = promote.iter().map(String::as_str).collect();
+                let promoted = super::archive::promote_many(&database, generation, &ids)?;
+                anyhow::ensure!(promoted.rows != 0, "ask archive planned a sidecar promotion but found no rows");
+                if single_batch { return Ok(total); }
+                conflicts = 0;
+                continue;
+            }
+            let moved = super::archive::move_prepared_rows(&database, generation, prepared, Some(cutoff), now)?;
+            total.rows += moved.rows;
+            total.bytes += moved.bytes;
+            total.asks += moved.asks;
+            total.generation = moved.generation;
+            conflicts = 0;
+            if single_batch || deferred == 0 || moved.rows == 0 { return Ok(total); }
         }
-        let keys=super::archive::plan_with_protected_roots(&hot,cutoff,sidecar)?;
-        super::archive::move_rows(&self.database_path(),generation,&keys,cutoff,now)
     }
 
     /// r273 rolling archive: one bounded pass moving closed delegations
@@ -1722,7 +1877,7 @@ impl AskStore {
     /// only TRIES the authority fence: a busy fence skips the attempt) and
     /// commits only when the hot generation is still the planned one (the
     /// SQL move re-checks it in its transaction). A concurrent write means a
-    /// re-plan; the last attempt plans under the exclusive lock. At most
+    /// re-plan; if all attempts race a write, a later pass resumes. At most
     /// `max_asks` delegations (whole reference components) move per pass.
     /// The fixed cutoff policy row is never changed (r271.x compatible).
     pub fn rolling_archive_pass(&self, max_age: chrono::Duration, max_asks: usize, now: chrono::DateTime<Utc>) -> anyhow::Result<RollingArchiveReport> {
@@ -1738,52 +1893,55 @@ impl AskStore {
             (Some(crate::agent_management::AgentManagementStore::open(runtime.join("agent-management/v1")).map_err(anyhow::Error::new)?),
              Some(crate::director_address::Store::at(runtime.join("director-address"))))
         } else { (None, None) };
-        let roots = |sidecar: &Option<crate::director_address::Store>| -> anyhow::Result<std::collections::BTreeSet<String>> {
-            match sidecar {
-                Some(sidecar) => Ok(super::archive::sidecar_roots(&*sidecar.snapshot().map_err(|error| anyhow::anyhow!("{error}"))?)),
-                None => Ok(Default::default()),
-            }
-        };
         std::fs::create_dir_all(&self.dir)?;
+        let database = self.database_path();
         for attempt in 0..ATTEMPTS {
             report.attempts = attempt + 1;
-            let last = attempt + 1 == ATTEMPTS;
-            let planned = if last { None } else {
-                let lock = self.lock_file()?;
-                let _lock = diagnostics::LockGuard::acquire(lock, diagnostics::Operation::History, diagnostics::Mode::Shared).context("ask rolling archive plan lock")?;
-                let (hot, generation) = self.read_state_shared()?;
-                drop(_lock);
-                if generation == 0 { return Ok(report); }
-                let (keys, deferred) = super::archive::plan_rolling(&hot, cutoff, &roots(&sidecar)?, max_asks)?;
-                if keys.is_empty() { return Ok(report); }
-                Some((generation, keys, deferred))
+            let (hot, generation) = {
+                let _guard = diagnostics::LockGuard::acquire(self.lock_file()?, diagnostics::Operation::History, diagnostics::Mode::Shared)
+                    .context("ask rolling archive snapshot lock")?;
+                self.read_state_shared()?
             };
-            // Authority fence (try only), then the exclusive ask lock: the
-            // same order as archive_before_with_authority, never waiting
-            // for the fence.
+            if generation == 0 { return Ok(report); }
+            let ownership = sidecar.as_ref().map(|store| store.snapshot()).transpose()
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let roots = ownership.as_ref().map(|state| super::archive::sidecar_roots(state)).unwrap_or_default();
+            let (keys, deferred) = super::archive::plan_rolling(&hot, cutoff, &roots, max_asks)?;
+            if keys.is_empty() { return Ok(report); }
+            let prepared = match super::archive::prepare_move(&database, generation, &keys) {
+                Ok(rows) => rows,
+                Err(_error) if self.store_generation()? != Some(generation) => {
+                    report.replans += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let _fence = match &roster {
                 Some(roster) => match roster.try_lock_delivery_mutations().map_err(anyhow::Error::new)? {
                     Some(fence) => Some(fence),
                     None => {
                         report.fence_busy += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(200 + (uuid::Uuid::new_v4().as_u128() % 300) as u64));
+                        let delay = 200 + (uuid::Uuid::new_v4().as_u128() % 300) as u64;
+                        crate::platform::lock_accounting::checked_operation!(
+                            RetrySleep,
+                            std::thread::sleep(std::time::Duration::from_millis(delay))
+                        );
                         continue;
                     }
                 },
                 None => None,
             };
-            let lock = self.lock_file()?;
-            let _lock = diagnostics::LockGuard::acquire(lock, diagnostics::Operation::Archive, diagnostics::Mode::Exclusive).context("ask rolling archive lock")?;
-            let (hot, generation) = self.read_state_shared()?;
-            let sidecar_roots = roots(&sidecar)?;
-            let (keys, deferred) = match planned {
-                Some((planned_generation, keys, deferred)) if planned_generation == generation
-                    && keys.iter().all(|(kind, id)| kind != "asks" || !sidecar_roots.contains(id)) => (keys, deferred),
-                Some(_) => { report.replans += 1; continue; }
-                None => super::archive::plan_rolling(&hot, cutoff, &sidecar_roots, max_asks)?,
+            let Some(_lock) = diagnostics::LockGuard::try_acquire_exclusive(self.lock_file()?, diagnostics::Operation::Archive)? else {
+                report.replans += 1;
+                continue;
             };
-            if keys.is_empty() { return Ok(report); }
-            report.moved = super::archive::move_rows_rolling(&self.database_path(), generation, &keys, now)?;
+            if self.store_generation()?.unwrap_or_default() != generation
+                || sidecar.as_ref().zip(ownership.as_ref()).is_some_and(|(store, snapshot)| !store.snapshot_is_current(snapshot))
+            {
+                report.replans += 1;
+                continue;
+            }
+            report.moved = super::archive::move_prepared_rows(&database, generation, prepared, None, now)?;
             report.deferred_asks = deferred;
             return Ok(report);
         }
@@ -1866,7 +2024,8 @@ impl AskStore {
                 position.clone().map(|position| (*generation, std::sync::Arc::clone(state), position))
             });
         if let Some((generation, state, position)) = cached_position {
-            if ask_changes::current(&database)?.as_ref() == Some(&position) {
+            let probe = if self.cache_generation { ask_changes::cached_current } else { ask_changes::current };
+            if probe(&database)?.as_ref() == Some(&position) {
                 return Ok((state, generation));
             }
         }
@@ -2025,6 +2184,16 @@ impl AskStore {
     /// store stays absent. Use `project_snapshot` only for side-effect-free reads.
     #[track_caller]
     pub fn inspect<T>(&self, read: impl FnOnce(&AskState) -> T) -> anyhow::Result<T> {
+        self.inspect_with_mode(false, read)?.context("blocking ask reader did not acquire its lock")
+    }
+
+    #[track_caller]
+    pub(super) fn try_inspect<T>(&self, read: impl FnOnce(&AskState) -> T) -> anyhow::Result<Option<T>> {
+        self.inspect_with_mode(true, read)
+    }
+
+    #[track_caller]
+    fn inspect_with_mode<T>(&self, try_only: bool, read: impl FnOnce(&AskState) -> T) -> anyhow::Result<Option<T>> {
         use crate::management::v2::control_timing::{Path, Stage, Trace};
         let mut timing = Trace::new(Path::AsksStoreRead);
         timing.status(500);
@@ -2035,18 +2204,26 @@ impl AskStore {
             timing.stage(Stage::Dispatch);
             let result = read(&AskState::default());
             timing.status(200);
-            return Ok(result);
+            return Ok(Some(result));
         }
         let lock = self.lock_file()?;
         timing.stage(Stage::LockWait);
-        let _lock = diagnostics::LockGuard::acquire(lock, diagnostics::Operation::Inspect, diagnostics::Mode::Shared).context("ask store lock")?;
+        let _lock = if try_only {
+            let Some(lock) = diagnostics::LockGuard::try_acquire(lock, diagnostics::Operation::Inspect, diagnostics::Mode::Shared).context("ask store lock")? else {
+                timing.status(503);
+                return Ok(None);
+            };
+            lock
+        } else {
+            diagnostics::LockGuard::acquire(lock, diagnostics::Operation::Inspect, diagnostics::Mode::Shared).context("ask store lock")?
+        };
         timing.stage(Stage::StoreRead);
         let (state, _) = self.read_state_shared()?;
         timing.stage(Stage::Dispatch);
         let _dispatch = diagnostics::stage(diagnostics::Stage::Dispatch);
         let result = read(&state);
         timing.status(200);
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Pure projection of one committed snapshot; no cross-store serialization.
@@ -2107,6 +2284,126 @@ impl AskStore {
         self.with_selection(&[],None,mutate)
     }
 
+    /// Busy timed callers may hold lifecycle authority. Leave their
+    /// callback untouched when another asks writer is already active.
+    #[track_caller]
+    pub(super) fn try_with_state<T>(&self, mutate: impl FnOnce(&mut AskState) -> T) -> anyhow::Result<Option<T>> {
+        self.with_selection_mode(&[], None, true, mutate)
+    }
+
+    pub(crate) fn runtime_commands(&self) -> anyhow::Result<Vec<QueuedCommand>> {
+        use crate::management::v2::hot_store;
+        let commands = hot_store::verified_snapshot(&self.database_path(), "asks", |db, _| {
+            hot_store::verified_row(db, "asks", "state", "commands")?
+                .map(|row| serde_json::from_slice(&row).map_err(Into::into))
+                .transpose()
+                .map(Option::unwrap_or_default)
+        })?;
+        match commands {
+            Some(commands) => Ok(commands),
+            None => self.inspect(|state| state.commands.clone()),
+        }
+    }
+
+    pub(crate) fn settle_runtime_commands(
+        &self,
+        settled: &std::collections::BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        self.edit_hot_selection(|db, rows| {
+            read_ask_row(db, rows, "state", "commands")?;
+            Ok(true)
+        }, |state| state.commands.retain(|item| !settled.contains(&item.command_id)))
+    }
+
+    /// Local attempt-observer metadata does not change pause, execution,
+    /// leases or owner admission. Peer asks keep their full snapshot outbox.
+    pub(super) fn edit_attempt_metadata<T>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut AskState) -> T,
+    ) -> anyhow::Result<T> {
+        self.edit_hot_selection(|db, rows| {
+            read_ask_row(db, rows, "asks", id)?;
+            let Some(row) = rows.get(&("asks".to_owned(), id.to_owned())) else { return Ok(true); };
+            let ask: AskRecord = serde_json::from_slice(row)?;
+            if ask.remote.is_some() || ask.peer_inbound.is_some() { return Ok(false); }
+            read_ask_row(db, rows, "state", "notices")?;
+            Ok(true)
+        }, edit)
+    }
+
+    /// Claim a task notice using the hot ask, its parent chain, and the
+    /// session's stop gates. An archived ask never becomes live here.
+    pub(crate) fn edit_background_notice<T>(
+        &self,
+        id: &str,
+        session: &str,
+        edit: impl FnOnce(&mut AskState) -> T,
+    ) -> anyhow::Result<T> {
+        self.edit_hot_selection(|db, rows| {
+            for key in ["lineage", "notices"] {
+                read_ask_row(db, rows, "state", key)?;
+            }
+            read_ask_row(db, rows, "owner_offline", session)?;
+            read_ask_row(db, rows, "pauses", session)?;
+            let mut next = Some(id.to_owned());
+            while let Some(id) = next {
+                let key = ("asks".to_owned(), id.clone());
+                if rows.contains_key(&key) { break; }
+                read_ask_row(db, rows, "asks", &id)?;
+                let Some(row) = rows.get(&key) else { break };
+                let ask: AskRecord = serde_json::from_slice(row)?;
+                if ask.remote.is_some() || ask.peer_inbound.is_some() { return Ok(false) }
+                next = ask.parent_ask;
+            }
+            Ok(true)
+        }, edit)
+    }
+
+    /// Update only rows for commands or a local background notice. These
+    /// mutations keep the admission projection (execution, leases, review
+    /// and resume) unchanged. Legacy stores still use the ordinary writer.
+    fn edit_hot_selection<T>(
+        &self,
+        select: impl FnOnce(&rusqlite::Connection, &mut crate::management::v2::hot_store::Rows) -> anyhow::Result<bool>,
+        edit: impl FnOnce(&mut AskState) -> T,
+    ) -> anyhow::Result<T> {
+        use crate::management::v2::hot_store;
+        std::fs::create_dir_all(&self.dir)?;
+        let lock = diagnostics::LockGuard::acquire(
+            self.lock_file()?, diagnostics::Operation::Write, diagnostics::Mode::Exclusive,
+        )?;
+        let database = self.database_path();
+        let selected = hot_store::verified_snapshot(&database, "asks", |db, generation| {
+            let (has_next_step, has_routing): (bool, bool) = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hot_store_rows WHERE store='asks' AND collection='next_step_leases'),
+                        EXISTS(SELECT 1 FROM hot_store_rows WHERE store='asks' AND collection='state' AND row_key='routing')",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if has_next_step || !has_routing {
+                return Ok(None);
+            }
+            let mut rows = hot_store::Rows::new();
+            read_ask_row(db, &mut rows, "state", "revision")?;
+            if !select(db, &mut rows)? { return Ok(None) }
+            Ok(Some((generation, ask_state_from_owned_rows(rows)?)))
+        })?.flatten();
+        let Some((generation, before)) = selected else {
+            drop(lock);
+            return self.with_selection(&[], None, edit);
+        };
+        let mut after = before.clone();
+        let result = edit(&mut after);
+        let mut changes = ask_state_changes(&before, &after)?;
+        if !changes.is_empty() {
+            after.revision = before.revision.checked_add(1).context("ask revision overflow")?;
+            diff_singleton(&mut changes, "revision", &before.revision, &after.revision)?;
+            hot_store::commit_asks(&database, generation, changes)?;
+        }
+        drop(lock);
+        Ok(result)
+    }
+
     /// Candidate pending notices via the hot-row requester/time and ask indexes.
     /// Routing, closure and exact time are revalidated by the keyed mutation.
     pub(crate) fn pending_notice_keys(&self, requester: &str, role_asks: &[String], before: Option<chrono::DateTime<Utc>>) -> anyhow::Result<Vec<String>> {
@@ -2155,6 +2452,12 @@ impl AskStore {
 
     #[track_caller]
     fn with_selection<T>(&self,records:&[&str],action:Option<(&Requester,&str)>,mutate:impl FnOnce(&mut AskState)->T) -> anyhow::Result<T> {
+        self.with_selection_mode(records, action, false, mutate)?.context("blocking ask writer did not acquire its lock")
+    }
+
+    #[track_caller]
+    fn with_selection_mode<T>(&self,records:&[&str],action:Option<(&Requester,&str)>,try_only:bool,mutate:impl FnOnce(&mut AskState)->T) -> anyhow::Result<Option<T>> {
+        use crate::management::v2::hot_store::ask_changes;
         use crate::management::v2::control_timing::{Path, Stage, Trace};
         let mut timing = Trace::new(Path::AsksStoreWrite);
         timing.status(500);
@@ -2163,9 +2466,22 @@ impl AskStore {
         // 054 §2.9: decided before the lock (the switch may read config).
         let input_ledger = crate::management::v2::input_ledger::enabled();
         let mut reclaim = WriteReclaim::default();
+        let database = self.database_path();
+        let position = ask_changes::current(&database)?;
+        // A missing change feed can require legacy import. Leave first-use
+        // initialization serialized with the other AskStore writers.
+        let warm = if position.is_some() { Some(self.read_state_shared()?) } else { None };
         let lock = self.lock_file()?;
         timing.stage(Stage::LockWait);
-        let lock = diagnostics::LockGuard::acquire(lock, diagnostics::Operation::Write, diagnostics::Mode::Exclusive).context("ask store lock")?;
+        let lock = if try_only {
+            let Some(lock) = diagnostics::LockGuard::try_acquire_exclusive(lock, diagnostics::Operation::Write).context("ask store lock")? else {
+                timing.status(503);
+                return Ok(None);
+            };
+            lock
+        } else {
+            diagnostics::LockGuard::acquire(lock, diagnostics::Operation::Write, diagnostics::Mode::Exclusive).context("ask store lock")?
+        };
         timing.stage(Stage::StoreRead);
         if (!records.is_empty() || action.is_some()) && self.archive_configured()? {
             let mut identities:Vec<String>=records.iter().map(|id|(*id).to_owned()).collect();
@@ -2177,7 +2493,10 @@ impl AskStore {
                 if generation!=0 {super::archive::promote_many(&self.database_path(),generation,&identities.iter().map(String::as_str).collect::<Vec<_>>())?;}
             }
         }
-        let (before, generation) = self.read_state_shared()?;
+        let (before, generation) = match warm {
+            Some(warm) if ask_changes::current(&database)? == position => warm,
+            _ => self.read_state_shared()?,
+        };
         reclaim.before = Some(before);
         let before = reclaim.before.as_ref().expect("loaded state");
         note_whole_state_copy();
@@ -2249,7 +2568,7 @@ impl AskStore {
         drop(reclaim);
         drop(released); // slow diagnostics include reclamation, after OS unlock
         timing.status(200);
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Offline rollback export for a release that still reads asks-v1.json.
@@ -2391,7 +2710,7 @@ impl AskStore {
             // Archive owns all user records and blobs once enabled. The old
             // retention implementation deletes metadata/orphans and cannot
             // see cold references. Never send it an incomplete hot state.
-            self.archive_before(None,now)?;
+            self.archive_before_incremental(now)?;
             return Ok(());
         }
         let orphaned = self.with_state(|state| state.prune_with(closed_retention_days, now))?;
@@ -2408,6 +2727,19 @@ impl AskStore {
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn timed_state_access_does_not_wait_for_an_ask_writer() {
+        let (store, dir) = temp_store("try-writer");
+        store.with_state(|state| { state.owner_offline.insert("cutex.fixture".into()); }).unwrap();
+        let held = diagnostics::LockGuard::acquire(
+            store.lock_file().unwrap(), diagnostics::Operation::Write, diagnostics::Mode::Exclusive,
+        ).unwrap();
+        assert_eq!(store.try_with_state(|_| -> () { panic!("busy write ran") }).unwrap(), None);
+        assert_eq!(store.try_inspect(|_| -> () { panic!("busy read ran") }).unwrap(), None);
+        drop(held);
+        assert_eq!(store.try_inspect(|state| state.owner_offline.contains("cutex.fixture")).unwrap(), Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn readonly_history_does_not_create_absent_store_or_migrate_legacy_json() {
         let (store, dir) = temp_store("readonly-history");

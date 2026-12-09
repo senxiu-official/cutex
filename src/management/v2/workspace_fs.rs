@@ -2,6 +2,7 @@
 //! debounced change-notification SSE stream. All paths are root-relative with
 //! forward slashes and confined to the resolved root (see `resolve_rel`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Read;
@@ -144,7 +145,7 @@ pub fn dir_resource(
             "path is not a directory",
         ));
     }
-    let read = std::fs::read_dir(&dir).map_err(WorkspaceError::internal)?;
+    let read = checked_operation!(DirectoryScan, std::fs::read_dir(&dir)).map_err(WorkspaceError::internal)?;
     let mut entries = Vec::new();
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -490,7 +491,7 @@ fn walk_files(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
+        let Ok(read) = checked_operation!(DirectoryScan, std::fs::read_dir(&dir)) else {
             continue;
         };
         for entry in read.flatten() {
@@ -793,13 +794,13 @@ fn debounce_loop(
     entry: std::sync::Weak<RootWatch>,
     overflow: Arc<AtomicBool>,
 ) {
-    while let Ok(first) = raw.recv() {
+    while let Ok(first) = checked_operation!(ThreadWait, raw.recv()) {
         let started = Instant::now();
         let mut events = vec![first];
         let mut dropped = false;
         while started.elapsed() < WATCH_DEBOUNCE_MAX {
             let remaining = WATCH_DEBOUNCE_MAX.saturating_sub(started.elapsed());
-            match raw.recv_timeout(WATCH_DEBOUNCE_QUIET.min(remaining)) {
+            match checked_operation!(ThreadWait, raw.recv_timeout(WATCH_DEBOUNCE_QUIET.min(remaining))) {
                 Ok(event) if events.len() < RAW_WATCH_CAPACITY => events.push(event),
                 Ok(_) => dropped = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
@@ -950,7 +951,7 @@ pub fn watch_stream(stream: &mut TcpStream, root: &ResolvedRoot) -> anyhow::Resu
                 crate::management::listeners::write_revoked_frame(stream, &token_id)?;
                 return Ok(());
             }
-            match receiver.recv_timeout(crate::management::listeners::STREAM_TICK) {
+            match checked_operation!(ThreadWait, receiver.recv_timeout(crate::management::listeners::STREAM_TICK)) {
                 Ok(batch) => {
                     last_write = std::time::Instant::now();
                     // Empty batches are prune probes.

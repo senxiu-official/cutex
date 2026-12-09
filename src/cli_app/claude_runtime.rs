@@ -1,5 +1,6 @@
 //! Management's read-only connection to already running Claude adapters.
 //! Recovery reconnects observers; it never spawns an adapter or a model turn.
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -909,6 +910,7 @@ fn deliver_messages_with(
         // An Agent Management start / notice is validated against its action
         // (the Codex bridge's provenance check) when its input is built.
         let management = cutex::app_server::bus_bridge::is_agent_management_message(&message);
+        let operation_notice = cutex::agent_bus::operation_notices::is_notice(&message);
         let job = jobs_on && message.sender_kind.is_job_service_system();
         if !submits(&message, jobs_on) {
             continue;
@@ -918,6 +920,11 @@ fn deliver_messages_with(
         // Already handled (e.g. the ack was lost): never submit twice.
         if claude_message_is_settled(repository, id, &message)? {
             bus.ack(runtime, &[message.id])?;
+            continue;
+        }
+        // Keep the notice pending until a passive-capable adapter is available.
+        // A capability mismatch should not fail the pass or block other inputs.
+        if !v2 && cutex::agent_bus::quota_notice::is_notice(&message) {
             continue;
         }
         if let Some(blocker) = projection_order.blocker(&message) {
@@ -949,6 +956,12 @@ fn deliver_messages_with(
         };
         let mut payload = match built {
             Ok(payload) => payload,
+            Err(error) if operation_notice && cutex::agent_bus::operation_notices::is_ineligible(&error) => {
+                if repository.cancel_unfrozen_operation_notice(&message.id, "authority_changed")? {
+                    bus.ack(runtime, &[message.id.clone()])?;
+                }
+                continue;
+            }
             Err(error) if management || job => {
                 // Bad Management provenance is permanent: quarantined (the
                 // requester gets its notice on the ACK), as on Codex.
@@ -1012,8 +1025,10 @@ fn deliver_messages_with(
             super::claude_ingress::legacy_receipt(handle.request("claude/input/status",
                 serde_json::json!({"threadId": thread, "messageId": message.id})))?
         } else { None };
-        let input_lock = cutex::management::v2::user_input::session_input_lock(id)?;
-        let _input_guard = input_lock.lock().map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
+        let input_lock = (!operation_notice)
+            .then(|| cutex::management::v2::user_input::session_input_lock(id)).transpose()?;
+        let _input_guard = input_lock.as_ref().map(|lane| lane.lock()).transpose()
+            .map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
         if cutex::management::v2::input_disposal::requested(id,&message.id)? {continue;}
         if repository.reserved_for_automatic_batch(id, &message.id)? {continue;}
         if ordered && existing.is_none() && repository.is_ordinary_automatic_input(id, &message.id)? {continue;}
@@ -1160,7 +1175,8 @@ fn deliver_messages_with(
                     return cutex::app_server::bus_bridge::job_notice_envelope(canonical, id, thread, record.runtime_generation,
                         job_passive, timing == cutex::agent_bus::delivery::WakeTiming::NextStep);
                 }
-                let mut projection = project(&sessions, thread, id, canonical, meta.as_ref(), true)?;
+                let mut projection = if operation_notice { payload.clone() }
+                    else { project(&sessions, thread, id, canonical, meta.as_ref(), true)? };
                 if task_passive {
                     projection["metadata"]["deliveryMode"] = serde_json::json!("passive");
                     projection["metadata"]["continuationCompanion"] = serde_json::json!(true);
@@ -1274,7 +1290,9 @@ fn submits(message: &cutex::agent_bus::model::AgentBusMessage, jobs: bool) -> bo
         && (message.control_type.is_none() || cutex::agent_bus::peer_tell::is_peer_tell(message)
             || cutex::agent_bus::claude_task::is_claude_task(message)
             || cutex::agent_bus::rename_notice::is_notice(message)
-            || cutex::services::change_notice::is_notice(message) || management || job)
+            || cutex::agent_bus::operation_notices::is_notice(message)
+            || cutex::services::change_notice::is_notice(message)
+            || cutex::agent_bus::quota_notice::is_notice(message) || management || job)
         && message.kind == cutex::agent_bus::model::AgentBusEnvelopeKind::Message
 }
 
@@ -1289,6 +1307,34 @@ fn runtime_gate_refusal_requires_specific_gate_evidence() {
     assert!(runtime_gate_refusal(&error(-32009, "queue paused; resume the agent before adding input", None)));
     assert!(runtime_gate_refusal(&error(-32009, "interruption gate is closed; resume before retry", None)));
     assert!(runtime_gate_refusal(&error(-32009, "busy", Some(serde_json::json!({"externalInputError":"busy","reason":"gate_closed"})))));
+}
+
+#[cfg(test)]
+#[test]
+fn profile_quota_notices_reach_claude_passively_with_the_original_identity() {
+    use cutex::agent_bus::{model::AgentBusMessage, quota_notice::{CONTROL, EVENT, LEGACY_SOURCE, SOURCE}};
+    use cutex::app_server::external_input::{Delivery, SourceKind};
+    let recipient = "cutex.22222222-2222-4222-8222-222222222222";
+    let thread = "22222222-2222-4222-8222-222222222222";
+    let message_id = format!("quota-note-{}", "2".repeat(64));
+    let sessions = cutex::session::model::CutexSessionStore::default();
+    for (from, control) in [(LEGACY_SOURCE, None), (SOURCE, Some(CONTROL))] {
+        let note: AgentBusMessage = serde_json::from_value(serde_json::json!({
+            "id":message_id, "externalMessageId":message_id, "from":from, "to":"runtime-fixture",
+            "toCutexSessionId":recipient, "controlType":control, "deliveryMode":"passive",
+            "triggerTurn":false, "createdAtEpochSecs":1, "content":"[额度提醒] 当前额度已用完。"
+        })).unwrap();
+        assert!(submits(&note, false));
+        assert!(claude_message_params(&sessions, thread, recipient, &note, None, false).is_err());
+        let params = claude_message_params(&sessions, thread, recipient, &note, None, true).unwrap();
+        let native = super::claude_ingress::envelope(recipient, thread, 7, &params).unwrap();
+        assert_eq!(native.message.id, message_id);
+        assert_eq!(native.message.source.kind, SourceKind::Service);
+        assert_eq!(native.message.source.id, SOURCE);
+        assert_eq!(native.message.event_type, EVENT);
+        assert_eq!(native.message.delivery, Delivery::Passive);
+        assert_eq!(native.message.text, note.content);
+    }
 }
 
 fn retained_queue_guard(method: &str, params: Option<&serde_json::Value>, thread: &str) -> bool {
@@ -1360,6 +1406,14 @@ fn claude_message_params(
 ) -> anyhow::Result<serde_json::Value> {
     use anyhow::Context;
     use cutex::agent_bus::delivery::AgentDeliveryMode;
+    if cutex::agent_bus::quota_notice::is_notice(message) {
+        use cutex::agent_bus::quota_notice::{model_text, EVENT, SOURCE};
+        anyhow::ensure!(v2, "profile quota notices require passive input support");
+        return Ok(serde_json::json!({"threadId":thread,"messageId":message.id,
+            "source":{"kind":"service","id":SOURCE}, "eventType":EVENT,
+            "text":model_text(message, id)?,
+            "metadata":{"sourceName":SOURCE,"cutexSessionId":id,"deliveryMode":"passive"}}));
+    }
     if cutex::services::change_notice::is_notice(message) {
         use cutex::services::change_notice::{model_text, EVENT, SOURCE};
         anyhow::ensure!(v2 || message.trigger_turn, "passive service notices need a runtime with passive input support");
@@ -1377,6 +1431,13 @@ fn claude_message_params(
             "source":{"kind":"service","id":cutex::agent_bus::rename_notice::SOURCE_ID},
             "eventType":cutex::agent_bus::rename_notice::EVENT_TYPE,"text":text,
             "metadata":{"sourceName":cutex::agent_bus::rename_notice::SOURCE_ID,"cutexSessionId":id,"deliveryMode":"passive"}}));
+    }
+    if cutex::agent_bus::operation_notices::is_notice(message) {
+        use cutex::agent_bus::operation_notices::{model_text, EVENT_TYPE, SOURCE};
+        anyhow::ensure!(v2 && message.to_cutex_session_id.as_deref() == Some(id), "invalid passive operation notice recipient");
+        return Ok(serde_json::json!({"threadId":thread,"messageId":message.id,
+            "source":{"kind":"service","id":SOURCE}, "eventType":EVENT_TYPE,"text":model_text(message)?,
+            "metadata":{"sourceName":SOURCE,"cutexSessionId":id,"deliveryMode":"passive"}}));
     }
     if message.sender_kind.is_alarm_system() {
         let projection = cutex::app_server::bus_bridge::alarm_inter_agent_params(thread, id, message)?;
@@ -1755,7 +1816,7 @@ fn follow_queued_messages(repository: &cutex::management::v2::repository::EventR
         again.retain(&wanted);
         if wanted.is_empty() {
             subscription = None;
-            std::thread::sleep(Duration::from_millis(500));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(500)));
             continue;
         }
         for id in again.due(Instant::now()) { wake_delivery(&id); }
@@ -1769,12 +1830,12 @@ fn follow_queued_messages(repository: &cutex::management::v2::repository::EventR
                 }, 1024).ok()
             });
             if subscribed.is_none() {
-                std::thread::sleep(Duration::from_secs(1));
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
             }
             subscription = subscribed;
             continue;
         };
-        let lost = match live.receiver.recv_timeout(again.wait(Instant::now())) {
+        let lost = match checked_operation!(ThreadWait, live.receiver.recv_timeout(again.wait(Instant::now()))) {
             Ok(event) => {
                 wake_for_event(&event, &wanted, &mut again);
                 for event in live.receiver.try_iter().take(1024) {
@@ -2401,7 +2462,7 @@ mod tests {
 
     #[test]
     fn projection_builder_failure_preserves_ask_order_across_senders() {
-        projection_delivery_order_case(false, true, true);
+        projection_delivery_order_case(false, true, true, false);
     }
 
     #[test]
@@ -2435,10 +2496,75 @@ mod tests {
     }
 
     fn projection_delivery_with_notice_fault(fail_notice: bool, fail_build: bool) {
-        projection_delivery_order_case(fail_notice, fail_build, false);
+        projection_delivery_order_case(fail_notice, fail_build, false, false);
     }
 
-    fn projection_delivery_order_case(fail_notice: bool, fail_build: bool, same_ask: bool) {
+    #[test]
+    fn operation_notice_ineligible_does_not_starve_later_claude_delivery() {
+        projection_delivery_order_case(false, false, false, true);
+    }
+
+    #[test]
+    fn profile_quota_notice_waits_on_legacy_claude_for_passive_support() {
+        use cutex::agent_bus::quota_notice::{CONTROL, SOURCE};
+        use cutex::management::v2::agent_bus_state::{agent_bus_message_repository, AgentBusQueuedMessage};
+        use cutex::session::{model::CutexSessionRecord, store};
+        use serde_json::json;
+
+        let _home = super::super::test_home::IsolatedTestHome::new_private("quota-legacy").unwrap();
+        let owner = format!("cutex.{}", uuid::Uuid::new_v4());
+        let thread = "quota-fixture-thread";
+        let mut record = CutexSessionRecord::new(owner.clone(), Some(thread.into()), "fixture".into(), "/private".into(), None).unwrap();
+        record.current_runtime_agent_id = Some("quota-fixture".into());
+        record.runtime_generation = 1;
+        let path = store::cutex_sessions_path().unwrap();
+        store::with_locked_session_rows(&path, |rows| {
+            rows.insert_session(&owner, record);
+            rows.commit()?;
+            Ok(())
+        }).unwrap();
+        let message_id = format!("quota-note-{}", "3".repeat(64));
+        let note: cutex::agent_bus::model::AgentBusMessage = serde_json::from_value(json!({
+            "id": message_id, "externalMessageId": message_id, "from": SOURCE, "to": "quota-fixture",
+            "toCutexSessionId": owner, "controlType": CONTROL, "deliveryMode": "passive",
+            "triggerTurn": false, "createdAtEpochSecs": 1, "content": "[额度提醒] 当前额度已用完。"
+        })).unwrap();
+        let params = cutex::app_server::bus_bridge::inter_agent_params("", "", &owner, &note).unwrap();
+        let repository = agent_bus_message_repository().unwrap();
+        repository.record_queued(AgentBusQueuedMessage {
+            owner_cutex_session_id: owner.clone(), message_id: message_id.clone(),
+            from_cutex_session_id: None, to_cutex_session_id: owner.clone(),
+            from_runtime_agent_id: None, to_runtime_agent_id: Some("quota-fixture".into()),
+            delivery_mode: "passive".into(), content: note.content.clone(),
+            queued_at: chrono::Utc::now(), canonical_envelope: note.clone(),
+            semantic_sha256: cutex::app_server::bus_bridge::inter_agent_semantic_sha256(&params),
+        }).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let wire = json!({"messages": [note.clone()]});
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let request = cutex::http::server::read_simple_http_request(&mut stream).unwrap();
+            assert_eq!(request.method, "GET");
+            cutex::http::server::write_json_response(&mut stream, 200, "OK", &wire).unwrap();
+        });
+        let bus = cutex::agent_bus::client::AgentBusHttpClient::new(url, None);
+        deliver_messages_with(&owner, &bus, &mut HashMap::new(), |_| Some(json!({})),
+            |_, _, _, _, _, _| panic!("legacy adapter must not project or submit a quota notice"),
+        ).unwrap();
+        server.join().unwrap();
+        let pending = repository.snapshot_by_message_id(&message_id).unwrap().unwrap();
+        assert_eq!(pending.state, "pending");
+        assert!(pending.error.is_none() && pending.external_input.is_none());
+        let sessions = store::load_cutex_session_store_shared().unwrap();
+        let payload = claude_message_params(&sessions, thread, &owner, &note, None, true).unwrap();
+        let envelope = super::super::claude_ingress::envelope(&owner, thread, 1, &payload).unwrap();
+        assert_eq!(envelope.message.id, message_id);
+        assert_eq!(envelope.message.delivery, cutex::app_server::external_input::Delivery::Passive);
+    }
+
+    fn projection_delivery_order_case(fail_notice: bool, fail_build: bool, same_ask: bool, stale_notice: bool) {
         use serde_json::json;
         use cutex::management::v2::agent_bus_state::{agent_bus_message_repository,AgentBusQueuedMessage};
         use cutex::session::{model::CutexSessionRecord,store};
@@ -2447,11 +2573,12 @@ mod tests {
         // and configuration in their marked home; neither is this case's input.
         const CHILD: &str = "CUTEX_CLAUDE_PROJECTION_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let test = match (fail_notice, fail_build, same_ask) {
-                (true, false, false) => "notice_failure_does_not_block_claude_driver_from_processing_later_healthy_source",
-                (false, false, false) => "invalid_native_projection_is_quarantined_before_later_message_processing",
-                (false, true, false) => "projection_builder_failure_does_not_starve_later_claude_notes",
-                (false, true, true) => "projection_builder_failure_preserves_ask_order_across_senders",
+            let test = match (fail_notice, fail_build, same_ask, stale_notice) {
+                (false, false, false, true) => "operation_notice_ineligible_does_not_starve_later_claude_delivery",
+                (true, false, false, false) => "notice_failure_does_not_block_claude_driver_from_processing_later_healthy_source",
+                (false, false, false, false) => "invalid_native_projection_is_quarantined_before_later_message_processing",
+                (false, true, false, false) => "projection_builder_failure_does_not_starve_later_claude_notes",
+                (false, true, true, false) => "projection_builder_failure_preserves_ask_order_across_senders",
                 _ => panic!("unknown projection fixture"),
             };
             let root = std::env::temp_dir().join(format!("claude-projection-{}", uuid::Uuid::new_v4()));
@@ -2469,7 +2596,7 @@ mod tests {
         record.current_runtime_agent_id=Some("projection-runtime".into());record.runtime_generation=1;
         let path=store::cutex_sessions_path().unwrap();
         store::with_locked_session_rows(&path,|rows|{rows.insert_session(&owner,record);rows.commit()?;Ok(())}).unwrap();
-        let messages:Vec<cutex::agent_bus::model::AgentBusMessage>=(0..if fail_build {3} else {2}).map(|n|serde_json::from_value(json!({
+        let mut messages:Vec<cutex::agent_bus::model::AgentBusMessage>=(0..if fail_build {3} else {2}).map(|n|serde_json::from_value(json!({
             "id":format!("projection-{n}-{}",uuid::Uuid::new_v4()),"kind":"message","from":"sender","to":"projection-runtime",
             "fromCutexSessionId":if n == 2 {"cutex.other"} else if same_ask && n == 1 {"cutex.ask-peer"} else {"cutex.sender"},
             "controlPayload":if same_ask && n < 2 {json!({"askId":"ask-projection-order"})} else {serde_json::Value::Null},
@@ -2477,13 +2604,27 @@ mod tests {
             "deliveryMode":"passive","triggerTurn":false,"createdAtEpochSecs":1,"senderKind":"agent"
         })).unwrap()).collect();
         let repository=agent_bus_message_repository().unwrap();
+        if stale_notice {
+            use cutex::agent_bus::operation_notices::{self, CONTROL, SOURCE};
+            operation_notices::drain(repository).unwrap();
+            let stale = &mut messages[0];
+            stale.from = SOURCE.into();
+            stale.from_cutex_session_id = None;
+            stale.control_type = Some(CONTROL.into());
+            stale.control_payload = Some(json!({"batchId":"withdrawn"}));
+            stale.external_message_id = Some(stale.id.clone());
+        }
         for message in &messages {
-            let params=cutex::app_server::bus_bridge::inter_agent_params("projection-thread","receiver",&owner,message).unwrap();
+            let digest = if cutex::agent_bus::operation_notices::is_notice(message) { "0".repeat(64) }
+            else {
+                let params=cutex::app_server::bus_bridge::inter_agent_params("projection-thread","receiver",&owner,message).unwrap();
+                cutex::app_server::bus_bridge::inter_agent_semantic_sha256(&params)
+            };
             repository.record_queued(AgentBusQueuedMessage {owner_cutex_session_id:owner.clone(),message_id:message.id.clone(),
                 from_cutex_session_id:message.from_cutex_session_id.clone(),to_cutex_session_id:owner.clone(),
                 from_runtime_agent_id:None,to_runtime_agent_id:Some("projection-runtime".into()),delivery_mode:"passive".into(),
                 content:message.content.clone(),queued_at:chrono::Utc::now(),canonical_envelope:message.clone(),
-                semantic_sha256:cutex::app_server::bus_bridge::inter_agent_semantic_sha256(&params)}).unwrap();
+                semantic_sha256:digest}).unwrap();
         }
         let listener=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
         let port=listener.local_addr().unwrap().port();listener.set_nonblocking(true).unwrap();
@@ -2516,7 +2657,7 @@ mod tests {
         })),|sessions,thread,id,message,meta,v2| {
             projected.borrow_mut().push(message.id.clone());
             if fail_build && message.id == messages[0].id { anyhow::bail!("fixture projection builder failure before native IO"); }
-            if message.id==messages[0].id {return Ok(json!({"threadId":thread,"messageId":message.id,
+            if message.id==messages[0].id && !stale_notice {return Ok(json!({"threadId":thread,"messageId":message.id,
                 "source":{"kind":"service","id":"Future Service"},"eventType":"unrecognized_future_projection",
                 "text":"never sent","metadata":{"deliveryMode":"passive"}}))}
             claude_message_params(sessions,thread,id,message,meta,v2)
@@ -2530,7 +2671,8 @@ mod tests {
             "the later valid input reached its native generation fence: {error:#}");
         assert_eq!(*acknowledgments.lock().unwrap(),if fail_build {vec![]} else {vec![messages[0].id.clone()]});
         let invalid=repository.snapshot_by_message_id(&messages[0].id).unwrap().unwrap();
-        if fail_build { assert_eq!(invalid.state,"pending"); }
+        if stale_notice { assert_eq!(invalid.state,"failed");assert_eq!(invalid.error.unwrap()["code"],"operation_notice_ineligible"); }
+        else if fail_build { assert_eq!(invalid.state,"pending"); }
         else { assert_eq!(invalid.state,"quarantined");assert_eq!(invalid.error.unwrap()["code"],"external_projection_invalid"); }
         assert_eq!(repository.snapshot_by_message_id(&messages[1].id).unwrap().unwrap().state,"pending");
         for message in &messages {

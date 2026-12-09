@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 pub mod catalog;
 pub mod estimate;
 pub mod external;
@@ -321,7 +322,7 @@ pub fn sync_usage_index() -> anyhow::Result<UsageIndexSync> {
             return Ok(synced);
         }
         if attempt < 7 {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(2)));
         }
     }
     anyhow::bail!("archive usage backfill was overtaken by ledger changes")
@@ -395,7 +396,7 @@ pub fn start_index_catch_up() {
                     Ok(false) => {}
                     Err(error) => eprintln!("usage index: startup catch-up will retry: {error:#}"),
                 }
-                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(delay_secs)));
                 delay_secs = (delay_secs * 2).min(60);
             }
         });

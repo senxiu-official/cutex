@@ -1,6 +1,7 @@
 //! Immutable event-blob children of an owner-private, handle-bound directory.
 //! No caller-controlled pathname is resolved below the root. Unix uses openat;
 //! Windows pins every ancestor against rename and rejects all reparse points.
+use crate::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::File,
@@ -525,7 +526,7 @@ fn sharing_retry<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
         let result = run();
         let sharing = result.as_ref().err().is_some_and(retryable_race);
         if sharing && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(2)));
             continue;
         }
         return result;

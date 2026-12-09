@@ -24,7 +24,7 @@ fn setup() -> (crate::cli_app::test_home::IsolatedTestHome, Vec<String>) {
 
 fn submit(id:&str)->SubmitOutcome {
     ManagementAskRuntime::default().submit_exclusive(id,1,&Submission {
-        message_id:format!("{id}:attempt-1"),source_agent:Some("cutex.external-requester".into()),
+        delegation_source_v1: false, message_id:format!("{id}:attempt-1"),source_agent:Some("cutex.external-requester".into()),
         event_type:"ASK",text:"pause regression".into(),asks:vec!["ask-pause".into()],attempt:Some(1),view:None,
     })
 }

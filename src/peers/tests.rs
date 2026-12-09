@@ -34,6 +34,7 @@ pub(crate) fn peer() -> store::Peer {
         features: pair::FEATURES.iter().map(|s| s.to_string()).collect(),
         negotiated_features: pair::FEATURES.iter().map(|s| s.to_string()).collect(),
         last_successful_url: None,
+        relay_url: None,
         allow_loopback: true,
     }
 }

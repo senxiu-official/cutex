@@ -18,6 +18,7 @@ pub fn metadata(path: &Path) -> anyhow::Result<serde_json::Value> {
 }
 
 // r290 P6: narrow existing-state lookup, without the legacy directory scan.
+// The board can wait for a later refresh if the Native index is busy.
 pub fn current_indexed(home:&Path,id:&str)->anyhow::Result<Option<PathBuf>> {
     let db=home.join("state_5.sqlite");
     if !db.is_file(){return Ok(None);}
@@ -37,17 +38,37 @@ pub fn current_indexed(home:&Path,id:&str)->anyhow::Result<Option<PathBuf>> {
 }
 
 pub fn current(home: &Path, id: &str) -> anyhow::Result<PathBuf> {
+    current_with_timeout(home, id, std::time::Duration::from_secs(5))
+}
+
+/// Stock launch validates this history outside its authority fence.
+pub(super) fn current_for_start(home: &Path, id: &str) -> anyhow::Result<PathBuf> {
+    let timeout = if crate::management::v2::session_coordination::thread_holds_lane()
+        || crate::agent_management::host_fence_registered()
+    {
+        // Preserve the original history-read budget under an outer lane.
+        std::time::Duration::from_secs(5)
+    } else {
+        crate::store::sqlite_contention::RUNTIME_BUSY_TIMEOUT
+    };
+    current_with_timeout(home, id, timeout)
+}
+
+fn current_with_timeout(home: &Path, id: &str, timeout: std::time::Duration) -> anyhow::Result<PathBuf> {
     let db = home.join("state_5.sqlite");
     if db.is_file() {
         let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        let row: Option<String> = connection
+        connection.busy_timeout(timeout)?;
+        let lookup = connection
             .query_row(
                 "SELECT rollout_path FROM threads WHERE id=?1",
                 [id],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional();
+        let row: Option<String> = crate::store::sqlite_contention::context(
+            lookup.map_err(Into::into), "native_history", "read_rollout_path", "autocommit", timeout.as_millis(),
+        )?;
         if let Some(path) = row {
             return validate(home, Path::new(&path), id);
         }

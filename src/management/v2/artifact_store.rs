@@ -332,8 +332,8 @@ fn content(store: &ArtifactStore, id: &str, which: Which, params: &HashMap<Strin
             .filter(|max| (1..=MAX_MAX_BYTES).contains(max))
             .ok_or_else(|| invalid(format!("maxBytes: 1-{MAX_MAX_BYTES}")))?,
     };
-    let (_, version) = store.version(id, which).map_err(unavailable_any)?.ok_or_else(|| error(404, "artifact_not_found", "no such artifact version"))?;
-    let located = crate::artifacts::read::locate(store, &version);
+    let (artifact, version) = store.version(id, which).map_err(unavailable_any)?.ok_or_else(|| error(404, "artifact_not_found", "no such artifact version"))?;
+    let located = crate::artifacts::read::locate(store, &version, &artifact.scope);
     let mut value = json!({
         "version": version.version,
         "encoding": "utf8",
@@ -355,7 +355,7 @@ fn content(store: &ArtifactStore, id: &str, which: Which, params: &HashMap<Strin
         super::host_files::refuse_root_credential_file(&path)
             .map_err(|denied|error(denied.status,denied.code,denied.message))?;
     }
-    let (bytes, total) = crate::artifacts::read::window_for_version(&path, offset, max_bytes, &version).map_err(|read_error| unavailable(read_error))?;
+    let (bytes, total) = crate::artifacts::read::window_for_version(&path, offset, max_bytes, &version, &artifact.scope).map_err(|read_error| unavailable(read_error))?;
     let more = offset + (bytes.len() as u64) < total;
     value["totalBytes"] = json!(total);
     let text = crate::artifacts::paths::is_text_media(&version.media_type)
@@ -522,7 +522,7 @@ fn publish(host: &dyn ArtifactHost, store: &ArtifactStore, body: &[u8], now: Dat
         path: body.path,
         base: Some(base.clone()),
         roots,
-        pa_workspace: None,
+        private_workspaces: Vec::new(),
         name_bases: vec![base],
         name: body.name,
         kind: body.kind,

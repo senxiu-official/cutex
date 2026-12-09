@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ fn present(path: &Path) -> Result<bool> {
 fn remove_directory(path: &Path) -> Result<()> {
     if present(path)? {
         package::plain_dir(path)?;
-        fs::remove_dir_all(path).map_err(io)?;
+        checked_operation!(BulkDelete, fs::remove_dir_all(path)).map_err(io)?;
     }
     Ok(())
 }
@@ -70,7 +71,7 @@ fn recover_backups(root: &Path) -> Result<()> {
         return Ok(());
     }
     package::plain_dir(root)?;
-    for entry in fs::read_dir(root).map_err(io)? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(root)).map_err(io)? {
         let entry = entry.map_err(io)?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -114,7 +115,7 @@ pub(super) fn sweep(roots: &HostRoots, receipts: &Path) -> Result<()> {
         if !present(&root)? {
             continue;
         }
-        for entry in fs::read_dir(&root).map_err(io)? {
+        for entry in checked_operation!(DirectoryScan, fs::read_dir(&root)).map_err(io)? {
             let entry = entry.map_err(io)?;
             let name = entry.file_name();
             let Some(key) = name
@@ -141,7 +142,7 @@ pub(super) fn sweep(roots: &HostRoots, receipts: &Path) -> Result<()> {
                 // Before the first receipt the writer can only have created new/.
                 // Old/ may be the only surviving copy after a damaged receipt.
                 let mut orphan = true;
-                for item in fs::read_dir(&stage).map_err(io)? {
+                for item in checked_operation!(DirectoryScan, fs::read_dir(&stage)).map_err(io)? {
                     let item = item.map_err(io)?;
                     if item.file_name() != "new" || package::plain_dir(&item.path()).is_err() {
                         orphan = false;
@@ -157,7 +158,7 @@ pub(super) fn sweep(roots: &HostRoots, receipts: &Path) -> Result<()> {
     if !present(receipts)? {
         return Ok(());
     }
-    for entry in fs::read_dir(receipts).map_err(io)? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(receipts)).map_err(io)? {
         let entry = entry.map_err(io)?;
         let name = entry.file_name();
         if !name

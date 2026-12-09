@@ -72,6 +72,9 @@ pub struct TargetStatus {
 /// What one native submission is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Submission {
+    /// Negotiated once before submission and reconstructed from the durable
+    /// attempt/outbox entry. Existing records read as the legacy source.
+    pub delegation_source_v1: bool,
     pub message_id: String,
     /// `agent` source id (requester session) or `None` for the owner /
     /// cutex itself (service source `cutex-asks`).
@@ -89,8 +92,12 @@ pub struct Submission {
 
 /// Source id of events cutex itself submits (owner asks, ANSWER events).
 pub const CUTEX_ASKS_SOURCE: &str = "cutex-asks";
+pub const CUTEX_DELEGATIONS_SOURCE: &str = "cutex-delegations";
 
 impl Submission {
+    pub fn source(&self) -> crate::app_server::external_input::Source {
+        choose_submission_source(self.source_agent.as_deref(), self.delegation_source_v1)
+    }
     /// The native envelope of this submission for `binding`. Same inputs give
     /// the same envelope (status, reconcile and Human recovery rebuild its
     /// key). A runtime that does not advertise ExternalInput v2 gets it as v1
@@ -104,11 +111,8 @@ impl Submission {
     }
     pub fn envelope_for_runtime(&self,binding:&crate::launch::stock::ExternalInputBinding, structured_view:bool, images:bool)
         -> anyhow::Result<crate::app_server::external_input::Envelope> {
-        use crate::app_server::external_input::{Delivery, Envelope, Message, Source, SourceKind};
-        let source = match &self.source_agent {
-            Some(agent) => Source { kind: SourceKind::Agent, id: agent.clone() },
-            None => Source { kind: SourceKind::Service, id: CUTEX_ASKS_SOURCE.into() },
-        };
+        use crate::app_server::external_input::{Delivery, Envelope, Message};
+        let source = self.source();
         let mut envelope = Envelope {
             version: 1,
             owner_id: binding.owner_id.clone(),
@@ -233,10 +237,14 @@ pub fn too_large_detail(kind: &str, text_bytes: usize, item_bytes: Option<u64>, 
 /// The ExternalInput source a submission carries (what the receiver
 /// measures together with the text).
 pub fn submission_source(source_agent: Option<&str>) -> crate::app_server::external_input::Source {
+    choose_submission_source(source_agent, false)
+}
+
+pub(crate) fn choose_submission_source(source_agent: Option<&str>, delegation_source_v1: bool) -> crate::app_server::external_input::Source {
     use crate::app_server::external_input::size;
     match source_agent {
         Some(agent) => size::agent_source(agent),
-        None => size::service_source(ASKS_SOURCE),
+        None => size::service_source(if delegation_source_v1 { CUTEX_DELEGATIONS_SOURCE } else { ASKS_SOURCE }),
     }
 }
 
@@ -254,12 +262,22 @@ pub fn fit_level(
     floor: u8,
     render: &mut dyn FnMut(u8) -> anyhow::Result<String>,
 ) -> anyhow::Result<Result<(String, RenderInfo), RenderInfo>> {
+    fit_level_with_source(budget, message_id, &submission_source(source_agent), event_type, floor, render)
+}
+
+fn fit_level_with_source(
+    budget: &crate::app_server::external_input::size::Budget,
+    message_id: &str,
+    source: &crate::app_server::external_input::Source,
+    event_type: &str,
+    floor: u8,
+    render: &mut dyn FnMut(u8) -> anyhow::Result<String>,
+) -> anyhow::Result<Result<(String, RenderInfo), RenderInfo>> {
     use crate::app_server::external_input::size::canonical_item_bytes;
-    let source = submission_source(source_agent);
     let mut last = None;
     for level in floor.min(super::RENDER_LEVELS - 1)..super::RENDER_LEVELS {
         let text = render(level)?;
-        let item_bytes = canonical_item_bytes(message_id, &source, event_type, &text);
+        let item_bytes = canonical_item_bytes(message_id, source, event_type, &text);
         let info = RenderInfo { level, text_bytes: text.len(), item_bytes, limit: budget.limit.item_limit(), rejected: false };
         if budget.fits(item_bytes, text.len()) {
             return Ok(Ok((text, info)));
@@ -377,6 +395,22 @@ pub struct QuestionResponse<'a> {
     pub answered_at: DateTime<Utc>,
 }
 
+pub struct ReconciliationTurn {
+    pub turn: Value,
+    pub backend: Option<crate::session::model::CutexSessionRuntimeBackend>,
+}
+
+impl ReconciliationTurn {
+    fn proves_normal_completion(&self, turn_id: &str) -> bool {
+        use crate::session::model::CutexSessionRuntimeBackend::{ClaudeSubscription, Host, HostForeground};
+        // These history implementations preserve the distinction between
+        // a normal completion and a turn cut off by a process exit.
+        matches!(self.backend, Some(Host | HostForeground | ClaudeSubscription))
+            && self.turn["id"].as_str() == Some(turn_id)
+            && self.turn["status"] == "completed"
+    }
+}
+
 /// The management process's runtime connections, as asks need them.
 pub trait AskRuntime {
     /// The live runtime's owner-input lane. Acquire it before freezing result
@@ -394,6 +428,7 @@ pub trait AskRuntime {
     /// N1 submit. Implementations re-check owner input under the session's
     /// input lock and answer `Busy` when the owner got there first.
     fn submit_exclusive(&self, session: &str, generation: u64, submission: &Submission) -> SubmitOutcome;
+    fn supports_delegation_source(&self, _session: &str, _generation: u64) -> bool { false }
     fn supports_stop_answer(&self, _session: &str, _generation: u64) -> bool { false }
     fn query_awaited_job(&self, _session: &str, _job_id: &str) -> anyhow::Result<Value> {
         anyhow::bail!("job query unavailable")
@@ -423,6 +458,11 @@ pub trait AskRuntime {
     /// A turn of the thread from history (`thread/read` with turns):
     /// `{id, status, items, error}`; `None` when unknown or unreadable.
     fn read_turn(&self, session: &str, turn_id: &str) -> Option<Value>;
+    /// History used to settle an ended lease, and the backend of the reader
+    /// when authenticated to the runtime generation that supplied the turn.
+    fn read_turn_for_reconciliation(&self, session: &str, turn_id: &str) -> Option<ReconciliationTurn> {
+        self.read_turn(session, turn_id).map(|turn| ReconciliationTurn { turn, backend: None })
+    }
     /// Bring an offline agent online (auto-wake, §8.4). Default: unsupported.
     fn wake(&self, session: &str) -> anyhow::Result<()> {
         anyhow::bail!("auto-wake is not available for {session}")
@@ -758,6 +798,7 @@ pub fn attempt_submission(store: &AskStore, ask: &AskRecord, attempt: &AttemptRe
         .and_then(|artifact| store.read_artifact(artifact, None).ok().flatten())
         .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())?;
     Some(Submission {
+        delegation_source_v1: attempt.delegation_source_v1,
         message_id: attempt.native_message_id.clone(),
         source_agent: ask.requester.session().map(str::to_string),
         event_type: render::ASK_EVENT,
@@ -968,6 +1009,7 @@ fn reconcile_submitting(
                 return None;
             }
             Some((record.event_artifact.clone()?, Submission {
+                delegation_source_v1: record.delegation_source_v1,
                 message_id: record.native_message_id.clone(),
                 source_agent: ask.requester.session().map(str::to_string),
                 event_type: render::ASK_EVENT,
@@ -1179,8 +1221,16 @@ pub(crate) fn reconcile_bound(
     if !super::lease_reconcile::due(store.dir(), lease, now) {
         return Ok(());
     }
-    match runtime.read_turn(&lease.cutex_session_id, turn_id) {
-        Some(turn) if turn.get("status").and_then(Value::as_str) != Some("inProgress") => {
+    match runtime.read_turn_for_reconciliation(&lease.cutex_session_id, turn_id) {
+        Some(read) if read.proves_normal_completion(turn_id) => {
+            // Native history can prove a normal end before the live observer
+            // handles it. The committed continuation must see that same end.
+            super::observe::finalize_fenced(
+                store, &lease.cutex_session_id, ask_id, *attempt, &read.turn, None, now, lease,
+            )?;
+            super::lease_reconcile::forget(store.dir(), &lease.cutex_session_id);
+        }
+        Some(ReconciliationTurn { turn, .. }) if turn.get("status").and_then(Value::as_str) != Some("inProgress") => {
             super::observe::finalize_fenced(store, &lease.cutex_session_id, ask_id, *attempt, &turn, Some(InterruptReason::RuntimeRestart), now, lease)?;
             super::lease_reconcile::forget(store.dir(), &lease.cutex_session_id);
             report.interrupted.push(ask_id.clone());
@@ -1433,17 +1483,11 @@ fn with_admission_state<T: Default>(
     // worker: contention defers without taking AskStore or running callbacks.
     super::routing_policy::integration::try_with_authority_for_world(world, |snapshot| {
             let controllers=super::routing_policy::integration::ControllerView::load(snapshot)?;
-            store.with_state(|state| {
-                let projects: Vec<_> = state.project_control.projects.values()
-                    .filter(|control| control.pause_id.is_some()).map(|control| control.project_id.clone()).collect();
-                for project in projects {
-                    // Same canonical membership helper as owner pause HTTP;
-                    // refreshed under the roster fence before pause checks.
-                    let membership = crate::management::v2::delegations::membership(snapshot, &project);
-                    super::project_control::reconcile(state, &project, &membership);
-                }
+            let deleted = crate::agent_management::pending_forget::pending();
+            store.try_with_state(|state| {
+                super::pause_admission::reconcile_with_deleted(state, snapshot, &deleted);
                 run(state, snapshot, &controllers, &host)
-            })
+            }).map(Option::unwrap_or_default)
                 .map_err(|e| AskError::new("persistence_unavailable", format!("admission store: {e:#}")))
         }).map(|result|result.unwrap_or_default()).map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -1485,7 +1529,7 @@ fn routing_admission_in(
                 if state.asks.get(ask_id).is_some_and(|ask| !ask.is_open()) {
                     RoutingAdmission::Ended
                 } else {
-                    eprintln!("asks: routing admission of {ask_id} deferred: {}", error.code);
+                    eprintln!("delegation: routing admission of {ask_id} deferred: {}", error.code);
                     RoutingAdmission::Waiting
                 }
             }
@@ -1720,11 +1764,14 @@ fn admit(
     let settings = world.documents();
     let budget = status.receiver_limit.budget(settings.margin_percent);
     let message_id = new_id("cutex-ask-msg");
+    let delegation_source_v1 = ask.requester.session().is_none()
+        && runtime.supports_delegation_source(target, status.runtime_generation);
+    let source = choose_submission_source(ask.requester.session(), delegation_source_v1);
     let label = requester_label(directory, &ask);
     let target_label = ask.target_name.clone().unwrap_or_else(|| target.to_string());
     let mut brief_artifact = ask.body.text_artifact.clone();
     let readers: Vec<String> = ask.requester.session().into_iter().chain([target]).map(str::to_string).collect();
-    let fitted = fit_level(&budget, &message_id, ask.requester.session(), render::ASK_EVENT, render_floor(&ask, attempt_n), &mut |level| {
+    let fitted = fit_level_with_source(&budget, &message_id, &source, render::ASK_EVENT, render_floor(&ask, attempt_n), &mut |level| {
         if level >= 2 && brief_artifact.is_none() {
             brief_artifact =
                 Some(store.put_artifact(ask.body.text.as_bytes(), "text/markdown; charset=utf-8", &readers, Some(ask_id), now)?);
@@ -1786,6 +1833,7 @@ fn admit(
             ask.gate = Some(gate.clone());
             ask.admission_failure = None;
             let mut record = AttemptRecord::submitting(attempt_n, message_id.clone(), status.runtime_generation, now_rfc3339(now));
+            record.delegation_source_v1 = delegation_source_v1;
             record.admission_occurrence=ask.admission_occurrence;
             record.event_artifact = Some(event_artifact.clone());
             record.view = Some(ask_view.clone());
@@ -1812,6 +1860,7 @@ fn admit(
         return Ok(());
     }
     let submission = Submission {
+        delegation_source_v1,
         message_id: message_id.clone(),
         source_agent: ask.requester.session().map(str::to_string),
         event_type: render::ASK_EVENT,
@@ -1905,6 +1954,9 @@ fn admit_continuation(
     let settings = world.documents();
     let budget = status.receiver_limit.budget(settings.margin_percent);
     let message_id = new_id("cutex-ask-msg");
+    let delegation_source_v1 = ask.requester.session().is_none()
+        && runtime.supports_delegation_source(target, status.runtime_generation);
+    let source = choose_submission_source(ask.requester.session(), delegation_source_v1);
     let label = requester_label(directory, ask);
     let target_label = ask.target_name.clone().unwrap_or_else(|| target.to_string());
     let mut brief_artifact = ask.body.text_artifact.clone();
@@ -1914,7 +1966,7 @@ fn admit_continuation(
     // pointer to it (never a silently cut note).
     let mut note_artifact: Option<String> = None;
     let private_task = super::continuation::runtime::private_task_text(ask, resume.from_attempt);
-    let fitted = fit_level(&budget, &message_id, ask.requester.session(), render::ASK_EVENT, render_floor(ask, attempt_n), &mut |level| {
+    let fitted = fit_level_with_source(&budget, &message_id, &source, render::ASK_EVENT, render_floor(ask, attempt_n), &mut |level| {
         if level >= 1 && brief_artifact.is_none() && ask.body.text.len() > 200 {
             brief_artifact =
                 Some(store.put_artifact(ask.body.text.as_bytes(), "text/markdown; charset=utf-8", &readers, Some(ask_id), now)?);
@@ -2040,6 +2092,7 @@ fn admit_continuation(
         );
         state.update_ask(ask_id, now, |ask| {
             let mut record = AttemptRecord::submitting(attempt_n, message_id.clone(), status.runtime_generation, now_rfc3339(now));
+            record.delegation_source_v1 = delegation_source_v1;
             record.admission_occurrence=ask.admission_occurrence;
             record.event_artifact = Some(event_artifact.clone());
             record.view = Some(view.clone());
@@ -2068,6 +2121,7 @@ fn admit_continuation(
         return Ok(());
     }
     let submission = Submission {
+        delegation_source_v1,
         message_id: message_id.clone(),
         source_agent: ask.requester.session().map(str::to_string),
         event_type: render::ASK_EVENT,
@@ -2149,11 +2203,11 @@ fn end_stale_runtime_gates(runtime: &dyn AskRuntime, store: &AskStore, now: Date
 /// A failed command stays queued for the next tick unless it can never
 /// succeed (missing records).
 pub fn run_commands(runtime: &dyn AskRuntime, store: &AskStore, now: DateTime<Utc>) -> anyhow::Result<()> {
-    let commands = store.shared()?.commands.clone();
+    let commands = store.runtime_commands()?;
     let mut settled = std::collections::BTreeSet::new();
     let flush = |settled: &mut std::collections::BTreeSet<String>| -> anyhow::Result<()> {
         if !settled.is_empty() {
-            store.with_state(|state| state.commands.retain(|item| !settled.contains(&item.command_id)))?;
+            store.settle_runtime_commands(settled)?;
             settled.clear();
         }
         Ok(())
@@ -2286,8 +2340,8 @@ pub fn event_compaction_reminder_text(state: &AskState, event: &EventOutboxRecor
 /// Fit a reminder (a header line plus list lines) to the receiver: drop
 /// list lines from the end, saying so, until it fits. `None`: not even the
 /// first line fits.
-pub fn fit_note(budget: &crate::app_server::external_input::size::Budget, message_id: &str, event_type: &str, text: &str) -> Option<String> {
-    let source = submission_source(None);
+pub fn fit_note(budget: &crate::app_server::external_input::size::Budget, message_id: &str, event_type: &str, text: &str, delegation_source_v1: bool) -> Option<String> {
+    let source = choose_submission_source(None, delegation_source_v1);
     let fits = |text: &str| budget.fits_text(message_id, &source, event_type, text);
     if fits(text) {
         return Some(text.to_string());
@@ -2355,9 +2409,10 @@ fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, m
             continue; // the turn ended: its completion releases the lease
         }
         let message_id = new_id("cutex-ask-reminder");
+        let delegation_source_v1 = runtime.supports_delegation_source(&lease.cutex_session_id, status.runtime_generation);
         let budget = status.receiver_limit.budget(margin_percent);
-        let Some(text) = fit_note(&budget, &message_id, render::REMINDER_EVENT, &event_compaction_reminder_text(&state, event)) else {
-            eprintln!("asks: compaction reminder for event {event_id} not sent: {} (even its first line)", super::EVENT_TOO_LARGE);
+        let Some(text) = fit_note(&budget, &message_id, render::REMINDER_EVENT, &event_compaction_reminder_text(&state, event), delegation_source_v1) else {
+            eprintln!("delegation: compaction reminder for event {event_id} not sent: {} (even its first line)", super::EVENT_TOO_LARGE);
             let event_id = event_id.clone();
             store.with_state(|state| {
                 if let Some(event) = state.events.get_mut(&event_id) {
@@ -2367,6 +2422,7 @@ fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, m
             continue;
         };
         let submission = Submission {
+            delegation_source_v1,
             message_id,
             source_agent: None,
             event_type: render::REMINDER_EVENT,
@@ -2388,10 +2444,10 @@ fn send_event_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, m
             continue; // try again next tick
         }
         if let SubmitOutcome::Unsupported(reason) | SubmitOutcome::Refused(reason) = &outcome {
-            eprintln!("asks: compaction reminder for event {event_id} not sent: {reason}");
+            eprintln!("delegation: compaction reminder for event {event_id} not sent: {reason}");
         }
         if let SubmitOutcome::TooLarge { .. } = &outcome {
-            eprintln!("asks: compaction reminder for event {event_id} not sent: {}", super::EVENT_TOO_LARGE);
+            eprintln!("delegation: compaction reminder for event {event_id} not sent: {}", super::EVENT_TOO_LARGE);
         }
         let event_id = event_id.clone();
         store.with_state(|state| {
@@ -2423,10 +2479,11 @@ fn send_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, margin_
             continue; // the turn ended: its completion settles the attempt
         }
         let message_id = new_id("cutex-ask-reminder");
+        let delegation_source_v1 = runtime.supports_delegation_source(&lease.cutex_session_id, status.runtime_generation);
         let budget = status.receiver_limit.budget(margin_percent);
-        let text = fit_note(&budget, &message_id, render::REMINDER_EVENT, &compaction_reminder_text(ask));
+        let text = fit_note(&budget, &message_id, render::REMINDER_EVENT, &compaction_reminder_text(ask), delegation_source_v1);
         let Some(text) = text else {
-            eprintln!("asks: compaction reminder for {ask_id} not sent: {} (even its first line)", super::EVENT_TOO_LARGE);
+            eprintln!("delegation: compaction reminder for {ask_id} not sent: {} (even its first line)", super::EVENT_TOO_LARGE);
             let (ask_id, attempt) = (ask_id.clone(), *attempt);
             store.with_state(|state| {
                 state.update_ask(&ask_id, now, |ask| {
@@ -2438,6 +2495,7 @@ fn send_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, margin_
             continue;
         };
         let submission = Submission {
+            delegation_source_v1,
             message_id,
             source_agent: None,
             event_type: render::REMINDER_EVENT,
@@ -2457,10 +2515,10 @@ fn send_compaction_reminders(runtime: &dyn AskRuntime, store: &AskStore, margin_
             continue; // try again next tick
         }
         if let SubmitOutcome::Unsupported(reason) | SubmitOutcome::Refused(reason) = &outcome {
-            eprintln!("asks: compaction reminder for {ask_id} not sent: {reason}");
+            eprintln!("delegation: compaction reminder for {ask_id} not sent: {reason}");
         }
         if let SubmitOutcome::TooLarge { .. } = &outcome {
-            eprintln!("asks: compaction reminder for {ask_id} not sent: {}", super::EVENT_TOO_LARGE);
+            eprintln!("delegation: compaction reminder for {ask_id} not sent: {}", super::EVENT_TOO_LARGE);
         }
         let sent = matches!(outcome, SubmitOutcome::Started { .. } | SubmitOutcome::Uncertain(_));
         let (ask_id, attempt) = (ask_id.clone(), *attempt);
@@ -2840,7 +2898,7 @@ pub fn tick(world: &dyn SchedulerWorld, runtime: &dyn AskRuntime, store: &AskSto
             if !status.online && status.reconnectable {
                 timing.stage(ControlStage::Dispatch);
                 if let Err(error) = timing.dispatch_step("reconnect", || runtime.reconnect(&target)) {
-                    eprintln!("asks: reconnect of {target} failed: {error:#}");
+                    eprintln!("delegation: reconnect of {target} failed: {error:#}");
                 }
                 continue;
             }
@@ -2956,7 +3014,7 @@ fn maybe_wake(
             report.waits.insert(target.into(), "runtimeStarting".into());
             if let Err(error) = runtime.wake(target) {
                 store.with_state(|state| super::wake::finish_wake(state,target,&super::now_rfc3339(now)))?;
-                eprintln!("asks: auto-wake of {target} failed: {error:#}");
+                eprintln!("delegation: auto-wake of {target} failed: {error:#}");
             }
         }
         super::wake::WakeDecision::RelaunchReviewed { domain, requester } => {
@@ -2964,7 +3022,7 @@ fn maybe_wake(
             report.waits.insert(target.into(), "reviewedRelaunch".into());
             if let Err(error) = runtime.relaunch_reviewed(target, &requester, &head.ask_id) {
                 store.with_state(|state| super::wake::finish_wake(state,target,&super::now_rfc3339(now)))?;
-                eprintln!("asks: reviewed relaunch of {target} for {requester} failed: {error:#}");
+                eprintln!("delegation: reviewed relaunch of {target} for {requester} failed: {error:#}");
             }
         }
         super::wake::WakeDecision::ManagedOnline { domain, requester } => {
@@ -2976,7 +3034,7 @@ fn maybe_wake(
             };
             if let Err(error) = runtime.managed_online(context.clone()) {
                 store.with_state(|state| super::wake::finish_wake(state,target,&context.reserved_at))?;
-                eprintln!("asks: automatic managed online of {target} failed: {error:#}");
+                eprintln!("delegation: automatic managed online of {target} failed: {error:#}");
             }
         }
         super::wake::WakeDecision::OverBudget { domain } => {
@@ -3309,6 +3367,7 @@ pub(crate) mod tests {
         pub resumes: RefCell<Vec<String>>,
         pub responses: RefCell<Vec<(String, Value, Value)>>,
         pub turns: RefCell<BTreeMap<String, Value>>,
+        pub history_backend: std::cell::Cell<Option<crate::session::model::CutexSessionRuntimeBackend>>,
         pub wakes: RefCell<Vec<String>>,
         /// `(target, requester)` of reviewed relaunches.
         pub relaunches: RefCell<Vec<(String, String)>>,
@@ -3339,6 +3398,7 @@ pub(crate) mod tests {
             let runtime = Self::default();
             runtime.reminder_fence.set(true);
             runtime.stop_answer.set(true);
+            runtime.history_backend.set(Some(crate::session::model::CutexSessionRuntimeBackend::Host));
             for session in sessions {
                 runtime.status.borrow_mut().insert(
                     session.to_string(),
@@ -3470,6 +3530,9 @@ pub(crate) mod tests {
         fn read_turn(&self, _session: &str, turn_id: &str) -> Option<Value> {
             if let Some(hook) = self.read_turn_hook.borrow_mut().take() { hook(); }
             self.turns.borrow().get(turn_id).cloned()
+        }
+        fn read_turn_for_reconciliation(&self, session: &str, turn_id: &str) -> Option<ReconciliationTurn> {
+            self.read_turn(session, turn_id).map(|turn| ReconciliationTurn { turn, backend: self.history_backend.get() })
         }
         fn respond_question(&self, session: &str, _generation: u64, _response_id: &str, request_id: &Value, response: QuestionResponse<'_>) -> RespondOutcome {
             self.responses.borrow_mut().push((session.to_string(), request_id.clone(), json!({"answers":response.answers})));
@@ -4755,7 +4818,7 @@ pub(crate) mod tests {
             status.runtime_generation = 2;
         });
         let report = tick(&world, &runtime, &store, now).unwrap();
-        assert_eq!(report.interrupted, vec![first.clone()]);
+        assert!(report.interrupted.is_empty(), "verified completion is not an interruption");
         let state = store.snapshot().unwrap();
         assert_eq!(state.asks[&first].execution, ExecutionState::Answered);
         assert!(state.leases.is_empty());
@@ -5342,7 +5405,7 @@ pub(crate) mod tests {
         let now = Utc::now();
         store.with_state(|state| {
             state.events.insert("event".into(), EventOutboxRecord {
-                automatic_batch_id: None,
+                delegation_source_v1: false, automatic_batch_id: None,
                 held_runtime_generation: None,
                 event_id: "event".into(), cutex_session_id: REQUESTER.into(), delivery_ids: vec![], native_message_id: "message".into(),
                 event_artifact: None, turn_id: Some("event-turn".into()), acknowledged: false, created_at: now_rfc3339(now), view: None,

@@ -25,6 +25,8 @@ pub struct AutomaticInputQueue {
 /// ask-store transaction. The snapshot is a compare-and-reserve guard.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PreparedResult {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegation_source_v1: bool,
     pub source: DeliveryRecord,
     pub native_message_id: String,
     pub artifact_id: String,
@@ -95,6 +97,7 @@ fn reserve_results_with_budget(
                         .filter(|event| {
                             event.delivery_ids.len() == 1
                                 && event.delivery_ids[0] == entry.source.delivery_id
+                                && event.delegation_source_v1 == entry.delegation_source_v1
                                 && event.event_artifact.as_deref()
                                     == Some(entry.artifact_id.as_str())
                                 && event.view.as_ref() == Some(&entry.view)
@@ -147,6 +150,7 @@ fn reserve_results_with_budget(
                 .get_mut(&id)
                 .expect("automatic result event just created");
             event.automatic_batch_id = Some(batch_id.into());
+            event.delegation_source_v1 = entry.delegation_source_v1;
             event.event_artifact = Some(entry.artifact_id.clone());
             event.view = Some(entry.view.clone());
             reserved.push(event.clone());
@@ -382,7 +386,7 @@ mod tests {
             .unwrap();
         let snapshot = store.shared().unwrap();
         let prepared = ids.each_ref().map(|(_, result)| PreparedResult {
-            source: snapshot.deliveries[result].clone(),
+            delegation_source_v1: false, source: snapshot.deliveries[result].clone(),
             native_message_id: format!("native-{result}"),
             artifact_id: store
                 .put_artifact(result.as_bytes(), "text/plain", &[], None, now)

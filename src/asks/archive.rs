@@ -134,6 +134,23 @@ pub fn require_legacy_compatible(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub const FIXED_BATCH_ASKS: usize = 64;
+
+#[derive(Debug)]
+pub struct FixedCutoffMismatch {
+    pub persisted: DateTime<Utc>,
+    pub requested: DateTime<Utc>,
+}
+
+impl std::fmt::Display for FixedCutoffMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "requested {} differs from saved {}; changing the ask archive cutoff requires stopped reconfiguration",
+            self.requested, self.persisted)
+    }
+}
+
+impl std::error::Error for FixedCutoffMismatch {}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveReport {
@@ -255,7 +272,6 @@ fn plan_graph(
     cutoff: DateTime<Utc>,
     sidecar: &BTreeSet<String>,
 ) -> anyhow::Result<(BTreeSet<RowKey>, BTreeMap<RowKey, BTreeSet<RowKey>>)> {
-    let rows = super::store::ask_state_rows(state)?;
     let mut candidates = BTreeSet::new();
     for (id, ask) in &state.asks {
         let complete = !ask.is_open()
@@ -330,6 +346,11 @@ fn plan_graph(
             candidates.insert(("artifacts".into(), id.clone()));
         }
     }
+
+    if candidates.is_empty() {
+        return Ok((candidates, BTreeMap::new()));
+    }
+    let rows = super::store::ask_state_rows(state)?;
 
     // Record identities are namespaced on disk. If an imported malformed
     // store reuses an ID across kinds, fail closed instead of choosing one.
@@ -535,6 +556,52 @@ fn bump(db: &Connection, current: i64, format: i64) -> anyhow::Result<u64> {
     Ok(u64::try_from(next)?)
 }
 
+pub(super) struct PreparedRow {
+    kind: String,
+    key: String,
+    bytes: Vec<u8>,
+    digest: String,
+    ask_group: Option<String>,
+}
+
+/// Read, validate and hash the exact committed bytes before acquiring the
+/// Ask writer fence. Publication compares the same generation again.
+pub(super) fn prepare_move(
+    path: &Path,
+    expected: u64,
+    keys: &BTreeSet<RowKey>,
+) -> anyhow::Result<Vec<PreparedRow>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let tx = db.unchecked_transaction()?;
+    generation(&tx, expected)?;
+    let mut statement = tx.prepare(
+        "SELECT value_json FROM hot_store_rows WHERE store='asks' AND collection=?1 AND row_key=?2",
+    )?;
+    let mut rows = Vec::with_capacity(keys.len());
+    for (kind, key) in keys {
+        anyhow::ensure!(
+            matches!(kind.as_str(), "asks" | "answers" | "questions" | "deliveries" | "events" | "artifacts"),
+            "unsupported archive collection"
+        );
+        let bytes: Vec<u8> = statement.query_row(params![kind, key], |r| r.get(0))?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        let ask_group = if kind == "asks" { Some(key.clone()) } else {
+            value.get("askId").and_then(Value::as_str).map(str::to_owned)
+        };
+        rows.push(PreparedRow { kind: kind.clone(), key: key.clone(), digest: super::sha256_hex(&bytes), bytes, ask_group });
+    }
+    drop(statement);
+    tx.commit()?;
+    Ok(rows)
+}
+
 /// Copy-verify-remove in ONE database transaction. Old binaries fail closed
 /// on format 2 until an explicit stopped-service restore has completed.
 pub fn move_rows(
@@ -544,27 +611,14 @@ pub fn move_rows(
     cutoff: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<MoveReport> {
-    move_rows_with_policy(path, expected, keys, Some(cutoff), now)
+    let rows = prepare_move(path, expected, keys)?;
+    move_prepared_rows(path, expected, rows, Some(cutoff), now)
 }
 
-/// Rolling archive move (r273): same copy-verify-remove transaction and
-/// generation CAS, under an existing policy whose fixed cutoff is left as
-/// it is. The on-disk format is unchanged (rows in `asks_archive_rows`, the
-/// persisted cutoff untouched), so r271.x reads these rows like any other
-/// cold rows and its own startup pass keeps using its fixed cutoff.
-pub fn move_rows_rolling(
+pub(super) fn move_prepared_rows(
     path: &Path,
     expected: u64,
-    keys: &BTreeSet<RowKey>,
-    now: DateTime<Utc>,
-) -> anyhow::Result<MoveReport> {
-    move_rows_with_policy(path, expected, keys, None, now)
-}
-
-fn move_rows_with_policy(
-    path: &Path,
-    expected: u64,
-    keys: &BTreeSet<RowKey>,
+    rows: Vec<PreparedRow>,
     cutoff: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<MoveReport> {
@@ -598,44 +652,20 @@ fn move_rows_with_policy(
         generation: expected,
         ..Default::default()
     };
-    for (kind, key) in keys {
-        anyhow::ensure!(
-            matches!(
-                kind.as_str(),
-                "asks" | "answers" | "questions" | "deliveries" | "events" | "artifacts"
-            ),
-            "unsupported archive collection"
-        );
-        let bytes: Vec<u8> = tx.query_row("SELECT value_json FROM hot_store_rows WHERE store='asks' AND collection=?1 AND row_key=?2",
-            params![kind,key], |r| r.get(0))?;
-        let existing: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT value_json FROM asks_archive_rows WHERE collection=?1 AND row_key=?2",
-                params![kind, key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        anyhow::ensure!(
-            existing.is_none(),
-            "ask archive identity already exists; refusing overwrite"
-        );
-        let value: Value = serde_json::from_slice(&bytes)?;
-        let ask_group = if kind == "asks" {
-            Some(key.as_str())
-        } else {
-            value.get("askId").and_then(Value::as_str)
-        };
-        tx.execute("INSERT INTO asks_archive_rows(collection,row_key,value_json,sha256,archived_at,ask_group) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![kind,key,bytes,super::sha256_hex(&bytes),super::now_rfc3339(now),ask_group])?;
-        // SQL insertion succeeded in this same transaction; original bytes
-        // remain permanent in archive, never a time-based deletion target.
+    let archived_at = super::now_rfc3339(now);
+    for row in rows {
         tx.execute(
+            "INSERT INTO asks_archive_rows(collection,row_key,value_json,sha256,archived_at,ask_group) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![row.kind, row.key, row.bytes, row.digest, archived_at, row.ask_group],
+        ).context("insert ask archive identity; existing rows cannot be overwritten")?;
+        let removed = tx.execute(
             "DELETE FROM hot_store_rows WHERE store='asks' AND collection=?1 AND row_key=?2",
-            params![kind, key],
+            params![row.kind, row.key],
         )?;
+        anyhow::ensure!(removed == 1, "prepared ask archive row is missing");
         report.rows += 1;
-        report.bytes += bytes.len();
-        report.asks += usize::from(kind == "asks");
+        report.bytes += row.bytes.len();
+        report.asks += usize::from(row.kind == "asks");
     }
     if report.rows != 0 {
         report.generation = bump(&tx, current, FORMAT_VERSION)?;

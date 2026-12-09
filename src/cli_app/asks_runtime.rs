@@ -9,6 +9,7 @@
 //!   it a requester stop of a running ask is refused (`n2_unavailable`) and
 //!   owner resume only reopens the cutex admission.
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use serde_json::json;
 use cutex::app_server::external_input::{
     Delivery, Envelope, ExclusiveSubmit, ExternalInputClient, HoldReason, MessageKey, ProcessingState,
 };
-use cutex::asks::scheduler::{AskRuntime, NativeMessageStatus, RespondOutcome, Submission, SubmitOutcome, TargetStatus};
+use cutex::asks::scheduler::{AskRuntime, NativeMessageStatus, ReconciliationTurn, RespondOutcome, Submission, SubmitOutcome, TargetStatus};
 use cutex::app_server::external_input::size::ReceiverLimit;
 use cutex::asks::store::AskStore;
 
@@ -89,7 +90,7 @@ fn reconnect_for_owner_queue(runtime: &ManagementAskRuntime) {
         .and_then(|queue| queue.sessions_with_queued_items())
     {
         Ok(sessions) => sessions,
-        Err(error) => return eprintln!("asks: owner queue reconnect check: {error:#}"),
+        Err(error) => return eprintln!("delegation: owner queue reconnect check: {error:#}"),
     };
     for session in owner_queue_reconnects(sessions, |session| {
         let Some(record) = record(session) else { return false };
@@ -101,7 +102,7 @@ fn reconnect_for_owner_queue(runtime: &ManagementAskRuntime) {
         !connected && cutex::asks::wake::runtime_binding_live(&record)
     }) {
         if let Err(error) = runtime.reconnect(&session) {
-            eprintln!("asks: reconnect of {session} for queued owner input failed: {error:#}");
+            eprintln!("delegation: reconnect of {session} for queued owner input failed: {error:#}");
         }
     }
 }
@@ -176,6 +177,11 @@ fn envelope(client: &ExternalInputClient, submission: &Submission) -> anyhow::Re
     let supports=submission.view.as_ref().and_then(|v|v.pointer("/data/ownerImageRefs")).is_some() &&
         client.model_accepts_images(image_model_for_occurrence(&b.owner_id,&b.thread_id,b.runtime_generation).as_deref());
     submission.envelope_for_runtime(b,client.supports_structured_view(),supports)
+}
+
+pub(super) fn supports_delegation_source(session: &str, generation: u64) -> bool {
+    static RUNTIME: std::sync::OnceLock<ManagementAskRuntime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(Default::default).supports_delegation_source(session, generation)
 }
 
 pub(super) fn pa_read_accepts_images(session:&str,thread:&str,generation:u64)->bool {
@@ -332,10 +338,8 @@ pub(crate) fn pause_admission_outcome_in_lane(session:&str)->Option<SubmitOutcom
 
 /// `thread/read includeTurns:true` (the whole native history) and the turn
 /// in it: r273.1's read, and the fallback of the single-turn read.
-fn full_history_turn(session: &str, thread_id: String, turn_id: &str) -> Option<serde_json::Value> {
-    let thread = app_server_user_input::session_manager(session)
-        .commands(session)
-        .ok()?
+fn full_history_turn(handle: cutex::app_server::client::AppServerHandle, thread_id: String, turn_id: &str) -> Option<serde_json::Value> {
+    let thread = cutex::app_server::commands::AppServerCommands::new(handle)
         .thread_read(&cutex::app_server::commands::ThreadReadParams { thread_id, include_turns: true })
         .ok()?;
     thread
@@ -347,6 +351,18 @@ fn full_history_turn(session: &str, thread_id: String, turn_id: &str) -> Option<
 }
 
 impl AskRuntime for ManagementAskRuntime {
+    fn supports_delegation_source(&self, session: &str, generation: u64) -> bool {
+        let Some(record) = record(session).filter(|record| record.runtime_generation == generation) else {
+            return false;
+        };
+        if record.claude_session.is_some() {
+            return super::asks_claude::supports_delegation_source(session, generation);
+        }
+        if record.dsh_session.is_some() {
+            return super::asks_dsh::supports_delegation_source(session, generation);
+        }
+        self.with_client(session, generation, |client| client.supports_delegation_source()).unwrap_or(false)
+    }
     // r290 P7: only the original, settled process binding can prove a crash.
     fn runtime_exited(&self, session: &str, generation: u64) -> bool {
         let Some(record) = record(session) else { return false; };
@@ -622,14 +638,27 @@ impl AskRuntime for ManagementAskRuntime {
     /// (`thread/items/list`). Runtimes without the paged methods, and a turn
     /// too large to read whole, fall back to the full `thread/read`.
     fn read_turn(&self, session: &str, turn_id: &str) -> Option<serde_json::Value> {
+        self.read_turn_for_reconciliation(session, turn_id).map(|read| read.turn)
+    }
+
+    fn read_turn_for_reconciliation(&self, session: &str, turn_id: &str) -> Option<ReconciliationTurn> {
+        use cutex::session::model::CutexSessionRuntimeBackend::{ClaudeSubscription, Host, HostForeground};
         let record = record(session)?;
         let thread_id = record.app_server_thread_id()?.to_string();
+        let handle = app_server_user_input::session_manager(session)
+            .handle_for_generation(session, record.runtime_generation).ok()?;
+        // Bind the classification to the handle used by both history routes.
+        let backend = match record.runtime_backend {
+            Host | HostForeground if record.claude_session.is_some() || record.dsh_session.is_some() => None,
+            ClaudeSubscription if record.claude_session.is_none() || record.dsh_session.is_some() => None,
+            kind => Some(kind),
+        };
+        let classify = |turn| ReconciliationTurn { turn, backend };
         // Behind the input ledger switch like every 054 change; off: the
         // r273.1 full read below.
         if !cutex::management::v2::input_ledger::enabled() {
-            return full_history_turn(session, thread_id, turn_id);
+            return full_history_turn(handle, thread_id, turn_id).map(classify);
         }
-        let handle = app_server_user_input::session_manager(session).handle(session).ok()?;
         let key = cutex::management::v2::turn_index::Key::new(session, &thread_id, "live", record.runtime_generation);
         let mut call = |method: &str, params: serde_json::Value| {
             handle.request(method, params).map_err(|error| match error {
@@ -640,13 +669,13 @@ impl AskRuntime for ManagementAskRuntime {
             })
         };
         match cutex::management::v2::history::read_complete_turn(&key, &thread_id, turn_id, &mut call) {
-            Ok(turn) => return turn.map(|turn| turn.turn().clone()),
+            Ok(turn) => return turn.map(|turn| classify(turn.turn().clone())),
             // Not complete within the reader's budget: the old full read.
             Err(cutex::management::v2::history::HistoryCallError::Rpc(error))
                 if error.pointer("/data/code").and_then(serde_json::Value::as_str) == Some("history_turn_incomplete") => {}
             Err(_) => return None,
         }
-        full_history_turn(session, thread_id, turn_id)
+        full_history_turn(handle, thread_id, turn_id).map(classify)
     }
 
     fn respond_question(
@@ -715,16 +744,18 @@ impl AskRuntime for ManagementAskRuntime {
         let session = session.to_string();
         let reservation = cutex::asks::wake::pending_wake(&AskStore::open_default()?.snapshot()?,&session).map(str::to_string);
         std::thread::Builder::new()
-            .name("cutex-asks-wake".into())
+            .name("delegation-wake".into())
             .spawn(move || {
                 let admitted = (|| -> anyhow::Result<bool> {
+                    super::management_context::runtime_pa_preflight(&session)
+                        .map_err(|error| anyhow::anyhow!("{} ({})", error.message, error.code))?;
                     let lane = app_server_user_input::session_input_lock(&session)?;
                     let _operation = lane.lock().map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
                     if cutex::asks::pause_admission::is_held(&AskStore::open_default()?, &session)? { return Ok(false); }
                 // No owner principal: an agent launched from an explicit stock
                 // runtime review needs the owner to bring it online (refused).
                 if let Err(error) = super::management_context::automatic_online_management_v2_session(&session) {
-                    eprintln!("asks: auto-wake of {session} failed: {} ({})", error.message, error.code);
+                    eprintln!("delegation: auto-wake of {session} failed: {} ({})", error.message, error.code);
                     if !error.retryable {
                         // Only the owner can help (r208): tell the requesters
                         // and the owner instead of waiting silently.
@@ -733,7 +764,7 @@ impl AskRuntime for ManagementAskRuntime {
                 }
                     Ok(true)
                 })();
-                if let Err(error) = admitted { eprintln!("asks: auto-wake admission for {session} unavailable: {error:#}"); }
+                if let Err(error) = admitted { eprintln!("delegation: auto-wake admission for {session} unavailable: {error:#}"); }
                 finish_wake_attempt(&session, reservation.as_deref());
             })?;
         Ok(())
@@ -749,9 +780,11 @@ impl AskRuntime for ManagementAskRuntime {
         let requester = requester.to_string();
         let ask_id = ask_id.to_string();
         std::thread::Builder::new()
-            .name("cutex-asks-relaunch".into())
+            .name("deleg-relaunch".into())
             .spawn(move || {
                 let admitted = (|| -> anyhow::Result<()> {
+                    super::management_context::runtime_pa_preflight(&session)
+                        .map_err(|error| anyhow::anyhow!("{} ({})", error.message, error.code))?;
                     let lane = app_server_user_input::session_input_lock(&session)?;
                     let _operation = lane.lock().map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
                     if cutex::asks::pause_admission::is_held(&AskStore::open_default()?, &session)? { return Ok(()); }
@@ -772,7 +805,7 @@ impl AskRuntime for ManagementAskRuntime {
                         ),
                     },
                     Err(error) => {
-                        eprintln!("asks: reviewed relaunch of {session} for {requester} failed: {} ({})", error.message, error.code);
+                        eprintln!("delegation: reviewed relaunch of {session} for {requester} failed: {} ({})", error.message, error.code);
                         if !error.retryable {
                             cutex::asks::wake::record_owner_action_default(&session, &error.code, &error.message);
                         }
@@ -780,23 +813,23 @@ impl AskRuntime for ManagementAskRuntime {
                 }
                     Ok(())
                 })();
-                if let Err(error) = admitted { eprintln!("asks: reviewed relaunch admission for {session} unavailable: {error:#}"); }
+                if let Err(error) = admitted { eprintln!("delegation: reviewed relaunch admission for {session} unavailable: {error:#}"); }
                 finish_wake_attempt(&session, reservation.as_deref());
             })?;
         Ok(())
     }
 
     fn managed_online(&self, context: cutex::agent_management::AutomaticManagedOnline) -> anyhow::Result<()> {
-        std::thread::Builder::new().name("cutex-asks-managed-online".into()).spawn(move || {
+        std::thread::Builder::new().name("deleg-online".into()).spawn(move || {
             let config = cutex::config::store::load_codez_config();
             match cutex::agent_bus::client::agent_bus_automatic_managed_online(&config, &context) {
                 Ok(response) if response["outcome"]["status"] == "complete" => {
-                    eprintln!("asks: automatic managed online of {} completed", context.target);
+                    eprintln!("delegation: automatic managed online of {} completed", context.target);
                 }
                 Ok(response) => {
                     let outcome=&response["outcome"];
                     let detail=outcome["detail"].as_str().or_else(||outcome["failure"]["detail"].as_str()).unwrap_or("");
-                    eprintln!("asks: automatic managed online of {} refused ({})", context.target, outcome["status"]);
+                    eprintln!("delegation: automatic managed online of {} refused ({})", context.target, outcome["status"]);
                     // A pause/stop/controller change racing with dispatch is
                     // an ordinary automatic admission refusal, never a new
                     // owner-action question. Other real launch refusals keep
@@ -810,7 +843,7 @@ impl AskRuntime for ManagementAskRuntime {
                 }
                 // Outcome uncertain: keep the durable budget reservation.
                 // Provider completion releases it; a later tick may retry it.
-                Err(error) => eprintln!("asks: automatic managed online transport for {}: {error:#}", context.target),
+                Err(error) => eprintln!("delegation: automatic managed online transport for {}: {error:#}", context.target),
             }
         })?;
         Ok(())
@@ -829,10 +862,10 @@ impl AskRuntime for ManagementAskRuntime {
         }
         let session = session.to_string();
         std::thread::Builder::new()
-            .name("cutex-asks-reconnect".into())
+            .name("deleg-reconnect".into())
             .spawn(move || match reconnect_live_runtime(&session) {
                 Ok(generation) => super::asks_runtime::refresh_session_presence(&session, Some(generation)),
-                Err(error) => eprintln!("asks: reconnect of {session} failed: {error:#}"),
+                Err(error) => eprintln!("delegation: reconnect of {session} failed: {error:#}"),
             })?;
         Ok(())
     }
@@ -947,17 +980,17 @@ pub(crate) fn rolling_archive_settings(var: impl Fn(&str) -> Option<String>) -> 
 /// a request or admission path.
 fn spawn_rolling_archive() -> anyhow::Result<()> {
     let Some(settings) = rolling_archive_settings(|name| std::env::var(name).ok())? else {
-        eprintln!("asks: rolling archive disabled (CUTEX_ASKS_ROLLING_ARCHIVE_HOURS=0)");
+        eprintln!("delegation: rolling archive disabled (CUTEX_ASKS_ROLLING_ARCHIVE_HOURS=0)");
         return Ok(());
     };
-    std::thread::Builder::new().name("cutex-asks-rolling-archive".into()).spawn(move || {
-        std::thread::sleep(Duration::from_secs(120));
+    std::thread::Builder::new().name("deleg-archive".into()).spawn(move || {
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(120)));
         loop {
             let started = std::time::Instant::now();
             let next = match AskStore::open_default().and_then(|store| store.rolling_archive_pass(settings.max_age, settings.batch, Utc::now())) {
                 Ok(report) => {
                     if report.moved.rows != 0 || report.fence_busy != 0 || report.replans != 0 {
-                        eprintln!("asks: rolling archive moved {} records / {} bytes ({} delegations) in {} ms; {} deferred, {} replans, {} fence-busy",
+                        eprintln!("delegation: rolling archive moved {} records / {} bytes ({} delegations) in {} ms; {} deferred, {} replans, {} fence-busy",
                             report.moved.rows, report.moved.bytes, report.moved.asks, started.elapsed().as_millis(),
                             report.deferred_asks, report.replans, report.fence_busy);
                     }
@@ -965,9 +998,9 @@ fn spawn_rolling_archive() -> anyhow::Result<()> {
                         Duration::from_secs(60)
                     } else { settings.interval }
                 }
-                Err(error) => { eprintln!("asks: rolling archive pass failed: {error:#}"); settings.interval }
+                Err(error) => { eprintln!("delegation: rolling archive pass failed: {error:#}"); settings.interval }
             };
-            std::thread::sleep(next);
+            checked_operation!(RetrySleep, std::thread::sleep(next));
         }
     })?;
     Ok(())
@@ -1001,22 +1034,40 @@ pub(crate) fn spawn_scheduler() -> anyhow::Result<()> {
 }
 
 pub(crate) fn warm_short_id_indexes() {
-    if let Err(error) = AskStore::open_default().and_then(|store| store.prepare_short_id_indexes()) {
-        eprintln!("asks: short-ID index preparation warning: {error:#}");
+    if let Err(error) = AskStore::open_default().and_then(|store| warm_short_id_indexes_at(&store)) {
+        eprintln!("delegation: short-ID index preparation warning: {error:#}");
     }
 }
 
+fn warm_short_id_indexes_at(store: &AskStore) -> anyhow::Result<()> {
+    store.try_prepare_short_id_indexes()
+}
+
 fn prepare_ask_archive() -> anyhow::Result<()> {
-    // The persisted cutoff is reused at restart; an explicit mismatch fails.
-    let now = Utc::now();
-    let requested = std::env::var("CUTEX_ASKS_ARCHIVE_BEFORE").ok()
-        .map(|value| cutex::asks::archive::activation_cutoff(now, Some(&value))).transpose()?;
-    let archived = AskStore::open_default()?.archive_before(requested, now)?;
-    if archived.rows != 0 {
-        eprintln!("asks: archived {} records / {} bytes ({} delegations)", archived.rows, archived.bytes, archived.asks);
+    prepare_ask_archive_with(|| {
+        let now = Utc::now();
+        let requested = std::env::var("CUTEX_ASKS_ARCHIVE_BEFORE").ok()
+            .map(|value| cutex::asks::archive::activation_cutoff(now, Some(&value))).transpose()?;
+        AskStore::open_default()?.archive_before_batch(requested, now)
+    }, warm_short_id_indexes)
+}
+
+fn prepare_ask_archive_with(
+    archive: impl FnOnce() -> anyhow::Result<cutex::asks::archive::MoveReport>,
+    warm_indexes: impl FnOnce(),
+) -> anyhow::Result<()> {
+    match archive() {
+        Ok(moved) if moved.rows != 0 => {
+            eprintln!("delegation: archived {} records / {} bytes ({} delegations)", moved.rows, moved.bytes, moved.asks);
+        }
+        Ok(_) => {}
+        Err(error) if error.is::<cutex::asks::archive::FixedCutoffMismatch>() => {
+            eprintln!("delegation: ARCHIVE CUTOFF MISMATCH (CUTEX_ASKS_ARCHIVE_BEFORE); continuing scheduler startup with the saved cutoff: {error:#}");
+        }
+        Err(error) => eprintln!("delegation: startup archive warning; continuing scheduler startup: {error:#}"),
     }
     // This pass also covers stores first verified during legacy migration.
-    warm_short_id_indexes();
+    warm_indexes();
     Ok(())
 }
 
@@ -1123,13 +1174,24 @@ fn run_admission(work: &mut AdmissionWork) {
     }
 }
 
+fn fixed_archive_interval(archived_asks: usize) -> Duration {
+    if archived_asks >= cutex::asks::archive::FIXED_BATCH_ASKS {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(300)
+    }
+}
+
 fn run_scheduler() {
     use cutex::asks::scheduler_health::SCHEDULER;
     let runtime = ManagementAskRuntime::default();
     let mut last_prune = std::time::Instant::now();
     let mut last_sweep: Option<std::time::Instant> = None;
     let mut last_receipt_prune: Option<std::time::Instant> = None;
-    let mut last_archive=std::time::Instant::now();
+    let mut last_archive = std::time::Instant::now();
+    // Check for any backlog left by the startup batch before settling to
+    // the steady interval.
+    let mut archive_interval = fixed_archive_interval(cutex::asks::archive::FIXED_BATCH_ASKS);
     let mut ticks: u64 = 0;
     // 054 decision 9: delegations that ended `outcomeUnknown` before
     // the input ledger existed get their `uncertain` record once, so
@@ -1137,7 +1199,7 @@ fn run_scheduler() {
     if let Err(error) = SCHEDULER.housekeeping(|| {
         AskStore::open_default().and_then(|store| cutex::asks::ledger::backfill_outcome_unknown(&store))
     }) {
-        eprintln!("asks: input ledger backfill warning: {error:#}");
+        eprintln!("delegation: input ledger backfill warning: {error:#}");
     }
     loop {
         // Agent → owner messages made in the Agent Bus process.
@@ -1145,13 +1207,13 @@ fn run_scheduler() {
         let tick = drive_once(&runtime);
         SCHEDULER.tick_finished(tick.is_ok());
         if let Err(error) = tick {
-            eprintln!("asks: scheduler warning: {error:#}");
+            eprintln!("delegation: scheduler warning: {error:#}");
         }
         if ticks % 5 == 0 {
             let refresh = AskStore::open_default().and_then(|store| refresh_presence(&store));
             SCHEDULER.presence_finished(refresh.is_ok());
             if let Err(error) = refresh {
-                eprintln!("asks: presence warning: {error:#}");
+                eprintln!("delegation: presence warning: {error:#}");
             }
             reconnect_for_owner_queue(&runtime);
         }
@@ -1160,11 +1222,17 @@ fn run_scheduler() {
             eprintln!("agent pause: tool gate warning: {error:#}");
         }
         ticks += 1;
-        if last_archive.elapsed()>=Duration::from_secs(300) {
-            if let Err(error) = SCHEDULER.housekeeping(|| AskStore::open_default().and_then(|store| store.archive_before(None, Utc::now()))) {
-                eprintln!("asks: incremental permanent archive warning: {error:#}");
+        if last_archive.elapsed() >= archive_interval {
+            match SCHEDULER.housekeeping(|| AskStore::open_default().and_then(|store| store.archive_before_batch(None, Utc::now()))) {
+                Ok(report) => archive_interval = fixed_archive_interval(report.asks),
+                // Contention tells us nothing about the remaining backlog.
+                Err(error) if error.is::<cutex::asks::store::ArchiveBatchContended>() => {}
+                Err(error) => {
+                    eprintln!("delegation: incremental permanent archive warning: {error:#}");
+                    archive_interval = fixed_archive_interval(0);
+                }
             }
-            last_archive=std::time::Instant::now();
+            last_archive = std::time::Instant::now();
         }
         if last_prune.elapsed() > Duration::from_secs(3600) {
             // Housekeeping only: closed asks leave through the
@@ -1218,7 +1286,7 @@ fn run_scheduler() {
             }
             last_receipt_prune = Some(std::time::Instant::now());
         }
-        std::thread::sleep(TICK);
+        checked_operation!(RetrySleep, std::thread::sleep(TICK));
     }
 }
 
@@ -1293,7 +1361,7 @@ pub(crate) fn on_runtime_event(cutex_session_id: &str, runtime_generation: u64, 
         _ => Ok(()),
     };
     if let Err(error) = result {
-        eprintln!("asks: runtime event for {cutex_session_id}: {error:#}");
+        eprintln!("delegation: runtime event for {cutex_session_id}: {error:#}");
     }
 }
 
@@ -1491,7 +1559,7 @@ fn note_turn_started(store: &AskStore, session: &str, params: &serde_json::Value
         presence.turn_id = Some(turn.to_string());
     });
     if let Err(error) = result {
-        eprintln!("asks: presence of {session} not updated: {error:#}");
+        eprintln!("delegation: presence of {session} not updated: {error:#}");
     }
 }
 
@@ -1527,7 +1595,7 @@ pub(crate) fn refresh_session_presence(session: &str, proven_generation: Option<
         refresh_observed_session_presence(&store, session, observed, proven_generation)
     })();
     if let Err(error) = result {
-        eprintln!("asks: presence refresh for {session} failed: {error:#}");
+        eprintln!("delegation: presence refresh for {session} failed: {error:#}");
     }
 }
 
@@ -1785,7 +1853,7 @@ mod envelope_tests {
 
     fn ask(view: bool) -> Submission {
         Submission {
-            message_id: "ask-1.1".into(),
+            delegation_source_v1: false, message_id: "ask-1.1".into(),
             source_agent: Some("cutex.lead".into()),
             event_type: "ASK",
             text: "sum 1..10".into(),
@@ -1890,6 +1958,70 @@ mod envelope_tests {
 #[cfg(test)]
 mod rolling_archive_settings_tests {
     use super::*;
+
+    #[test]
+    fn startup_continues_past_archive_contention() {
+        use cutex::asks::model::{AskBody, Requester};
+        use cutex::asks::store::{ArchiveBatchContended, NewAsk};
+
+        let dir = std::env::temp_dir().join(format!("cutex-ask-startup-{}", uuid::Uuid::new_v4()));
+        let store = AskStore::at(&dir);
+        let now = Utc::now();
+        store.with_state(|state| {
+            state.create_ask(NewAsk {
+                ask_id: None,
+                action_id: "startup-contention".into(),
+                requester: Requester::Agent { cutex_session_id: "cutex.requester".into(), name: None },
+                target_cutex_session_id: "cutex.target".into(),
+                target_name: None,
+                project_id: None,
+                body: AskBody {
+                    text: "test".into(),
+                    text_artifact: None,
+                    text_bytes: 4,
+                    text_sha256: cutex::asks::sha256_hex(b"test"),
+                    attachments: vec![],
+                },
+                title: None,
+                options: Default::default(),
+                follow_up_of: None,
+                parent_ask: None,
+                gate: None,
+            }, now).unwrap();
+        }).unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true).write(true).open(dir.join("asks-v1.lock")).unwrap();
+        fs2::FileExt::lock_shared(&reader).unwrap();
+        let (archive_tx, archive_rx) = std::sync::mpsc::channel();
+        let (admission_tx, admission_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            prepare_ask_archive_with(
+                || {
+                    let result = store.archive_before_batch(None, now);
+                    archive_tx.send(result.as_ref().is_err_and(|e| e.is::<ArchiveBatchContended>())).unwrap();
+                    result
+                },
+                || warm_short_id_indexes_at(&store).unwrap(),
+            ).unwrap();
+            admission_tx.send(()).unwrap();
+        });
+        let contended = archive_rx.recv_timeout(Duration::from_secs(5));
+        let continued = admission_rx.recv_timeout(Duration::from_secs(1));
+        drop(reader);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(contended.unwrap());
+        continued.expect("index preparation delayed admission while the shared Ask lock was held");
+    }
+
+    #[test]
+    fn fixed_archive_retries_full_batches_sooner() {
+        let target = cutex::asks::archive::FIXED_BATCH_ASKS;
+        assert_eq!(fixed_archive_interval(target), Duration::from_secs(30));
+        assert_eq!(fixed_archive_interval(target + 1), Duration::from_secs(30));
+        assert_eq!(fixed_archive_interval(target - 1), Duration::from_secs(300));
+        assert_eq!(fixed_archive_interval(0), Duration::from_secs(300));
+    }
 
     #[test]
     fn rolling_archive_defaults_disable_and_validation() {

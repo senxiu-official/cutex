@@ -6,6 +6,7 @@
 //! Remote (non-loopback) listeners accept only Management client / device
 //! tokens; see `docs/research/cutex-mobile-api.md` in cutex-desktop.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
@@ -95,6 +96,20 @@ pub fn current_connection() -> Option<ConnectionInfo> {
 
 pub fn set_current_connection(info: Option<ConnectionInfo>) {
     CONNECTION.with(|cell| *cell.borrow_mut() = info);
+}
+
+/// Dispatch an authenticated remote request carried over a local connection.
+pub(crate) fn with_remote_request<T>(peer: SocketAddr, dispatch: impl FnOnce() -> T) -> T {
+    struct RestoreConnection(Option<ConnectionInfo>);
+    impl Drop for RestoreConnection {
+        fn drop(&mut self) {
+            set_current_connection(self.0.take());
+        }
+    }
+
+    let _restore = RestoreConnection(current_connection());
+    set_current_connection(Some(ConnectionInfo { remote: true, peer }));
+    dispatch()
 }
 
 /// The client / device token that authenticated the current request.
@@ -300,7 +315,7 @@ pub fn cors_preflight_headers(origin: Option<&str>) -> String {
         return base;
     }
     format!(
-        "{base}Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, If-Match, Last-Event-ID, Range, If-Range, Accept-Encoding, If-None-Match, X-Cutex-Read-Priority, X-Cutex-Session-Avatar-Pictures\r\nAccess-Control-Max-Age: 600\r\n"
+        "{base}Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, If-Match, Last-Event-ID, Range, If-Range, Accept-Encoding, If-None-Match, X-Cutex-Read-Priority, X-Cutex-Session-Avatar-Pictures, X-Cutex-Chunk-SHA256\r\nAccess-Control-Max-Age: 600\r\n"
     )
 }
 
@@ -438,11 +453,11 @@ impl StoppableListener {
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(ACCEPT_POLL)
+                            checked_operation!(RetrySleep, std::thread::sleep(ACCEPT_POLL))
                         }
                         Err(error) => {
                             eprintln!("\x1b[33mwarning:\x1b[0m management API accept failed on {socket}: {error}");
-                            std::thread::sleep(ACCEPT_POLL);
+                            checked_operation!(RetrySleep, std::thread::sleep(ACCEPT_POLL));
                         }
                     }
                 }
@@ -457,7 +472,7 @@ impl StoppableListener {
     /// Stop accepting, wait for the accept thread, release the socket.
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.handle.join();
+        let _ = checked_operation!(ThreadWait, self.handle.join());
     }
 }
 
@@ -604,7 +619,7 @@ fn tailscale_listener_loop(port: u16, serve: fn(TcpStream, ConnectionInfo, Conne
                 };
             }
         }
-        std::thread::sleep(backoff);
+        checked_operation!(RetrySleep, std::thread::sleep(backoff));
     }
 }
 
@@ -632,7 +647,7 @@ fn tailscale_output(args: &[&str]) -> anyhow::Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command.output().context("run tailscale")?;
+    let output = checked_operation!(ProcessStart, command.output()).context("run tailscale")?;
     if !output.status.success() {
         anyhow::bail!(
             "tailscale {} failed: {}",

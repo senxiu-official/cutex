@@ -75,6 +75,13 @@ pub fn handle_v2_request(
         authenticated_root_request(request, agent_management_admin_token)
             && crate::management::users::caller_is_owner(),
     );
+    if super::archived_workspace::is_path(path) {
+        if !authenticated_owner_host_maintenance(request, agent_management_admin_token) {
+            return write_v2_error(stream, 403, "Forbidden", "owner_required",
+                "archived workspace snapshots require the owner", false, json!({}));
+        }
+        return super::archived_workspace::handle(stream, request, path);
+    }
     if let Some((session, image)) = super::owner_images::received_image_path(path) {
         if request.method == "GET" && authenticated_owner_host_maintenance(request, agent_management_admin_token) {
             if let Some((mime, bytes)) = super::owner_images::received_image(session, image)? {
@@ -301,6 +308,13 @@ pub fn handle_v2_request(
         }
         return super::clients_api::handle(stream, request);
     }
+    if super::chat_bubbles::matches(path) {
+        if !authenticated_root_request(request, agent_management_admin_token) {
+            return write_v2_error(stream, 401, "Unauthorized", "unauthorized",
+                "valid cutex management authentication is required", false, json!({}));
+        }
+        return super::chat_bubbles::handle(stream, request, path);
+    }
     if super::users_api::is_self_service_path(path) {
         // Self-service profile, avatars and own devices: any assigned
         // principal (the access gate refused pending tokens except for the
@@ -510,6 +524,10 @@ pub fn handle_v2_request(
             return write_v2_error(stream, 403, "Forbidden", "schedule_owner_required", "only the owner may configure recurring schedules; writes require full scope", false, json!({}));
         }
         return super::schedules_api::handle(stream, request);
+    }
+    if path == super::alarms_api::RETIRE_LOST_PATH {
+        return super::alarms_api::handle_retire_lost(stream, request,
+            authenticated_owner_host_maintenance(request, agent_management_admin_token));
     }
     if super::alarms_api::is_path(path) {
         // Agent alarms (list, owner cancel): root, incl. device / client tokens.
@@ -863,6 +881,7 @@ fn agent_management_admin_path(path: &str) -> bool {
             | "/v2/agent-management/create-abandon"
             | "/v2/agent-management/projects"
             | "/v2/agent-management/project-presentation"
+            | super::member_scope::PATH
             | "/v2/agent-management/operator-actions"
             | "/v2/agent-management/project-mutations"
             | super::project_batch::PATH
@@ -1158,6 +1177,11 @@ fn handle_v2_request_with_repository(
                 .expect("matched strict Management Project path");
             handle_management_project_read(stream, request, context, &project_id)
         }
+        ("GET", super::member_scope::PATH) if root => super::member_scope::read(stream),
+        ("POST", super::member_scope::PATH) if root => super::member_scope::update(stream, &request.body),
+        ("GET" | "POST", super::member_scope::PATH) => write_v2_error(
+            stream, 403, "Forbidden", "owner_required", "Owner Management authority is required", false, json!({}),
+        ),
         ("POST", "/v2/agent-management/project-presentation") => {
             handle_management_project_presentation(stream, request, context)
         }
@@ -1171,6 +1195,7 @@ fn handle_v2_request_with_repository(
             super::human_config::handle(stream, request)
         }
         ("GET", "/v2/host") => write_json_response(stream, 200, "OK", &super::host_info::host_resource()),
+        (_, super::project_workspace_root::PATH) => super::project_workspace_root::handle(stream, request),
         (_, super::profile_auto_pick::PATH) => super::profile_auto_pick::handle(stream, request),
         (_, path @ (super::browser_identities::DIRECTORY | super::browser_identities::DESKTOP
             | super::browser_identities::SYNC | super::browser_identities::MUTATIONS)) => {
@@ -1396,7 +1421,8 @@ fn handle_v2_request_with_repository(
             };
             match repository.page(query) {
                 Ok(mut page) => {
-                    page.events.retain(|event| super::user_layout_api::event_visible(event, &layout_doc_key));
+                    page.events.retain(|event| super::user_layout_api::event_visible(event, &layout_doc_key)
+                        && super::chat_bubbles::owner_event_visible(event));
                     write_json_response(stream, 200, "OK", &serde_json::to_value(page)?)
                 }
                 Err(error) => write_replay_error(stream, error),
@@ -1439,7 +1465,8 @@ fn handle_v2_request_with_repository(
                 subscription,
                 &query,
                 watch,
-                &mut |event| super::user_layout_api::event_visible(event, &layout_doc_key),
+                &mut |event| super::user_layout_api::event_visible(event, &layout_doc_key)
+                    && super::chat_bubbles::owner_event_visible(event),
                 &mut |_| true,
             )
         }
@@ -1719,7 +1746,8 @@ pub(super) fn agent_management_control_error_parts(
         AgentManagementError::CreatorPathsChanged(_) | AgentManagementError::Conflict(_) | AgentManagementError::ConflictDetail(_) | AgentManagementError::NameConflict(_) => {
             (409, "Conflict", false)
         }
-        AgentManagementError::PersistenceUnavailable => (503, "Service Unavailable", true),
+        AgentManagementError::PersistenceUnavailable
+        | AgentManagementError::ProjectMemberProbeFailed { .. } => (503, "Service Unavailable", true),
         AgentManagementError::HostBusy(_) => (503, "Service Unavailable", true),
         AgentManagementError::OwnerActionRequired(_)
         | AgentManagementError::InvalidStore
@@ -1734,6 +1762,8 @@ pub(super) fn agent_management_control_error_parts(
     let details = if matches!(error, AgentManagementError::HostBusy(_)) {
         use crate::asks::pause_admission::{ADMISSION_BUSY_RETRY_AFTER_MS, HOST_BUSY_REASON};
         json!({ "reason": HOST_BUSY_REASON, "retryAfterMs": ADMISSION_BUSY_RETRY_AFTER_MS })
+    } else if let AgentManagementError::ProjectMemberProbeFailed { probe, code, .. } = error {
+        json!({"probe": probe, "errorCode": code})
     } else if let AgentManagementError::CreatorPathsChanged(ref id) = error {
         json!({"cutexSessionId":id})
     } else if let AgentManagementError::NameConflict(ref error) = error {
@@ -1876,6 +1906,7 @@ fn handle_bootstrap(
             false,
             details,
         ),
+        Err(BootstrapBuildError::HistoryBusy) => write_native_history_busy(stream, None),
         Err(BootstrapBuildError::State(error)) => write_v2_error(
             stream,
             503,
@@ -2129,6 +2160,7 @@ fn handle_session_media(stream: &mut TcpStream, cutex_session_id: &str, sha: &st
 #[derive(Debug)]
 enum BootstrapBuildError {
     Native { message: String, details: Value },
+    HistoryBusy,
     State(anyhow::Error),
 }
 
@@ -2191,6 +2223,11 @@ fn build_bootstrap_resource_shaped(
                 &mut super::history::rpc_call(&mut forward_native),
             )
             .map_err(|error| match error {
+                super::history::HistoryCallError::Rpc(native)
+                    if native["code"] == super::history::HISTORY_READ_BUSY_CODE =>
+                {
+                    BootstrapBuildError::HistoryBusy
+                }
                 super::history::HistoryCallError::Rpc(native) => BootstrapBuildError::Native {
                     message: "thread/read returned a native error".to_string(),
                     details: json!({ "native": { "message": native } }),
@@ -2219,6 +2256,9 @@ fn build_bootstrap_resource_shaped(
                 details: json!({ "diagnostic": diagnostic }),
             })?;
             let mut native_response = native_response;
+            if native_response["error"]["code"] == super::history::HISTORY_READ_BUSY_CODE {
+                return Err(BootstrapBuildError::HistoryBusy);
+            }
             let Some(native_result) = native_response.get_mut("result").map(Value::take) else {
                 return Err(BootstrapBuildError::Native {
                     message: "thread/read returned a native error".to_string(),
@@ -2239,7 +2279,7 @@ fn build_bootstrap_resource_shaped(
         .unwrap_or(0);
     super::owner_images::annotate_history(cutex_session_id, &mut native).map_err(BootstrapBuildError::State)?;
     let bus_window = bounded_bus.then(|| super::agent_bus_state::history::Window::from_native(&native));
-    let collections = load_state(runtime_generation, bus_window.as_ref()).map_err(BootstrapBuildError::State)?;
+    let mut collections = load_state(runtime_generation, bus_window.as_ref()).map_err(BootstrapBuildError::State)?;
     let user_input_queue = required_bootstrap_array(&collections, "userInputQueue")
         .map_err(BootstrapBuildError::State)?;
     let pending_server_requests = required_bootstrap_array(&collections, "pendingServerRequests")
@@ -2286,6 +2326,13 @@ fn build_bootstrap_resource_shaped(
     }
     if let Some(admission) = collections.get("admission") {
         resource["cutexState"]["admission"] = admission.clone();
+    }
+    // The ledger reader supplies these together on success. Move its snapshot into the
+    // response so an ordinary open can render without another input/list round trip.
+    for field in ["ledgerEpoch", "stateRevision", "inputs", "delivery"] {
+        if let Some(value) = collections.get_mut(field) {
+            resource["cutexState"][field] = value.take();
+        }
     }
     if turn_limit.is_some() {
         // history-pages: the page of `native` (null while offline, where the
@@ -2742,6 +2789,9 @@ fn handle_native_request(
         );
     };
     let idempotency = request_idempotency_repository()?;
+    use crate::agent_bus::operation_notices::{Actor, ActorScope};
+    let _notice_actor = (root && crate::management::users::caller_is_owner())
+        .then(|| ActorScope::enter(Actor::Owner));
     handle_native_request_for_session(
         stream,
         request,
@@ -2971,7 +3021,21 @@ fn handle_native_request_for_session(
         }
     };
 
+    let notice_change = (native_request.method == "thread/settings/update"
+        && crate::agent_bus::operation_notices::Actor::current()
+            == Some(crate::agent_bus::operation_notices::Actor::Owner)
+        && native_request.native_message.pointer("/params/threadId").and_then(Value::as_str) == Some(bound_thread_id))
+        .then(|| native_settings_notice_change(session, &native_request.native_message["params"]))
+        .flatten();
     match forward_native_request(cutex_session_id, native_request.native_message) {
+        Ok(native_response)
+            if !super::request_idempotency::method_needs_idempotency(&native_request.method)
+                && native_response.pointer("/error/code").and_then(Value::as_i64)
+                    == Some(super::history::HISTORY_READ_BUSY_CODE) =>
+        {
+            idempotency.release_before_forward(&claim)?;
+            write_native_history_busy(stream, Some(&native_request.request_id))
+        }
         Ok(mut native_response) => {
             if let Err(error) = super::event_blobs::EventBlobStore::open_default()
                 .and_then(|store| store.externalize_media(cutex_session_id,&mut native_response)) {
@@ -2981,13 +3045,18 @@ fn handle_native_request_for_session(
                 return write_request_outcome_unknown(stream,&native_request.request_id,
                     json!({"resyncRequired":true,"diagnostic":format!("native response media could not be stored: {error:#}")}));
             }
+            let notice = notice_change.filter(|_| native_response.get("result").is_some()
+                && native_response.get("error").is_none()).and_then(|(change, summary)| {
+                management_member_operation_fact(cutex_session_id, &native_request.request_id, change)
+                    .map(|fact| fact.with_settings(summary))
+            });
             let response = json!({
                 "contractVersion": 2,
                 "requestId": native_request.request_id,
                 "cutexSessionId": cutex_session_id,
                 "native": { "message": native_response },
             });
-            if let Err(error) = idempotency.complete(&claim, 200, "OK", response.clone()) {
+            if let Err(error) = idempotency.complete_with_notice(&claim, 200, "OK", response.clone(), notice.as_ref()) {
                 return write_v2_request_error(
                     stream,
                     503,
@@ -3122,6 +3191,7 @@ fn handle_control_diagnostics(stream: &mut TcpStream, request: &SimpleHttpReques
     let mut body = json!({"contractVersion":2,
         "scope":"management_process", "timing":super::control_timing::snapshot(),
         "asksStoreLocks":crate::asks::store::diagnostics::snapshot(),
+        "deprecatedToolAliases":crate::agent_bus::deprecated_tools::diagnostics(),
         "capacity":super::control_capacity::snapshot(),
         "memoryPressure":super::memory_pressure::status(),
         "queues":{"repository":super::repository::queue_diagnostics(),
@@ -3265,6 +3335,25 @@ fn handle_cutex_request(
             false,
             json!({ "cutexSessionId": cutex_session_id }),
         );
+    }
+    if owner_caller && cutex_request.method == "cutex/runtime/online" {
+        // The online callback runs under the request's session reservation.
+        // Warm the PA lifecycle read here so it can use its normal wait
+        // budget before that reservation starts. Launch checks again.
+        use crate::store::sqlite_contention::{describe, runtime_phase};
+        let started = Instant::now();
+        if let Err(error) = runtime_phase(
+            crate::personal_assistants::lifecycle::preflight_runtime_start(cutex_session_id),
+            "pa_preflight", started,
+        ) {
+            let diagnostic = describe(&error);
+            if let Some(diagnostic) = &diagnostic {
+                eprintln!("cutex runtime online: {diagnostic}");
+            }
+            return write_v2_request_error(stream, 500, "Internal Server Error", Some(&cutex_request.request_id),
+                "runtime_mutation_failed", &format!("{error:#}"), true,
+                diagnostic.map_or_else(|| json!({}), |value| json!({"sqliteContention": value})));
+        }
     }
     // Start the lock clock after pure validation, so the legacy lock-wait
     // field does not accidentally include JSON parsing or permission checks.
@@ -3435,6 +3524,10 @@ fn handle_cutex_request(
     // Safety cancellation preflight uses try-locks and latches retry disabled on
     // failure. The original dispatcher below keeps its native concurrency guard;
     // errors still converge through normal operation/idempotency settlement.
+    let _member_settings_notice = crate::agent_bus::operation_notices::MemberSettingsScope::enter(
+        owner_caller && matches!(cutex_request.method.as_str(),
+            "cutex/session/defaults/update" | "cutex/session/profile/set" | "cutex/session/profile/clear"),
+    );
     let operation = super::model_overload_retry::dispatch_after_cancel_with_reservation(cutex_session_id, &cutex_request.method, trace.request_guard.as_ref(), || { if cutex_request.method == "cutex/runtime/online" {
         dispatch_owner_runtime_online(
             event_repository,
@@ -3633,6 +3726,7 @@ fn handle_cutex_request(
     }
     match operation {
         Ok(result) => {
+            let notice = management_operation_notice(owner_caller, cutex_session_id, &session, &cutex_request, Some(&result), None);
             let response = json!({
                 "contractVersion": 2,
                 "requestId": cutex_request.request_id,
@@ -3642,7 +3736,7 @@ fn handle_cutex_request(
                     "result": result,
                 }
             });
-            if let Err(error) = idempotency.complete(&claim, 200, "OK", response.clone()) {
+            if let Err(error) = idempotency.complete_with_notice(&claim, 200, "OK", response.clone(), notice.as_ref()) {
                 return write_post_cutex_operation_outcome_unknown_traced(
                     stream,
                     idempotency,
@@ -3656,7 +3750,9 @@ fn handle_cutex_request(
             trace.advance(SubmitStage::ResponseWrite);
             trace.finish_response(write_json_response(stream, 200, "OK", &response))
         }
-        Err(error) => write_cutex_operation_error_traced(
+        Err(error) => {
+            let notice = management_operation_notice(owner_caller, cutex_session_id, &session, &cutex_request, None, Some(&error));
+            write_cutex_operation_error_traced(
             stream,
             idempotency,
             &claim,
@@ -3664,8 +3760,107 @@ fn handle_cutex_request(
             error,
             Some(&mut trace),
             Some(&cutex_request.params),
-        ),
+            notice.as_ref(),
+        ) },
     }
+}
+
+fn native_settings_notice_change(session: &Value, patch: &Value) -> Option<(
+    crate::agent_bus::operation_notices::Change,
+    crate::agent_bus::operation_notices::SettingsSummary,
+)> {
+    use crate::agent_bus::operation_notices::{Change, Setting, SettingsSummary};
+    if session.pointer("/runtime/threadSettingsComplete")?.as_bool() != Some(true) { return None; }
+    let before = session.pointer("/runtime/threadSettings")?;
+    let changed = |key: &str| patch.get(key)
+        .is_some_and(|next| (key == "serviceTier" || !next.is_null()) && Some(next) != before.get(key));
+    let named_permissions_changed = patch.get("permissions").and_then(Value::as_str)
+        .is_some_and(|name| before.pointer("/activePermissionProfile/id").and_then(Value::as_str) != Some(name));
+    let permissions = named_permissions_changed || ["approvalPolicy", "approvalsReviewer", "sandboxPolicy"].into_iter().any(changed);
+    let settings = ["model", "effort", "serviceTier"].into_iter().any(changed);
+    let change = match (permissions, settings) {
+        (true, true) => Change::LivePermissionsAndSettings,
+        (true, false) => Change::PermissionsChanged,
+        (false, true) => Change::LiveSettings,
+        (false, false) => return None,
+    };
+    let mut summary = SettingsSummary::default();
+    for (key, field) in [
+        ("model", Setting::Model),
+        ("effort", Setting::Effort),
+        ("approvalsReviewer", Setting::ApprovalsReviewer),
+    ] {
+        if changed(key) {
+            summary.change(field, before[key].as_str(), patch[key].as_str());
+        }
+    }
+    if changed("serviceTier") {
+        fn tier(value: &Value) -> Option<&str> {
+            value.as_str().or_else(|| value.is_null().then_some("default"))
+        }
+        summary.tier(before.get("serviceTier").and_then(tier), tier(&patch["serviceTier"]));
+    }
+    if changed("approvalPolicy") {
+        fn class(value: &Value) -> Option<&str> {
+            value.as_str().or_else(|| value.get("granular").map(|_| "granular"))
+        }
+        summary.change(Setting::ApprovalPolicy, class(&before["approvalPolicy"]), class(&patch["approvalPolicy"]));
+    }
+    if changed("sandboxPolicy") {
+        summary.change(Setting::Sandbox, before.pointer("/sandboxPolicy/type").and_then(Value::as_str),
+            patch.pointer("/sandboxPolicy/type").and_then(Value::as_str));
+    }
+    if named_permissions_changed {
+        summary.change(Setting::Permissions, before.pointer("/activePermissionProfile/id").and_then(Value::as_str),
+            patch["permissions"].as_str());
+    }
+    Some((change, summary))
+}
+
+fn owner_runtime_maintenance(owner_caller: bool, method: &str, reason: Option<&str>) -> bool {
+    use crate::agent_bus::operation_notices::UPGRADE_MAINTENANCE_REASON;
+    // Older desktops perform the Claude portion of a package upgrade through
+    // owner session actions. Keep their runtime audit events and receipts.
+    owner_caller && matches!((method, reason),
+        ("cutex/runtime/online" | "cutex/runtime/offline",
+            Some(UPGRADE_MAINTENANCE_REASON | "desktop runtime package run"))
+        | ("cutex/runtime/online", Some("desktop runtime package run rollback")))
+}
+
+fn management_operation_notice(owner_caller: bool, session_id: &str, before: &Value, request: &ValidatedCutexRequest,
+    result: Option<&Value>, error: Option<&super::user_input::UserInputExecutionError>,
+) -> Option<crate::agent_bus::operation_notices::Fact> {
+    let change = operation_notice_runtime_change(owner_caller, before, request, result, error)?;
+    management_member_operation_fact(session_id, &request.request_id, change)
+}
+
+fn operation_notice_runtime_change(owner_caller: bool, before: &Value, request: &ValidatedCutexRequest,
+    result: Option<&Value>, error: Option<&super::user_input::UserInputExecutionError>,
+) -> Option<crate::agent_bus::operation_notices::Change> {
+    use crate::agent_bus::operation_notices::Change;
+    let method = request.method.as_str();
+    let reason = request.params.get("reason").and_then(Value::as_str);
+    if !owner_caller || owner_runtime_maintenance(owner_caller, method, reason) {
+        return None;
+    }
+    let old_status = before.pointer("/runtime/status").and_then(Value::as_str);
+    match (method, result, error) {
+        ("cutex/runtime/online", Some(result), _) if result["status"] == "online" && old_status != Some("online") => Some(Change::Online),
+        ("cutex/runtime/offline", Some(result), _) if result["status"] == "offline" && old_status == Some("online") => Some(Change::Offline),
+        ("cutex/runtime/online", _, Some(error)) if !error.outcome_unknown && matches!(error.code.as_str(), "runtime_start_failed" | "runtime_unreachable") => Some(Change::OnlineFailed),
+        _ => None,
+    }
+}
+
+pub(super) fn management_member_operation_fact(session_id: &str, request_id: &str, change: crate::agent_bus::operation_notices::Change)
+    -> Option<crate::agent_bus::operation_notices::Fact> {
+    use crate::agent_bus::operation_notices::{Actor, Fact};
+    let row = crate::session::store::shared_session_row(session_id).ok().flatten()?;
+    if !row.agent_enabled { return None; }
+    let roster = crate::agent_management::archive_authority_snapshot_shared().ok()?;
+    let project = crate::memory::project_for_session(&roster, &row.cutex_session_id).map(|project| project.as_str().to_owned());
+    Some(Fact::member(format!("management:{}:{request_id}", row.cutex_session_id), chrono::Utc::now().timestamp(),
+        Some(row.durable_revision()), Actor::Owner, change, row.cutex_session_id.clone(), project))
 }
 
 /// A `cutex/userInput/submit` result that put an owner message into the
@@ -3738,7 +3933,7 @@ fn write_cutex_operation_error(
     request_id: &str,
     error: super::user_input::UserInputExecutionError,
 ) -> anyhow::Result<()> {
-    write_cutex_operation_error_traced(stream, idempotency, claim, request_id, error, None, None)
+    write_cutex_operation_error_traced(stream, idempotency, claim, request_id, error, None, None, None)
 }
 
 fn write_cutex_operation_error_traced(
@@ -3749,6 +3944,7 @@ fn write_cutex_operation_error_traced(
     error: super::user_input::UserInputExecutionError,
     mut trace: Option<&mut SlowSubmitTrace>,
     correlation: Option<&Value>,
+    notice: Option<&crate::agent_bus::operation_notices::Fact>,
 ) -> anyhow::Result<()> {
     let diagnostic = super::request_idempotency::UnknownDiagnostic::new(&error.code, &error.stage)
         .with_correlation(&error.details)
@@ -3760,7 +3956,7 @@ fn write_cutex_operation_error_traced(
         "resourceNotFound" | "grantNotFound" => 404,
         "staleRevision" | "actionConflict" | "grantRevoked" | "grantExpired" | "featureUnsupported"
         | "preparationExpired" | "dispatchInterrupted" => 409,
-        "peerUnavailable" | "receiptPending" | "persistenceUnavailable" => 503,
+        "peerUnavailable" | "peerStoreUnavailable" | "receiptPending" | "persistenceUnavailable" => 503,
             _ => cutex_operation_error_status(&error.code, false),
         }
     } else {
@@ -3813,7 +4009,7 @@ fn write_cutex_operation_error_traced(
         // (not replay this transient answer).
         idempotency.release_before_forward(claim)?;
     } else {
-        idempotency.complete(claim, status, reason, body.clone())?;
+        idempotency.complete_with_notice(claim, status, reason, body.clone(), notice)?;
     }
     if let Some(trace) = trace.as_mut() {
         trace.status = status;
@@ -4325,7 +4521,12 @@ pub(super) fn dispatch_runtime_mutation(
     // synchronously and prevent another offline reader from spawning until
     // the runtime mutation (including its failure path) has completed.
     let _offline_reader_fence = online.then(|| super::history::fence_offline_reader(cutex_session_id));
-    let result = match mutate_session(cutex_session_id, &request.method, mutation_params) {
+    // The outer HTTP action owns its notice. A reviewed stock launch inside
+    // this callback still writes its ordinary runtime receipt.
+    let result = match {
+        let _notice = crate::agent_bus::operation_notices::SuppressStockRuntimeNotice::enter();
+        mutate_session(cutex_session_id, &request.method, mutation_params)
+    } {
         Ok(result) => result,
         Err(error) => {
             let mut failed_params = runtime_event_params(
@@ -5154,7 +5355,7 @@ pub(super) fn dispatch_user_input_submit(
     .map_err(persistence_user_input_error)?;
     super::input_ledger_owner::route_accepted(cutex_session_id, &params);
     let owner_image_source=super::owner_images::stage_owner_input(cutex_session_id,&params).map_err(persistence_user_input_error)?;
-    user_input_repository().and_then(|repository| repository.register_identity_and_images(
+    let registration = user_input_repository().and_then(|repository| repository.register_identity_and_images(
         cutex_session_id,&params,owner_image_source,||{
             crate::personal_assistants::owner_instruction::record_ingress(
             &crate::management::control_plane::HumanManagementPrincipal::authenticated(),
@@ -5163,12 +5364,17 @@ pub(super) fn dispatch_user_input_submit(
     )).map_err(persistence_user_input_error)?;
     let claude_backend = session.pointer("/runtime/backend").and_then(Value::as_str) == Some("claude_subscription");
     super::mention_grants::before_invocation(cutex_session_id,&params.client_user_message_id,&request.request_id)?;
-    let execution = super::owner_held::with_allow_held(allow_held, claude_backend, || handle_user_input(UserInputSubmitCommand {
+    let command = UserInputSubmitCommand {
         management_request_id: request.request_id.clone(),
         cutex_session_id: cutex_session_id.to_string(),
         thread_id: thread_id.clone(),
         params: params.clone(),
-    }));
+    };
+    let execution = super::owner_held::with_allow_held(allow_held, claude_backend, || {
+        super::user_input::with_owner_submit_registration(
+            registration == super::user_input::ClientIdentityDecision::New, command, handle_user_input,
+        )
+    });
     publish_submit_outcome(event_repository, cutex_session_id, &thread_id, &request.request_id, &params, claude_backend, execution)
 }
 
@@ -6279,6 +6485,19 @@ pub(crate) fn write_v2_error(
     )
 }
 
+fn write_native_history_busy(stream: &mut TcpStream, request_id: Option<&str>) -> anyhow::Result<()> {
+    write_v2_request_error(
+        stream,
+        503,
+        "Service Unavailable",
+        request_id,
+        "heavy_read_capacity_exceeded",
+        "native history reads are busy",
+        true,
+        json!({ "retryAfterMs": 250 }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_v2_request_error(
     stream: &mut TcpStream,
@@ -6667,6 +6886,51 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn operation_notice_native_patch_reports_fast_and_safe_permission_classes() {
+        use crate::agent_bus::operation_notices::Change;
+        let before = json!({"runtime": {"threadSettingsComplete": true, "threadSettings": {
+            "serviceTier": null, "sandboxPolicy": {"type":"workspaceWrite","writableRoots":["/private/root"]},
+            "model": "gpt-6.2-sol"
+        }}});
+        let patch = json!({"serviceTier":"priority", "sandboxPolicy":{"type":"readOnly","path":"D:/private"},
+            "effort":"xhigh", "secret":"sk-fixture"});
+        let (change, summary) = native_settings_notice_change(&before, &patch).unwrap();
+        assert_eq!(change, Change::LivePermissionsAndSettings);
+        assert_eq!(serde_json::to_value(summary).unwrap(), json!([
+            {"field":"effort","after":"xhigh"},
+            {"field":"fast","before":"off","after":"on"},
+            {"field":"sandbox","before":"workspaceWrite","after":"readOnly"}
+        ]));
+        assert!(native_settings_notice_change(&before, &json!({"model":"gpt-6.2-sol"})).is_none());
+    }
+
+    #[test]
+    fn bootstrap_returns_only_the_ledger_fields_supplied_by_the_state_loader() {
+        let root = std::env::temp_dir().join(format!("ledger-bootstrap-{}", uuid::Uuid::new_v4()));
+        let repository = EventRepository::open(&root, "test-host").unwrap();
+        let session = json!({"cutexSessionId":"recipient", "hostId":"test-host",
+            "runtime":{"status":"offline","runtimeGeneration":7,"appServerConnected":false}});
+        for ledger in [
+            json!({}),
+            json!({"ledgerEpoch":"epoch", "stateRevision":0, "inputs":[]}),
+            json!({"ledgerEpoch":"epoch", "stateRevision":8, "inputs":[{"inputId":"one","rev":8}],
+                "delivery":{"state":"idle"}}),
+        ] {
+            let body = build_bootstrap_resource_shaped(&session, repository.checkpoint().unwrap(),
+                Some(30), true, None, |_| panic!("offline must not call a runtime"), |_, _| {
+                    let mut state = json!({"userInputQueue":[], "pendingServerRequests":[], "agentBusMessages":[]});
+                    state.as_object_mut().unwrap().extend(ledger.as_object().unwrap().clone());
+                    Ok(state)
+                }).unwrap();
+            for field in ["ledgerEpoch", "stateRevision", "inputs", "delivery"] {
+                assert_eq!(body["cutexState"].get(field), ledger.get(field), "{field}");
+            }
+        }
+        drop(repository);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn bounded_bus_bootstrap_loader_is_opt_in_and_metadata_is_additive() {
@@ -7224,13 +7488,13 @@ mod tests {
         }
         assert!(value["queues"]["repository"]["available"].is_boolean());
         assert!(value["queues"]["nativeEvents"]["outstandingEvents"].is_number());
+        assert!(value["deprecatedToolAliases"]["available"].is_boolean());
         request.method = "POST".into();
         let rejected = capture_http_response(|stream| handle_control_diagnostics(stream, &request, Some("test-root")));
         assert!(rejected.starts_with("HTTP/1.1 405"));
     }
 
-    /// r274 (054 S25): `inputLedger` only while the switch is on; off, the
-    /// top-level keys are exactly r273.1's.
+    /// The switch adds input-ledger diagnostics to the standard control fields.
     #[test]
     fn control_diagnostics_input_ledger_field_follows_the_switch() {
         use super::super::input_ledger::pin_enabled;
@@ -7243,7 +7507,7 @@ mod tests {
         let off = read(&request);
         let mut keys: Vec<&str> = off.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["asksStoreLocks", "capacity", "contractVersion", "memoryPressure", "queues", "scope", "timing"]);
+        assert_eq!(keys, ["asksStoreLocks", "capacity", "contractVersion", "deprecatedToolAliases", "memoryPressure", "queues", "scope", "timing"]);
         pin.set(Some(true));
         let on = read(&request);
         drop(pin);
@@ -8385,6 +8649,52 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_history_overload_returns_retryable_service_unavailable() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn forward(_: &str, message: Value) -> Result<Value, ManagementNativeForwardError> {
+            assert_eq!(message["method"], "thread/read");
+            assert_eq!(message["params"]["includeTurns"], true);
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(json!({"id":message["id"], "error":{
+                    "code": super::super::history::HISTORY_READ_BUSY_CODE, "message":"native history reads are busy"
+                }}));
+            }
+            Ok(json!({"id":message["id"], "result":{"thread":{"id":"thread-1"}}}))
+        }
+        let root = std::env::temp_dir().join(format!("forward-history-{}", uuid::Uuid::new_v4()));
+        let store = RequestIdempotencyRepository::open(&root, "test".into()).unwrap();
+        let session = json!({"native":{"threadId":"thread-1"},"runtime":{"appServerConnected":true}});
+        let request = SimpleHttpRequest {
+            method: "POST".into(),
+            path: "/v2/sessions/cutex.forward-history/app-server/requests".into(),
+            headers: HashMap::new(),
+            body: serde_json::to_vec(&json!({
+                "requestId": "history-read", "native":{"message":{
+                    "id":"history-rpc","method":"thread/read",
+                    "params":{"threadId":"thread-1","includeTurns":true}
+                }}
+            })).unwrap(),
+        };
+        let handle = || capture_http_response(|stream| {
+            handle_native_request_for_session(stream, &request, forward, "cutex.forward-history", &session, &store)
+        });
+        let response = handle();
+        assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"), "{response}");
+        let body = response_json(&response);
+        assert_eq!(body["requestId"], "history-read");
+        assert_eq!(body["error"]["code"], "heavy_read_capacity_exceeded");
+        assert_eq!(body["error"]["retryable"], true);
+        assert_eq!(body["error"]["details"]["retryAfterMs"], 250);
+        assert!(body.get("native").is_none());
+        let retry = handle();
+        assert!(retry.starts_with("HTTP/1.1 200 OK"), "{retry}");
+        assert_eq!(response_json(&retry)["native"]["message"]["result"]["thread"]["id"], "thread-1");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn idle_native_interrupt_reply_is_settled_and_replayed_without_reforwarding() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         fn forward(_: &str, message: Value) -> Result<Value, ManagementNativeForwardError> {
@@ -8876,6 +9186,50 @@ mod tests {
         assert!(failed.is_err());
         assert!(marked(&id), "a failed start leaves the agent owner-stopped");
         std::fs::remove_dir_all(root).expect("remove event repository");
+    }
+
+    #[test]
+    fn runtime_upgrade_restarts_suppress_only_authenticated_owner_notices() {
+        use crate::agent_bus::operation_notices::{Change, UPGRADE_MAINTENANCE_REASON};
+
+        let offline = "cutex/runtime/offline";
+        let online = "cutex/runtime/online";
+        let upgrading = "desktop runtime package run";
+        let rollback = "desktop runtime package run rollback";
+        let before_online = json!({"runtime":{"status":"online"}});
+        let before_offline = json!({"runtime":{"status":"offline"}});
+        let online_result = json!({"status":"online"});
+        let offline_result = json!({"status":"offline"});
+        let request = |method: &str, reason: &str| ValidatedCutexRequest {
+            request_id: "runtime-notice-fixture".into(),
+            method: method.into(),
+            params: json!({"reason":reason}),
+        };
+        for reason in [upgrading, UPGRADE_MAINTENANCE_REASON] {
+            for method in [online, offline] {
+                assert!(owner_runtime_maintenance(true, method, Some(reason)));
+                assert!(!owner_runtime_maintenance(false, method, Some(reason)));
+            }
+            assert_eq!(operation_notice_runtime_change(true, &before_online,
+                &request(offline, reason), Some(&offline_result), None), None);
+        }
+        for reason in [upgrading, rollback, UPGRADE_MAINTENANCE_REASON] {
+            assert_eq!(operation_notice_runtime_change(true, &before_offline,
+                &request(online, reason), Some(&online_result), None), None);
+        }
+        let failed = super::super::user_input::UserInputExecutionError {
+            stage: "runtime".into(), code: "runtime_start_failed".into(),
+            message: "fixture".into(), retryable: false, details: json!({}), outcome_unknown: false,
+        };
+        assert_eq!(operation_notice_runtime_change(true, &before_offline,
+            &request(online, rollback), None, Some(&failed)), None);
+        assert_eq!(operation_notice_runtime_change(true, &before_offline,
+            &request(online, "owner start"), None, Some(&failed)), Some(Change::OnlineFailed));
+        assert_eq!(operation_notice_runtime_change(true, &before_offline,
+            &request(online, "desktop runtime package runner"), Some(&online_result), None), Some(Change::Online));
+        assert_eq!(operation_notice_runtime_change(true, &before_online,
+            &request(offline, rollback), Some(&offline_result), None), Some(Change::Offline));
+        assert!(!owner_runtime_maintenance(false, online, Some(rollback)));
     }
 
     #[test]

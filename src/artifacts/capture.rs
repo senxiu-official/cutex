@@ -809,7 +809,7 @@ mod tests {
             path: "handoff/h.md".into(),
             base: Some(root.clone()),
             roots: vec![root.clone()],
-            pa_workspace: None,
+            private_workspaces: Vec::new(),
             name_bases: vec![root.clone()],
             name: None,
             kind: None,

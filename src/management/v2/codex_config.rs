@@ -20,6 +20,7 @@
 //! codexHome, error: { code, message, data } }`.
 //! Cutex failures use the usual v2 error envelope (400/403/405/502/503/504).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
@@ -650,7 +651,7 @@ fn wait_for_setup_completed(endpoint: &mut dyn CatalogEndpoint, wait: Duration) 
 
 pub fn spawn_reaper(host: Arc<CodexConfigHost>, generation: u64) {
     std::thread::spawn(move || loop {
-        std::thread::sleep(REAPER_INTERVAL);
+        checked_operation!(RetrySleep, std::thread::sleep(REAPER_INTERVAL));
         if !host.reap(generation, Instant::now()) {
             break;
         }

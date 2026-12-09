@@ -7,9 +7,9 @@ use crate::{
     session::{
         model::{
             CutexSessionArchiveState, CutexSessionQuickActionMode, CutexSessionRecord,
-            CutexSessionRuntimeBackend, CutexSessionStore,
+            CutexSessionRuntimeBackend,
         },
-        store::{save_locked_session_store, with_locked_session_store},
+        store::{FormalNameReceipts, SessionRows, with_locked_session_rows},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -298,14 +298,25 @@ pub(super) fn candidate(
     key: &str,
     record: &CutexSessionRecord,
 ) -> Result<DurableAgentCandidate, AgentManagementError> {
+    candidate_with_owner(state, key, record, |thread, id| {
+        state.agents.values().any(|other| {
+            &other.cutex_session_id != id && other.native_session_id.as_str() == thread
+        })
+    })
+}
+
+fn candidate_with_owner(
+    state: &AgentManagementSnapshot,
+    key: &str,
+    record: &CutexSessionRecord,
+    owned_by_other: impl FnOnce(&str, &CutexSessionId) -> bool,
+) -> Result<DurableAgentCandidate, AgentManagementError> {
     let id = CutexSessionId::new(key.to_string()).ok();
     let agent = id.as_ref().and_then(|id| state.agents.get(id));
     let rejection = if id.is_none() {
         Some("malformed_durable_id".to_string())
-    } else if state.agents.values().any(|other| {
-        Some(&other.cutex_session_id) != id.as_ref()
-            && record.app_server_thread_id() == Some(other.native_session_id.as_str())
-    }) {
+    } else if record.app_server_thread_id().zip(id.as_ref())
+        .is_some_and(|(thread, id)| owned_by_other(thread, id)) {
         Some("native_session_already_owned_by_other_durable_agent".to_string())
     } else if agent.is_some_and(|a| a.retired_at.is_some()) {
         Some("roster_agent_retired".to_string())
@@ -337,53 +348,119 @@ pub(super) fn candidate(
     })
 }
 
+/// A duplicate native identity could be introduced by any session writer.
+/// The writer fence may consume this evidence only at the scanned revision.
+pub(super) struct NativeIdentityEvidence {
+    pub(super) revision: u64,
+    pub(super) ambiguous: bool,
+}
+
+pub(super) const SESSION_DIRECTORY_CHANGED: &str = "durable_candidate_directory_changed";
+pub(super) const DIRECTORY_SCAN_ATTEMPTS: usize = 3;
+
+pub(super) fn scan_native_identity(path: &Path, id: &str) -> anyhow::Result<NativeIdentityEvidence> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::StoreScan);
+    crate::session::store::with_cutex_session_store_at(path, |sessions| NativeIdentityEvidence {
+        revision: sessions.store_revision.get(),
+        ambiguous: sessions.sessions.get(id).is_some_and(|record| {
+            sessions.sessions.iter().any(|(key, other)| {
+                key != id && other.app_server_thread_id() == record.app_server_thread_id()
+            })
+        }),
+    })
+}
+
 impl AgentManagementProvider {
     pub fn durable_agent_candidates(
         &self,
         _principal: &HumanManagementPrincipal,
         session_path: &Path,
     ) -> Result<Vec<DurableAgentCandidate>, AgentManagementError> {
-        let _execution = super::provider::provider_execution_lock()
-            .lock()
-            .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
-        let _mutation = self.store().lock_mutations()?;
-        with_locked_session_store(session_path, |sessions| {
-            let state = self.store().snapshot()?;
-            let mut rows = sessions
-                .sessions
-                .iter()
-                .map(|(key, record)| candidate(&state, key, record))
-                .collect::<Result<Vec<_>, _>>()?;
-            for row in &mut rows {
-                let record = &sessions.sessions[&row.raw_store_key];
-                if record.app_server_thread_id().is_some()
-                    && sessions.sessions.iter().any(|(key, other)| {
-                        key != &row.raw_store_key
-                            && other.app_server_thread_id() == record.app_server_thread_id()
-                    })
-                {
-                    row.rejection = Some("ambiguous_durable_native_identity".into());
-                }
+        self.durable_candidates_with(session_path, || {})
+    }
+
+    fn durable_candidates_with(
+        &self,
+        session_path: &Path,
+        after_snapshot: impl FnOnce(),
+    ) -> Result<Vec<DurableAgentCandidate>, AgentManagementError> {
+        crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::StoreScan);
+        let state = self.store().snapshot_shared()?;
+        let sessions = crate::session::store::select_session_rows_at(session_path, |_| true)
+            .map_err(import_error)?;
+        // A stable roster revision brackets the committed session snapshot.
+        // The import itself rechecks both stores before admitting effects.
+        if self.store().snapshot_shared()?.store_revision != state.store_revision {
+            return Err(conflict("durable_candidate_directory_changed"));
+        }
+        after_snapshot();
+
+        let mut native_counts = BTreeMap::new();
+        for thread in sessions.iter().filter_map(|(_, record)| record.app_server_thread_id()) {
+            *native_counts.entry(thread).or_insert(0_usize) += 1;
+        }
+        let mut owners: BTreeMap<_, std::collections::BTreeSet<_>> = BTreeMap::new();
+        for agent in state.agents.values() {
+            owners.entry(agent.native_session_id.as_str()).or_default().insert(&agent.cutex_session_id);
+        }
+        let mut rows = Vec::with_capacity(sessions.len());
+        for (key, record) in &sessions {
+            let mut row = candidate_with_owner(&state, key, record, |thread, id| {
+                owners.get(thread).is_some_and(|ids| ids.len() > 1 || !ids.contains(id))
+            })?;
+            if record.app_server_thread_id().is_some_and(|thread| native_counts[thread] > 1) {
+                row.rejection = Some("ambiguous_durable_native_identity".into());
             }
-            rows.sort_by(|a, b| a.raw_store_key.cmp(&b.raw_store_key));
-            Ok(rows)
-        })
-        .map_err(import_error)
+            rows.push(row);
+        }
+        rows.sort_by(|a, b| a.raw_store_key.cmp(&b.raw_store_key));
+        Ok(rows)
     }
 
     pub fn import_durable_agent(
         &self,
-        _principal: &HumanManagementPrincipal,
+        principal: &HumanManagementPrincipal,
         session_path: &Path,
         request: &DurableImportRequest,
     ) -> Result<DurableImportReceipt, AgentManagementError> {
+        self.import_durable_agent_with(principal, session_path, request, || {})
+    }
+
+    fn import_durable_agent_with(
+        &self,
+        principal: &HumanManagementPrincipal,
+        session_path: &Path,
+        request: &DurableImportRequest,
+        mut after_scan: impl FnMut(),
+    ) -> Result<DurableImportReceipt, AgentManagementError> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared().map_err(|_| AgentManagementError::PersistenceUnavailable)?;
         validate_request(request)?;
-        let _execution = super::provider::provider_execution_lock()
-            .lock()
-            .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
-        let _mutation = self.store().lock_mutations()?;
-        self.import_durable_agent_locked(_principal, session_path, request)
+        let state = self.store().snapshot_shared()?;
+        if let Some(receipt) = state.durable_import_actions.get(&request.action_id) {
+            if receipt.request_sha256 != super::store::request_sha256(request)? {
+                return Err(conflict("action_id_payload_conflict"));
+            }
+            if receipt.complete {
+                return Ok(receipt.clone());
+            }
+        }
+        drop(state);
+        let id = request.candidate.cutex_session_id.as_ref().ok_or(conflict("malformed_durable_id"))?;
+        for attempt in 1..=DIRECTORY_SCAN_ATTEMPTS {
+            let evidence = scan_native_identity(session_path, id.as_str()).map_err(import_error)?;
+            after_scan();
+            let _execution = super::provider::provider_execution_lock()
+                .lock()
+                .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
+            let _mutation = self.store().lock_mutations()?;
+            let result = self.import_durable_agent_locked(principal, session_path, request, &evidence);
+            if !matches!(result, Err(AgentManagementError::Conflict(SESSION_DIRECTORY_CHANGED)))
+                || attempt == DIRECTORY_SCAN_ATTEMPTS
+            {
+                return result;
+            }
+        }
+        unreachable!("at least one directory scan")
     }
 
     /// Caller retains the provider execution/authority locks (and, for promotion,
@@ -393,6 +470,7 @@ impl AgentManagementProvider {
         _principal: &HumanManagementPrincipal,
         session_path: &Path,
         request: &DurableImportRequest,
+        evidence: &NativeIdentityEvidence,
     ) -> Result<DurableImportReceipt, AgentManagementError> {
         validate_request(request)?;
         let digest = super::store::request_sha256(request)?;
@@ -432,8 +510,11 @@ impl AgentManagementProvider {
                     committed_at: super::now(),
                 }
             };
-        let outcome = with_locked_session_store(session_path, |sessions| {
-            self.import_locked(session_path, sessions, request, &mut receipt)
+        let outcome = with_locked_session_rows(session_path, |rows| {
+            if rows.revision() != evidence.revision {
+                return Err(conflict(SESSION_DIRECTORY_CHANGED).into());
+            }
+            self.import_locked(rows, request, &mut receipt, evidence)
                 .map_err(anyhow::Error::new)
         });
         match outcome {
@@ -442,6 +523,9 @@ impl AgentManagementProvider {
                 receipt.error = None;
             }
             Err(error) => {
+                if matches!(error.downcast_ref::<AgentManagementError>(), Some(AgentManagementError::Conflict(SESSION_DIRECTORY_CHANGED))) {
+                    return Err(conflict(SESSION_DIRECTORY_CHANGED));
+                }
                 // If no journal exists no effect was admitted; do not reserve an action.
                 if !self
                     .store()
@@ -481,10 +565,10 @@ impl AgentManagementProvider {
 
     fn import_locked(
         &self,
-        session_path: &Path,
-        sessions: &mut CutexSessionStore,
+        rows: &mut SessionRows<'_>,
         request: &DurableImportRequest,
         receipt: &mut DurableImportReceipt,
+        evidence: &NativeIdentityEvidence,
     ) -> Result<(), AgentManagementError> {
         let id = request
             .candidate
@@ -496,13 +580,10 @@ impl AgentManagementProvider {
         {
             return Err(conflict("malformed_durable_id"));
         }
-        let record = sessions
-            .sessions
-            .get(id.as_str())
+        let record = rows
+            .session(id.as_str())
             .ok_or(conflict("durable_agent_disappeared"))?;
-        if sessions.sessions.iter().any(|(key, other)| {
-            key != id.as_str() && other.app_server_thread_id() == record.app_server_thread_id()
-        }) {
+        if evidence.ambiguous {
             return Err(conflict("ambiguous_durable_native_identity"));
         }
         eligibility(id.as_str(), record)?;
@@ -539,9 +620,8 @@ impl AgentManagementProvider {
                 && record.formal_agent_name.as_deref()
                     == Some(request.confirmed_formal_name.as_str())
             {
-                let naming = sessions
-                    .formal_name_receipts
-                    .get(request.action_id.as_str())
+                let naming = rows
+                    .receipt::<FormalNameReceipts>(request.action_id.as_str())
                     .ok_or(conflict("formal_name_changed_by_other_action"))?;
                 if naming.request_sha256 != receipt.request_sha256
                     || naming.cutex_session_id != id.as_str()
@@ -568,9 +648,8 @@ impl AgentManagementProvider {
         if record.formal_agent_name.is_none() && !request.candidate.in_roster {
             #[cfg(test)]
             test_interrupt("before_name")?;
-            let record = sessions
-                .sessions
-                .get_mut(id.as_str())
+            let record = rows
+                .session_mut(id.as_str())
                 .expect("checked record");
             record.formal_agent_name = Some(request.confirmed_formal_name.clone());
             record
@@ -578,25 +657,23 @@ impl AgentManagementProvider {
                 .map_err(|_| conflict("durable_revision_overflow"))?;
             let previous_updated_at = record.updated_at.clone();
             record.updated_at = chrono::Utc::now().to_rfc3339();
-            sessions.formal_name_receipts.insert(
-                request.action_id.as_str().to_string(),
-                crate::session::model::FormalAgentNameReceipt {
-                    request_sha256: receipt.request_sha256.clone(),
-                    cutex_session_id: id.as_str().to_string(),
-                    name: request.confirmed_formal_name.clone(),
-                    previous_revision: request.candidate.durable_revision,
-                    revision: record.revision,
-                    previous_updated_at,
-                    updated_at: record.updated_at.clone(),
-                },
-            );
-            save_locked_session_store(session_path, sessions).map_err(import_error)?;
+            let naming = crate::session::model::FormalAgentNameReceipt {
+                request_sha256: receipt.request_sha256.clone(),
+                cutex_session_id: id.as_str().to_string(),
+                name: request.confirmed_formal_name.clone(),
+                previous_revision: request.candidate.durable_revision,
+                revision: record.revision,
+                previous_updated_at,
+                updated_at: record.updated_at.clone(),
+            };
+            rows.insert_receipt::<FormalNameReceipts>(request.action_id.as_str(), naming);
+            rows.commit().map_err(import_error)?;
             #[cfg(test)]
             test_interrupt("after_name")?;
             receipt.named = true;
             self.save_import_receipt(receipt)?;
         }
-        let record = sessions.sessions.get(id.as_str()).expect("checked record");
+        let record = rows.session(id.as_str()).expect("checked record");
         if !request.candidate.in_roster && !state.agents.contains_key(id) {
             let agent = imported_record(record, &request.confirmed_formal_name)?;
             let mut imported_receipt = receipt.clone();

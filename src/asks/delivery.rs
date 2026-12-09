@@ -444,7 +444,7 @@ pub fn coalesce_selected_into_event(state: &mut AskState, requester: &str, nativ
     state.events.insert(
         event_id.clone(),
         EventOutboxRecord {
-            automatic_batch_id: None,
+            delegation_source_v1: false, automatic_batch_id: None,
             held_runtime_generation: None,
             event_id: event_id.clone(),
             cutex_session_id: requester.to_string(),

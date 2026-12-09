@@ -48,6 +48,14 @@ pub fn owner_context(snapshot:&crate::agent_management::AgentManagementSnapshot,
 }
 
 pub fn membership(snapshot:&crate::agent_management::AgentManagementSnapshot,project:&str)->control::Membership{
+    membership_with_deleted(snapshot, project, &crate::agent_management::pending_forget::pending())
+}
+
+pub(crate) fn membership_with_deleted(
+    snapshot: &crate::agent_management::AgentManagementSnapshot,
+    project: &str,
+    deleted: &std::collections::BTreeSet<String>,
+) -> control::Membership {
     let mut members=std::collections::BTreeSet::new();
     for agent in snapshot.agents.values().filter(|a|a.retired_at.is_none()
         && snapshot.reversible_archive_projection.get(&a.cutex_session_id) != Some(&true)){
@@ -59,7 +67,6 @@ pub fn membership(snapshot:&crate::agent_management::AgentManagementSnapshot,pro
             && snapshot.reversible_archive_projection.get(id) != Some(&true) {members.insert(id.as_str().into());}
     }
     // r271: a deleted session (roster row pending cleanup) is not a member.
-    let deleted=crate::agent_management::pending_forget::pending();
     members.retain(|id|!deleted.contains(id));
     let mut excluded=std::collections::BTreeSet::new();
     if let Some(authority)=snapshot.projects.values().find(|a|a.project_id.as_str()==project){
@@ -92,8 +99,8 @@ fn decide_owner_continuation(store: &AskStore, id: &str, path: &str, body: &Valu
     use crate::asks::continuation::approval::{self, OwnerDecision};
     let input: OwnerDecision = parse(body)?;
     let digest = json!({"operation":"continuation.resume","path":path,"body":body});
+    let host = routing::integration::local_host_id();
     routing::integration::with_authority(|snapshot| {
-        let host = routing::integration::local_host_id();
         let now = Utc::now();
         store.with_records(&[id], |state| {
             let ask = state.asks.get(id)
@@ -142,7 +149,9 @@ pub fn handle(stream:&mut TcpStream,request:&SimpleHttpRequest,route:Route)->any
             if request.method != "POST" { return Err(invalid("POST required")); }
             return decide_owner_continuation(&store, id, &request.path, &body);
         }
-        routing::integration::with_authority(|snapshot|{
+        let read_only = request.method == "GET";
+        let host = routing::integration::local_host_id();
+        let execute = |snapshot: &crate::agent_management::AgentManagementSnapshot| {
             let project=match &route{
                 Route::Policy(p)|Route::Grants(p)|Route::Approvals(p)|Route::RunControl(p)|Route::Pause(p)|Route::Resume(p)|Route::Tree(p)=>p.clone(),
                 Route::Approval(id)|Route::Decision(id)=>store.inspect(|s|s.routing.approvals.get(id).map(|a|a.project_id.clone()))
@@ -152,10 +161,9 @@ pub fn handle(stream:&mut TcpStream,request:&SimpleHttpRequest,route:Route)->any
                 Route::Operation(_)|Route::Attempts(_)|Route::Stop(_)|Route::ProjectAction(..)
                 |Route::ResumeContinuation(_)|Route::UnscopedContinuationApprovals=>unreachable!(),
             };
-            let host=routing::integration::local_host_id();
             let routing_context = owner_context(snapshot, &project);
             if matches!(&route, Route::Tree(_)) && request.method == "GET" {
-                let history = store.history_snapshot().map_err(unavailable)?;
+                let history = store.readonly_history_snapshot().map_err(unavailable)?;
                 if !history.asks.values().any(|a| a.project_id.as_deref() == Some(project.as_str())) {
                     routing_context?;
                 }
@@ -256,10 +264,23 @@ pub fn handle(stream:&mut TcpStream,request:&SimpleHttpRequest,route:Route)->any
                     _=>Err(invalid("unsupported mutation")),
                 }
             })).map_err(unavailable)?
-        })
+        };
+        if read_only {
+            // This boundary already authenticated the owner. State and roster
+            // are committed snapshots; the response is never mutation authority.
+            let snapshot = crate::asks::directory::Directory::director_snapshot_shared()?;
+            execute(&snapshot)
+        } else {
+            routing::integration::with_authority(execute)
+        }
     });
     match result{
-        Ok(value)=>write_json_response(stream,200,"OK",&value),
+        Ok(mut value)=>{
+            if matches!(&route, Route::Decision(_)) {
+                crate::asks::tools::display_approval_delegation_id(&mut value);
+            }
+            write_json_response(stream,200,"OK",&value)
+        },
         Err(error) if error.code=="approval_changed"=>super::server::write_v2_error(
             stream,409,"Conflict",error.code,&error.detail,false,json!({"refresh":"continuationApprovals"})),
         Err(error)=>super::server::write_v2_error(stream,409,"Conflict",error.code,&error.detail,false,json!({})),
@@ -269,6 +290,45 @@ pub fn handle(stream:&mut TcpStream,request:&SimpleHttpRequest,route:Route)->any
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn owner_delegation_tree_reads_while_authority_is_held() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let roster = crate::agent_management::AgentManagementStore::open_default().unwrap();
+        let store = AskStore::open_default().unwrap();
+        let project = format!("routing-lock-{}", uuid::Uuid::new_v4());
+        let mut input = crate::asks::store::tests::new_ask(&project, "history fixture");
+        input.project_id = Some(project.clone());
+        store.with_state(|state| {
+            state.create_ask(input, Utc::now()).unwrap();
+        }).unwrap();
+        let fence = roster.lock_mutations().unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let path = format!("/v2/projects/{project}/delegations");
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let request = SimpleHttpRequest {
+                method: "GET".into(),
+                path: path.clone(),
+                headers: Default::default(),
+                body: Vec::new(),
+            };
+            handle(&mut stream, &request, parse_path(&path).unwrap()).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut response = String::new();
+        let fetched = client.read_to_string(&mut response);
+        drop(fence);
+        worker.join().unwrap();
+        fetched.expect("the owner GET must not wait for authority");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("history fixture"));
+    }
+
     #[test]fn paths_are_exact_and_reads_cannot_mutate(){
         assert_eq!(parse_path("/v2/projects/p/pause"),Some(Route::Pause("p".into())));
         // Deliberately invalid shapes are not route literals for access's

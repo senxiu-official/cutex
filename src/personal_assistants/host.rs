@@ -336,9 +336,6 @@ pub fn deliver_pending_notices(cached: &mut Option<Store>) {
             eprintln!("Personal Assistant reminder cleanup deferred: {e:#}");
         }
         store.deliver_notices_with_data(|id, to, text, data| {
-            if !super::request_notice::current_creation_notice(store, text, to)? {
-                return Ok(());
-            }
             crate::agent_bus::alarms::set_system_notice_with_data(NOTICE_OWNER, id, to, text, data)?;
             Ok(())
         })

@@ -1,5 +1,6 @@
 //! Capture the bytes of local images before committing an owner message.
 //! Only the authenticated owner submit path may supply the input paths.
+use crate::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use serde_json::Value;
 use std::fs::File;
@@ -957,7 +958,7 @@ fn remove_session_in(parent: &Path, session: &str) -> anyhow::Result<()> {
     let root = parent
         .join("recipients")
         .join(format!("{:x}", Sha256::digest(session.as_bytes())));
-    match std::fs::remove_dir_all(root) {
+    match checked_operation!(BulkDelete, std::fs::remove_dir_all(root)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),

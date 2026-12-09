@@ -1,5 +1,6 @@
 //! `cutex upgrade …` and `cutex service …` (docs/backend-upgrade.md).
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -80,7 +81,7 @@ fn follow(layout: &Layout, run_id: &str) -> anyhow::Result<()> {
         {
             continue;
         }
-        std::thread::sleep(Duration::from_secs(1));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
     }
 }
 

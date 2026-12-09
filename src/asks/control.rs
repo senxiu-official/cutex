@@ -268,7 +268,7 @@ pub fn quota_reset_reopen_default(session: &str) {
     };
     match store.with_state(|state| quota_reset_reopen(state, session, Utc::now())) {
         Ok(_) => crate::management::v2::asks::publish_pending_notices(&store),
-        Err(error) => eprintln!("asks: could not reopen the gate of {session} after its usage limit reset: {error:#}"),
+        Err(error) => eprintln!("delegation: could not reopen the gate of {session} after its usage limit reset: {error:#}"),
     }
 }
 
@@ -445,7 +445,7 @@ pub fn release_stop_hold_default(session: &str) -> bool {
             released
         }
         Err(error) => {
-            eprintln!("asks: could not release the stop hold of {session}: {error:#}");
+            eprintln!("delegation: could not release the stop hold of {session}: {error:#}");
             false
         }
     }
@@ -492,7 +492,7 @@ fn runtime_gate_event_default(session: &str, retained_generation: Option<u64>) -
             crate::management::v2::asks::publish_pending_notices(&store);
             changed
         }
-        Err(error) => { eprintln!("asks: runtime gate event of {session} not recorded: {error:#}"); false }
+        Err(error) => { eprintln!("delegation: runtime gate event of {session} not recorded: {error:#}"); false }
     }
 }
 
@@ -529,7 +529,7 @@ pub fn owner_message_default(session: &str, disposition: &str) -> bool {
             cleared
         }
         Err(error) => {
-            eprintln!("asks: could not clear the delegation pause of {session}: {error:#}");
+            eprintln!("delegation: could not clear the delegation pause of {session}: {error:#}");
             false
         }
     }

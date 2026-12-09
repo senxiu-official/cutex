@@ -4,16 +4,79 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 
-use crate::agent_management::{file_sha256, ExplicitLaunchContract};
+use crate::agent_management::{file_sha256, launch_file_stamp, ExplicitLaunchContract, LaunchFileStamp};
 use crate::session::model::{CutexSessionRecord, CutexSessionRuntimeBackend, CutexSessionStore};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalDeployment {
     pub native_home: PathBuf,
     pub bundle_manifest: PathBuf,
     #[serde(default)]
     pub job_mcp: Option<super::job_mcp::JobMcpDescriptor>,
+}
+
+struct AdoptionStage(PathBuf);
+
+impl Drop for AdoptionStage {
+    fn drop(&mut self) {
+        if crate::agent_management::host_fence_registered() {
+            // An enclosing lifecycle entry still holds authority after it
+            // discards a prepared home. Only empty stages can be removed here.
+            if let Err(error) = std::fs::remove_dir(&self.0) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    let path = self.0.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("cutex-native-adoption-cleanup".into())
+                        .spawn(move || { let _ = std::fs::remove_dir_all(path); });
+                }
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Fully verified, private adoption output. Only the rename may publish it.
+pub(crate) struct PreparedLocalAdoption {
+    stage: AdoptionStage,
+    destination: PathBuf,
+    existing: Option<Vec<(PathBuf, Option<LaunchFileStamp>)>>,
+    files: Vec<(PathBuf, LaunchFileStamp)>,
+    settings: Vec<(PathBuf, Option<LaunchFileStamp>)>,
+}
+
+impl PreparedLocalAdoption {
+    pub(crate) fn publish(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.files.iter().all(|(path, stamp)| launch_file_stamp(path).as_ref() == Some(stamp))
+                && self.settings.iter().all(|(path, stamp)| launch_file_stamp(path) == *stamp),
+            "native adoption inputs changed; retry adoption"
+        );
+        let parent = self.destination.parent().context("native adoption destination parent missing")?;
+        ensure!(parent.canonicalize()? == parent, "native adoption parent changed; retry adoption");
+        if let Some(existing) = &self.existing {
+            ensure!(
+                self.destination.canonicalize()? == self.destination
+                    && existing.iter().all(|(path, stamp)| launch_file_stamp(path) == *stamp),
+                "native adoption destination changed; retry adoption"
+            );
+            // A prior attempt published this home but no session receipt.
+            // Preserve its history. A retry can finish these two renames even
+            // if a crash occurred between them.
+            for name in ["config.toml", "bundle.json"] {
+                std::fs::rename(self.stage.0.join(name), self.destination.join(name))?;
+            }
+        } else {
+            match std::fs::symlink_metadata(&self.destination) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => anyhow::bail!("native adoption destination changed; retry adoption"),
+            }
+            std::fs::rename(&self.stage.0, &self.destination)?;
+        }
+        Ok(())
+    }
 }
 
 impl LocalDeployment {
@@ -190,16 +253,22 @@ impl LocalDeployment {
         sessions: &CutexSessionStore,
         history_home: Option<&Path>,
     ) -> anyhow::Result<()> {
-        self.adopt_from_with_catalog(record, sessions, history_home, crate::profiles::native_models::StockCatalogRead::Direct)
+        let (candidate, prepared) = self.prepare_adoption(record, sessions, history_home)?;
+        prepared.publish()?;
+        *record = candidate;
+        Ok(())
     }
 
-    pub(crate) fn adopt_from_with_catalog(
+    pub(crate) fn prepare_adoption(
         &self,
-        record: &mut CutexSessionRecord,
+        record: &CutexSessionRecord,
         sessions: &CutexSessionStore,
         history_home: Option<&Path>,
-        catalog: crate::profiles::native_models::StockCatalogRead<'_>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(CutexSessionRecord, PreparedLocalAdoption)> {
+        crate::platform::lock_accounting::check_slow_operation(
+            crate::platform::lock_accounting::SlowOperation::RuntimeVerify,
+        );
+        let catalog = crate::profiles::native_models::StockCatalogRead::Direct;
         ensure!(
             record.runtime_pid.is_none()
                 && record.current_runtime_agent_id.is_none()
@@ -225,6 +294,9 @@ impl LocalDeployment {
         // Whole-file copies need every rollout of the chain closed; prefix
         // copies only the thread's own one.
         let copied_whole = if history_home.is_some() { &sources[..1] } else { &sources[..] };
+        let source_history_stamps = copied_whole.iter()
+            .map(|path| Ok((path.clone(), launch_file_stamp(path).context("source history missing")?)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         ensure!(
             !copied_whole.iter().map(|path| has_history_writer(path)).collect::<anyhow::Result<Vec<_>>>()?.into_iter().any(|open| open),
             "saved thread is open for writing; stop its native session before Adopt"
@@ -233,9 +305,22 @@ impl LocalDeployment {
             Some(_) => Some(inherited_prefixes(&sources)?),
             None => None,
         };
-        let destination = crate::config::paths::runtime_dir()?
-            .join("light/agents")
-            .join(&native_id);
+        ensure!(
+            crate::runtime::lifecycle::cutex_session_host_is_local(
+                &record.host_id, &crate::platform::host::current_host_name(),
+            ),
+            "stock host is not local"
+        );
+        ensure!(
+            sessions.sessions.values().filter(|row| row.codex_session_id.as_deref() == Some(&native_id)).count() == 1,
+            "ambiguous durable/native mapping"
+        );
+        let root = crate::config::paths::runtime_dir()?.join("light/agents");
+        std::fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+        let destination = root.join(&native_id);
+        let source_manifest_stamp = launch_file_stamp(&self.bundle_manifest)
+            .context("native adoption source manifest missing")?;
         let managed = super::native_managed::copy(self)?;
         let mut bundle: super::stock::StockBundle =
             serde_json::from_slice(&std::fs::read(&managed.bundle_manifest)?)?;
@@ -243,20 +328,17 @@ impl LocalDeployment {
             bundle.soon_ingress(),
             "local default runtime requires supported light protocol"
         );
-        for file in [
-            &bundle.executable,
-            &bundle.code_mode_host,
-            &bundle.facade,
-            &bundle.schema,
-        ] {
-            file.validate()?;
-        }
-        // The TUI frontend is optional (runtimes only need the app-server);
-        // attach reports its absence. Validate it when installed.
-        if let Some(cli) = &bundle.cli {
-            cli.validate().context("installed TUI frontend (codex) changed or missing")?;
-        }
-        let raw = std::fs::read_to_string(source_home.join("config.toml"))?;
+        let template_config = source_home.join("config.toml");
+        let input_paths = [
+            &template_config, &bundle.executable.path, &bundle.code_mode_host.path,
+            &bundle.facade.path, &bundle.schema.path,
+        ];
+        let mut files = input_paths.into_iter().chain(bundle.cli.iter().map(|file| &file.path))
+            .map(|path| Ok((path.clone(), launch_file_stamp(path).context("native adoption input missing")?)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        files.push((self.bundle_manifest.clone(), source_manifest_stamp));
+        files.extend(source_history_stamps);
+        let raw = std::fs::read_to_string(&template_config)?;
         // Never project Cutex bookkeeping into native-readable config: 0.156.1
         // rejects unknown root fields. Strip a legacy marker when present and
         // otherwise preserve the selected home's exact configuration bytes.
@@ -292,31 +374,38 @@ impl LocalDeployment {
         if history_home.is_some() {
             provenance["history_home"] = serde_json::json!(history_root);
         }
-        let materialization = if destination.exists() {
-            destination.clone()
-        } else {
-            destination.with_file_name(format!(".adopt-{}-{}", native_id, uuid::Uuid::new_v4()))
-        };
-        if destination.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        let materialization = root.join(format!(".adopt-{}-{}", native_id, uuid::Uuid::new_v4()));
+        builder.create(&materialization)?;
+        let stage = AdoptionStage(materialization);
+        let materialization = &stage.0;
+        let existing = if destination.try_exists()? {
+            let marker = destination.join("adoption.json");
+            let stamp = launch_file_stamp(&marker).context("existing adoption provenance missing")?;
             ensure!(
-                serde_json::from_slice::<serde_json::Value>(&std::fs::read(
-                    destination.join("adoption.json")
-                )?)? == provenance,
+                destination.canonicalize()? == destination
+                    && serde_json::from_slice::<serde_json::Value>(&std::fs::read(&marker)?)? == provenance
+                    && launch_file_stamp(&marker).as_ref() == Some(&stamp),
                 "existing adoption home has different source history; use human recovery"
             );
-        } else {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
+            let mut evidence = vec![(marker, Some(stamp))];
+            for name in ["config.toml", "bundle.json"] {
+                let path = destination.join(name);
+                let stamp = launch_file_stamp(&path);
+                evidence.push((path, stamp));
             }
-            builder.create(materialization.join("sessions"))?;
+            Some(evidence)
+        } else {
+            std::fs::create_dir(materialization.join("sessions"))?;
             match &prefixes {
-                Some(prefixes) => copy_history_prefixes(&sources, prefixes, &materialization)?,
+                Some(prefixes) => copy_history_prefixes(&sources, prefixes, materialization)?,
                 None => {
-                    copy_adoption_history(&history_root, &source_history, &materialization)?;
+                    copy_adoption_history(&history_root, &source_history, materialization)?;
                     ensure!(file_sha256(&source_history)? == history_hash,
                         "history changed during adoption; source retained");
                 }
@@ -332,7 +421,8 @@ impl LocalDeployment {
                     crate::platform::shared_assets::link_directory(&source, &materialization.join(asset))?;
                 }
             }
-        }
+            None
+        };
         bundle.launch_config_sha256 = None; // User configuration is not an immutable artifact.
         crate::config::atomic::write_private_bytes_atomic(
             &materialization.join("config.toml"),
@@ -340,30 +430,66 @@ impl LocalDeployment {
         )?;
         bundle.version = 4;
         bundle.shared_config = super::stock::VerifiedFile {
-            path: destination.join("config.toml"),
+            path: materialization.join("config.toml"),
             sha256: file_sha256(&materialization.join("config.toml"))?,
         };
+        // Validate the exact package and staged config before publication.
+        // The final manifest points at the same config after the rename.
+        bundle.validate_components()?;
+        bundle.shared_config.path = destination.join("config.toml");
         crate::config::atomic::write_private_pretty_json_atomic(
             &materialization.join("bundle.json"),
             &bundle,
             "local runtime bundle",
         )?;
-        if materialization != destination {
-            std::fs::rename(&materialization, &destination)?;
-        }
         let contract = ExplicitLaunchContract {
             version: 4,
             migration_action_id: None,
             native_id,
-            native_home: destination.canonicalize()?,
-            bundle_manifest: destination.join("bundle.json").canonicalize()?,
-            bundle_sha256: file_sha256(&destination.join("bundle.json"))?,
+            native_home: destination.clone(),
+            bundle_manifest: destination.join("bundle.json"),
+            bundle_sha256: file_sha256(&materialization.join("bundle.json"))?,
         };
-        super::stock::StockBundle::load(&contract)?;
-        candidate.explicit_launch = Some(contract.clone());
-        super::stock::validate_native_with_catalog(&candidate, sessions, &contract, catalog)?;
-        *record = candidate;
-        Ok(())
+        let evidence_home = if existing.is_some() { &destination } else { materialization };
+        let saved_history = super::native_history::current(evidence_home, &contract.native_id)?;
+        let stamp = launch_file_stamp(&saved_history).context("staged adoption history missing")?;
+        files.push((saved_history, stamp));
+        candidate.explicit_launch = Some(contract);
+        let mut settings: Vec<_> = [crate::config::paths::config_path()?, crate::config::paths::accounts_path()?]
+            .into_iter().map(|path| {
+                let stamp = launch_file_stamp(&path);
+                (path, stamp)
+            }).collect();
+        let configuration = super::stock::current_configuration_with_catalog(&candidate, catalog)?;
+        let projection = configuration.selected_projection.as_ref()
+            .context("v4 adoption requires a selected profile")?;
+        let profile_dir = crate::profiles::materialize::materialized_profiles_dir()?
+            .join(&configuration.profile_id);
+        let profile_config = profile_dir.join("config.toml");
+        let paths = [
+            profile_config.clone(),
+            projection.auth.path.clone(),
+            profile_dir.join(crate::profiles::catalog_overlay::OVERLAY_FILE),
+            profile_dir.join("cutex-status-items.json"),
+        ];
+        for path in paths.into_iter()
+            .chain(projection.catalog.iter().map(|file| file.path.clone()))
+            .chain(projection.status.iter().map(|status| status.catalog.path.clone()))
+        {
+            let stamp = launch_file_stamp(&path);
+            settings.push((path, stamp));
+        }
+        ensure!(
+            file_sha256(&profile_config)? == configuration.profile_sha256,
+            "native adoption profile changed during review"
+        );
+        configuration.validate_auth_home(evidence_home)?;
+        for name in ["config.toml", "bundle.json"] {
+            let path = materialization.join(name);
+            let stamp = launch_file_stamp(&path).context("staged adoption output missing")?;
+            files.push((path, stamp));
+        }
+        Ok((candidate, PreparedLocalAdoption { stage, destination, existing, files, settings }))
     }
 
     /// Materialize an already-managed, stopped v3 maintenance home into the
@@ -377,6 +503,9 @@ impl LocalDeployment {
         target: &ExplicitLaunchContract,
         catalog: crate::profiles::native_models::StockCatalogRead<'_>,
     ) -> anyhow::Result<()> {
+        crate::platform::lock_accounting::check_slow_operation(
+            crate::platform::lock_accounting::SlowOperation::RuntimeVerify,
+        );
         ensure!(
             record.explicit_launch.as_ref() == Some(current)
                 && current.version == 3

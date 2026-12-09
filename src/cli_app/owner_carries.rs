@@ -290,6 +290,7 @@ impl OwnerCarries {
                 cutex::config::documents::current(),
                 Utc::now(),
                 ordered_start,
+                super::asks_runtime::supports_delegation_source(session, generation),
             )? {
                 bundle.had_results = true;
                 anyhow::ensure!(

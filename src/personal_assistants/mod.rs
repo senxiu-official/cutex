@@ -76,6 +76,7 @@ pub const CAPABILITY: &str = "personal-assistants-local-v1";
 pub(crate) const CROSS_HOST_SCOPE_FEATURE: &str = "personal-assistants-cross-host-scope-v1";
 pub(crate) const CROSS_HOST_SCOPE_AVAILABLE: bool = true;
 pub const CHANGED_EVENT: &str = "cutex/personalAssistant/changed";
+pub use crate::chat_bubbles::Selection as ChatBubbleSelection;
 
 pub fn capabilities() -> serde_json::Value {
     serde_json::json!({"localDirectorRequests":true,"agenda":true,"requiresHandoffConfirmation":true,
@@ -478,6 +479,9 @@ pub(crate) fn error_message(code: &'static str) -> &'static str {
 }
 
 pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
+    if let Some(error) = error.downcast_ref::<crate::chat_bubbles::BubbleError>() {
+        return (error.status, error.code);
+    }
     if let Some(e) = error.downcast_ref::<crate::peers::Error>() {
         return match e.code.as_str() {
             "destination_scope_unconfirmed" => (409, "destination_scope_unconfirmed"),
@@ -634,3 +638,4 @@ pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
     };
     (status, code)
 }
+mod operation_notices;

@@ -49,6 +49,7 @@ pub enum CommandKind {
         json: bool,
     },
     /// Schedule, list or cancel durable one-shot Agent messages
+    #[command(visible_alias = "alarms")]
     Alarm {
         #[command(subcommand)]
         command: AlarmCommand,
@@ -1742,6 +1743,14 @@ pub enum PeerCommand {
         label: Option<String>,
     },
     List,
+    /// Set or clear the first-choice loopback relay for an existing peer.
+    Relay {
+        peer_id: String,
+        #[arg(long, required_unless_present = "clear")]
+        url: Option<String>,
+        #[arg(long, conflicts_with = "url")]
+        clear: bool,
+    },
     Remove {
         peer_id: String,
     },
@@ -2070,6 +2079,18 @@ pub enum AlarmCommand {
     List,
     Cancel {
         id: String,
+    },
+    /// Preview or retire old queued alarms without a durable Agent Bus record
+    RetireLost {
+        /// Commit the retirement; the default is a dry run
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Explicitly request a dry run
+        #[arg(long)]
+        dry_run: bool,
+        /// Restrict the preview or retirement to alarms scheduled before this RFC 3339 time
+        #[arg(long)]
+        before: Option<chrono::DateTime<chrono::Utc>>,
     },
 }
 

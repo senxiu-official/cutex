@@ -29,7 +29,7 @@ from .tool_gate import METHODS as TOOL_GATE_METHODS, SET as TOOL_GATE_SET, ToolG
 from .provider import ProviderError
 from .store import COMPACT_EVENT, Store, dump, identifier
 from .model_config import ModelConfig
-from .live_settings import live_supported
+from .live_settings import DEFER_COUPLED_SWITCH, live_supported
 from .model_catalog import FAST_TIER, ModelCatalog, fast_mode_supported, native_models
 from .approvals import Approvals
 from .history import PROVIDER, History, thread_wire
@@ -233,6 +233,7 @@ class Server:
     def capabilities(self) -> dict:
         subscription = self.settings.backend == "subscription"
         return {"implementation": "cute-claude-app-server", "version": __version__, "runtimeId": self.runtime_id,
+                "externalInputDelegationSourceV1": True,
                 "backend": "mock" if self.settings.mock else ("claude-subscription-sdk" if subscription else "anthropic-messages"),
                 "officialClaudeCode": False, "officialRuntimeDependency": subscription,
                 "cliDependency": subscription, "apiKeyRequired": not subscription and not self.settings.mock,
@@ -361,13 +362,14 @@ class Server:
     def _effort(self, tid):
         return self.engine.thread_effort(tid) if self.settings.backend == 'subscription' else self.settings.effort
 
-    async def _live_settings(self) -> bool:
-        """Model / effort / fast mode go to the running Claude Code (live_settings): its version, read
-        with the model catalog's bounded probe."""
+    async def _settings_cli_version(self) -> str | None:
         if self.settings.backend != 'subscription':
-            return False
+            return None
         cli = getattr(getattr(self.engine, 'driver', None), 'cli', None)
-        return live_supported(await self.model_catalog.probe.read(cli))
+        return await self.model_catalog.probe.read(cli)
+
+    async def _live_settings(self) -> bool:
+        return live_supported(await self._settings_cli_version())
 
     def _validate_launch(self, params: dict) -> None:
         require(params.get("historyMode") in (None, "legacy", "paginated"), "unsupported historyMode")
@@ -724,22 +726,22 @@ class Server:
                 fast = False  # A model without fast mode turns it off.
             if fast is not None and fast == self._fast(tid):
                 fast = None
+            applies_on = 'nextTurn' if getattr(owner, 'pending_model_effort', None) else None
             if model != self.store.thread(tid)['model'] or desired_effort != self._effort(tid) or fast is not None:
-                # Permission mode and plan mode may change while a turn runs (Claude Code's
-                # shift+tab). So do model, effort and fast mode on a CLI that takes them live
-                # (from its next model request); an older CLI replaces its child, idle only.
-                live = await self._live_settings()
+                # An older CLI needs an idle restart. Affected live CLIs queue a
+                # coupled model/effort change at the next turn boundary.
+                version = await self._settings_cli_version()
+                live = live_supported(version)
                 require(live or not self.store.user_turn_busy(tid), "Finish or interrupt the current turn before changing Claude settings", -32009)
-                if fast is None:
-                    await self.engine.set_model_effort(tid, model, desired_effort, live=live)
-                else:
-                    await self.engine.set_model_effort(tid, model, desired_effort, fast, live=live)
+                applies_on = await self.engine.set_model_effort(
+                    tid, model, desired_effort, fast, live=live,
+                    defer_coupled=version in DEFER_COUPLED_SWITCH)
             requested = requested_mode(params, self.approvals.mode(tid))
             if requested is not None and requested != self.approvals.mode(tid):
                 await self.approvals.configure(tid, requested)
             if mode:
                 await self.approvals.set_plan(tid, mode['mode'] == 'plan')
-            return {}, lambda: self._emit_settings(tid)
+            return ({'appliesOn': applies_on} if applies_on else {}), lambda: self._emit_settings(tid)
         if method == "turn/start":
             self._validate_launch(params)
             tid = text(params.get("threadId"), "threadId", limit=256)
@@ -864,7 +866,7 @@ class Server:
             soon = metadata.get('deliveryMode') == 'soon'
             if soon or admission == 'next_step':
                 require(self.busy_delivery.enabled and soon and admission == 'next_step', 'unsupported next-step input')
-                require(source == {'kind': 'service', 'id': 'cutex-asks'}
+                require(source['kind'] == 'service' and source['id'] in {'cutex-asks', 'cutex-delegations'}
                         and payload['eventType'] in {'ANSWER', 'QUESTION'}
                         and mid.startswith('cutex-ask-soon-') and metadata.get('asks')
                         and metadata.get('attempt') is None, 'next-step admission requires a delegation result')
@@ -893,7 +895,7 @@ class Server:
                 return receipt, None
             stop_answer = admission == 'stop_answer'
             if stop_answer:
-                require(source == {'kind': 'service', 'id': 'cutex-asks'} and payload['eventType'] == 'ANSWER'
+                require(source['kind'] == 'service' and source['id'] in {'cutex-asks', 'cutex-delegations'} and payload['eventType'] == 'ANSWER'
                         and mid.startswith('cutex-ask-event-') and metadata.get('asks')
                         and metadata.get('attempt') is None and not soon
                         and isinstance((view or {}).get('data', {}).get('stopAnswerSince'), str),

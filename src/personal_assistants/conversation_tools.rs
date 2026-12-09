@@ -256,7 +256,7 @@ pub(crate) fn call(
                     Ok(json!(reply))
                 } else {
                     host(&reply)
-                };
+                }.map(without_owner_session_note);
             }
             let source = super::owner_instruction::verify(caller, &request.source)?;
             let resolved = if let super::self_actions::Operation::Default {
@@ -311,12 +311,40 @@ pub(crate) fn call(
             require(false, "unknown_tool")?;
             unreachable!()
         }
+    }.map(|mut reply| {
+        if matches!(name, "pa_self_action" | "pa_self_action_read") {
+            reply = without_owner_session_note(reply);
+        }
+        reply
+    })
+}
+
+// Older settled avatar actions may still contain the owner's note in an
+// immutable receipt. Remove it only on the agent-facing path.
+fn without_owner_session_note(mut reply: Value) -> Value {
+    for path in ["/receipt/result", "/result", "/ownerSettlement/receipt/result"] {
+        if let Some(fields) = reply.pointer_mut(path).and_then(Value::as_object_mut)
+            .filter(|fields| fields.contains_key("cutexSessionId") && fields.contains_key("avatar"))
+        {
+            fields.remove("note");
+        }
     }
+    reply
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn member_scope_private_note_stays_out_of_legacy_avatar_receipt() {
+        let value = json!({"receipt":{"result":{"cutexSessionId":"cutex.test","avatar":"avatar","note":"private"}},
+            "other":{"note":"ordinary result note"}});
+        let projected = without_owner_session_note(value);
+        assert!(projected["receipt"]["result"].get("note").is_none());
+        assert_eq!(projected["receipt"]["result"]["avatar"], "avatar");
+        assert_eq!(projected["other"]["note"], "ordinary result note");
+    }
+
     #[test]
     fn tool_contracts_have_current_identity_source_and_explicit_default_target() {
         let tools = definitions();

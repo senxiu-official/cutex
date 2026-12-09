@@ -1,5 +1,6 @@
 //! Model discovery imports bounded catalog metadata. Instructions and tool behavior
 //! are never imported from the response.
+use crate::platform::lock_accounting::checked_operation;
 use crate::config::proxy_outbound::OutboundProxy;
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -308,8 +309,8 @@ pub fn fetch(base: &str, key: &str, proxy: &OutboundProxy) -> anyhow::Result<Mod
     let coding_plan = crate::profiles::providers::preset_models_url(base).is_some();
     ensure!(!key.is_empty() && !key.chars().any(char::is_control), "invalid API credential");
     let agent = provider_agent_with(std::time::Duration::from_secs(20), proxy, true)?;
-    let mut response = agent.get(url.as_str()).header("Authorization", &format!("Bearer {key}"))
-        .header("Accept", "application/json").call()
+    let mut response = checked_operation!(Http, agent.get(url.as_str()).header("Authorization", &format!("Bearer {key}"))
+        .header("Accept", "application/json").call())
         .map_err(|error| {
             if let Some(message) = crate::config::proxy_outbound::proxy_error_message(&error) {
                 return anyhow::anyhow!("model discovery connection failed ({message}); cached models retained");

@@ -369,6 +369,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
                     Some("fixture-root"),
                     None,
                     handlers(),
+                    None,
                 ) {
                     cutex::http::server::write_http_response(
                         &mut stream,
@@ -565,6 +566,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
             None,
             None,
             handlers(),
+            None,
         )
         .unwrap();
     });

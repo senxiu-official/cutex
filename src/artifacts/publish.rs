@@ -2,6 +2,7 @@
 //! /v2/artifact-store`, auto capture): path rules, reading / hashing, git
 //! provenance, the store write, the quota notice and the events.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ pub struct PublishRequest {
     /// The file must be inside one of these.
     pub roots: Vec<PathBuf>,
     /// Narrow PA-only workspace exception, supplied by the authenticated host.
-    pub pa_workspace: Option<paths::PrivateWorkspace>,
+    pub private_workspaces: Vec<paths::PrivateWorkspace>,
     /// Default names are relative to the first of these containing the file.
     pub name_bases: Vec<PathBuf>,
     pub name: Option<String>,
@@ -248,7 +249,7 @@ fn hash_object(dir: &Path, bytes: &[u8]) -> Option<String> {
     let mut stdin = child.stdin.take()?;
     let written = stdin.write_all(bytes);
     drop(stdin);
-    let output = child.wait_with_output().ok()?;
+    let output = checked_operation!(ProcessWait, child.wait_with_output()).ok()?;
     (written.is_ok() && output.status.success()).then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
@@ -312,12 +313,13 @@ pub fn prepare(request: &PublishRequest, settings: &ArtifactSettings, git: &mut 
         ),
         None => None,
     };
-    if request.pa_workspace.as_ref().is_some_and(|workspace| !workspace.permits_producer(&request.producer)) {
+    if request.private_workspaces.iter().any(|workspace| !workspace.permits_producer(&request.producer, &request.scope)) {
         return Err(PublishError::Forbidden("the private workspace belongs to a different producer".into()));
     }
-    let resolved = paths::resolve_with_workspace(&request.path, request.base.as_deref(), &request.roots, request.pa_workspace.as_ref())?;
+    let resolved = paths::resolve_with_workspaces(&request.path, request.base.as_deref(), &request.roots, &request.private_workspaces)?;
     let name = name.unwrap_or_else(|| paths::default_name(&resolved.path, &request.name_bases));
-    let (content, sample) = read_content_with_workspace(&resolved, settings, true, request.pa_workspace.as_ref())?;
+    let workspace = request.private_workspaces.iter().find(|workspace| workspace.contains(&resolved.path));
+    let (content, sample) = read_content_with_workspace(&resolved, settings, true, workspace)?;
     let source_path = resolved.display();
     Ok(NewVersion {
         scope: request.scope.clone(),
@@ -409,7 +411,7 @@ mod tests {
             path: path.into(),
             base: Some(workspace.to_path_buf()),
             roots: vec![workspace.to_path_buf()],
-            pa_workspace: None,
+            private_workspaces: Vec::new(),
             name_bases: vec![workspace.to_path_buf()],
             name: None,
             kind: None,

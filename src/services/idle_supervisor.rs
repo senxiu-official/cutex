@@ -1,8 +1,26 @@
 //! Idle-stop transitions share a per-service gate with admitted proxy requests.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+// A reservation marks one service wake in flight. Contenders never hold a
+// mutex while waiting for network readiness or recording that successful wake.
+pub(super) struct IdleReservation<'a>(&'a AtomicBool);
+
+impl<'a> IdleReservation<'a> {
+    pub(super) fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+            .ok().map(|_| Self(flag))
+    }
+}
+
+impl Drop for IdleReservation<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::Release);
+    }
+}
 
 impl Supervisor {
-    fn idle_gate(&self, slug: &str) -> Arc<Mutex<()>> {
+    fn idle_gate(&self, slug: &str) -> Arc<std::sync::atomic::AtomicBool> {
         self.idle_gates
             .lock()
             .expect("service idle gates")
@@ -11,10 +29,80 @@ impl Supervisor {
             .clone()
     }
 
-    pub(super) fn stop_idle_services(self: &Arc<Self>) {
-        self.stop_idle_services_at(chrono::Utc::now());
+    pub(super) fn mark_overdue_before_start(&self, activity: &super::super::usage::Activity) -> ServicesResult<()> {
+        let now = chrono::Utc::now();
+        let state = self.store.load_state();
+        let registry = self.store.load()?;
+        let changes: Vec<_> = registry.services.into_values().filter_map(|record| {
+            let mut next = record.clone();
+            let snapshot = state.get(&record.slug)
+                .filter(|entry| entry.record_created_at.as_ref().is_none_or(|created| created == &record.created_at));
+            let proxy = super::super::traffic::current_traffic(&record, snapshot.and_then(|entry| entry.last_traffic_at.clone()));
+            let usage = super::super::usage::last(activity, &record);
+            if !record.idle_policy_migrated && super::super::idle::eligible(&record) {
+                next.idle_policy_migrated = true;
+                let no_proxy_history = proxy.is_none() && usage.is_none_or(|use_| use_.kind != "proxy");
+                let was_running = !record.stopped && !record.archived && record.stopped_idle_at.is_none()
+                    && snapshot.is_some_and(|entry| entry.pid.is_some()
+                        && super::super::traffic::current_traffic(&record, entry.started_at.clone()).is_some());
+                if record.runtime == ServiceRuntime::Managed
+                    && record.idle_stop_preset == super::super::idle::IdleStopPreset::Day
+                    && (record.purpose.as_deref() == Some("background") || (was_running && no_proxy_history))
+                {
+                    next.idle_stop_preset = super::super::idle::IdleStopPreset::Forever;
+                }
+            }
+            let last = super::super::usage::latest(proxy.as_deref(), usage.map(|use_| use_.at.as_str()));
+            if self.lifecycle.idle_stop_at(&next, last, 0, now).is_some_and(|at| at <= now) {
+                next.stopped_idle_at = Some(now.to_rfc3339());
+                next.idle_wake_failed_at = None;
+            }
+            (next != record).then_some((record, next))
+        }).collect();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.store.mutate(|registry| {
+            for (record, next) in changes {
+                if let Some(current) = registry.services.get_mut(&record.slug).filter(|current| **current == record) {
+                    *current = next;
+                }
+            }
+            Ok(())
+        })
     }
-    pub(super) fn stop_idle_services_at(self: &Arc<Self>, now: chrono::DateTime<chrono::Utc>) {
+
+    pub(super) fn flush_released_leases(&self) {
+        let releases = self.lifecycle.take_releases(chrono::Utc::now());
+        if releases.is_empty() {
+            return;
+        }
+        let Ok(registry) = self.store.load() else {
+            self.lifecycle.retry_releases(releases);
+            return;
+        };
+        for (slug, at) in releases {
+            if let Some(record) = registry.services.get(&slug).filter(|record| {
+                super::super::lifecycle::parse_time(&record.created_at).is_some_and(|created| at >= created)
+            }) {
+                if super::super::usage::record(&self.store, record, at, "lease").is_err() {
+                    self.lifecycle.retry_releases([(slug, at)]);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::services) fn stop_idle_services_at(self: &Arc<Self>, now: chrono::DateTime<chrono::Utc>) {
+        let activity = self.read_activity();
+        self.stop_idle_services(&activity, now);
+    }
+
+    pub(super) fn stop_idle_services(self: &Arc<Self>, snapshot: &super::super::usage::Snapshot, now: chrono::DateTime<chrono::Utc>) {
+        if !snapshot.current {
+            return;
+        }
+        let activity = &snapshot.activity;
         let slugs: Vec<_> = self
             .inner
             .lock()
@@ -30,30 +118,26 @@ impl Supervisor {
             })
             .map(|r| r.slug.clone())
             .collect();
+        if slugs.is_empty() { return; }
         for slug in slugs {
             let gate = self.idle_gate(&slug);
-            let Ok(_gate) = gate.try_lock() else { continue };
+            let Some(_gate) = IdleReservation::try_acquire(&gate) else { continue };
             let mut events = Vec::new();
-            let mut inner = self.inner.lock().expect("services supervisor");
+            let inner = self.inner.lock().expect("services supervisor");
             let Some(record) = inner.records.get(&slug).cloned() else {
                 continue;
             };
             let traffic = super::super::traffic::snapshot_for(&record);
-            let last = traffic.last_traffic_at.as_deref().or_else(|| {
-                inner
-                    .entries
-                    .get(&slug)
-                    .and_then(|e| e.snapshot.last_traffic_at.as_deref())
-            });
+            let proxy = super::super::usage::latest(traffic.last_traffic_at.as_deref(),
+                inner.entries.get(&slug).and_then(|e| e.snapshot.last_traffic_at.as_deref()));
+            let usage = super::super::usage::last(activity, &record).map(|value| value.at.as_str());
+            let last = super::super::usage::latest(proxy, usage).map(str::to_owned);
+            drop(inner);
             if self
                 .lifecycle
                 .idle_stop_at(
                     &record,
-                    last,
-                    inner
-                        .entries
-                        .get(&slug)
-                        .and_then(|e| e.snapshot.started_at.as_deref()),
+                    last.as_deref(),
                     traffic.active_connections,
                     now,
                 )
@@ -61,11 +145,20 @@ impl Supervisor {
             {
                 continue;
             }
+            let current_activity = self.read_activity();
+            if !current_activity.current {
+                continue;
+            }
+            let use_before_stop = super::super::usage::last(&current_activity.activity, &record).map(|value| value.at.as_str());
+            let last = super::super::usage::latest(last.as_deref(), use_before_stop);
             let result = self.store.mutate(|registry| {
                 let Some(current) = registry.services.get_mut(&slug) else {
                     return Ok(false);
                 };
-                if *current != record {
+                let current_traffic = super::super::traffic::snapshot_for(current);
+                let current_use = super::super::usage::latest(last, current_traffic.last_traffic_at.as_deref());
+                if *current != record || self.lifecycle.idle_stop_at(current, current_use, current_traffic.active_connections, now)
+                    .is_none_or(|at| at > now) {
                     return Ok(false);
                 }
                 current.stopped_idle_at = Some(now.to_rfc3339());
@@ -73,11 +166,11 @@ impl Supervisor {
                 Ok(true)
             });
             if result == Ok(true) {
+                let mut inner = self.inner.lock().expect("services supervisor");
                 self.reload_locked(&mut inner, &mut events, false);
                 self.reconcile_locked(&mut inner, &mut events);
-                self.persist_locked(&mut inner);
+                self.persist_locked(&mut inner, &mut events);
             }
-            drop(inner);
             self.emit(events);
         }
     }
@@ -93,15 +186,12 @@ impl Supervisor {
         let deadline = Instant::now() + OPEN_READY_TIMEOUT;
         let gate = self.idle_gate(slug);
         let _gate = loop {
-            match gate.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(ServicesError::unavailable("service wake gate unavailable"))
-                }
-                Err(_) if Instant::now() < deadline => {
+            match IdleReservation::try_acquire(&gate) {
+                Some(guard) => break guard,
+                None if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
-                Err(_) => {
+                None => {
                     return Err(ServicesError::new(
                         503,
                         "service_start_timeout",
@@ -126,7 +216,7 @@ impl Supervisor {
             return Ok(record);
         }
         let mut events = Vec::new();
-        let attempt = (|| -> ServicesResult<u64> {
+        let attempt = (|| -> ServicesResult<(u64, bool)> {
             let mut inner = self.inner.lock().expect("services supervisor");
             self.reload_locked(&mut inner, &mut events, false);
             let generation = inner.generation + 1;
@@ -154,12 +244,14 @@ impl Supervisor {
                 self.spawn_locked(&record, entry, generation, &mut events);
                 Ok(())
             })?;
-            self.persist_locked(&mut inner);
-            Ok(generation)
+            let launched = entry.running.is_some();
+            self.persist_locked(&mut inner, &mut events);
+            Ok((generation, launched))
         })();
         self.emit(events);
-        let generation = attempt?;
-        let ready = loop {
+        let (generation, launched) = attempt?;
+        let outcome = loop {
+            if !launched { break Err("service_launch_failed"); }
             let alive = {
                 let inner = self.inner.lock().expect("services supervisor");
                 inner
@@ -168,16 +260,15 @@ impl Supervisor {
                     .and_then(|e| e.running.as_ref())
                     .is_some_and(|r| r.generation == generation)
             };
-            if !alive || Instant::now() >= deadline {
-                break false;
-            }
+            if !alive { break Err("service_exited_before_ready"); }
+            if Instant::now() >= deadline { break Err("service_start_timeout"); }
             if record.runtime == ServiceRuntime::Worker || super::super::health::probe_until(record.port, record.path.as_deref(), deadline) {
-                break true;
+                break Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        self.finish_idle_wake(&record, generation, ready, notice)?;
-        if !ready {
+        self.finish_idle_wake(&record, generation, outcome, notice)?;
+        if outcome.is_err() {
             return Err(ServicesError::new(
                 503,
                 "service_wake_failed",
@@ -191,10 +282,23 @@ impl Supervisor {
         self: &Arc<Self>,
         record: &ServiceRecord,
         generation: u64,
-        ready: bool,
+        outcome: Result<(), &'static str>,
         notice: Option<(super::super::change_notice::Action, Option<&str>)>,
     ) -> ServicesResult<()> {
+        let ready = outcome.is_ok();
+        if ready && self.store.get(&record.slug).is_ok_and(|current| current == *record) {
+            let kind = match notice.map(|(action, _)| action) {
+                Some(super::super::change_notice::Action::Restart) => "restart",
+                Some(_) => "start",
+                None => "proxy",
+            };
+            self.record_wake_use(record, chrono::Utc::now(), kind);
+        }
+        let activity = self.read_activity();
+        let access = super::super::store::ManagementAccess::for_list(Default::default());
         let mut inner = self.inner.lock().expect("services supervisor");
+        inner.activity = activity.activity;
+        inner.activity_unreadable = !activity.current;
         let result = self.store.mutate(|registry| {
             let current = registry
                 .services
@@ -216,15 +320,17 @@ impl Supervisor {
             if ready {
                 current.stopped_idle_at = None;
                 current.idle_wake_failed_at = None;
+                current.idle_wake_failure_code = None;
             } else {
                 current.idle_wake_failed_at = Some(now_rfc3339());
+                current.idle_wake_failure_code = outcome.err().map(str::to_owned);
             }
             if let Some((action, reason)) = notice.filter(|_| ready) {
                 use super::super::{change_notice, store::Caller};
                 if change_notice::eligible(&before, &Caller::Owner) {
                     let after = current.clone();
                     change_notice::record(registry, &before, Some(&after), &change_notice::Actor::for_caller(&Caller::Owner),
-                        action, reason, chrono::Utc::now());
+                        action, reason, chrono::Utc::now(), access.director(&before));
                 }
             }
             Ok(())
@@ -247,8 +353,7 @@ impl Supervisor {
                     entry.snapshot.last_seen_at = entry.snapshot.last_probe_at.clone();
                 }
                 if !ready {
-                    // Failed storage still suppresses repeated attempts in this daemon.
-                    // An owner replacement/stop must not inherit this attempt's failure.
+                    // A failed launch suppresses repeated attempts for this registration.
                     entry.idle_wake_failed =
                         result.is_ok() || result.as_ref().is_err_and(|error| error.status >= 500);
                     if let Some(running) = entry.running.take() {
@@ -264,7 +369,7 @@ impl Supervisor {
         let mut events = Vec::new();
         self.reload_locked(&mut inner, &mut events, false);
         self.reconcile_locked(&mut inner, &mut events);
-        self.persist_locked(&mut inner);
+        self.persist_locked(&mut inner, &mut events);
         drop(inner);
         self.emit(events);
         result
@@ -474,6 +579,129 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert!(store.load().unwrap().pending_service_notices.is_empty());
         shut_down(&supervisor, record.port);
+    }
+
+    #[test]
+    fn busy_ledger_preserves_cached_use_and_blocks_idle_stop_revalidation() {
+        use crate::services::usage;
+
+        let (_root, store, record, supervisor, _, _) = setup(server(), "persistent");
+        let now = chrono::Utc::now();
+        let old = now - chrono::Duration::days(3);
+        store.mutate(|registry| {
+            registry.services.get_mut(&record.slug).unwrap().created_at = old.to_rfc3339();
+            Ok(())
+        }).unwrap();
+        let record = store.get(&record.slug).unwrap();
+        supervisor.inner.lock().unwrap().records.insert(record.slug.clone(), record.clone());
+        usage::record(&store, &record, old, "register").unwrap();
+        let before = supervisor.read_activity();
+        assert!(before.current);
+
+        usage::record(&store, &record, now, "touch").unwrap();
+        let writer = rusqlite::Connection::open(store.dir().join("activity.sqlite")).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let stale = supervisor.read_activity();
+        assert!(!stale.current);
+        assert!(Arc::ptr_eq(&before.activity, &stale.activity));
+        supervisor.stop_idle_services(&stale, now);
+        // The initial read can also succeed just before the committed refresh
+        // and competing lock. The destructive recheck must still defer.
+        supervisor.stop_idle_services(&before, now);
+        assert!(store.get(&record.slug).unwrap().stopped_idle_at.is_none());
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        let fresh = supervisor.read_activity();
+        assert!(fresh.current);
+        assert_eq!(usage::last(&fresh.activity, &record).unwrap().kind, "touch");
+        supervisor.stop_idle_services(&fresh, now);
+        assert!(store.get(&record.slug).unwrap().stopped_idle_at.is_none());
+        supervisor.stop_idle_services(&fresh, now + chrono::Duration::days(2));
+        assert!(store.get(&record.slug).unwrap().stopped_idle_at.is_some());
+    }
+
+    #[test]
+    fn corrupt_ledger_does_not_block_startup_or_kill_a_successful_wake() {
+        let (_root, store, record, supervisor, starts, _) = setup(server(), "persistent");
+        make_sleeping(&store, &record);
+        let ledger = store.dir().join("activity.sqlite");
+        std::fs::write(&ledger, b"invalid SQLite header and body").unwrap();
+        supervisor.start().unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        supervisor.ready_for_proxy(&record.slug).unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let running = store.get(&record.slug).unwrap();
+        assert!(running.stopped_idle_at.is_none());
+        assert!(running.idle_wake_failed_at.is_none());
+        assert!(supervisor.snapshots()[&record.slug].pid.is_some());
+        assert_eq!(supervisor.view(&record.slug).unwrap()["lastUseKind"], "proxy");
+        std::fs::remove_file(ledger).unwrap();
+        supervisor.flush_wake_uses();
+        let saved = super::super::super::usage::load_snapshot(&store);
+        assert_eq!(super::super::super::usage::last(&saved.activity, &record).unwrap().kind, "proxy");
+        shut_down(&supervisor, record.port);
+    }
+
+    #[test]
+    fn legacy_day_policy_protects_background_and_running_direct_port_services_once() {
+        let (_root, store, record, supervisor, _, _) = setup(server(), "persistent");
+        let now = chrono::Utc::now();
+        let old = (now - chrono::Duration::days(10)).to_rfc3339();
+        let cases = [
+            ("background", Some("background"), false, false, false, "24h", "forever"),
+            ("direct", None, true, false, false, "24h", "forever"),
+            ("preview", Some("foreground"), true, true, false, "24h", "24h"),
+            ("explicit", Some("background"), true, false, true, "24h", "24h"),
+            ("week", Some("background"), true, false, false, "7d", "7d"),
+        ];
+        let mut state = BTreeMap::new();
+        for (slug, _, running, has_traffic, _, _, _) in cases {
+            state.insert(slug.into(), serde_json::from_value(json!({
+                "health": "reachable", "pid": running.then_some(1), "startedAt": running.then_some(&old),
+                "lastTrafficAt": has_traffic.then_some(&old)
+            })).unwrap());
+        }
+        store.save_state(&state).unwrap();
+        store.mutate(|registry| {
+            for (slug, purpose, _, _, migrated, preset, _) in cases {
+                let mut legacy = record.clone();
+                legacy.slug = slug.into();
+                legacy.created_at = old.clone();
+                legacy.purpose = purpose.map(str::to_owned);
+                legacy.idle_policy_migrated = migrated;
+                legacy.idle_stop_preset = super::super::super::idle::IdleStopPreset::parse(preset)?;
+                registry.services.insert(slug.into(), legacy);
+            }
+            Ok(())
+        }).unwrap();
+        supervisor.mark_overdue_before_start(&Default::default()).unwrap();
+        for (slug, _, _, _, _, _, expected) in cases {
+            let migrated = store.get(slug).unwrap();
+            assert_eq!(migrated.idle_stop_preset, super::super::super::idle::IdleStopPreset::parse(expected).unwrap());
+            assert!(migrated.idle_policy_migrated);
+            assert_eq!(migrated.stopped_idle_at.is_none(), expected == "forever");
+        }
+        let before = store.load().unwrap();
+        supervisor.mark_overdue_before_start(&Default::default()).unwrap();
+        assert_eq!(store.load().unwrap(), before);
+    }
+
+    #[test]
+    fn boot_sleeps_an_overdue_registration_before_launching_it() {
+        let (_root, store, record, supervisor, starts, _) = setup(server(), "persistent");
+        let now = chrono::Utc::now();
+        store.mutate(|registry| {
+            registry.services.get_mut(&record.slug).unwrap().created_at =
+                (now - chrono::Duration::days(3)).to_rfc3339();
+            Ok(())
+        }).unwrap();
+        let record = store.get(&record.slug).unwrap();
+        super::super::super::usage::record(&store, &record, now - chrono::Duration::days(2), "touch").unwrap();
+        supervisor.start().unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(store.get(&record.slug).unwrap().stopped_idle_at.is_some());
+        assert_eq!(supervisor.view(&record.slug).unwrap()["lastUseKind"], "touch");
+        supervisor.shutdown();
     }
 
     #[test]

@@ -41,7 +41,7 @@ impl DshDeployment {
         Ok(())
     }
     pub fn install(&self) -> anyhow::Result<()> {
-        let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
+        let _runtime_reference = crate::runtime::reference_guard::reserve_acp_lifecycle()?;
         self.validate()?;
         crate::config::atomic::write_private_pretty_json_atomic(&deployment_path()?, self, "DSH deployment")
     }
@@ -107,7 +107,7 @@ pub struct DshCreateOverrides {
 }
 
 pub fn create_profile_variant_with(name: &str, cwd: &Path, profile: Option<String>, variant: Option<&str>, managed: bool, created_by: Option<crate::session::model::SessionCreatedBy>, overrides: DshCreateOverrides) -> anyhow::Result<CutexSessionRecord> {
-    let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
+    let _runtime_reference = crate::runtime::reference_guard::reserve_acp_lifecycle()?;
     ensure!(!name.trim().is_empty() && name.trim() == name && name.chars().count() <= 128 && !name.chars().any(char::is_control), "valid DSH agent name required");
     ensure!(cwd.is_absolute() && cwd.is_dir(), "absolute DSH working directory required");
     let deployment = DshDeployment::selected()?;
@@ -123,7 +123,6 @@ pub fn create_profile_variant_with(name: &str, cwd: &Path, profile: Option<Strin
     };
     let mut options = options;
     if let Some(model) = overrides.model.as_deref().map(str::trim).filter(|model| !model.is_empty()) {
-        crate::profiles::dsh::validate_catalog_model(model)?;
         options.model = model.to_string();
     }
     if let Some(effort) = &overrides.reasoning_effort {

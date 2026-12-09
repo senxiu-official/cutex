@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::net::IpAddr;
 use std::process::Command;
@@ -27,6 +28,9 @@ use super::agent_bus_config;
 use super::agent_bus_runtime;
 use super::app_server_runtime;
 use super::management_context;
+
+mod daemon_instance;
+pub(super) use daemon_instance::{acquire_daemon_instance, acquire_instance_lock};
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -582,7 +586,7 @@ pub(crate) fn cmd_management_serve(
     super::asks_runtime::warm_short_id_indexes();
     let configured = load_codez_config();
     let config = agent_bus_config::ensure_agent_bus_config(true, configured.agent_bus_port)?;
-    agent_bus_runtime::ensure_agent_bus_running(&config, true)?;
+    agent_bus_runtime::ensure_management_agent_bus_running(&config)?;
     let port = port.unwrap_or_else(|| cutex::management::service::management_port(&load_codez_config()));
     validate_management_port(port)?;
     cutex::management::listeners::set_default_listen_port(port);
@@ -703,7 +707,11 @@ pub(crate) fn cmd_management_serve(
     cutex::management::v2::usage::catalog::start_refresher();
     cutex::management::v2::usage::start_index_catch_up();
     cutex::management::v2::usage::external::start_scanner();
+    cutex::agent_management::start_roster_audit_exporter();
     cutex::management::v2::owner_rotation_api::start_driver(management_context::management_request_context());
+    if let Err(error) = management_context::start_project_member_recovery() {
+        eprintln!("project member recovery unavailable: {error}");
+    }
     cutex::personal_assistants::recovery::start(management_context::management_request_context())?;
     cutex::personal_assistants::calendar_subscription::start_worker()?;
     // Workflow runs (approvals, Agent Bus submissions, drivers, retention).
@@ -757,7 +765,7 @@ fn register_management_handoff(bind_addr: IpAddr, port: u16) {
     }
     let owner_host = current_host_name().to_ascii_lowercase();
     let url = management_health_url(bind_addr, port);
-    let _ = Command::new("bridgeboard")
+    let _ = checked_operation!(ProcessStart, Command::new("bridgeboard")
         .arg("handoff")
         .arg("--id")
         .arg(MANAGEMENT_BRIDGE_ID)
@@ -780,7 +788,7 @@ fn register_management_handoff(bind_addr: IpAddr, port: u16) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status());
 }
 
 pub(crate) fn cmd_management_remote_up(

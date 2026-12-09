@@ -13,6 +13,8 @@ pub struct RelayError {
     pub code: &'static str,
     pub status: u16,
 }
+pub const ACTION_BATCH_V1: &str = "browser-action-batch-v1";
+pub const ACTION_BATCH_READBACK_V1: &str = "browser-action-batch-readback-v1";
 pub type Result<T> = std::result::Result<T, RelayError>;
 impl RelayError {
     pub fn new(code: &'static str) -> Self {

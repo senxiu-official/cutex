@@ -12,6 +12,15 @@ type ArchiveRecheck<'a> = dyn Fn(ArchiveAuthorizationBoundary, &AgentManagementS
 type ArchiveCommit<'a> = dyn Fn(&AgentManagementSnapshot,
     &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> + 'a;
 
+fn archive_flight(request: &AgentArchiveRequest) -> Result<super::host_hold::InFlight, AgentManagementError> {
+    super::host_hold::InFlight::try_register(vec![
+        format!("action:{}", request.action_id.as_str()),
+        format!("agent:{}", request.review.cutex_session_id.as_str()),
+    ])?.ok_or_else(|| AgentManagementError::HostBusy(
+        "another lifecycle operation is still running for this archive target; retry the same action".into(),
+    ))
+}
+
 /// Run `archive` (one provider archive call) with the r271 lock order
 /// (`fence_first`): the caller holds no session lane; the provider takes the
 /// host fence, then only tries the archived session's lane and `extra_lane`.
@@ -30,6 +39,7 @@ mod permanent;
 pub use permanent::*;
 #[path = "archive_transaction.rs"]
 mod transaction;
+pub(super) use transaction::archive_effect;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +81,87 @@ mod tests {
             Ok(())
         }
     }
+
+    #[test]
+    fn prepared_archive_recovers_after_interrupted_unlocked_stop() {
+        struct InterruptedStop<'a>(&'a Fixture, &'a AgentArchiveRequest);
+        impl AgentArchiveRuntime for InterruptedStop<'_> {
+            fn prepare(&mut self, _: &CutexSessionRecord, _: bool) -> anyhow::Result<()> {
+                assert!(!crate::agent_management::host_fence_registered());
+                Ok(())
+            }
+            fn stop_and_verify(&mut self, _: &CutexSessionRecord) -> anyhow::Result<()> {
+                let store = self.0.provider.store();
+                let fence = store.try_lock_delivery_mutations()?.expect("unrelated authority write can proceed");
+                assert!(crate::session::store::try_with_session_store_lock(&self.0.path, || Ok(()))?.is_some());
+                assert_eq!(store.snapshot()?.agent_archive_actions[&self.1.action_id].stage, AgentArchiveStage::Prepared);
+                drop(fence);
+                panic!("fixture interrupted after the stop intent");
+            }
+            fn verify_offline(&mut self, _: &CutexSessionRecord) -> anyhow::Result<()> {
+                unreachable!("fixture stopped before offline verification")
+            }
+        }
+
+        let f = Fixture::new();
+        let request = f.request(AgentArchiveOperation::Archive, "interrupted-unlocked-stop");
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.provider.execute_agent_archive(
+                &HumanManagementPrincipal::authenticated(), &f.path, &request,
+                &mut InterruptedStop(&f, &request),
+            )
+        }));
+        assert_eq!(interrupted.unwrap_err().downcast_ref::<&str>().copied(),
+            Some("fixture interrupted after the stop intent"));
+        let mut offline = Offline { stops: 0, reject: false };
+        let receipt = f.execute(&request, &mut offline).unwrap();
+        assert_eq!(receipt.stage, AgentArchiveStage::Committed);
+        assert_eq!(f.execute(&request, &mut offline).unwrap(), receipt);
+        assert_eq!(offline.stops, 1);
+        let db = rusqlite::Connection::open(f.path.with_extension("sqlite3")).unwrap();
+        let (count, payload): (i64, String) = db.query_row(
+            "SELECT count(*), max(fact) FROM operation_notice_facts", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(count, 1);
+        let fact: crate::agent_bus::operation_notices::Fact = serde_json::from_str(&payload).unwrap();
+        assert_eq!(fact.change, crate::agent_bus::operation_notices::Change::Archived);
+    }
+
+    #[test]
+    fn unrelated_session_write_does_not_abort_a_prepared_restore() {
+        struct Restoring<'a>(&'a std::cell::Cell<bool>);
+        impl AgentArchiveRuntime for Restoring<'_> {
+            fn prepare(&mut self, _: &CutexSessionRecord, _: bool) -> anyhow::Result<()> { Ok(()) }
+            fn stop_and_verify(&mut self, _: &CutexSessionRecord) -> anyhow::Result<()> {
+                unreachable!("restore does not stop the runtime")
+            }
+            fn verify_offline(&mut self, _: &CutexSessionRecord) -> anyhow::Result<()> {
+                self.0.set(true);
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new();
+        let archive = fixture.request(AgentArchiveOperation::Archive, "before-unrelated-write");
+        fixture.execute(&archive, &mut Offline { stops: 0, reject: false }).unwrap();
+        let restore = fixture.request(AgentArchiveOperation::Restore, "restore-with-unrelated-write");
+        let verified = std::cell::Cell::new(false);
+        let wrote = std::cell::Cell::new(false);
+        let receipt = fixture.provider.execute_authorized_agent_archive(
+            &fixture.path, &restore, &mut Restoring(&verified), |_, _, _| {
+                if verified.get() && !wrote.replace(true) {
+                    crate::session::store::with_locked_session_rows(&fixture.path, |rows| {
+                        let id = "cutex.archive-unrelated";
+                        rows.insert_session(id, CutexSessionRecord::new(id.into(), None,
+                            crate::platform::host::current_host_name(), fixture.root.display().to_string(), None)?);
+                        rows.commit()
+                    }).map_err(|_| AgentManagementError::PersistenceUnavailable)?;
+                }
+                Ok(())
+            },
+        ).unwrap();
+        assert!(wrote.get());
+        assert_eq!(receipt.stage, AgentArchiveStage::Committed);
+    }
+
     struct Fixture {
         root: std::path::PathBuf,
         path: std::path::PathBuf,
@@ -1167,6 +1258,7 @@ impl AgentManagementProvider {
         runtime: &mut dyn AgentArchiveRuntime,
     ) -> Result<AgentArchiveReceipt, AgentManagementError> {
         let _ = principal;
+        let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(crate::agent_bus::operation_notices::Actor::Owner);
         self.execute_authorized_agent_archive(path, request, runtime, |_, _, _| Ok(()))
     }
 
@@ -1175,12 +1267,15 @@ impl AgentManagementProvider {
     pub(crate) fn execute_authorized_agent_archive(
         &self, path: &Path, request: &AgentArchiveRequest,
         runtime: &mut dyn AgentArchiveRuntime,
-        authorize: impl FnOnce(&AgentManagementSnapshot, &CutexSessionId, AgentArchiveOperation) -> Result<(), AgentManagementError>,
+        authorize: impl Fn(&AgentManagementSnapshot, &CutexSessionId, AgentArchiveOperation) -> Result<(), AgentManagementError>,
     ) -> Result<AgentArchiveReceipt, AgentManagementError> {
         if request.review.operation == AgentArchiveOperation::PermanentRetire {
             return Err(AgentManagementError::Unauthorized);
         }
-        let receipt = self.execute_agent_archive_guarded(path, request, runtime, None, authorize)?;
+        let recheck = |_, state: &AgentManagementSnapshot, id: &CutexSessionId, operation| {
+            authorize(state, id, operation)
+        };
+        let receipt = self.execute_agent_archive_guarded(path, request, runtime, None, &authorize, Some(&recheck))?;
         if receipt.request.review.operation == AgentArchiveOperation::Archive
             && receipt.stage == AgentArchiveStage::Committed
         {
@@ -1213,9 +1308,10 @@ impl AgentManagementProvider {
             let _reference = crate::runtime::reference_guard::acquire_shared()
                 .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
             let lane = super::fence_first::fence_first_session_lane(Some(request.review.cutex_session_id.as_str()))?;
-            let _locks = self.entry_locks(lane.as_deref(), true, "archive")?;
+            let _locks = self.entry_locks(lane.as_deref(), true, "archive")?.register(self.store());
             authorize(ArchiveAuthorizationBoundary::Admit, &self.store().snapshot()?,
                 &request.review.cutex_session_id, request.review.operation)?;
+            let _flight = archive_flight(request)?;
             self.execute_agent_archive_under_locks_rechecked(path,request,runtime,None,Some(&authorize),Some(&commit_authorized))?
         };
         if receipt.request.review.operation == AgentArchiveOperation::Archive
@@ -1237,6 +1333,7 @@ impl AgentManagementProvider {
         runtime: &mut dyn AgentArchiveRuntime,
         occurrence: Option<&ReviewedArchiveOccurrence>,
         authorize: impl FnOnce(&AgentManagementSnapshot, &CutexSessionId, AgentArchiveOperation) -> Result<(), AgentManagementError>,
+        recheck: Option<&ArchiveRecheck<'_>>,
     ) -> Result<AgentArchiveReceipt, AgentManagementError> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared().map_err(|_| AgentManagementError::PersistenceUnavailable)?;
         // r271 lock order (051 §2): Management archives take the host fence
@@ -1244,24 +1341,16 @@ impl AgentManagementProvider {
         // may be inside a native call outside the fence; waiting for its lane
         // under the fence would hold the fence for that whole call.
         let session_lane = super::fence_first::fence_first_session_lane(Some(request.review.cutex_session_id.as_str()))?;
-        let _locks = self.entry_locks(session_lane.as_deref(), true, "archive")?;
+        let _locks = self.entry_locks(session_lane.as_deref(), true, "archive")?.register(self.store());
         authorize(&self.store().snapshot()?, &request.review.cutex_session_id, request.review.operation)?;
+        let _flight = archive_flight(request)?;
         #[cfg(test)]
         AFTER_ARCHIVE_AUTHORIZE.with(|hook| { if let Some(run) = hook.borrow_mut().take() { run(); } });
-        self.execute_agent_archive_under_locks(path, request, runtime, occurrence)
+        self.execute_agent_archive_under_locks_rechecked(path, request, runtime, occurrence, recheck, None)
     }
 
-    /// Caller holds execution/mutation locks. Settle asks only after releasing them.
-    /// (Fence-first archives also hold the session lane(s) here.)
-    pub(super) fn execute_agent_archive_under_locks(
-        &self, path: &Path, request: &AgentArchiveRequest,
-        runtime: &mut dyn AgentArchiveRuntime,
-        occurrence: Option<&ReviewedArchiveOccurrence>,
-    ) -> Result<AgentArchiveReceipt, AgentManagementError> {
-        self.execute_agent_archive_under_locks_rechecked(path,request,runtime,occurrence,None,None)
-    }
-
-    fn execute_agent_archive_under_locks_rechecked(
+    /// Caller has registered its authority hold. Settle asks after releasing it.
+    pub(super) fn execute_agent_archive_under_locks_rechecked(
         &self, path: &Path, request: &AgentArchiveRequest, runtime: &mut dyn AgentArchiveRuntime,
         occurrence: Option<&ReviewedArchiveOccurrence>,
         authorize: Option<&ArchiveRecheck<'_>>, commit_authorized: Option<&ArchiveCommit<'_>>,
@@ -1283,15 +1372,11 @@ impl AgentManagementProvider {
             }
         }
         let (committed, launch_claimed) =
-            crate::session::store::with_locked_session_store(path, |sessions| {
+            crate::session::store::with_locked_session_rows(path, |rows| {
                 Ok((
-                    sessions
-                        .agent_archive_receipts
-                        .get(request.action_id.as_str())
+                    rows.receipt::<crate::session::store::AgentArchiveReceipts>(request.action_id.as_str())
                         .cloned(),
-                    sessions
-                        .sessions
-                        .get(request.review.cutex_session_id.as_str())
+                    rows.session(request.review.cutex_session_id.as_str())
                         .is_some_and(|r| r.app_server_launch_claim_id.is_some()),
                 ))
             })

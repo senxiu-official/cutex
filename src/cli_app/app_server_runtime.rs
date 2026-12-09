@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -648,7 +649,22 @@ pub(crate) fn recover_persisted_runtime_for_lifecycle(
                 .app_server_runtime
                 .as_ref()
                 .context("runtime reconnect claim omitted its app-server binding")?;
-            verify_exact_live_runtime_claim(expected, binding)?;
+            let had_fence = cutex::agent_management::host_fence_registered();
+            cutex::agent_management::verify_claim_outside_host_fence(
+                "verify persisted runtime endpoint",
+                || {
+                    anyhow::ensure!(
+                        persisted_runtime_ownership_matches(expected)?,
+                        "durable runtime ownership changed before reconnect"
+                    );
+                    Ok(())
+                },
+                || verify_exact_live_runtime_claim(expected, binding),
+            )?;
+            anyhow::ensure!(
+                !had_fence || cutex::agent_management::host_fence_registered(),
+                "could not reacquire authority before reconnecting a persisted runtime"
+            );
             let already_connected = runtime_manager()
                 .status(&expected.cutex_session_id)?
                 .is_some_and(|status| status.connected);
@@ -833,7 +849,7 @@ fn verify_exact_live_runtime_claim_with_probe(
             );
         }
         if attempt < attempts {
-            std::thread::sleep(retry_delay);
+            checked_operation!(RetrySleep, std::thread::sleep(retry_delay));
         }
     }
     validate_exact_live_runtime_claim_evidence(record, binding, initial_process_started_at, false)
@@ -1667,7 +1683,7 @@ pub(crate) fn observe_late_runtimes(current_host: &str) {
     use cutex::app_server::late_adoption::{adoption_candidate, connection_losses, LateAdoptionPlanner, TICK};
     let mut planner = LateAdoptionPlanner::default();
     loop {
-        std::thread::sleep(TICK);
+        checked_operation!(RetrySleep, std::thread::sleep(TICK));
         // Read before the store: a loss during this plan re-plans next tick.
         let losses = connection_losses();
         let store = match cutex::session::store::load_cutex_session_store_shared() {

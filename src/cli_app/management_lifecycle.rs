@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::process::Child;
 use std::process::ExitStatus;
 use cutex::management::v2::session_coordination::OperationLane;
@@ -310,7 +311,14 @@ fn start_cutex_session_online_under_lane(
         .cloned()
         .ok_or_else(|| anyhow!("cutex session disappeared while starting: {key}"))?;
     cutex::agent_management::require_migrated_runtime(&record)?;
-    if validate_occurrence.is_none() { ensure_agent_bus_for_launch_record()?; }
+    if validate_occurrence.is_none() {
+        cutex::agent_management::verify_claim_outside_host_fence(
+            "agent bus launch preparation",
+            || cutex::session::store::load_session_row(&path, &key),
+            ensure_agent_bus_for_launch_record,
+        )?;
+        cutex::agent_management::recheck_automatic_runtime_start(&key)?;
+    }
     if cutex::agent_management::agent_execution_blocked(&record) {
         anyhow::bail!("cutex session is retired: {key}");
     }
@@ -392,7 +400,7 @@ fn start_cutex_session_online_under_lane(
     // process handoff in this window must remain "owner unknown" rather than
     // looking like a clean offline record to the next online request.
     let app_server_launch_claim_id = Uuid::new_v4().to_string();
-    let claim_result = match validate_occurrence {
+    let claim_result = cutex::agent_management::recheck_automatic_runtime_start(&key).and_then(|()| match validate_occurrence {
         Some(validate) => commit_fenced_online_claim_using(
             &mut store,
             &key,
@@ -409,7 +417,7 @@ fn start_cutex_session_online_under_lane(
             store.sessions.insert(key.clone(), pending_record);
             persist_cutex_session_store_and_im_record(&store, &key)
         }
-    };
+    });
     if let Err(error) = claim_result {
         let cleanup = layout.cleanup_files();
         let rollback = rollback_after_cleanup(&cleanup, || {
@@ -438,51 +446,39 @@ fn start_cutex_session_online_under_lane(
         }
     }
 
-    let mut app_server_child = match spawn_managed_agent_runtime_launch(
-        &record.cutex_session_id,
-        &app_server_launch,
-        &resume_plan.launch_cwd,
-        &log_path,
-    ) {
-        Ok(child) => child,
-        Err(error) => {
-            let cleanup = layout.cleanup_files();
-            let rollback = rollback_after_cleanup(&cleanup, || {
-                restore_app_server_launch_claim(&key, &record, &app_server_launch_claim_id)
-            });
-            return Err(error_with_cleanup_and_rollback(
-                error,
-                cleanup,
-                rollback,
-                "child spawn",
-            ));
-        }
-    };
-    let mut binding = layout.binding(app_server_child.id(), Utc::now().to_rfc3339());
-    binding.launched_profile = Some(account.name.clone());
-    binding.launched_profile_id = Some(account.id.clone());
-    binding.launch_profile_source = Some(launch_profile_source);
+    let mut spawned = None;
     let mut remote_tui_child = None;
     let mut alden_session_name = None;
     let mut alden_pid = None;
 
-    // r273 (051 step 3): the claim is committed and the child spawned; the
-    // endpoint/registration wait runs outside a registered host fence. The
-    // finalization below compares the claim, binding and runtime agent.
+    // The durable launch claim orders this already-admitted start against
+    // lifecycle changes. Spawn and wait outside the host fence. Keep the
+    // exact child locally so an unsuccessful reacquire still runs cleanup.
     let start_result = cutex::agent_management::outside_host_fence("session online readiness", || -> anyhow::Result<AgentBusAgent> {
+        let child = spawn_managed_agent_runtime_launch(
+            &record.cutex_session_id,
+            &app_server_launch,
+            &resume_plan.launch_cwd,
+            &log_path,
+        )?;
+        let mut binding = layout.binding(child.id(), Utc::now().to_rfc3339());
+        binding.launched_profile = Some(account.name.clone());
+        binding.launched_profile_id = Some(account.id.clone());
+        binding.launch_profile_source = Some(launch_profile_source);
+        let (app_server_child, binding) = spawned.insert((child, binding));
         // Bus registration is a callback of this lane-owning start. Publish
         // the exact pending occurrence before connecting/registering so Bus
         // can admit only that occurrence without waiting for our reservation.
         let mut pending = load_cutex_session_store()?;
         commit_pending_online_occurrence_using(
-            &mut pending, &key, &record, &binding, &runtime_agent_id,
+            &mut pending, &key, &record, binding, &runtime_agent_id,
             &app_server_launch_claim_id, persist_cutex_session_store_and_im_record,
         )?;
-        wait_for_app_server_endpoint(&layout, &mut app_server_child, &log_path)?;
+        wait_for_app_server_endpoint(&layout, app_server_child, &log_path)?;
         app_server_runtime::connect_runtime_with_model_provider(
             config,
             &launch_record,
-            &binding,
+            binding,
             &runtime_agent_id,
             account_model_provider(account).as_deref(),
         )
@@ -510,16 +506,27 @@ fn start_cutex_session_online_under_lane(
         })
     })
     .unwrap_or_else(|error| Err(anyhow::Error::new(error)));
+    let Some((mut app_server_child, binding)) = spawned else {
+        let error = start_result.err().unwrap_or_else(|| anyhow!("runtime child did not start"));
+        let cleanup = layout.cleanup_files();
+        let rollback = rollback_after_cleanup(&cleanup, || {
+            restore_app_server_launch_claim(&key, &record, &app_server_launch_claim_id)
+        });
+        return Err(error_with_cleanup_and_rollback(error, cleanup, rollback, "child spawn"));
+    };
     let final_live_agent = match start_result {
         Ok(agent) => agent,
         Err(error) => {
-            let cleanup = cleanup_failed_app_server_start(
-                &record.cutex_session_id,
-                &binding,
-                &mut app_server_child,
-                remote_tui_child.as_mut(),
-                alden_session_name.as_deref(),
-            );
+            let cleanup = cutex::agent_management::outside_host_fence("cleanup failed app-server start", || {
+                cleanup_failed_app_server_start(
+                    &record.cutex_session_id,
+                    &binding,
+                    &mut app_server_child,
+                    remote_tui_child.as_mut(),
+                    alden_session_name.as_deref(),
+                )
+            })
+            .unwrap_or_else(|error| Err(error.into()));
             let rollback = rollback_after_cleanup(&cleanup, || {
                 restore_prelaunch_record_after_failed_start(
                     &key,
@@ -588,13 +595,16 @@ fn start_cutex_session_online_under_lane(
     let reconcile_outcome = match persistence_result {
         Ok(outcome) => outcome,
         Err(error) => {
-            let cleanup = cleanup_failed_app_server_start(
-                &record.cutex_session_id,
-                &binding,
-                &mut app_server_child,
-                remote_tui_child.as_mut(),
-                alden_session_name.as_deref(),
-            );
+            let cleanup = cutex::agent_management::outside_host_fence("cleanup uncommitted app-server start", || {
+                cleanup_failed_app_server_start(
+                    &record.cutex_session_id,
+                    &binding,
+                    &mut app_server_child,
+                    remote_tui_child.as_mut(),
+                    alden_session_name.as_deref(),
+                )
+            })
+            .unwrap_or_else(|error| Err(error.into()));
             let rollback = rollback_after_cleanup(&cleanup, || {
                 restore_prelaunch_record_after_failed_start(
                     &key,
@@ -705,7 +715,7 @@ pub(super) fn spawn_detached_child_reaper(mut child: Child, label: String) {
     let _ = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            if let Err(error) = child.wait() {
+            if let Err(error) = checked_operation!(ProcessWait, child.wait()) {
                 eprintln!("failed to reap {label}: {error}");
             }
         });
@@ -834,7 +844,7 @@ pub(super) fn wait_for_app_server_endpoint(
                 session_online_log_tail(log_path)
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(100)));
     }
     anyhow::bail!(
         "app-server endpoint did not become ready; log tail: {}",
@@ -899,7 +909,7 @@ fn start_remote_tui(
                 return Err(error).context("failed to inspect cute-alden launch");
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(250)));
     }
     let cleanup_error = stop_startup_child(&mut child).err();
     if let Some(cleanup_error) = cleanup_error {
@@ -922,7 +932,7 @@ fn wait_for_runtime_agent(config: &CodezConfig, runtime_agent_id: &str) -> Optio
         {
             return Some(agent);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(100)));
     }
     None
 }
@@ -1175,10 +1185,10 @@ fn stop_startup_child(child: &mut Child) -> anyhow::Result<()> {
         .context("failed to inspect launch child")?
         .is_none()
     {
-        child.kill().context("failed to terminate launch child")?;
+        checked_operation!(ProcessStop, child.kill()).context("failed to terminate launch child")?;
     }
-    child
-        .wait()
+    checked_operation!(ProcessWait, child
+        .wait())
         .context("failed to reap launch child")
         .map(|_| ())
 }

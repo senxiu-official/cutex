@@ -23,8 +23,8 @@ const CLAUDE: &str = "Claude main";
 const CLAUDE_UNSET: &str = "Claude unset";
 
 /// The documented message `create_human_agent` / `create_human_session`
-/// refuse Codex-only launch options with for Claude profiles.
-const CODEX_ONLY: &str = "sandbox, approvalPolicy, networkAccess and writableRoots are Codex-only";
+/// refuse Native-only launch options for Claude profiles.
+const CODEX_ONLY: &str = "Claude does not support approvalsReviewer, networkAccess or writableRoots";
 /// The refusal Claude profiles got from `light_new::human_configuration`
 /// before `human-agent-claude`; no owner path may answer it any more.
 const OLD_CLAUDE_REFUSAL: &str = "Claude subscription profiles are not supported";
@@ -57,6 +57,9 @@ impl Fixture {
         for file in ["src/cute_claude/__main__.py", "scripts/connect_tui.py"] {
             std::fs::write(adapter.join(file), "").unwrap();
         }
+        std::fs::write(adapter.join("src/cute_claude/features.json"),
+            r#"{"version":1,"features":{"claudePermissionModes":["default","plan","bypassPermissions"]}}"#,
+        ).unwrap();
         let binary = root.join("binary");
         std::fs::write(&binary, "").unwrap();
         let login = root.join("shared-login");
@@ -333,7 +336,7 @@ fn every_creation_path_supports_or_explicitly_refuses_each_runtime_kind() {
     run(
         "human agent × Claude + Codex-only launch fields",
         Expect::Refused(CODEX_ONLY),
-        agent("claude-sandbox", Some(CLAUDE), json!({"sandbox": "read-only"})),
+        agent("claude-sandbox", Some(CLAUDE), json!({"networkAccess": false})),
     );
     let unset = run("human agent × Claude (rules unset)", Expect::Claude, agent("claude-unset", Some(CLAUDE_UNSET), Value::Null)).unwrap();
     assert_tools(&unset, (true, true), "human agent × Claude (rules unset)");
@@ -362,6 +365,39 @@ fn every_creation_path_supports_or_explicitly_refuses_each_runtime_kind() {
         Expect::Refused(CODEX_ONLY),
         session("chat-claude-sandbox", CLAUDE, json!({"writableRoots": [work.clone()]})),
     );
+    let (status, _) = root_request("PATCH", "/v2/settings", json!({
+        "newThreadDefaults": {"quickChat": {"sandbox": "read-only", "approvalPolicy": "never"}}
+    }));
+    assert_eq!(status, 200);
+    let inherited = run("Claude quick chat inherits its saved permissions", Expect::Claude,
+        session("chat-claude-inherited", CLAUDE, Value::Null)).unwrap();
+    let inherited_record = session_record(&inherited);
+    assert_eq!(inherited_record.sandbox_mode.as_deref(), Some("read-only"));
+    assert_eq!(inherited_record.approval_policy.as_deref(), Some("on-request"));
+    let inherited_claude = inherited_record.claude_session.as_ref().unwrap();
+    assert_eq!(inherited_claude.initial_permission_mode.as_deref(), Some("default"));
+    assert!(inherited_claude.write_explicit && inherited_claude.exec_explicit);
+    assert_eq!(cutex::runtime::claude::effective_tools(&inherited_record, inherited_claude).unwrap(), (false, false));
+
+    for (path, request_id) in [
+        ("/v2/human/agents", "agent-fallback-response"),
+        ("/v2/human/sessions", "chat-fallback-response"),
+    ] {
+        let mut request = json!({
+            "requestId": request_id, "profile": CLAUDE, "cwd": work,
+            "launch": {"sandbox": "read-only", "approvalPolicy": "never"}
+        });
+        if path.ends_with("/agents") {
+            request["name"] = json!("fallback-response-agent");
+        }
+        let (status, body) = root_request("POST", path, request.clone());
+        assert_eq!(status, 200, "{body}");
+        assert!(body["permissionFallback"].as_str().is_some_and(|note| note.contains("write and exec disabled")), "{body}");
+        let (retry_status, retry_body) = root_request("POST", path, request);
+        assert_eq!(retry_status, status);
+        assert_eq!(retry_body["permissionFallback"], body["permissionFallback"]);
+        assert_eq!(retry_body["cutexSessionId"], body["cutexSessionId"]);
+    }
 
     // 3. Agent-initiated agent_create (configuration check + bootstrap_native).
     let spec = |name: &str, profile: &str| cutex::agent_management::ManagedAgentSpec {
@@ -519,7 +555,7 @@ fn human_agent_without_cwd_or_project_gets_a_private_scratch_workspace() {
 
     // A validation refusal happens before allocation.
     let refused = create(json!({"requestId": "scratch-sandbox", "name": "scratch-sandbox",
-        "profile": CLAUDE, "launch": {"sandbox": "read-only"}}));
+        "profile": CLAUDE, "launch": {"networkAccess": false}}));
     assert!(refused.unwrap_err().contains(CODEX_ONLY));
     // A creation that fails (no native runtime in the test home) removes its
     // untouched scratch directory.

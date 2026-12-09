@@ -22,6 +22,7 @@
 //! `(project_id[, session_id][, kind prefix], seq)` indexes. Only new files and new `cutex/...` events:
 //! older releases ignore both.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::net::TcpStream;
@@ -1285,7 +1286,7 @@ pub fn start() -> anyhow::Result<()> {
                     }
                 }
             }
-            std::thread::sleep(TICK);
+            checked_operation!(RetrySleep, std::thread::sleep(TICK));
         }
     })?;
     Ok(())
@@ -1695,7 +1696,7 @@ pub fn stream_rows(
             crate::management::listeners::write_revoked_frame(stream, &token_id)?;
             return Ok(());
         }
-        match receiver.recv_timeout(crate::management::listeners::STREAM_TICK) {
+        match checked_operation!(ThreadWait, receiver.recv_timeout(crate::management::listeners::STREAM_TICK)) {
             Ok((seq, row)) => {
                 if last.is_some_and(|last| seq <= last) {
                     continue;

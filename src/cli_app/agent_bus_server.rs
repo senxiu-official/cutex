@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -64,8 +65,9 @@ const RESET: &str = "\x1b[0m";
 const YELLOW: &str = "\x1b[33m";
 /// Service root under the runtime dir. It used to hold the Task Service; r219
 /// keeps only the Job Service completion token and the bus host lock there.
-const AGENT_BUS_SERVICE_ROOT: &str = "task-service";
-const AGENT_BUS_HOST_LOCK: &str = "agent-bus-host.lock";
+use cutex::agent_bus::service_identity::{service_root, ServiceIdentity, HOST_LOCK as AGENT_BUS_HOST_LOCK};
+#[cfg(all(test, windows))]
+use cutex::agent_bus::service_identity::SERVICE_ROOT as AGENT_BUS_SERVICE_ROOT;
 const JOB_SERVICE_COMPLETION_TOKEN_FILE: &str = "job-service-completion.token";
 const JOB_SERVICE_SYSTEM_SENDER: &str = "cutex-job-service";
 const DEFAULT_STALE_STARTUP_REDRIVE_SECS: u64 = 60 * 60;
@@ -976,10 +978,17 @@ fn submit_job_service_completion_inner(
 }
 
 fn redrive_ordinary_messages(state: &Arc<Mutex<AgentBusState>>) -> anyhow::Result<usize> {
+    redrive_messages(state, None)
+}
+
+fn redrive_messages(
+    state: &Arc<Mutex<AgentBusState>>,
+    startup_stale_after_secs: Option<u64>,
+) -> anyhow::Result<usize> {
     let repository = agent_bus_message_repository()?;
     repository.migrate_legacy_v1()?;
     let sessions = load_cutex_session_store_shared()?;
-    redrive_ordinary_messages_with(repository, state, &sessions)
+    redrive_ordinary_messages_with(repository, state, &sessions, startup_stale_after_secs)
 }
 
 fn spawn_service_change_notices(state: Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
@@ -996,7 +1005,7 @@ fn spawn_service_change_notices(state: Arc<Mutex<AgentBusState>>) -> anyhow::Res
             Ok(_) => {}
             Err(error) => eprintln!("service-change notices: {error:#}"),
         }
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(5)));
     })?;
     Ok(())
 }
@@ -1007,6 +1016,25 @@ fn stale_startup_redrive_secs() -> u64 {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_STALE_STARTUP_REDRIVE_SECS)
+}
+
+fn spawn_operation_notices(state: Arc<Mutex<AgentBusState>>) -> anyhow::Result<()> {
+    std::thread::Builder::new().name("operation-notices".into()).spawn(move || {
+        let mut needs_redrive = true;
+        loop {
+            let result = (|| -> anyhow::Result<()> {
+                needs_redrive |= cutex::agent_bus::operation_notices::drain(agent_bus_message_repository()?)? > 0;
+                if needs_redrive {
+                    redrive_ordinary_messages(&state)?;
+                    needs_redrive = false;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result { eprintln!("operation notices: {error:#}"); }
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(5)));
+        }
+    })?;
+    Ok(())
 }
 
 /// r219: a message of the removed Task Service (decode-only sender kind, or a
@@ -1027,13 +1055,17 @@ fn should_hold_stale_redrive(
         && !record.stale_release_authorized
         && created > 0
         && now_epoch_secs.saturating_sub(created) >= stale_after_secs
-        && !is_protected_redrive_message(&record.canonical_envelope)
+        && (!is_protected_redrive_message(&record.canonical_envelope)
+            || cutex::agent_bus::quota_notice::model_text(
+                &record.canonical_envelope, &record.owner_cutex_session_id,
+            ).is_ok())
 }
 
 fn redrive_ordinary_messages_with(
     repository: &AgentBusMessageRepository,
     state: &Arc<Mutex<AgentBusState>>,
     sessions: &CutexSessionStore,
+    startup_stale_after_secs: Option<u64>,
 ) -> anyhow::Result<usize> {
     let pending = repository.pending_v2()?;
     if pending.is_empty() {
@@ -1041,7 +1073,6 @@ fn redrive_ordinary_messages_with(
     }
     let mut redriven = 0usize;
     let now = now_epoch_secs();
-    let stale_after_secs = stale_startup_redrive_secs();
     for record in pending {
         // r219: a Task Service message an older release left pending is
         // finished, never re-queued (docs/r219-removals.md §2).
@@ -1059,14 +1090,20 @@ fn redrive_ordinary_messages_with(
             continue;
         }
         let age = now.saturating_sub(record.canonical_envelope.created_at_epoch_secs);
-        if should_hold_stale_redrive(&record, now, stale_after_secs) {
+        // Runtime redrives also run on registration and as services emit
+        // notices. Age alone says nothing about a live queue.
+        if let Some(stale_after_secs) = startup_stale_after_secs
+            .filter(|&threshold| should_hold_stale_redrive(&record, now, threshold))
+        {
             if repository.hold_stale_pending(
                 &record.owner_cutex_session_id,
                 &record.canonical_envelope.id,
                 &record.semantic_sha256,
                 stale_after_secs,
                 Utc::now(),
-            )? {
+            )? && cutex::agent_bus::quota_notice::model_text(
+                &record.canonical_envelope, &record.owner_cutex_session_id,
+            ).is_err() {
                 eprintln!(
                     "{YELLOW}warning:{RESET} held stale startup-redrive message {} (age {}s; analyze with `cutex human external-input analyze {}`)",
                     record.canonical_envelope.id,
@@ -1196,6 +1233,7 @@ pub(crate) fn cmd_agent_serve(
     // Long-running daemon: cap malloc arenas and trim freed memory (glibc).
     // A thread per connection otherwise leaves many arena heaps resident.
     cutex::platform::heap::start_daemon_heap_maintenance();
+    cutex::agent_management::start_roster_audit_exporter();
     // r219: director_rotate actions an older release left in flight.
     super::agent_management::finish_removed_director_rotations_at_startup();
     run_agent_bus(config, handlers)
@@ -1353,7 +1391,7 @@ fn spawn_director_address_dispatch(state: Arc<Mutex<AgentBusState>>) {
                 if let Err(error) = dispatch_director_address_once(&state) {
                     eprintln!("{YELLOW}warning:{RESET} director-address dispatch failed: {error:#}");
                 }
-                thread::sleep(DIRECTOR_ADDRESS_DISPATCH_INTERVAL);
+                checked_operation!(RetrySleep, thread::sleep(DIRECTOR_ADDRESS_DISPATCH_INTERVAL));
             }
         });
     if let Err(error) = spawned {
@@ -1439,9 +1477,17 @@ fn send_payload_response_with_projection(
         ||payload.from.as_deref()==Some(cutex::agent_bus::rename_notice::SOURCE_ID) {
         anyhow::bail!("Formal-name notices require the in-process durable owner outbox");
     }
+    if payload.control_type.as_deref() == Some(cutex::agent_bus::operation_notices::CONTROL)
+        || payload.from.as_deref() == Some(cutex::agent_bus::operation_notices::SOURCE) {
+        anyhow::bail!("Operation notices require a committed fact in the durable outbox");
+    }
     if payload.control_type.as_deref() == Some(cutex::services::change_notice::CONTROL)
         || payload.from.as_deref() == Some(cutex::services::change_notice::SOURCE) {
         anyhow::bail!("Service change notices require the in-process durable service outbox");
+    }
+    if payload.control_type.as_deref() == Some(cutex::agent_bus::quota_notice::CONTROL)
+        || payload.from.as_deref().is_some_and(cutex::agent_bus::quota_notice::reserved_sender) {
+        anyhow::bail!("Profile quota notices require the in-process quota monitor");
     }
     let sender_kind = payload.sender_kind.clone().unwrap_or_default();
     if sender_kind.is_task_service_system() {
@@ -1489,6 +1535,9 @@ fn send_payload_response_with_projection(
     let submit_mode =
         (!sender_kind.is_agent()).then(|| payload.submit_mode.clone().unwrap_or_default());
     let sender = resolve_agent_message_sender_name(state, &payload);
+    if cutex::agent_bus::quota_notice::reserved_sender(&sender) {
+        anyhow::bail!("Profile quota notices require the in-process quota monitor");
+    }
     // Cross-host tell (peers): a service-enqueued passive note without a
     // local sender identity; its provenance lives in the control record.
     let peer_tell = cutex::agent_bus::peer_tell::is_peer_tell_request(&payload);
@@ -2033,7 +2082,7 @@ fn run_agent_bus(config: CodezConfig, handlers: AgentBusRequestHandlers) -> anyh
     run_agent_bus_with_service_root(
         config,
         handlers,
-        &runtime_dir()?.join(AGENT_BUS_SERVICE_ROOT),
+        &service_root()?,
     )
 }
 
@@ -2056,6 +2105,7 @@ fn run_agent_bus_with_service_root(
     // Single instance: held for the whole serve loop, taken before binding.
     let _migration_guard = cutex::peers::strip::daemon_guard()?;
     let _host_lock = acquire_agent_bus_host_lock(service_root)?;
+    let service_identity = ServiceIdentity::of_directory(service_root)?;
     super::asks_runtime::warm_short_id_indexes();
     let listener = TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("Failed to bind cutex agent bus on 127.0.0.1:{port}"))?;
@@ -2101,10 +2151,10 @@ fn run_agent_bus_with_service_root(
                 eprintln!("Personal Assistant first-task delivery deferred: {error:#}");
             }
             drop(state);
-            thread::sleep(Duration::from_secs(5));
+            checked_operation!(RetrySleep, thread::sleep(Duration::from_secs(5)));
         }
     })?;
-    if let Err(error) = redrive_ordinary_messages(&state) {
+    if let Err(error) = redrive_messages(&state, Some(stale_startup_redrive_secs())) {
         eprintln!(
             "{YELLOW}warning:{RESET} durable ordinary-message startup redrive failed: {error:#}"
         );
@@ -2117,6 +2167,7 @@ fn run_agent_bus_with_service_root(
     spawn_director_address_dispatch(Arc::clone(&state));
     super::agent_name_notices::spawn(Arc::clone(&state));
     spawn_service_change_notices(Arc::clone(&state))?;
+    spawn_operation_notices(Arc::clone(&state))?;
     super::profile_quota_notes::spawn(Arc::clone(&state))?; // r290 P12.
     let active_requests = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -2145,6 +2196,7 @@ fn run_agent_bus_with_service_root(
                         token.as_deref(),
                         Some(job_service_token.as_str()),
                         handlers,
+                        Some(service_identity),
                     ) {
                         let _ = write_http_response(
                             &mut stream,
@@ -2158,7 +2210,7 @@ fn run_agent_bus_with_service_root(
             }
             Err(err) => {
                 eprintln!("{YELLOW}warning:{RESET} agent bus accept failed: {err}");
-                thread::sleep(AGENT_BUS_ACCEPT_ERROR_BACKOFF);
+                checked_operation!(RetrySleep, thread::sleep(AGENT_BUS_ACCEPT_ERROR_BACKOFF));
             }
         }
     }
@@ -2246,7 +2298,7 @@ fn acquire_agent_bus_host_lock(service_root: &Path) -> anyhow::Result<AgentBusHo
         )
     })?;
     secure_agent_bus_service_directory(service_root)?;
-    let lock = open_agent_bus_host_lock(&service_root.join(AGENT_BUS_HOST_LOCK))?;
+    let lock = open_agent_bus_host_lock(&service_root.join(AGENT_BUS_HOST_LOCK), true)?;
     lock.try_lock_exclusive().with_context(|| {
         format!(
             "Another agent bus already owns the service root: {}",
@@ -2256,41 +2308,34 @@ fn acquire_agent_bus_host_lock(service_root: &Path) -> anyhow::Result<AgentBusHo
     Ok(AgentBusHostLock { file: lock })
 }
 
-fn open_agent_bus_host_lock(path: &Path) -> anyhow::Result<File> {
+pub(crate) fn agent_bus_host_lock_held(service_root: &Path) -> anyhow::Result<bool> {
+    let metadata = match fs::symlink_metadata(service_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("inspect Agent Bus service root"),
+    };
+    anyhow::ensure!(metadata.file_type().is_dir(), "Agent Bus service root is not a direct directory");
     #[cfg(windows)]
-    {
-        return cutex::platform::private_fs::open_private_file_path(path, true, false)
-            .with_context(|| format!("Failed to open agent bus host lock: {}", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
-        use std::os::unix::fs::OpenOptionsExt;
-
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        let file = options
-            .open(path)
-            .with_context(|| format!("Failed to open agent bus host lock: {}", path.display()))?;
-        validate_agent_bus_host_lock(&file)?;
-        Ok(file)
+    cutex::platform::private_fs::open_validated_directory(service_root)
+        .context("validate Agent Bus service root")?;
+    let lock = match open_agent_bus_host_lock(&service_root.join(AGENT_BUS_HOST_LOCK), false) {
+        Ok(lock) => lock,
+        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match lock.try_lock_exclusive() {
+        Ok(()) => {
+            FileExt::unlock(&lock)?;
+            Ok(false)
+        }
+        Err(error) if cutex::platform::file_lock::lock_contended(&error) => Ok(true),
+        Err(error) => Err(error).context("test Agent Bus host lock"),
     }
 }
 
-#[cfg(unix)]
-fn validate_agent_bus_host_lock(file: &File) -> anyhow::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.permissions().mode() & 0o7777 != 0o600
-    {
-        anyhow::bail!("agent bus host lock is not a private owner file");
-    }
-    Ok(())
+fn open_agent_bus_host_lock(path: &Path, create: bool) -> anyhow::Result<File> {
+    cutex::platform::file_lock::open_private(path, create)
+        .with_context(|| format!("Failed to open agent bus host lock: {}", path.display()))
 }
 
 #[cfg(unix)]
@@ -2425,6 +2470,32 @@ mod tests {
             external_message_id: Some("release-rotation:rotate-release-195:start".to_string()),
             sender_facts: None,
         }
+    }
+
+    #[test]
+    fn agent_bus_send_cannot_claim_profile_quota_notice_authority() {
+        use cutex::agent_bus::quota_notice::{CONTROL, LEGACY_SOURCE, SOURCE};
+        let state = Arc::new(Mutex::new(AgentBusState::default()));
+        for (sender, control) in [(Some(SOURCE), None), (Some(LEGACY_SOURCE), None), (None, Some(CONTROL))] {
+            let mut payload = exact_route_payload();
+            payload.from = sender.map(str::to_owned);
+            payload.control_type = control.map(str::to_owned);
+            let error = send_payload_response(&state, payload).unwrap_err();
+            assert_eq!(error.to_string(), "Profile quota notices require the in-process quota monitor");
+        }
+        let mut payload = exact_route_payload();
+        payload.from_agent_id = Some(SOURCE.into());
+        let error = send_payload_response(&state, payload).unwrap_err();
+        assert_eq!(error.to_string(), "Profile quota notices require the in-process quota monitor");
+
+        let mut agent = exact_route_agent("quota-name-fixture", "cutex.fixture");
+        agent.name = LEGACY_SOURCE.into();
+        state.lock().unwrap().agents.insert(agent.id.clone(), agent);
+        let mut payload = exact_route_payload();
+        payload.from_agent_id = Some("quota-name-fixture".into());
+        let error = send_payload_response(&state, payload).unwrap_err();
+        assert_eq!(error.to_string(), "Profile quota notices require the in-process quota monitor");
+        assert!(state.lock().unwrap().messages.is_empty());
     }
 
     #[test]
@@ -2717,7 +2788,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &state, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &state, &sessions, None).unwrap(),
             1
         );
         let state = state.lock().unwrap();
@@ -2833,7 +2904,7 @@ mod tests {
         // in-memory queue is dropped but the durable record is not.
         let first = state_with("runtime-first");
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &first, &sessions_for("runtime-first", 1))
+            redrive_ordinary_messages_with(&repository, &first, &sessions_for("runtime-first", 1), None)
                 .unwrap(),
             1
         );
@@ -2845,11 +2916,11 @@ mod tests {
         let restarted = state_with("runtime-second");
         let sessions = sessions_for("runtime-second", 2);
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &restarted, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &restarted, &sessions, Some(3_600)).unwrap(),
             1
         );
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &restarted, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &restarted, &sessions, None).unwrap(),
             0,
             "redrive is idempotent on the message id"
         );
@@ -2927,7 +2998,7 @@ mod tests {
         agent.cutex_session_id = Some(target.into());
         state.lock().unwrap().agents.insert(agent.id.clone(), agent);
         let now = now_epoch_secs();
-        let queue = |id: &str, sender_kind: AgentMessageKind, control_type: Option<&str>| {
+        let queue = |id: &str, sender_kind: AgentMessageKind, control_type: Option<&str>, created_at_epoch_secs| {
             let envelope = AgentBusMessage {
                 id: id.into(),
                 kind: AgentBusEnvelopeKind::Message,
@@ -2938,7 +3009,7 @@ mod tests {
                 content: format!("{id} content"),
                 delivery_mode: AgentDeliveryMode::AfterTurn,
                 trigger_turn: true,
-                created_at_epoch_secs: now,
+                created_at_epoch_secs,
                 sender_kind,
                 display_source: None,
                 submit_mode: None,
@@ -2963,17 +3034,18 @@ mod tests {
                 })
                 .unwrap());
         };
-        queue("legacy-system", AgentMessageKind::TaskServiceSystem, None);
+        queue("legacy-system", AgentMessageKind::TaskServiceSystem, None, now);
         queue(
             "legacy-control",
             AgentMessageKind::Agent,
             Some("cutex.task_service.completion.v1"),
+            now,
         );
-        queue("ordinary", AgentMessageKind::Agent, None);
+        queue("ordinary", AgentMessageKind::Agent, None, now - 7_200);
 
         let sessions = CutexSessionStore::default();
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &state, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &state, &sessions, None).unwrap(),
             1
         );
         let queued = state.lock().unwrap().messages["runtime-target"]
@@ -3002,10 +3074,18 @@ mod tests {
             bus.recent_sends.clear();
         }
         assert_eq!(
-            redrive_ordinary_messages_with(&repository, &state, &sessions).unwrap(),
+            redrive_ordinary_messages_with(&repository, &state, &sessions, None).unwrap(),
             1,
             "only the ordinary record is still pending"
         );
+        let restarted = Arc::new(Mutex::new(AgentBusState::default()));
+        assert_eq!(
+            redrive_ordinary_messages_with(&repository, &restarted, &sessions, Some(3_600)).unwrap(),
+            0
+        );
+        let snapshot = repository.snapshot_by_message_id("ordinary").unwrap().unwrap();
+        assert_eq!(snapshot.state, "stale_held");
+        assert_eq!(snapshot.error.unwrap()["code"], "stale_startup_redrive_held");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3124,7 +3204,7 @@ mod tests {
             bus.recent_sends.clear();
         }
         assert_eq!(
-            redrive_ordinary_messages_with(&repo, &state, &CutexSessionStore::default()).unwrap(),
+            redrive_ordinary_messages_with(&repo, &state, &CutexSessionStore::default(), None).unwrap(),
             1
         );
         assert_eq!(
@@ -3335,7 +3415,9 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let root = parent.join("service");
+        assert!(!agent_bus_host_lock_held(&root).unwrap());
         let first = acquire_agent_bus_host_lock(&root).expect("first agent bus owns the root");
+        assert!(agent_bus_host_lock_held(&root).unwrap());
         assert!(root.join(AGENT_BUS_HOST_LOCK).is_file());
         #[cfg(unix)]
         {
@@ -3362,6 +3444,7 @@ mod tests {
         let token_path = root.join(JOB_SERVICE_COMPLETION_TOKEN_FILE);
         let token = load_or_create_job_service_completion_token(&token_path).unwrap();
         drop(first);
+        assert!(!agent_bus_host_lock_held(&root).unwrap());
         let restarted = acquire_agent_bus_host_lock(&root).expect("the lock is released on drop");
         assert_eq!(
             load_or_create_job_service_completion_token(&token_path).unwrap(),
@@ -3443,15 +3526,16 @@ mod tests {
             .stderr(fs::File::create(&child_stderr_path).expect("private child stderr log"))
             .spawn()
             .expect("spawn isolated Agent Bus test child");
+        let service_root = root.join(AGENT_BUS_SERVICE_ROOT);
+        use cutex::agent_bus::service_identity::{probe, Probe};
         let healthy = (0..100).any(|_| {
-            if cutex::agent_bus::client::agent_bus_healthy(port, Some("r22-smoke-token")) {
+            if probe(port, "r22-smoke-token", &service_root).ok() == Some(Probe::Verified) {
                 true
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 false
             }
         });
-        let service_root = root.join(AGENT_BUS_SERVICE_ROOT);
         let host_lock_exists = service_root.join(AGENT_BUS_HOST_LOCK).is_file();
         let token_exists = service_root
             .join(JOB_SERVICE_COMPLETION_TOKEN_FILE)

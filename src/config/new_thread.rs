@@ -184,16 +184,7 @@ impl LaunchPermissions {
 
     /// Checks that need no filesystem access.
     pub fn validate_shape(&self) -> anyhow::Result<()> {
-        ensure!(
-            SANDBOX_MODES.contains(&self.sandbox.as_str()),
-            "sandbox must be one of {}",
-            SANDBOX_MODES.join(", ")
-        );
-        ensure!(
-            APPROVAL_POLICIES.contains(&self.approval.as_str()),
-            "approvalPolicy must be one of {}",
-            APPROVAL_POLICIES.join(", ")
-        );
+        validate_permission_pair(&self.sandbox, &self.approval)?;
         ensure!(
             self.approvals_reviewer
                 .as_deref()
@@ -232,6 +223,25 @@ impl LaunchPermissions {
         record.sandbox_network_access = self.network_access.then_some(true);
         record.sandbox_writable_roots = self.writable_roots.clone();
     }
+}
+
+fn validate_permission_pair(sandbox: &str, approval: &str) -> anyhow::Result<()> {
+    ensure!(SANDBOX_MODES.contains(&sandbox), "sandbox must be one of {}", SANDBOX_MODES.join(", "));
+    ensure!(APPROVAL_POLICIES.contains(&approval), "approvalPolicy must be one of {}", APPROVAL_POLICIES.join(", "));
+    Ok(())
+}
+
+/// Resolve the shared permission fields for runtimes without Native workspace options.
+pub fn resolve_runtime_permissions(
+    defaults: &NewThreadDefaults,
+    kind: ThreadKind,
+    overrides: Option<&LaunchOverrides>,
+) -> anyhow::Result<(String, String)> {
+    let resolved = defaults.resolve(kind);
+    let sandbox = overrides.and_then(|launch| launch.sandbox.clone()).unwrap_or(resolved.sandbox);
+    let approval = overrides.and_then(|launch| launch.approval_policy.clone()).unwrap_or(resolved.approval);
+    validate_permission_pair(&sandbox, &approval)?;
+    Ok((sandbox, approval))
 }
 
 pub fn validate_writable_roots(roots: &[String]) -> anyhow::Result<()> {
@@ -399,6 +409,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn runtime_create_permissions_inherit_each_missing_field() {
+        let defaults = NewThreadDefaults {
+            agent: ThreadLaunchDefaults {
+                sandbox: Some("danger-full-access".into()),
+                approval: Some("never".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (launch, sandbox, approval) in [
+            (serde_json::json!({}), "danger-full-access", "never"),
+            (serde_json::json!({"sandbox": null, "approvalPolicy": null}), "danger-full-access", "never"),
+            (serde_json::json!({"sandbox": "read-only"}), "read-only", "never"),
+            (serde_json::json!({"approvalPolicy": "on-request"}), "danger-full-access", "on-request"),
+            (serde_json::json!({"sandbox": "read-only", "approvalPolicy": "on-request"}), "read-only", "on-request"),
+        ] {
+            let launch = serde_json::from_value(launch).unwrap();
+            assert_eq!(
+                resolve_runtime_permissions(&defaults, ThreadKind::Agent, Some(&launch)).unwrap(),
+                (sandbox.into(), approval.into()),
+            );
+        }
+    }
 
     #[test]
     fn builtin_defaults_put_agents_in_auto_mode_and_confine_quick_chats() {

@@ -34,6 +34,8 @@ pub enum RuntimeOnlineFailure {
     RegistrationBusy,
     ConnectionTimeout,
     StartFailed,
+    PermissionProfileMismatch,
+    OwnerReviewRequired,
 }
 
 impl RuntimeOnlineFailure {
@@ -42,12 +44,25 @@ impl RuntimeOnlineFailure {
             Self::RegistrationBusy => "registration_busy",
             Self::ConnectionTimeout => "runtime_connection_timeout",
             Self::StartFailed => "runtime_start_failed",
+            Self::PermissionProfileMismatch => "runtime_permission_profile_mismatch",
+            Self::OwnerReviewRequired => "owner_start_required",
         }
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
-        [Self::RegistrationBusy, Self::ConnectionTimeout, Self::StartFailed]
-            .into_iter().find(|reason| reason.code() == code)
+        [
+            Self::RegistrationBusy,
+            Self::ConnectionTimeout,
+            Self::StartFailed,
+            Self::PermissionProfileMismatch,
+            Self::OwnerReviewRequired,
+        ]
+        .into_iter()
+        .find(|reason| reason.code() == code)
+    }
+
+    pub const fn retryable(self) -> bool {
+        !matches!(self, Self::PermissionProfileMismatch | Self::OwnerReviewRequired)
     }
 
     pub fn from_error(error: &anyhow::Error) -> Option<Self> {
@@ -104,7 +119,7 @@ pub fn tick<T: chrono::TimeZone>(
         let pa_owned=store.pa_owned_run(&run)?;
         let mut stage="targetCheck";
         let result = (|| {
-            if crate::personal_assistants::lifecycle::holds_session(&run.target_session_id)? {
+            if crate::personal_assistants::lifecycle::holds_session_for_runtime_start(&run.target_session_id)? {
                 return Err(Paused.into());
             }
             if run.assistant_template.is_some() {
@@ -132,6 +147,7 @@ pub fn tick<T: chrono::TimeZone>(
                     "cancelled"
                 } else if error.is::<Unavailable>()
                     || error.is::<crate::personal_assistants::Fault>()
+                    || RuntimeOnlineFailure::from_error(&error).is_some_and(|reason| !reason.retryable())
                 {
                     "refused"
                 } else {
@@ -154,6 +170,8 @@ impl std::fmt::Display for CancelledTemplate {
 impl std::error::Error for CancelledTemplate {}
 
 pub fn validate_target(target: &str) -> anyhow::Result<()> {
+    // Schedule edits can call this with the schedule writer lock and an
+    // open PA transaction. This validation uses the no-wait gate.
     if crate::personal_assistants::lifecycle::holds_session(target)? {
         return Err(Paused.into());
     }
@@ -294,6 +312,7 @@ pub(crate) fn tick_host(
     Ok(count)
 }
 /// The Agent Bus process holds the worker lock across ticks and restart recovery.
+/// A busy PA admission read can delay later runs in the single-worker batch.
 pub fn spawn(
     online: impl Fn(&str, &str) -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {

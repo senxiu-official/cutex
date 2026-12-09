@@ -43,6 +43,16 @@ sqlite_domain!(
 );
 sqlite_domain!(SESSIONS, "sessions", "cutex-sessions.sqlite3", "session rows and receipts");
 sqlite_domain!(
+    OPERATION_NOTICES,
+    "operation-notices",
+    "runtime/operation-notices/outbox.sqlite3",
+    "operation notice imports, batches and delivery receipts"
+);
+sqlite_domain!(SERVICE_ACTIVITY, "service-activity", "services/activity.sqlite",
+    "last use by service registration");
+sqlite_domain!(FILE_TRANSFERS, "file-transfers", "runtime/file-transfers/v1/index.sqlite3",
+    "file upload, attachment, download and deletion authority");
+sqlite_domain!(
     INPUT_LEDGER,
     "input-ledger",
     "runtime/management-v2/input-ledger.sqlite3",
@@ -198,6 +208,9 @@ pub static DOMAINS: &[&TxDomain] = &[
     &APPROVALS,
     &MANAGEMENT_STATE,
     &SESSIONS,
+    &OPERATION_NOTICES,
+    &SERVICE_ACTIVITY,
+    &FILE_TRANSFERS,
     &INPUT_LEDGER,
     &INPUT_DISPOSITIONS,
     &SUBMITTED_INPUT_INDEX,

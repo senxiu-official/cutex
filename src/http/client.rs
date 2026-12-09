@@ -1,5 +1,6 @@
 //! Minimal blocking HTTP client helpers for local cutex services.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::io::Read;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -50,7 +51,7 @@ pub fn http_json_request(options: HttpJsonRequest<'_>) -> anyhow::Result<Value> 
     let addr = format!("{host}:{port}");
     crate::config::instance::ensure_port_allowed(port).with_context(|| options.connect_context.to_string())?;
     let mut stream =
-        TcpStream::connect(addr).with_context(|| options.connect_context.to_string())?;
+        checked_operation!(Http, TcpStream::connect(addr)).with_context(|| options.connect_context.to_string())?;
     stream.set_write_timeout(Some(options.timeout)).ok();
     stream.set_read_timeout(Some(options.timeout)).ok();
     let mut request_path = url.path().to_string();
@@ -306,7 +307,7 @@ pub fn http_post_json_expect_success(options: HttpPostStatusRequest<'_>) -> anyh
     let addr = format!("{host}:{port}");
     crate::config::instance::ensure_port_allowed(port).with_context(|| options.connect_context.to_string())?;
     let mut stream =
-        TcpStream::connect(addr).with_context(|| options.connect_context.to_string())?;
+        checked_operation!(Http, TcpStream::connect(addr)).with_context(|| options.connect_context.to_string())?;
     stream.set_write_timeout(Some(options.timeout)).ok();
     stream.set_read_timeout(Some(options.timeout)).ok();
     let mut path = url.path().to_string();
@@ -341,7 +342,7 @@ pub fn http_local_root_status_ok(port: u16, token: Option<&str>, timeout: Durati
         return false;
     }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+    let Ok(mut stream) = checked_operation!(Http, TcpStream::connect_timeout(&addr, timeout)) else {
         return false;
     };
     http_root_status_ok_on_stream(
@@ -367,7 +368,7 @@ pub fn http_base_url_root_status_ok(base_url: &str, timeout: Duration) -> bool {
     if crate::config::instance::ensure_port_allowed(port).is_err() {
         return false;
     }
-    let Ok(mut stream) = TcpStream::connect(format!("{host}:{port}")) else {
+    let Ok(mut stream) = checked_operation!(Http, TcpStream::connect(format!("{host}:{port}"))) else {
         return false;
     };
     http_root_status_ok_on_stream(&mut stream, &format!("{host}:{port}"), None, timeout, true)
@@ -376,7 +377,7 @@ pub fn http_base_url_root_status_ok(base_url: &str, timeout: Duration) -> bool {
 pub fn connect_local_port(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
     crate::config::instance::ensure_port_allowed(port)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, timeout)
+    checked_operation!(Http, TcpStream::connect_timeout(&addr, timeout))
 }
 
 fn http_root_status_ok_on_stream(

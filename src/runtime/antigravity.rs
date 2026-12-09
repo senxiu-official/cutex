@@ -1,5 +1,6 @@
 //! The official Antigravity CLI and its owner-subscription usage view.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -170,8 +171,8 @@ fn run_bounded(command: &mut Command) -> Result<String> {
         .context("could not start the official Antigravity CLI")?;
     #[cfg(windows)]
     if let Err(error) = crate::platform::windows_job::assign_suspended_worker(&job, &child) {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = checked_operation!(ProcessStop, child.kill());
+        let _ = checked_operation!(ProcessWait, child.wait());
         return Err(error.context("isolate the Antigravity probe"));
     }
     let stdout = child.stdout.take().context("missing Antigravity stdout")?;
@@ -190,8 +191,8 @@ fn run_bounded(command: &mut Command) -> Result<String> {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = checked_operation!(ProcessStop, child.kill());
+                let _ = checked_operation!(ProcessWait, child.wait());
                 anyhow::bail!("official Antigravity CLI did not complete");
             }
         }
@@ -202,8 +203,8 @@ fn run_bounded(command: &mut Command) -> Result<String> {
         status.success(),
         "official Antigravity CLI returned an error"
     );
-    let bytes = reader
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    let bytes = checked_operation!(ThreadWait, reader
+        .recv_timeout(deadline.saturating_duration_since(Instant::now())))
         .context("Antigravity CLI did not close stdout")??;
     ensure!(
         bytes.len() <= 64 * 1024,
@@ -338,14 +339,25 @@ mod tests {
     }
 }
 
-pub const ADAPTER_VERSION: &str = "antigravity-r1";
+pub const ADAPTER_VERSION: &str = "antigravity-r2";
 pub fn valid_adapter_version(version: &str) -> bool {
-    version == ADAPTER_VERSION
-        || version
-            .strip_prefix("antigravity-r1-source-")
-            .is_some_and(|digest| {
-                digest.len() == 12 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
+    let Some((base, digest)) = version.split_once("-source-") else {
+        return matches!(version, "antigravity-r1" | ADAPTER_VERSION);
+    };
+    matches!(base, "antigravity-r1" | ADAPTER_VERSION)
+        && digest.len() == 12
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[test]
+fn accepts_existing_and_current_antigravity_adapter_pins() {
+    assert!(valid_adapter_version("antigravity-r1"));
+    assert!(valid_adapter_version("antigravity-r1-source-ec199bdf83c9"));
+    assert!(valid_adapter_version(ADAPTER_VERSION));
+    assert!(valid_adapter_version("antigravity-r2-source-0123456789ab"));
+    assert!(!valid_adapter_version("antigravity-r2-source-0123456789ax"));
+    assert!(!valid_adapter_version("antigravity-r2-source-0123456789abc"));
+    assert!(!valid_adapter_version("antigravity-r3-source-0123456789ab"));
 }
 pub const CLI_ENV: &str = "CUTEX_ANTIGRAVITY_CLI";
 pub const NODE_ENV: &str = "CUTEX_ANTIGRAVITY_NODE";
@@ -492,10 +504,9 @@ pub fn create_profile_agent(
     name: &str,
     workspace: &Path,
     plan: &crate::profiles::runtime_variants::LaunchPlan,
-    model: Option<String>,
-    effort: Option<String>,
     managed: bool,
     creator: Option<crate::session::model::SessionCreatedBy>,
+    overrides: crate::runtime::dsh::DshCreateOverrides,
 ) -> Result<crate::session::model::CutexSessionRecord> {
     use crate::runtime::dsh::{AcpFlavor, DshSession};
     use crate::session::model::CutexSessionRecord;
@@ -512,6 +523,9 @@ pub fn create_profile_agent(
         workspace.is_absolute() && workspace.is_dir(),
         "absolute Antigravity workspace required"
     );
+    let crate::runtime::dsh::DshCreateOverrides {
+        model, reasoning_effort: effort, permissions, sandbox_mode, approval_policy,
+    } = overrides;
     if let Some(model) = model.as_deref() {
         ensure!(
             crate::runtime::kimi::valid_model(model),
@@ -573,6 +587,9 @@ pub fn create_profile_agent(
         crate::agent_bus::groups::normalize_registered_agent_groups(Vec::new(), None, &record.cwd);
     record.model_defaults = model.clone();
     record.reasoning_defaults = effort.clone();
+    record.permission_defaults = permissions;
+    record.sandbox_mode = sandbox_mode;
+    record.approval_policy = approval_policy;
     record.profile_binding = Some(plan.binding(
         model.clone(),
         effort.clone(),

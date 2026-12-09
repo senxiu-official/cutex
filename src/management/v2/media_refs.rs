@@ -13,6 +13,7 @@
 //! over [`TEXT_MAX`] inside a tool item is cut and the item marked
 //! `truncated` (as `compact`). Without the parameter nothing changes.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -34,6 +35,7 @@ pub const INLINE_MAX: usize = 64 * 1024;
 pub const TEXT_MAX: usize = 1024 * 1024;
 /// Media cache size; least recently used files go first.
 pub const CACHE_MAX_BYTES: u64 = 2 << 30;
+const MAX_DESCRIPTORS: usize = 4096;
 pub const REF_PREFIX: &str = "cutex-media:";
 
 /// `?media=` value: absent / `inline` = off, `ref` = on.
@@ -178,29 +180,99 @@ impl MediaStore {
 
     /// Drop the least recently used media until the cache fits.
     pub fn evict(&self) {
-        let Ok(_lock) = self.lock() else { return };
-        saved::evict_descriptors(&self.dir);
-        let Ok(entries) = fs::read_dir(&self.dir) else { return };
-        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "bin"))
-            .filter_map(|entry| {
-                let meta = entry.metadata().ok()?;
-                Some((meta.modified().ok()?, meta.len(), entry.path()))
-            })
-            .collect();
-        let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
-        if total <= self.max_bytes {
-            return;
+        self.evict_with(MAX_DESCRIPTORS, || {});
+    }
+
+    fn evict_with(&self, max_descriptors: usize, after_scan: impl FnOnce()) {
+        use crate::agent_management::launch_file_stamp;
+        const RETIRED: &str = ".evicted-";
+
+        let Ok(entries) = checked_operation!(DirectoryScan, fs::read_dir(&self.dir)) else { return };
+        let mut files = Vec::new();
+        let mut descriptors = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            if path.file_name().and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(RETIRED))
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|id_value| id_value.simple().to_string() == id))
+            {
+                let _ = fs::remove_file(path);
+                continue;
+            }
+            let Some(stamp) = launch_file_stamp(&path) else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(modified) = meta.modified() else { continue };
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("bin") => {
+                    let sidecar = path.with_extension("json");
+                    let sidecar_stamp = launch_file_stamp(&sidecar);
+                    files.push((modified, meta.len(), path, stamp, sidecar, sidecar_stamp));
+                }
+                Some("json") if !path.with_extension("bin").exists() => {
+                    descriptors.push((modified, path, stamp));
+                }
+                _ => {}
+            }
         }
-        files.sort();
-        for (_, len, path) in files {
+
+        after_scan();
+        let mut total: u64 = files.iter().map(|(_, len, ..)| len).sum();
+        files.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        for (_, len, bin, stamp, sidecar, sidecar_stamp) in files {
             if total <= self.max_bytes {
                 break;
             }
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(path.with_extension("json"));
-            total = total.saturating_sub(len);
+            let retired_bin = self.dir.join(format!("{RETIRED}{}", uuid::Uuid::new_v4().simple()));
+            let retired_meta = self.dir.join(format!("{RETIRED}{}", uuid::Uuid::new_v4().simple()));
+            let bin_retired = {
+                let Ok(_lock) = self.lock() else { return };
+                if matches!(bin.try_exists(), Ok(false)) {
+                    total = total.saturating_sub(len);
+                    continue;
+                }
+                if launch_file_stamp(&bin).as_ref() != Some(&stamp)
+                    || launch_file_stamp(&sidecar) != sidecar_stamp
+                {
+                    continue;
+                }
+                // Retire grants first. A crash between renames can leave
+                // unreferenced media bytes, but cannot bring old grants back.
+                if sidecar_stamp.is_some() && fs::rename(&sidecar, &retired_meta).is_err() {
+                    continue;
+                }
+                fs::rename(&bin, &retired_bin).is_ok()
+            };
+            if bin_retired {
+                total = total.saturating_sub(len);
+                let _ = fs::remove_file(retired_bin);
+            }
+            let _ = fs::remove_file(retired_meta);
+        }
+
+        descriptors.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut excess = descriptors.len().saturating_sub(max_descriptors);
+        for (_, path, stamp) in descriptors {
+            if excess == 0 {
+                break;
+            }
+            let retired = self.dir.join(format!("{RETIRED}{}", uuid::Uuid::new_v4().simple()));
+            {
+                let Ok(_lock) = self.lock() else { return };
+                if matches!(path.try_exists(), Ok(false)) || path.with_extension("bin").exists() {
+                    excess -= 1;
+                    continue;
+                }
+                if launch_file_stamp(&path).as_ref() != Some(&stamp)
+                    || fs::rename(&path, &retired).is_err()
+                {
+                    continue;
+                }
+            }
+            excess -= 1;
+            let _ = fs::remove_file(retired);
         }
     }
 }
@@ -486,6 +558,20 @@ mod tests {
         assert!(!store.reuse("shared", "image/png", "two"));
         assert!(!store.paths("shared").0.exists());
         assert!(!store.paths("shared").1.exists(), "reuse must not recreate a grant without bytes");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn eviction_rechecks_grants_and_recovers_interrupted_retirement() {
+        let (store, dir) = temp_store("eviction-generation", 0);
+        store.put("shared", "image/png", "one", Some(PNG.to_vec())).unwrap();
+        let interrupted = dir.join(format!(".evicted-{}", uuid::Uuid::new_v4().simple()));
+        fs::write(&interrupted, b"previous retirement").unwrap();
+        store.evict_with(MAX_DESCRIPTORS, || assert!(store.reuse("shared", "image/png", "two")));
+        assert_eq!(store.get("two", "shared").unwrap().1, PNG);
+        assert!(!interrupted.exists());
+        store.evict();
+        assert!(store.get("two", "shared").is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

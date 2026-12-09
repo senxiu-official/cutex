@@ -196,7 +196,7 @@ fn reserved_ask(session: &str, occurrence: u64) -> (String, Submission) {
             (
                 request_occurrence_id(&id, occurrence),
                 Submission {
-                    message_id: message,
+                    delegation_source_v1: false, message_id: message,
                     source_agent: Some("cutex.requester".into()),
                     event_type: "ASK",
                     text: "dispatch regression".into(),
@@ -245,7 +245,7 @@ fn disposed_result_delivery_never_reaches_real_submit_or_steer_dispatch() {
             state.events.insert(
                 message.clone(),
                 EventOutboxRecord {
-                    automatic_batch_id: None,
+                    delegation_source_v1: false, automatic_batch_id: None,
                     held_runtime_generation: None,
                     event_id: message.clone(),
                     cutex_session_id: session.clone(),
@@ -263,7 +263,7 @@ fn disposed_result_delivery_never_reaches_real_submit_or_steer_dispatch() {
         })
         .unwrap();
     let submission = Submission {
-        message_id: message,
+        delegation_source_v1: false, message_id: message,
         source_agent: None,
         event_type: "ANSWER",
         text: "result".into(),

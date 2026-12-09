@@ -16,6 +16,7 @@
 //! has no ephemeral threads). One attempt per session per daemon run; any
 //! failure is logged and leaves the name unset.
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -312,8 +313,8 @@ fn collect_response(receiver: &mpsc::Receiver<Value>, turn_id: &str, deadline: I
     let mut response = None;
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
-        let event = receiver
-            .recv_timeout(wait)
+        let event = checked_operation!(ThreadWait, receiver
+            .recv_timeout(wait))
             .map_err(|_| anyhow::anyhow!("the title turn timed out"))?;
         let params = &event["params"];
         match event["method"].as_str() {

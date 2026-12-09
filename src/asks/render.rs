@@ -133,26 +133,26 @@ fn requester_from(ask: &AskRecord, requester: &RequesterLabel) -> String {
 
 /// The previous answer of a follow-up: verbatim when it fits `cap`, else an
 /// overlength notice with a `cap`-byte preview pointing to `delegation_read`.
-fn previous_answer_part(previous: &str, answer_id: &str, text: &str, cap: usize, limit: Option<usize>) -> String {
+fn previous_answer_part(previous: &str, text: &str, cap: usize, limit: Option<usize>) -> String {
     let previous_short = crate::short_ids::display(previous);
     let previous = previous_short.as_str();
     use crate::app_server::external_input::overlength::{delegation_read_call, Notice};
     use crate::app_server::external_input::size::preview;
     if text.len() <= cap {
-        return format!("Follow-up to {previous}. Your previous answer ({answer_id}), verbatim:\n{text}\n---\n");
+        return format!("Follow-up to {previous}. Your previous result, verbatim:\n{text}\n---\n");
     }
     let read = |cursor| delegation_read_call(previous, None, cursor);
     let notice = Notice {
-        what: "previous answer",
-        from: &format!("you (your answer {answer_id} to {previous})"),
+        what: "previous delegation result",
+        from: &format!("you (your result for {previous})"),
         bytes: text.len(),
         limit,
-        stored_as: &format!("{answer_id} (delegation {previous})"),
+        stored_as: previous,
         read: &read,
         preview: preview(text, cap),
     }
     .render();
-    format!("Follow-up to {previous}. Your previous answer:\n{notice}\n---\n")
+    format!("Follow-up to {previous}. Your previous result:\n{notice}\n---\n")
 }
 
 /// The brief: whole when it fits `cap`, else an overlength notice with a
@@ -223,13 +223,13 @@ pub fn ask_text_at(
     if attempt > 1 && interrupted_before {
         out.push_str(&format!("Attempt {attempt} of this delegation; attempt {} was interrupted.\n", attempt - 1));
     }
-    if let (Some(previous), Some((answer_id, text))) = (ask.follow_up_of.as_deref(), previous_answer) {
+    if let (Some(previous), Some((_, text))) = (ask.follow_up_of.as_deref(), previous_answer) {
         let cap = match level {
             0 => INLINE_ANSWER_MAX_BYTES,
             1 => shape.preview,
             _ => 0,
         };
-        out.push_str(&previous_answer_part(previous, answer_id, text, cap, shape.limit));
+        out.push_str(&previous_answer_part(previous, text, cap, shape.limit));
     }
     match &ask.options.context {
         ContextOption::Recent { turns } => out.push_str(&format!("Context: the requester's last {turns} turns are attached.\n")),
@@ -557,12 +557,12 @@ fn answer_inline_cap(level: u8, preview_bytes: usize) -> usize {
 /// A compact label for a delegation answer that this render level shortens.
 /// Used by the batch header while the full per-piece notice stays in place.
 pub fn return_overlength_label(item: &ReturnItem, level: u8, preview_bytes: usize) -> Option<String> {
-    let ReturnItem::Answer { ask_id, answer_id, revision, inline: Some(text), answer_bytes, .. } = item else {
+    let ReturnItem::Answer { ask_id, revision, inline: Some(text), answer_bytes, .. } = item else {
         return None;
     };
     let cap = answer_inline_cap(level, preview_bytes);
     (*answer_bytes > cap || text.len() > cap).then(|| {
-        format!("{} ({answer_id} rev {revision})", crate::short_ids::display(ask_id))
+        format!("{} (rev {revision})", crate::short_ids::display(ask_id))
     })
 }
 
@@ -576,12 +576,12 @@ pub fn return_piece(item: &ReturnItem, level: u8, preview_bytes: usize, limit: O
         _ => BRIEF_PREVIEW_MIN.min(preview_bytes),
     };
     match item {
-        ReturnItem::Answer { ask_id, title, target, status, answer_id, revision, inline, answer_bytes, review, flags, error } => {
+        ReturnItem::Answer { ask_id, title, target, status, revision, inline, answer_bytes, review, flags, error, .. } => {
             let target = crate::short_ids::display(target);
             let visible_id = crate::short_ids::display(ask_id);
             let ask_id = visible_id.as_str();
             let mut piece = format!(
-                "## Answer from {target} to {ask_id} ({title}) · {} · {answer_id} rev {revision}",
+                "## Answer from {target} to {ask_id} ({title}) · {} · rev {revision}",
                 serde_json::to_value(status).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
             );
             if !flags.is_empty() {
@@ -609,7 +609,7 @@ pub fn return_piece(item: &ReturnItem, level: u8, preview_bytes: usize, limit: O
                         from: &sender_label(Some(&target), "agent", &target),
                         bytes: (*answer_bytes).max(text.len()),
                         limit,
-                        stored_as: &format!("{answer_id} rev {revision} (delegation {ask_id})"),
+                        stored_as: &format!("{ask_id} rev {revision}"),
                         read: &read,
                         preview: shown,
                     };
@@ -920,11 +920,11 @@ mod tests {
         let shape = |level| Shape { level, preview: 800, brief_artifact: None, limit: Some(9_000), note_artifact: None };
         let at = |level| ask_text_at(&ask, 1, &label(), Some(("ans-1", &previous)), false, shape(level));
         let previous_head = format!(
-            "Follow-up to delegation-prev. Your previous answer:\n\
-             [overlength previous answer] Too long to show here in full; the complete text is stored.\n\
-             from: you (your answer ans-1 to delegation-prev)\n\
+            "Follow-up to delegation-prev. Your previous result:\n\
+             [overlength previous delegation result] Too long to show here in full; the complete text is stored.\n\
+             from: you (your result for delegation-prev)\n\
              size: {} (limit 8.8 KB)\n\
-             stored as: ans-1 (delegation delegation-prev)\n\
+             stored as: delegation-prev\n\
              read full text: call the MCP tool delegation_read (cutex server) with delegation=\"delegation-prev\"\n",
             human_bytes(previous.len())
         );
@@ -970,7 +970,7 @@ mod tests {
         let (mut short, _, _) = long_follow_up();
         short.body = AskBody { text: "Do it.".into(), text_artifact: None, text_bytes: 6, text_sha256: String::new(), attachments: vec![] };
         let l0 = ask_text_at(&short, 1, &label(), Some(("ans-1", "done")), false, Shape::FULL);
-        assert!(l0.contains("Your previous answer (ans-1), verbatim:\ndone\n---\n") && l0.contains("Brief:\nDo it.\n---\n"), "{l0}");
+        assert!(l0.contains("Your previous result, verbatim:\ndone\n---\n") && l0.contains("Brief:\nDo it.\n---\n"), "{l0}");
         assert!(!l0.contains("[overlength"));
     }
 
@@ -996,11 +996,11 @@ mod tests {
         let piece = return_piece(&item(1, &long), 1, 800, Some(9_000));
         let shown = crate::app_server::external_input::size::preview(&long, 800);
         let expected = format!(
-            "## Answer from Kimi to delegation-1 (t) · completed · ans-1 rev 2\n\
+            "## Answer from Kimi to delegation-1 (t) · completed · rev 2\n\
              [overlength delegation result] Too long to show here in full; the complete text is stored.\n\
              from: Kimi (agent)\n\
              size: {} (limit 8.8 KB)\n\
-             stored as: ans-1 rev 2 (delegation delegation-1)\n\
+             stored as: delegation-1 rev 2\n\
              read full text: call the MCP tool delegation_read (cutex server) with delegation=\"delegation-1\"\n\
              preview (first {} B):\n{shown}\n\
              [preview ends; read the rest: call the MCP tool delegation_read (cutex server) with delegation=\"delegation-1\", cursor={}]",
@@ -1013,7 +1013,7 @@ mod tests {
         // preview; one within stays verbatim.
         let l0 = return_piece(&item(2, &long), 0, 800, None);
         assert!(l0.contains("[overlength delegation result]") && l0.contains("\nsize: ") && !l0.contains("(limit"), "{l0}");
-        assert_eq!(return_piece(&item(3, "done: 42"), 0, 800, None), "## Answer from Kimi to delegation-3 (t) · completed · ans-3 rev 2\ndone: 42");
+        assert_eq!(return_piece(&item(3, "done: 42"), 0, 800, None), "## Answer from Kimi to delegation-3 (t) · completed · rev 2\ndone: 42");
         // Level 2: short preview.
         let l2 = return_piece(&item(4, &long), 2, 800, Some(9_000));
         assert!(l2.contains("preview (first ") && l2.len() < piece.len(), "{l2}");
@@ -1034,7 +1034,7 @@ mod tests {
         let (kind, text) = assemble_return(true, &batch, &labels, 0);
         assert_eq!(kind, ANSWER_EVENT);
         assert!(text.starts_with(
-            "[delegation results]\n[overlength in this batch: 2 of 6 — delegation-1 (ans-1 rev 2), delegation-4 (ans-4 rev 2); read each with delegation_read before acting]\n## Answer from Kimi to delegation-1"
+            "[delegation results]\n[overlength in this batch: 2 of 6 — delegation-1 (rev 2), delegation-4 (rev 2); read each with delegation_read before acting]\n## Answer from Kimi to delegation-1"
         ), "{text}");
         assert_eq!(text.matches("[overlength delegation result]").count(), 2);
         assert!(!text.contains("read_overlength_content"));

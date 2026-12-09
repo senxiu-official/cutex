@@ -443,12 +443,15 @@ pub fn definitions() -> Vec<Value> {
                         "expectedRuntimeGeneration":field("expectedRuntimeGeneration")}
                 }});
             }
-        } else if spec.name == "pa_project_read" {
-            schema["anyOf"]=json!([{"required":["projectRef"]},{"required":["projectId"]},{"required":["query"]}]);
-        } else if spec.optional.contains(&"projectRef") {
-            schema["anyOf"]=json!([{"required":["projectRef"]},{"required":["projectId"]}]);
         }
-        json!({"name":spec.name,"description":spec.description,"inputSchema":schema})
+        let routing = if spec.name == "pa_project_read" {
+            " Provide exactly one of projectRef, projectId, or query."
+        } else if spec.optional.contains(&"projectRef") {
+            " Provide exactly one of projectRef or projectId."
+        } else {
+            ""
+        };
+        json!({"name":spec.name,"description":format!("{}{routing}", spec.description),"inputSchema":schema})
     }).chain(super::conversation_tools::definitions()).chain([super::project_activity::definition()]).collect()
 }
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -875,7 +878,7 @@ pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Val
             };
             let reference = scoped_project(&row, args)?;
             let mut result =
-                host::with_directory(|dir| host::directory_project_view(dir, &reference.project_id))?;
+                host::read_directory(|dir| host::directory_project_view(dir, &reference.project_id))?;
             result["projectRef"] = json!(reference);
             result["role"]=json!(super::phase1::role(&row,&reference.project_id));
             Ok(result)

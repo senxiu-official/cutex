@@ -15,6 +15,9 @@ that records every request; desktop design 037):
 - `set_max_thinking_tokens` changes nothing on adaptive-thinking models (not used).
 
 An older or unknown CLI keeps the restart path (idle only).
+CLI 2.1.330, 2.1.331 and 2.1.337 can mix a new model with the previous effort
+inside a running turn. The adapter applies a coupled switch before the next
+distinct input on those versions.
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ import os
 from .model_catalog import parse_cli_version
 
 LIVE_MIN_CLI = (2, 1, 295)
+DEFER_COUPLED_SWITCH = frozenset({'2.1.330', '2.1.331', '2.1.337'})
 WINDOW_ENV = 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'
 PERCENT_ENV = 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'
 # Set by cutex (profiles/<id>/claude-compaction-models.json): {"<model id>": {"window": n, "percent": p}}.

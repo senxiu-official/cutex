@@ -163,7 +163,7 @@ impl Fixture {
                 path: name.into(),
                 base: Some(root.clone()),
                 roots: vec![root.clone()],
-                pa_workspace: None,
+                private_workspaces: Vec::new(),
                 name_bases: vec![root],
                 name: None,
                 kind: None,
@@ -581,7 +581,26 @@ fn service_scope_reads_revoke_immediately_without_operations_or_private_fields()
             .len(),
         1
     );
+    let roster = crate::agent_management::AgentManagementStore::open_default().unwrap();
+    roster.with_state(true, |mut snapshot| {
+        let project = crate::agent_management::ProjectId::new("covered").unwrap();
+        snapshot.projects.insert(project, serde_json::from_value(json!({
+            "project_id":"covered", "authorized_director_session":"cutex.00000000-0000-0000-0000-000000000099",
+            "authority_epoch":1,"updated_at":"2026-10-28T00:00:00Z"
+        })).unwrap());
+        Ok((snapshot, (), true))
+    }).unwrap();
+    let mut db = f.store.connection().unwrap();
+    let tx = db.transaction().unwrap();
+    let mut row = Store::by_session(&tx, &f.session).unwrap();
+    row.grants.tier = crate::personal_assistants::Tier::ProjectAdmin;
+    Store::save(&tx, &row).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(call(json!({"op":"update","args":{"slug":"covered-service","displayName":"PA update"}}))["ok"], true);
+    assert_eq!(call(json!({"op":"touch","args":{"slug":"covered-service"}}))["ok"], true);
+    assert_eq!(call(json!({"op":"touch","args":{"slug":"uncovered-service"}}))["ok"], false);
     f.select(&["uncovered"]);
+    assert_eq!(call(json!({"op":"touch","args":{"slug":"covered-service"}}))["ok"], false);
     let list = call(json!({"op":"list"}));
     let slugs: Vec<_> = list["services"]
         .as_array()

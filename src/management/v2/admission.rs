@@ -522,6 +522,9 @@ pub(crate) fn ask_next_step(state: &AskState, session: &str) -> Vec<AdmissionNex
 /// An owner stop holds every ride-along: neither the idle head start nor the
 /// 30 s owner liveness bound (`admission_wait`) releases it.
 pub fn delivery_may_start(session: &str, id: &str) -> anyhow::Result<bool> {
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(false);
+    }
     let queue = super::user_input::user_input_repository()?;
     let owner_first = owner_first(session);
     crate::asks::pause_admission::with_state_or(&queue.ask_store(), Ok(false), |state, _|
@@ -548,6 +551,9 @@ pub(crate) fn project_result_window(
 
 #[cfg(test)]
 pub(crate) fn delivery_may_start_with(queue: &super::user_input::UserInputRepository, session: &str, id: &str, state: &AskState) -> anyhow::Result<bool> {
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(false);
+    }
     delivery_may_start_first(queue, session, id, state, owner_first(session))
 }
 
@@ -576,17 +582,20 @@ fn delivery_may_start_first(queue: &super::user_input::UserInputRepository, sess
 }
 
 /// Owner precedence used by an idle automatic batch's triggering member.
-pub fn owner_defers_delivery(session: &str, admission: &AdmissionSnapshot) -> bool {
+pub fn owner_defers_delivery(session: &str, admission: &AdmissionSnapshot) -> anyhow::Result<bool> {
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(true);
+    }
     let waiting = || admission.items.iter().filter(|item| item.state == "waiting");
     if owner_priority(session) {
         if waiting().any(|item| item.kind == "owner") {
-            return true;
+            return Ok(true);
         }
         owner_started(session);
     } else if owner_first(session) {
-        return waiting().next().is_some_and(|item| item.kind == "owner");
+        return Ok(waiting().next().is_some_and(|item| item.kind == "owner"));
     }
-    false
+    Ok(false)
 }
 
 // Notifications are coalesced per session and consumed outside source-store

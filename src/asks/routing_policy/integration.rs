@@ -650,6 +650,11 @@ pub fn with_authority<T>(
             format!("routing authority: {e:#}"),
         )
     })?;
+    // Recover/initialize a legacy directory before excluding admission.
+    // The snapshot used for mutation is always read again under the fence.
+    roster.directory_snapshot_shared().map_err(|e| {
+        AskError::new("persistence_unavailable", format!("prepare routing authority snapshot: {e}"))
+    })?;
     let _fence = roster.lock_mutations().map_err(|e| {
         AskError::new(
             "persistence_unavailable",

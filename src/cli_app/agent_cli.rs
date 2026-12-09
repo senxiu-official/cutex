@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -241,14 +242,14 @@ fn cmd_agent_remote_up(
 
     let fallback = raw_agent_bus_ssh_tunnel_command(host, local_port, remote_port);
     if command_exists_in_path("bridgeboard") {
-        let status = Command::new("bridgeboard")
+        let status = checked_operation!(ProcessStart, Command::new("bridgeboard")
             .arg("up")
             .arg("--peer")
             .arg(host)
             .arg("--local-port")
             .arg(local_port.to_string())
             .arg(&service_id)
-            .status()
+            .status())
             .with_context(|| {
                 format!(
                     "Failed to run bridgeboard up --peer {host} --local-port {local_port} {service_id}"

@@ -38,6 +38,7 @@ mod model;
 mod names;
 #[cfg(target_os = "linux")]
 pub use migration::*;
+pub(crate) mod member_scope;
 mod projects;
 mod provider;
 pub(crate) use provider::project_helper::ArchiveAuthorizationBoundary;
@@ -55,6 +56,7 @@ pub use roster_sql::{
     export_previous as export_roster_previous, import_legacy as import_roster_legacy,
     read_committed as read_committed_roster, status as roster_status, ExportReport as RosterExportReport,
     ImportReport as RosterImportReport,
+    start_roster_audit_exporter,
 };
 mod store;
 

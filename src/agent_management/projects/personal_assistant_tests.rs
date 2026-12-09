@@ -213,6 +213,22 @@ fn project_admin_commits_true_actor_and_replays_after_revoke() {
         .execute_personal_assistant_project_action(&store, &caller, &request)
         .unwrap();
     assert_eq!(archived["result"]["project_state"]["lifecycle"], "archived");
+    // A previous owner cascade can leave cohort evidence behind. PA restore
+    // still uses its scoped structural operation and has no member executor.
+    let archive_action = AgentActionId::new(archived["result"]["action_id"].as_str().unwrap()).unwrap();
+    provider.store().with_state(true, |mut state| {
+        use crate::management::control_plane::{ProjectMemberLifecycleResult, ProjectMemberLifecycleStatus};
+        super::super::member_lifecycle::save_members(&mut state, &archive_action, &[ProjectMemberLifecycleResult {
+            cutex_session_id: session.clone(),
+            action_id: AgentActionId::new("fixture-archive-child").unwrap(),
+            archive_action_id: None,
+            status: ProjectMemberLifecycleStatus::Archived,
+            reason: None,
+            error_code: None,
+            error_message: None,
+        }])?;
+        Ok((state, (), true))
+    }).unwrap();
     request.action_id = "restore-project".into();
     request.operation = pa::Operation::Restore;
     request.expected_project_revision = 2;
@@ -220,6 +236,8 @@ fn project_admin_commits_true_actor_and_replays_after_revoke() {
         .execute_personal_assistant_project_action(&store, &caller, &request)
         .unwrap();
     assert_eq!(restored["result"]["project_state"]["lifecycle"], "active");
+    assert!(restored["result"].get("member_changes").is_none());
+    assert!(provider.pending_project_member_lifecycles(None).unwrap().is_empty());
     let row = store
         .configure(
             "owner",

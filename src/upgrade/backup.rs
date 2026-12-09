@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// Single files under the cutex home.
 pub const STATE_FILES: &[&str] = &[
     "config.json",
+    crate::config::project_workspace_root::SETTING,
     "accounts.json",
     "im-sessions.json",
     "state.json",
@@ -61,6 +62,7 @@ pub const STATE_DIRS: &[&str] = &[
     "personal-assistant-workspaces",
     "runtime/schedules",
     "runtime/owner-notify",
+    "runtime/operation-notices",
     "runtime/owner-pins",
     "runtime/documents",
     "runtime/owner-rotation",
@@ -279,6 +281,9 @@ mod durability_hook {
 /// root, then publish its closed bytes at the (possibly deep) final path.
 /// SQLite never opens the final destination or creates its sidecars.
 pub fn sqlite_snapshot(source: &Path, dest: &Path, scratch_root: &Path) -> anyhow::Result<()> {
+    crate::platform::lock_accounting::check_slow_operation(
+        crate::platform::lock_accounting::SlowOperation::SqliteMaintenance,
+    );
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }

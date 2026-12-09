@@ -258,6 +258,13 @@ pub static MANIFEST: &[StoreSpec] = &[
         Sqlite { file: "runtime/personal-assistants/assistants-v1.sqlite3", tables: &["pa_assistants","pa_actions","pa_audit","pa_requests","pa_memory","pa_notices","pa_reminder_cancellations","pa_calendar_sources","pa_calendar_events","pa_calendar_subscriptions","pa_project_scope_state","pa_project_scope_actions","pa_lifecycle","pa_lifecycle_actions","pa_pending_renames","pa_name_sync","pa_owner_settings","pa_owner_sources","pa_self_actions","pa_recurring_sources","pa_self_profile_stops","pa_self_runtime_stops","pa_self_settlements","pa_creation_approval_rules","pa_request_confirmation_windows","pa_request_owner_confirmations","pa_recurring_health","pa_recurring_health_notices","pa_recurring_brief_runs","pa_crosshost_rule_edits", "pa_project_creation", "pa_project_creation_ready", "pa_project_creation_delivery", "pa_communication_policy", "pa_communication_grants", "pa_communication_messages", "pa_communication_director_sources", "pa_communication_threads", "pa_communication_contacts", "pa_project_contact_requests"] },
         MutableState, &domain::PERSONAL_ASSISTANTS)
         .key("id", &[K::Host,K::Session]).indexes(&["pa_audit_by_assistant","pa_requests_by_source","pa_requests_by_director","pa_requests_due","pa_calendar_agenda","pa_calendar_subscription_due","pa_requests_source_state","pa_requests_project_history","pa_requests_project_state","pa_requests_director_history","pa_requests_director_state","pa_requests_seat_history","pa_closed_schedule","pa_requests_passive_pending","pa_requests_stop_recipient","pa_requests_stop_unassigned","pa_recurring_health_pending","pa_recurring_brief_recent","pa_recurring_brief_submitted","pa_owner_sources_recent","pa_owner_sources_hot","pa_owner_sources_retained","pa_self_actions_state","pa_self_actions_actor","pa_self_actions_effect","pa_self_settlements_latest","pa_creation_approval_rules_pending","pa_crosshost_rule_edits_pending", "pa_project_creation_due", "pa_project_creation_delivery_due", "pa_project_creation_owner_page", "pa_communication_source", "pa_communication_target", "pa_project_contact_recipient"]),
+    base("chat-bubbles", &["src/chat_bubbles/store.rs", "src/chat_bubbles/colors.rs"],
+        Sqlite { file: "runtime/personal-assistants/assistants-v1.sqlite3", tables: &["cutex_chat_bubble_packs", "cutex_chat_bubble_users", "cutex_chat_bubble_assistants", "cutex_chat_bubble_removals", "cutex_chat_bubble_migration", "cutex_chat_bubble_colors", "cutex_chat_bubble_colors_schema", "cutex_chat_bubble_color_revisions"] },
+        MutableState, &domain::PERSONAL_ASSISTANTS)
+        .key("sha256 / user_id / assistant_id / viewer_id and series", &[K::Host]).indexes(&["cutex_chat_bubble_users_by_pack", "cutex_chat_bubble_assistants_by_pack", "cutex_chat_bubble_colors_series"]),
+    base("chat-bubble-packs", &["src/chat_bubbles/files.rs"],
+        Dir { path: "runtime/personal-assistants/chat-bubbles/packs" }, MutableState, &domain::OWN_FILE)
+        .key("sha256", &[K::Host]).grows(0, 0, "content-addressed archives capped at 200 MiB per uploader and 1 GiB per host"),
     base("pa-calendar-subscription-credentials", &["src/personal_assistants/calendar_subscription.rs"],
         Dir { path: crate::personal_assistants::calendar_subscription::CREDENTIAL_TREE }, SmallConfig, &domain::OWN_FILE)
         .key("credential generation", &[K::Host]).config(4096),
@@ -395,6 +402,22 @@ pub static MANIFEST: &[StoreSpec] = &[
         .key("session,event_id", &[K::Host, K::Session])
         .indexes(&["PRIMARY KEY(session,event_id)", "member_settings_page(session,seq)", "member_settings_cursor(session,cursor)", "member_settings_retention(seq)", "member_settings_reverts(session,reverts) WHERE reverts IS NOT NULL"])
         .grows(0, 0, "one projected audit envelope per retained event and one journal checkpoint; journal remains authoritative"),
+    base("member-settings-receipts", &["src/management/v2/member_settings.rs"],
+        JsonDir { path: "runtime/member-settings" }, MutableState, &domain::OWN_FILE)
+        .key("request ID", &[K::Host, K::Session]),
+    base("file-transfer-index", &["src/management/v2/file_data/store.rs"],
+        Sqlite { file: domain::FILE_TRANSFERS.path, tables: &["uploads", "parts", "chunks",
+            "blobs", "files", "downloads", "removals", "deleted_sessions"] },
+        MutableState, &domain::FILE_TRANSFERS)
+        .key("upload, part, attachment, hash, lease and session epoch", &[K::Host, K::Session]),
+    base("file-transfer-parts", &["src/management/v2/file_data/parts.rs", "src/management/v2/file_data/store.rs"],
+        Dir { path: "runtime/file-transfers/v1/parts" }, Blob, &domain::OWN_FILE)
+        .key("part ID", &[K::Host]),
+    base("owner-image-staging", &["src/peers/owner_images/staging.rs"],
+        Sqlite { file: domain::PERSONAL_ASSISTANTS.path, tables: &["image_reservations", "image_chunks"] },
+        MutableState, &domain::PERSONAL_ASSISTANTS)
+        .key("digest, ordinal and byte offset", &[K::Host])
+        .grows(0, 0, "unexpired bytes reserved against the host staging budget"),
     base("request-idempotency", &["src/management/v2/request_idempotency.rs"],
         Sqlite { file: "runtime/management-v2/request-idempotency.sqlite3", tables: &["requests"] },
         MutableState, &domain::REQUEST_IDEMPOTENCY)
@@ -625,7 +648,28 @@ pub static MANIFEST: &[StoreSpec] = &[
         .key("session", &[K::Host]).whole("S4"),
     base("agent-bus-audit", &["src/agent_bus/audit.rs"],
         Jsonl { path: "runtime/agent-bus-audit.jsonl" }, AppendLog, &domain::OWN_FILE).append(),
-    base("alarms", &["src/agent_bus/alarms.rs"],
+    base("operation-notices", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::OPERATION_NOTICES.path,
+            tables: &["sources", "source_anchors", "expired_history", "bad_legacy_receipts",
+                "events", "batches", "deliveries", "delivery_review"] },
+        MutableState, &domain::OPERATION_NOTICES)
+        .key("source name, fact ID, batch ID and delivery ID", &[K::Host])
+        .indexes(&["operation_events_due", "operation_events_group", "operation_events_boundary",
+            "operation_batches_due", "operation_deliveries_batch", "operation_delivery_review_due"])
+        .grows(0, 0, "pending operation notices and 90 days of completed delivery history"),
+    base("session-operation-notice-facts", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::SESSIONS.path, tables: &["operation_notice_facts"] }, AppendLog, &domain::SESSIONS)
+        .key("sequence, fact ID", &[K::Host, K::Session]).append(),
+    base("roster-operation-notice-facts", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::ROSTER.path, tables: &["operation_notice_facts"] }, AppendLog, &domain::ROSTER)
+        .key("sequence, fact ID", &[K::Host, K::Project]).append(),
+    base("request-operation-notice-facts", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::REQUEST_IDEMPOTENCY.path, tables: &["operation_notice_facts"] }, AppendLog, &domain::REQUEST_IDEMPOTENCY)
+        .key("sequence, fact ID", &[K::Host]).append(),
+    base("assistant-operation-notice-facts", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::PERSONAL_ASSISTANTS.path, tables: &["operation_notice_facts"] }, AppendLog, &domain::PERSONAL_ASSISTANTS)
+        .key("sequence, fact ID", &[K::Host]).append(),
+    base("alarms", &["src/agent_bus/alarms.rs", "src/agent_bus/alarms/retire.rs"],
         Json { path: "runtime/alarms/alarms.json" }, MutableState, &domain::OWN_FILE)
         .key("alarm_id", &[K::Host, K::Recipient]).indexes(&["next_due", "state"])
         .grows(216_915, 0, "alarms incl. fired history")
@@ -659,6 +703,12 @@ pub static MANIFEST: &[StoreSpec] = &[
         Json { path: "services/registry.json" }, MutableState, &domain::OWN_FILE)
         .key("slug", &[K::Host, K::Project]).grows(47_400, 0, "registered services")
         .whole("S11").rollback(Rollback::R1, Some("S11 exporter")),
+    base("service-activity", &["src/services/usage.rs"],
+        Sqlite { file: domain::SERVICE_ACTIVITY.path, tables: &["activity"] },
+        MutableState, &domain::SERVICE_ACTIVITY)
+        .key("slug and registration", &[K::Host])
+        .indexes(&["PRIMARY KEY(slug,registration)"])
+        .grows(0, 0, "one last-use timestamp per registration, retired with the service"),
     base("service-notifications", &["src/services/notifications.rs"],
         Sqlite { file: "services/notifications/service-notifications.sqlite3", tables: &["metadata", "configuration", "notices"] },
         MutableState, &domain::SERVICE_NOTIFICATIONS)
@@ -666,6 +716,18 @@ pub static MANIFEST: &[StoreSpec] = &[
         .indexes(&["notices_slug_seq", "notices_slug_at", "notices_at"])
         .grows(0, 0, "one configuration per service and up to 2,000 retained notice rows per host"),
     // --- users / profiles / small config ----------------------------------------
+    base("project-workspace-root", &["src/config/project_workspace_root.rs"],
+        Json { path: "project-workspace-root.json" }, SmallConfig, &domain::OWN_FILE).config(SMALL),
+    // Best-effort diagnostics. The worker caps the entire snapshot at 4096
+    // identities and an overflow count; it never stores per-call history.
+    base("deprecated-tool-alias-counters", &["src/agent_bus/deprecated_tools.rs"],
+        Json { path: "runtime/deprecated-tool-aliases-v1.json" }, Cache, &domain::OWN_FILE)
+        .key("alias, replacement, caller and runtime", &[K::Host])
+        .grows(0, 4096, "up to 4096 diagnostic counter identities plus an overflow counter")
+        .config(4 * 1024 * 1024),
+    base("archived-workspace-cache", &["src/management/v2/archived_workspace/mod.rs"],
+        JsonDir { path: "runtime/archived-workspaces" }, Cache, &domain::OWN_FILE)
+        .key("project ID and workspace root", &[K::Project]),
     base("browser-identities", &["src/browser_identities/store.rs"],
         Sqlite { file: domain::BROWSER_IDENTITIES.path,
             tables: &["directory", "identities", "desktop_mutations", "peer_receipts"] },

@@ -1,4 +1,5 @@
 //! Human history editing. Native APIs own the mutation; Cutex retains identity.
+use cutex::platform::lock_accounting::checked_operation;
 use super::session_tui_layout as theme;
 use anyhow::{ensure, Context};
 use cutex::app_server::client::{AppServerClient, AppServerClientError, AppServerClientOptions, AppServerHandle};
@@ -651,7 +652,7 @@ impl Editor {
                     std::time::Instant::now() < deadline,
                     "current turn has not stopped; history was not reverted"
                 );
-                std::thread::sleep(Duration::from_millis(100));
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(100)));
             }
         }
         // Re-read after stopping and validate the exact source before backing up.
@@ -868,7 +869,7 @@ pub(crate) fn revert_for_management(
                 .flatten()
                 .is_some_and(|status| status.active_turn_id.is_some())
         {
-            std::thread::sleep(Duration::from_millis(50));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(50)));
         }
     }
     let removed: Vec<&str> = outcome.removed_turn_ids.iter().map(String::as_str).collect();
@@ -1067,7 +1068,7 @@ pub(super) fn run(
         if reply.send(load(&mut editor)).is_err() {
             return;
         }
-        while let Ok(command) = receive.recv() {
+        while let Ok(command) = checked_operation!(ThreadWait, receive.recv()) {
             let value = match command {
                 Command::Reload => load(&mut editor),
                 Command::Revert(h, keep) => match editor.revert(&h, &keep) {

@@ -161,6 +161,8 @@ pub const CUTEX_TOOL_RULES: &[ToolRule] = &[
     rule("service_register", Audience::Everyone),
     rule("service_update", Audience::Everyone),
     rule("service_restart", Audience::Everyone),
+    rule("service_stop", Audience::Everyone),
+    rule("service_touch", Audience::Everyone),
     rule("service_unregister", Audience::Everyone),
     rule("service_list", Audience::Everyone),
     // Search-only provider request; also subject to the profile's
@@ -464,25 +466,16 @@ fn session_record(cutex_session_id: &str) -> Option<crate::session::model::Cutex
 }
 
 /// Personal Assistants always receive delegation results asynchronously.
-/// Other agents use their profile's `delegationWait` setting, with the
-/// existing runtime defaults.
+/// Other agents must have a Profile that explicitly enables `delegationWait`.
 pub fn delegation_wait_enabled(cutex_session_id: &str) -> bool {
     let record = session_record(cutex_session_id);
     if crate::personal_assistants::host::assistant_session(cutex_session_id, record.as_ref()) {
         return false;
     }
-    let Some(record) = record else {
-        return true;
-    };
-    let claude = record.runtime_backend == crate::session::model::CutexSessionRuntimeBackend::ClaudeSubscription;
-    let account = record
-        .profile
-        .as_deref()
-        .and_then(|profile| crate::profiles::quota::find_profile(profile).ok().flatten());
-    match account {
-        Some(account) => crate::profiles::settings_api::delegation_wait(&account),
-        None => !claude,
-    }
+    record
+        .and_then(|record| record.profile)
+        .and_then(|profile| crate::profiles::quota::find_profile(&profile).ok().flatten())
+        .is_some_and(|account| crate::profiles::settings_api::delegation_wait(&account))
 }
 
 /// Pure role computation from the Agent Management store. r219: a session is
@@ -632,6 +625,80 @@ mod tests {
             assert_eq!(list["tools"].as_array().unwrap().iter().filter(|tool| tool["name"] == name).count(), count);
         }
     }
+    #[test]
+    fn delegation_wait_defaults_off_for_all_profile_kinds_and_missing_session() {
+        use crate::profiles::settings_api::delegation_wait;
+
+        for kind in ["codex", "claude", "dsh", "kimi", "antigravity"] {
+            let mut account: crate::profiles::model::StoredAccount =
+                serde_json::from_value(serde_json::json!({"id": "wait", "name": "Wait", "cli_kind": kind})).unwrap();
+            assert!(!delegation_wait(&account), "{kind}");
+            account.options.delegation_wait = Some(true);
+            assert!(delegation_wait(&account), "{kind}");
+            account.options.delegation_wait = Some(false);
+            assert!(!delegation_wait(&account), "{kind}");
+        }
+        assert!(!delegation_wait_enabled("cutex.missing-wait-session"));
+    }
+
+    fn with_codex_wait_session(profile: Option<&str>, check: impl FnOnce(&str)) {
+        use crate::config::instance::{scoped_test_selection, Selection};
+        use crate::session::model::{CutexSessionRuntimeBackend, CutexSessionStore};
+
+        let path = std::env::temp_dir().join(format!("wait-profile-toolset-{}", uuid::Uuid::new_v4()));
+        let scope = scoped_test_selection(Selection::Custom(path.clone()));
+        let mut record = quick_chat_record();
+        record.explicit_launch = None;
+        record.agent_enabled = true;
+        record.registration_class = crate::agent_bus::model::AgentRegistrationClass::Persistent;
+        record.profile = profile.map(str::to_owned);
+        assert_eq!(record.runtime_backend, CutexSessionRuntimeBackend::Host);
+        let id = record.cutex_session_id.clone();
+        let mut sessions = CutexSessionStore::default();
+        sessions.sessions.insert(id.clone(), record);
+        crate::session::store::save_cutex_session_store(&sessions).unwrap();
+        assert_eq!(session_record(&id).unwrap().profile.as_deref(), profile);
+        check(&id);
+        drop(scope);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn codex_without_a_profile_hides_wait_even_when_the_global_default_opts_in() {
+        with_codex_wait_session(None, |id| {
+            let mut store = profiles(true);
+            store.accounts[0].options.delegation_wait = Some(true);
+            crate::profiles::store::save_store(&store).unwrap();
+            let mut config = crate::config::store::load_codez_config_checked().unwrap();
+            config.default_profile = Some("Browsing".into());
+            crate::config::store::save_codez_config(&config).unwrap();
+
+            assert!(!delegation_wait_enabled(id));
+            assert!(!toolset_response(id, AgentRoles::default()).to_string().contains("delegation_wait"));
+        });
+    }
+
+    #[test]
+    fn codex_with_a_renamed_or_deleted_profile_hides_wait() {
+        with_codex_wait_session(Some("Browsing"), |id| {
+            let mut store = profiles(true);
+            store.accounts[0].options.delegation_wait = Some(true);
+            crate::profiles::store::save_store(&store).unwrap();
+            assert!(delegation_wait_enabled(id));
+            assert!(toolset_response(id, AgentRoles::default()).to_string().contains("delegation_wait"));
+
+            store.accounts[0].name = "Renamed".into();
+            crate::profiles::store::save_store(&store).unwrap();
+            assert!(!delegation_wait_enabled(id), "renamed Profile no longer matches the saved name");
+            assert!(!toolset_response(id, AgentRoles::default()).to_string().contains("delegation_wait"));
+
+            store.accounts.clear();
+            crate::profiles::store::save_store(&store).unwrap();
+            assert!(!delegation_wait_enabled(id), "deleted Profile no longer matches");
+            assert!(!toolset_response(id, AgentRoles::default()).to_string().contains("delegation_wait"));
+        });
+    }
+
     #[test]
     fn browser_tools_missing_profile_fail_closed_for_both_runtimes() {
         assert!(!browser_tools_enabled("cutex.browser-missing"));

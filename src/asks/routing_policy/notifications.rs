@@ -77,7 +77,7 @@ pub fn publish(dir: &std::path::Path, notices: Vec<ReviewNotice>) {
                 let mut cache = sent.lock().unwrap_or_else(|e| e.into_inner());
                 cache.insert((dir.to_path_buf(), notice.key));
             }
-            Err(error) => eprintln!("asks: Director routing notice deferred: {error:#}"),
+            Err(error) => eprintln!("delegation: Director routing notice deferred: {error:#}"),
         }
     }
 }

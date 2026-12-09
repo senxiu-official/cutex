@@ -143,6 +143,7 @@ fn commit_receipt(
         project_state: Some(commit.project_state),
         membership: commit.membership,
         tombstone: None,
+        member_changes: None,
         audit_event,
         committed_at: commit.committed_at,
     };
@@ -242,7 +243,7 @@ impl AgentManagementProvider {
             if let Some(root) = workspace_root {
                 if *create_workspace_root {
                     workspace_root_creatable(root)?;
-                } else {
+                } else if !assistant.is_some_and(|context| context.prepared_workspace(root)) {
                     canonical_workspace_root(root)?;
                 }
             }
@@ -291,6 +292,9 @@ impl AgentManagementProvider {
                     workspace_root.as_deref(),
                     director_cutex_session_id.as_ref(),
                     *create_workspace_root,
+                    workspace_root.as_deref().is_some_and(|root| {
+                        assistant.is_some_and(|context| context.prepared_workspace(root))
+                    }),
                 )?,
                 HumanManagementProjectMutationKind::AssignDirector { cutex_session_id } => {
                     assign_director(&mut state, request, &digest, cutex_session_id)?
@@ -353,6 +357,7 @@ fn create_project(
     workspace_root: Option<&str>,
     director: Option<&CutexSessionId>,
     create_workspace_root: bool,
+    prepared_workspace: bool,
 ) -> Result<HumanManagementProjectMutationReceipt, AgentManagementError> {
     if project_id_used(state, &request.project_id) {
         return Err(AgentManagementError::Conflict("project_id_already_used"));
@@ -364,6 +369,7 @@ fn create_project(
     }
     let workspace_root = match workspace_root {
         Some(root) if create_workspace_root => Some(ensure_workspace_root(root)?),
+        Some(root) if prepared_workspace => Some(root.to_owned()),
         Some(root) => Some(canonical_workspace_root(root)?),
         None => None,
     };

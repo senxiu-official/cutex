@@ -180,10 +180,10 @@ pub fn stop(
     cascade:Cascade,stop_jobs:bool,action:&str,expected_revision:Option<u64>,now:DateTime<Utc>,
 )->Result<serde_json::Value,AskError>{
     use serde_json::json;
+    let host=crate::asks::routing_policy::integration::local_host_id();
     crate::asks::routing_policy::integration::with_authority(|roster|{
         let controllers=crate::asks::routing_policy::integration::ControllerView::load(roster)?;
         let caller=requester.unwrap_or("owner");
-        let host=crate::asks::routing_policy::integration::local_host_id();
         let input=json!({"id":ask_id,"cascade":cascade,"stopJobs":stop_jobs,"expectedRevision":expected_revision});
         store.with_records(&[ask_id],|state|crate::asks::operations::execute(state,caller,"delegation.stop",action,&input,now,|state|{
             let root=state.asks.get(ask_id).ok_or_else(||error("ask_not_found"))?;

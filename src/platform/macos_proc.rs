@@ -13,6 +13,7 @@
 //!   `/proc/*/fd` on Linux; `lsof` here).
 //! - `boot_time()`: `kern.boottime` (`/proc/stat` `btime`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -214,12 +215,12 @@ pub fn unix_peer(stream: &std::os::unix::net::UnixStream) -> Option<(u32, u32)> 
 /// is an error, never "no writer".
 pub fn open_writers(path: &Path) -> anyhow::Result<Vec<u32>> {
     use anyhow::Context;
-    let output = std::process::Command::new("/usr/sbin/lsof")
+    let output = checked_operation!(ProcessStart, std::process::Command::new("/usr/sbin/lsof")
         .args(["-n", "-P", "-w", "-F", "pa", "--"])
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output()
+        .output())
         .context("cannot run lsof for open-writer detection")?;
     // lsof exits 1 when no process has the file open (and prints nothing).
     if !output.status.success() && !output.stdout.is_empty() {

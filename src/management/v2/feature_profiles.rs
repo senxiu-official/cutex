@@ -1,4 +1,5 @@
 //! Owner-managed, app-side API credentials. The agent Profile store never reads this directory.
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
@@ -173,7 +174,7 @@ struct Inventory {
 }
 
 fn records(root: &Path) -> anyhow::Result<Inventory> {
-    let entries = match fs::read_dir(root) {
+    let entries = match checked_operation!(DirectoryScan, fs::read_dir(root)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Inventory::default()),
         Err(error) => return Err(error.into()),

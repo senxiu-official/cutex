@@ -1,4 +1,5 @@
 //! Opt-in stock child ownership inside the existing Management process.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{Context, ensure};
 use cutex::agent_management::{StockRuntimeExecutor, StockRuntimeReceipt};
 use cutex::app_server::runtime::AppServerRuntimeLayout;
@@ -919,7 +920,7 @@ pub(super) fn bootstrap_native(
             }
         }
         #[cfg(unix)]
-        let _owned = Owned(command.spawn()?);
+        let _owned = Owned(checked_operation!(ProcessStart, command.spawn())?);
         #[cfg(windows)]
         let _owned = {
             let lease = std::fs::File::create(directory.join("bootstrap.lock"))?;
@@ -1419,11 +1420,72 @@ impl StockRuntimeExecutor for StockExecutor {
             let _ = std::thread::Builder::new()
                 .name("stock-child-reaper".into())
                 .spawn(move || {
-                    let _ = child.wait();
+                    let _ = checked_operation!(ProcessWait, child.wait());
                 });
         }
     }
 }
+
+fn receiver_permissions_match(
+    settings: &serde_json::Value,
+    expected: &cutex::launch::stock::StockConfiguration,
+    rejoining: bool,
+    runtime_workspace_roots: Option<&serde_json::Value>,
+) -> anyhow::Result<bool> {
+    let profile = settings.pointer("/activePermissionProfile/id").and_then(serde_json::Value::as_str);
+    let approval_matches = settings["approvalPolicy"].as_str() == Some(expected.approval.as_str());
+    let reviewer_matches = expected.approvals_reviewer.as_deref().is_none_or(|reviewer| {
+        settings["approvalsReviewer"].as_str()
+            .and_then(cutex::config::new_thread::canonical_approvals_reviewer) == Some(reviewer)
+    });
+    if !approval_matches || !reviewer_matches { return Ok(false); }
+    let expected_profile = expected.permission_profile_id()?;
+    if !rejoining {
+        return Ok(profile == Some(expected_profile));
+    }
+    if profile.is_some_and(|id| id != expected_profile) {
+        return Ok(false);
+    }
+    // The owner settings API also accepts the legacy sandboxPolicy shape.
+    // Before reconnecting its receiver, compare the live policy's effective
+    // network access and roots as well as its mode.
+    let policy = &settings["sandboxPolicy"];
+    Ok(match expected.sandbox.as_str() {
+        "read-only" => policy["type"] == "readOnly" && policy["networkAccess"] == false,
+        "danger-full-access" => policy["type"] == "dangerFullAccess",
+        "workspace-write" => {
+            let normalize = cutex::session::metadata::normalize_session_cwd;
+            let cwd = settings["cwd"].as_str().map(normalize);
+            let actual = policy["writableRoots"].as_array().and_then(|roots| {
+                roots.iter().map(serde_json::Value::as_str)
+                    .map(|root| root.map(normalize))
+                    .collect::<Option<std::collections::BTreeSet<_>>>()
+            });
+            let mut roots: std::collections::BTreeSet<_> =
+                expected.writable_roots.iter().map(|root| normalize(root)).collect();
+            if let Some(cwd) = cwd.as_ref() { roots.remove(cwd); }
+            // Native includes runtime workspace roots such as project memory
+            // in its legacy writableRoots projection. Ignore those automatic
+            // additions, while still requiring every explicitly saved root.
+            let runtime_roots: std::collections::BTreeSet<_> = runtime_workspace_roots
+                .and_then(serde_json::Value::as_array)
+                .into_iter().flatten().filter_map(serde_json::Value::as_str)
+                .map(normalize).collect();
+            policy["type"] == "workspaceWrite"
+                && policy["networkAccess"] == expected.network_access
+                && actual.is_some_and(|mut actual| {
+                    if let Some(cwd) = cwd.as_ref() { actual.remove(cwd); }
+                    actual.retain(|root| roots.contains(root) || !runtime_roots.contains(root));
+                    actual == roots
+                })
+        }
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+#[path = "stock_permission_readback_tests.rs"]
+mod permission_readback_tests;
 
 impl StockExecutor {
     fn connect_runtime(
@@ -1433,6 +1495,8 @@ impl StockExecutor {
     ) -> anyhow::Result<()> {
         let binding = receipt.binding.as_ref().context("stock binding missing")?;
         let bundle = StockBundle::load_running(&receipt.review.contract)?;
+        let rejoining = bundle.soon_ingress()
+            && receipt.stage == cutex::agent_management::StockRuntimeStage::Ready;
         if bundle.common_ingress() {
             cutex::management::v2::stock_temp::ingress_directory(
                 std::path::Path::new(&binding.runtime_dir), receipt,
@@ -1494,25 +1558,24 @@ impl StockExecutor {
                         initial_turns_page: Some(serde_json::json!({
                             "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"
                         })),
-                        model: Some(cfg.model.clone()),
-                        model_provider: Some(cfg.model_provider.clone()),
-                        service_tier: cutex::app_server::runtime::session_service_tier(record),
-                        cwd: Some(
-                            cutex::session::reviewed_registration::occurrence_launch_cwd(receipt)?
-                                .into(),
-                        ),
-                        approval_policy: Some(serde_json::json!(cfg.approval)),
-                        // The coherent CLI requires the receiver's named profile.
-                        // A legacy per-resume sandbox override erases that identity
-                        // even when its read-only projection appears equivalent.
-                        sandbox: (!bundle.soon_ingress()).then(|| cfg.sandbox.clone()),
-                        // A thread persisted with a built-in profile would
-                        // otherwise keep it over the launch default; select the
-                        // extras profile explicitly (defined by the launch args).
-                        permissions: (bundle.soon_ingress() && cfg.has_workspace_extras())
-                            .then(|| cutex::launch::stock::CUTEX_WORKSPACE_PERMISSION_PROFILE.to_string()),
                         ..Default::default()
                     };
+                    if !rejoining {
+                        resume.model = Some(cfg.model.clone());
+                        resume.model_provider = Some(cfg.model_provider.clone());
+                        resume.service_tier = cutex::app_server::runtime::session_service_tier(record);
+                        resume.cwd = Some(cutex::session::reviewed_registration::occurrence_launch_cwd(receipt)?.into());
+                        resume.approval_policy = Some(serde_json::json!(cfg.approval));
+                        if bundle.soon_ingress() {
+                            // Native prefers persisted permissions to the process
+                            // default. Explicitly select the reviewed profile even
+                            // when it is a built-in without workspace extras.
+                            resume.permissions = Some(cfg.permission_profile_id()?.to_owned());
+                            resume.approvals_reviewer = cfg.approvals_reviewer.clone();
+                        } else {
+                            resume.sandbox = Some(cfg.sandbox.clone());
+                        }
+                    }
                     // `# Cutex`, project memory + file-citation instructions
                     // (and memory dir as a runtime workspace root for project
                     // members).
@@ -1541,12 +1604,30 @@ impl StockExecutor {
                 .status(&record.cutex_session_id)?
                 .context("receiver settings unavailable")?;
             let settings = status.thread_settings.context("receiver settings absent")?;
+            let mut expected = receipt.review.configuration.clone();
+            if rejoining {
+                // A Ready receipt describes the launch, not subsequent
+                // owner edits. Read the current generation's saved settings
+                // without pushing the historical policy back into Native.
+                let current = cutex::session::store::shared_session_row(&record.cutex_session_id)?
+                    .context("receiver record unavailable")?;
+                ensure!(
+                    current.runtime_generation == receipt.expected_generation
+                        && current.app_server_runtime.as_ref() == Some(binding),
+                    "receiver changed during permission readback"
+                );
+                let (sandbox, approval) =
+                    cutex::runtime::args::effective_runtime_permission_defaults(&current);
+                if let Some(sandbox) = sandbox { expected.sandbox = sandbox; }
+                if let Some(approval) = approval { expected.approval = approval; }
+                expected.approvals_reviewer = current.approvals_reviewer.clone().or(expected.approvals_reviewer);
+                expected.network_access = current.sandbox_network_access.unwrap_or(false);
+                expected.writable_roots.clone_from(&current.sandbox_writable_roots);
+            }
             ensure!(
-                settings
-                    .pointer("/activePermissionProfile/id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(receipt.review.configuration.permission_profile_id()?),
-                "existing thread active permission profile mismatches reviewed receiver; explicit controller correction required"
+                receiver_permissions_match(&settings, &expected, rejoining, status.runtime_workspace_roots.as_ref())?,
+                anyhow::Error::new(cutex::schedules::runtime::RuntimeOnlineFailure::PermissionProfileMismatch)
+                    .context("thread permissions differ from the approved settings; review the agent's permissions and start its runtime manually")
             );
         }
         if manager
@@ -1976,8 +2057,8 @@ fn foreground_status_inner(
         }
         let _ = done_tx.send(());
     });
-    let status = child.wait()?;
-    let _ = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+    let status = checked_operation!(ProcessWait, child.wait())?;
+    let _ = checked_operation!(ThreadWait, done_rx.recv_timeout(std::time::Duration::from_secs(1)));
     let diagnostic = tail
         .lock()
         .map(|tail| {

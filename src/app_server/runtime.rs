@@ -1,5 +1,6 @@
 //! Per-`cutex_session` app-server endpoint layout and persisted runtime binding.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -174,10 +175,10 @@ impl AppServerRuntimeLayout {
                 .unwrap_or(false),
             AppServerEndpoint::LoopbackWebSocket { url, .. } => loopback_websocket_addr(url)
                 .is_some_and(|address| {
-                    std::net::TcpStream::connect_timeout(
+                    checked_operation!(Http, std::net::TcpStream::connect_timeout(
                         &address,
                         std::time::Duration::from_millis(100),
-                    )
+                    ))
                     .is_ok()
                 }),
         }

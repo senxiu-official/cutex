@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{json, Value};
 
 use cutex::app_server::client::AppServerHandle;
-use cutex::asks::scheduler::{NativeMessageStatus, Submission, SubmitOutcome, TargetStatus, CUTEX_ASKS_SOURCE, EXCLUSIVE_TURN};
+use cutex::asks::scheduler::{NativeMessageStatus, Submission, SubmitOutcome, TargetStatus, EXCLUSIVE_TURN};
 use cutex::session::model::CutexSessionRecord;
 
 use super::app_server_runtime;
@@ -40,26 +40,32 @@ pub(crate) fn offers_exclusive(status: &Value) -> bool {
 /// Cached per session and runtime generation (an adapter restart is a new
 /// generation, so an upgraded adapter is asked again).
 fn supports_exclusive(session: &str, generation: u64) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<String, (u64, bool)>>> = OnceLock::new();
+    input_capabilities(session, generation).is_some_and(|(exclusive, _)| exclusive)
+}
+
+pub(crate) fn supports_delegation_source(session: &str, generation: u64) -> bool {
+    input_capabilities(session, generation).is_some_and(|(_, delegation_source)| delegation_source)
+}
+
+fn input_capabilities(session: &str, generation: u64) -> Option<(bool, bool)> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, (bool, bool))>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((known, value)) = cache.lock().ok().and_then(|cache| cache.get(session).copied()) {
         if known == generation {
-            return value;
+            return Some(value);
         }
     }
-    let Some(thread_id) = super::asks_runtime::record(session).and_then(|record| record.app_server_thread_id().map(str::to_string)) else {
-        return false;
-    };
+    let thread_id = super::asks_runtime::record(session).and_then(|record| record.app_server_thread_id().map(str::to_string))?;
     let Ok(status) = handle(session, generation)
         .and_then(|handle| Ok(handle.request("dsh/runtime/status", json!({"threadId": thread_id}))?))
     else {
-        return false;
+        return None;
     };
-    let value = offers_exclusive(&status);
+    let value = (offers_exclusive(&status), status.pointer("/capabilities/externalInputDelegationSourceV1") == Some(&Value::Bool(true)));
     if let Ok(mut cache) = cache.lock() {
         cache.insert(session.to_string(), (generation, value));
     }
-    value
+    Some(value)
 }
 
 pub(crate) fn target_status(session: &str, record: &CutexSessionRecord) -> TargetStatus {
@@ -93,10 +99,7 @@ pub(crate) fn target_status(session: &str, record: &CutexSessionRecord) -> Targe
 /// `dsh/input/submit` params (deterministic: a retry with the same message
 /// id carries the same semantic content).
 pub(crate) fn submit_params(thread_id: &str, submission: &Submission) -> Value {
-    let source = match &submission.source_agent {
-        Some(agent) => json!({"kind": "agent", "id": agent}),
-        None => json!({"kind": "service", "id": CUTEX_ASKS_SOURCE}),
-    };
+    let source = submission.source();
     json!({
         "threadId": thread_id,
         "messageId": submission.message_id,
@@ -230,14 +233,16 @@ mod tests {
         assert!(offers_exclusive(&json!({"capabilities": {"inputAdmissions": ["exclusive_turn"]}})));
         assert!(!offers_exclusive(&json!({"capabilities": {"resume": true}})));
         let submission = Submission {
-            message_id: "ask-1:attempt-1".into(), source_agent: Some("cutex.requester".into()), event_type: "ASK",
+            delegation_source_v1: false, message_id: "ask-1:attempt-1".into(), source_agent: Some("cutex.requester".into()), event_type: "ASK",
             text: "do it".into(), asks: vec!["ask-1".into()], attempt: Some(1), view: Some(json!({"schema": "x"})),
         };
         let params = submit_params("thread-1", &submission);
         assert_eq!(params, json!({"threadId": "thread-1", "messageId": "ask-1:attempt-1",
             "source": {"kind": "agent", "id": "cutex.requester"}, "eventType": "ASK", "text": "do it", "admission": "exclusive_turn"}));
         let owner = Submission { source_agent: None, ..submission };
-        assert_eq!(submit_params("thread-1", &owner)["source"], json!({"kind": "service", "id": CUTEX_ASKS_SOURCE}));
+        assert_eq!(submit_params("thread-1", &owner)["source"], json!({"kind": "service", "id": "cutex-asks"}));
+        let current = Submission { delegation_source_v1: true, ..owner };
+        assert_eq!(submit_params("thread-1", &current)["source"], json!({"kind": "service", "id": "cutex-delegations"}));
     }
 
     // ---- r266 exact stop (B2) -------------------------------------------
@@ -325,7 +330,7 @@ mod tests {
 
     fn submission(id: &str) -> Submission {
         Submission {
-            message_id: format!("{id}:attempt-1"), source_agent: Some("cutex.requester".into()), event_type: "ASK",
+            delegation_source_v1: false, message_id: format!("{id}:attempt-1"), source_agent: Some("cutex.requester".into()), event_type: "ASK",
             text: "do it".into(), asks: vec![id.into()], attempt: Some(1), view: None,
         }
     }

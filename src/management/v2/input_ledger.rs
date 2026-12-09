@@ -35,6 +35,7 @@
 //! Every new behaviour stays behind the internal switch
 //! `management.inputLedger.enabled` (config.json, default off; [`enabled`]).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -3216,7 +3217,7 @@ impl InputLedger {
     pub(crate) fn ensure_sweeper(&'static self) {
         self.sweeper.get_or_init(|| {
             let spawned = std::thread::Builder::new().name("cutex-input-publish".into()).spawn(move || loop {
-                std::thread::sleep(SWEEP_EVERY);
+                checked_operation!(RetrySleep, std::thread::sleep(SWEEP_EVERY));
                 if !self.outbox_on() || !self.outbox_pending().unwrap_or(false) {
                     continue;
                 }

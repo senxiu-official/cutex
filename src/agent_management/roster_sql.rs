@@ -45,6 +45,8 @@ fn count(counts: OpCounts) {
 
 pub const DATABASE_FILE: &str = "roster.sqlite3";
 pub const AUDIT_FILE: &str = "roster-audit.jsonl";
+const AUDIT_LOCK: &str = "roster-audit.lock";
+const AUDIT_BATCH: usize = 1024;
 pub const LEGACY_FILE: &str = "agent-management-v1.json";
 const FORMAT_VERSION: i64 = 1;
 /// Transport history for incremental cache refresh. Older readers fall back to
@@ -571,6 +573,13 @@ pub(crate) fn commit(
     new_revision: u64,
     changes: &[Change],
 ) -> anyhow::Result<RosterMeta> {
+    commit_with_notices(path, expected_revision, schema, new_revision, changes, &[])
+}
+
+pub(super) fn commit_with_notices(
+    path: &Path, expected_revision: u64, schema: &AgentManagementStoreSchema,
+    new_revision: u64, changes: &[Change], facts: &[crate::agent_bus::operation_notices::Fact],
+) -> anyhow::Result<RosterMeta> {
     let mut db = open_existing(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = meta(&tx)?.context("roster database has no metadata")?;
@@ -601,6 +610,7 @@ pub(crate) fn commit(
     if pruned {
         tx.execute("DELETE FROM roster_changes WHERE seq <= ?1", [seq - CHANGE_RETENTION])?;
     }
+    for fact in facts { crate::agent_bus::operation_notices::append(&tx, fact)?; }
     tx.commit()?;
     let audited = changes.iter().filter(|change| match change {
         Change::Put(row) => row.spec.audited,
@@ -768,6 +778,7 @@ pub fn import_legacy(v1_root: &Path) -> anyhow::Result<ImportReport> {
     if is_authoritative(&path)? {
         return Ok(ImportReport { already_authoritative: true, ..Default::default() });
     }
+    let _audit = lock_audit(v1_root)?;
     let legacy_path = v1_root.join(LEGACY_FILE);
     let bytes = match std::fs::read(&legacy_path) {
         Ok(bytes) => bytes,
@@ -777,6 +788,9 @@ pub fn import_legacy(v1_root: &Path) -> anyhow::Result<ImportReport> {
     let snapshot = if bytes.is_empty() {
         AgentManagementSnapshot::empty()
     } else {
+        crate::platform::lock_accounting::check_slow_operation(
+            crate::platform::lock_accounting::SlowOperation::SqliteMaintenance,
+        );
         decode_legacy(&bytes)?
     };
     let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -863,6 +877,7 @@ pub struct ExportReport {
 pub fn export_previous(v1_root: &Path) -> anyhow::Result<ExportReport> {
     let started = std::time::Instant::now();
     let path = database_path(v1_root);
+    while drain_audit(v1_root, AUDIT_BATCH)? == AUDIT_BATCH {}
     let mut db = open_existing(&path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (meta, snapshot) = load_all(&tx)?;
@@ -889,20 +904,63 @@ pub fn export_previous(v1_root: &Path) -> anyhow::Result<ExportReport> {
 
 // ------------------------------------------------------------------- audit
 
+fn lock_audit(root: &Path) -> anyhow::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(root.join(AUDIT_LOCK))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
+/// The SQL outbox is authoritative. Daemons retry the independent audit
+/// export without holding the roster writer or lifecycle authority.
+pub fn start_roster_audit_exporter() {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        let Ok(runtime) = crate::config::paths::runtime_dir() else { return; };
+        let root = runtime.join("agent-management").join("v1");
+        if let Err(error) = std::thread::Builder::new().name("roster-audit-export".into()).spawn(move || {
+            loop {
+                let more = if database_path(&root).is_file() {
+                    match drain_audit(&root, AUDIT_BATCH) {
+                        Ok(count) => count == AUDIT_BATCH,
+                        Err(error) => {
+                            eprintln!("cutex: agent management roster audit export pending: {error:#}");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                std::thread::sleep(if more { Duration::from_millis(100) } else { Duration::from_secs(10) });
+            }
+        }) {
+            eprintln!("cutex: could not start roster audit export: {error}");
+        }
+    });
+}
+
 /// Drain the transactional outbox into the append-only JSONL audit. Records
 /// carry the outbox sequence as their id; a crash between append and the
 /// checkpoint is repaired by skipping ids already present after the last
 /// checkpointed offset, and a torn final line past the checkpoint is cut.
 pub(crate) fn drain_audit(v1_root: &Path, max_rows: usize) -> anyhow::Result<usize> {
     use std::io::{Read, Seek, SeekFrom, Write};
+    let _audit = lock_audit(v1_root)?;
     let path = database_path(v1_root);
     let audit_path = database_dir(v1_root).join(AUDIT_FILE);
     let mut db = open_existing(&path)?;
-    let (checkpoint_seq, checkpoint_offset, epoch): (i64, i64, String) = db.query_row(
-        "SELECT audit_seq, audit_offset, epoch FROM roster_meta WHERE singleton = 1",
+    let checkpoint: Option<(i64, i64, String)> = db.query_row(
+        "SELECT audit_seq, audit_offset, epoch FROM roster_meta WHERE singleton = 1 AND verified = 1",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+    ).optional()?;
+    let Some((checkpoint_seq, checkpoint_offset, epoch)) = checkpoint else { return Ok(0); };
     let pending = {
         let mut statement = db.prepare(
             "SELECT seq, collection, row_key, store_revision, deleted, body FROM roster_audit_outbox

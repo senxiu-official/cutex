@@ -1,15 +1,18 @@
 //! Trusted turn-completed capture. Never mints a lease, model request, or turn.
 //! The two bounded workers only use an already dispatched/delivered command's
 //! exact live lease/page/runtime stamp. Failures never block model completion.
+use crate::platform::lock_accounting::checked_operation;
 use super::{
     commands::{Admission, Authority, Plan, Status, COMMAND_TIMEOUT},
     model::*,
     state::{Relay, State},
 };
 use serde_json::json;
+#[cfg(test)]
+use std::sync::mpsc;
 use std::{
     collections::HashMap,
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 const MAX_PENDING: usize = 256;
@@ -187,23 +190,17 @@ struct Job {
     candidate: Candidate,
     deadline: Instant,
 }
-static WORKERS: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
-fn workers() -> Option<&'static mpsc::SyncSender<Job>> {
+static WORKERS: OnceLock<Option<crossbeam_channel::Sender<Job>>> = OnceLock::new();
+fn workers() -> Option<&'static crossbeam_channel::Sender<Job>> {
     WORKERS
         .get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<Job>(MAX_PENDING);
-            let rx = Arc::new(Mutex::new(rx));
+            let (tx, rx) = crossbeam_channel::bounded::<Job>(MAX_PENDING);
             for index in 0..2 {
-                let rx = Arc::clone(&rx);
+                let rx = rx.clone();
                 if std::thread::Builder::new()
                     .name(format!("browser-turn-shot-{index}"))
                     .spawn(move || loop {
-                        let job = {
-                            let Ok(rx) = rx.lock() else {
-                                return;
-                            };
-                            rx.recv()
-                        };
+                        let job = checked_operation!(ThreadWait, rx.recv());
                         let Ok(job) = job else {
                             return;
                         };

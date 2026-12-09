@@ -1126,6 +1126,7 @@ pub enum AgentManagementError {
     ReconciliationPresent(String),
     ReconciliationAmbiguous(String),
     ReconciliationUnavailable(String),
+    ProjectMemberProbeFailed { probe: &'static str, code: String, message: String },
     /// The operation or tool was removed (wire code `tool_removed`).
     Removed(&'static str),
     /// r271: the host authority fence was busy and the caller may not wait
@@ -1168,6 +1169,7 @@ impl AgentManagementError {
             Self::ReconciliationPresent(_) => "reservation_evidence_present",
             Self::ReconciliationAmbiguous(_) => "reservation_evidence_ambiguous",
             Self::ReconciliationUnavailable(_) => "reservation_evidence_unavailable",
+            Self::ProjectMemberProbeFailed { .. } => "project_member_probe_failed",
             Self::Removed(_) => "tool_removed",
             Self::HostBusy(_) => crate::asks::pause_admission::ADMISSION_BUSY_CODE,
         }
@@ -1245,6 +1247,8 @@ impl fmt::Display for AgentManagementError {
             | Self::HostBusy(reason) => {
                 write!(formatter, "{}: {reason}", self.code())
             }
+            Self::ProjectMemberProbeFailed { probe, code, .. } =>
+                write!(formatter, "{}: {probe}: {code}", self.code()),
             _ => formatter.write_str(self.code()),
         }
     }

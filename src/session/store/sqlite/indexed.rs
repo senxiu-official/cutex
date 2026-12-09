@@ -119,6 +119,31 @@ pub(super) fn install_stock_evidence_indexes(connection: &mut Connection) -> any
     Ok(())
 }
 
+// Expression indexes are maintained by SQLite, including writes after a
+// rollback to a build that knows only the original row schema.
+pub(super) fn install_registration_indexes(connection: &mut Connection) -> anyhow::Result<()> {
+    let installed: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='registration_indexes_v1')", [], |row| row.get(0),
+    )?;
+    if installed {
+        return Ok(());
+    }
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch("
+        CREATE INDEX IF NOT EXISTS sessions_registration_current ON sessions(json_extract(record_json,'$.current_runtime_agent_id'));
+        CREATE INDEX IF NOT EXISTS sessions_registration_last ON sessions(json_extract(record_json,'$.last_runtime_agent_id'));
+        CREATE INDEX IF NOT EXISTS sessions_registration_dsh ON sessions(json_extract(record_json,'$.dsh_session.thread_id'));
+        CREATE INDEX IF NOT EXISTS sessions_registration_claude ON sessions(json_extract(record_json,'$.claude_session.thread_id'));
+        CREATE INDEX IF NOT EXISTS sessions_registration_reviewed_unbound ON sessions(codex_session_id)
+            WHERE codex_session_id IS NULL AND json_type(record_json,'$.explicit_launch')='object';
+        CREATE INDEX IF NOT EXISTS receipts_registration_runtime ON receipts(json_extract(json,'$.receipt.runtime_agent_id'))
+            WHERE map='explicit_launch' AND json_extract(json,'$.kind')='runtime';
+        INSERT OR IGNORE INTO meta VALUES('registration_indexes_v1','1');
+    ")?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn install(connection: &mut Connection) -> anyhow::Result<()> {
     let installed: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta WHERE key='session_query_v1')",
@@ -315,9 +340,10 @@ pub fn has_prepared_launch_at(path: &Path, session: &str) -> anyhow::Result<bool
         return Ok(false);
     };
     with_connection(&db, |connection| {
-        let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM receipts INDEXED BY receipts_prepared_session WHERE map='explicit_launch'
+        let query = |connection: &Connection| connection.query_row("SELECT EXISTS(SELECT 1 FROM receipts INDEXED BY receipts_prepared_session WHERE map='explicit_launch'
             AND json_extract(json,'$.kind')='runtime' AND json_extract(json,'$.receipt.stage')='prepared'
-            AND json_extract(json,'$.receipt.review.subject.cutex_session_id')=?1)",[session],|r|r.get(0))?;
+            AND json_extract(json,'$.receipt.review.subject.cutex_session_id')=?1)",[session],|r|r.get(0));
+        let exists: bool = retry_prepared_launch_read(connection, query)?;
         note(
             STORE,
             OpCounts {
@@ -328,6 +354,26 @@ pub fn has_prepared_launch_at(path: &Path, session: &str) -> anyhow::Result<bool
         );
         Ok(exists)
     })
+}
+
+fn retry_prepared_launch_read<T>(
+    connection: &Connection,
+    query: impl Fn(&Connection) -> rusqlite::Result<T>,
+) -> anyhow::Result<T> {
+    let first = session_sqlite(query(connection).map_err(Into::into), "read_prepared_launch", "autocommit");
+    if !connection.is_autocommit()
+        || !first.as_ref().is_err_and(|error| crate::store::sqlite_contention::is_busy(error))
+    {
+        return first;
+    }
+    // This one indexed read has no effect to replay. Retry once with no wait
+    // because a caller can hold a session fence. Restore the pooled policy.
+    connection.busy_timeout(std::time::Duration::ZERO)?;
+    let retried = crate::store::sqlite_contention::context(
+        query(connection).map_err(Into::into), "sessions", "retry_prepared_launch", "autocommit", 0,
+    );
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    retried
 }
 
 /// Startup recovery reads only unfinished rows in the promotion receipt map;
@@ -453,8 +499,8 @@ pub fn get_at(path: &Path, id: &str) -> anyhow::Result<Option<Arc<CutexSessionRe
     let Some(db) = ensure_ready(path, false, false)? else {
         return Ok(None);
     };
-    with_connection(&db, |connection| {
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    session_sqlite(with_connection(&db, |connection| {
+        let tx = session_transaction(connection, TransactionBehavior::Deferred)?;
         let (instance, _) = head(&tx)?;
         let row: Option<(String, i64, String)> = tx.query_row(
             "SELECT key,rev,record_json FROM sessions WHERE key=?1 UNION ALL
@@ -469,7 +515,7 @@ pub fn get_at(path: &Path, id: &str) -> anyhow::Result<Option<Arc<CutexSessionRe
         );
         row.map(|(key, rev, json)| decode(&db, &instance, key, as_rev(rev)?, json))
             .transpose()
-    })
+    }), "read_session_row", "deferred")
 }
 
 /// Read the target, Native identity matches and relevant launch receipts
@@ -483,8 +529,8 @@ pub(crate) fn stock_evidence_at(
     let Some(db) = ensure_ready(path, false, false)? else {
         anyhow::bail!("stock evidence store disappeared");
     };
-    with_connection(&db, |connection| {
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    session_sqlite(with_connection(&db, |connection| {
+        let tx = session_transaction(connection, TransactionBehavior::Deferred)?;
         let (instance, _) = head(&tx)?;
         let mut evidence = CutexSessionStore::default();
         read_evidence_sessions(
@@ -520,7 +566,7 @@ pub(crate) fn stock_evidence_at(
             }
         }
         Ok(evidence)
-    })
+    }), "read_stock_launch_evidence", "deferred")
 }
 
 /// The exact Native ID can also be a legacy user-ID alias. Read the same
@@ -575,6 +621,116 @@ fn read_evidence_sessions(
         evidence.sessions.insert_shared(key, record);
     }
     Ok(())
+}
+
+/// The registration predicates run off-lane on one coherent, indexed read.
+/// Only candidates and their exact receipt subjects can affect the result.
+pub fn registration_evidence_at(
+    path: &Path,
+    agent: &crate::agent_bus::model::AgentBusAgent,
+) -> anyhow::Result<CutexSessionStore> {
+    let Some(db) = ensure_ready(path, false, false)? else {
+        return Ok(CutexSessionStore::default());
+    };
+    with_connection(&db, |connection| {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        registration_evidence_in(&tx, &db, agent)
+    })
+}
+
+fn registration_evidence_in(
+    tx: &Transaction<'_>,
+    db: &Path,
+    agent: &crate::agent_bus::model::AgentBusAgent,
+) -> anyhow::Result<CutexSessionStore> {
+    let (instance, _) = head(tx)?;
+    let native = agent.session_id.as_deref();
+    let normalized = native.and_then(|value| crate::session::identity::normalize_codex_session_id(value).ok());
+    let default_key = normalized.as_deref().map(crate::session::identity::default_cutex_session_id_for_codex_session);
+    let mut evidence = CutexSessionStore::default();
+    // Also resolve the canonical key of each candidate: a legacy stored map
+    // key can differ from the durable ID that registration uses for its lane.
+    read_evidence_sessions(
+        tx, db, &instance, &mut evidence,
+        "WITH candidates(key) AS (
+             SELECT key FROM sessions WHERE key=?4
+             UNION SELECT key FROM sessions INDEXED BY sessions_codex WHERE codex_session_id IN (?2,?3)
+             UNION SELECT key FROM sessions INDEXED BY sessions_registration_current WHERE json_extract(record_json,'$.current_runtime_agent_id')=?1
+             UNION SELECT key FROM sessions INDEXED BY sessions_registration_last WHERE json_extract(record_json,'$.last_runtime_agent_id')=?1
+             UNION SELECT key FROM sessions INDEXED BY sessions_registration_dsh WHERE json_extract(record_json,'$.dsh_session.thread_id')=?2
+             UNION SELECT key FROM sessions INDEXED BY sessions_registration_claude WHERE json_extract(record_json,'$.claude_session.thread_id')=?2
+             UNION SELECT key
+                 FROM sessions INDEXED BY sessions_registration_reviewed_unbound
+                 WHERE ?2 IS NULL AND codex_session_id IS NULL AND json_type(record_json,'$.explicit_launch')='object'
+             UNION SELECT sessions.key
+                 FROM receipts INDEXED BY receipts_registration_runtime
+                 JOIN sessions INDEXED BY sessions_id ON cutex_session_id=json_extract(receipts.json,'$.receipt.review.subject.cutex_session_id')
+                 WHERE map='explicit_launch' AND json_extract(receipts.json,'$.kind')='runtime'
+                   AND json_extract(receipts.json,'$.receipt.runtime_agent_id')=?1
+         ), keys AS (
+             SELECT key FROM candidates WHERE key IS NOT NULL
+             UNION SELECT sessions.cutex_session_id
+                 FROM candidates CROSS JOIN sessions ON sessions.key=candidates.key
+                 WHERE sessions.cutex_session_id<>candidates.key
+         )
+         SELECT key,rev,record_json FROM sessions WHERE key IN (SELECT key FROM keys)",
+        params![agent.id, native, normalized, default_key],
+    )?;
+    let mut receipt_query = tx.prepare_cached(
+        "SELECT key,json
+         FROM receipts INDEXED BY receipts_registration_runtime
+         WHERE map='explicit_launch' AND json_extract(json,'$.kind')='runtime'
+           AND json_extract(json,'$.receipt.runtime_agent_id')=?1",
+    )?;
+    let mut receipts = receipt_query.query([&agent.id])?;
+    while let Some(row) = receipts.next()? {
+        let json: String = row.get(1)?;
+        evidence.explicit_launch_receipts.insert(row.get::<_, String>(0)?, serde_json::from_str(&json)?);
+        note(STORE, OpCounts { rows_visited: 1, bytes_read: json.len() as u64, ..Default::default() });
+    }
+    note(STORE, OpCounts { sql_statements: 2, ..Default::default() });
+    Ok(evidence)
+}
+
+/// Repeat the indexed selection under the writer fence so a newly matching
+/// row or receipt invalidates the result. Commit only the prepared rows.
+/// A roster-only callback runs under the file fence after SQLite is released.
+pub fn commit_registration_evidence_at<T>(
+    path: &Path,
+    agent: &crate::agent_bus::model::AgentBusAgent,
+    expected: &CutexSessionStore,
+    changes: Vec<(String, CutexSessionRecord)>,
+    on_current: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let db = ensure_ready(path, true, false)?.context("session database missing")?;
+    let parent = path.parent().context("session store has no parent")?;
+    // Check out the connection and install its additive indexes before locking.
+    with_connection(&db, |connection| {
+        let lock = super::super::open_store_lock(&parent.join(super::super::CUTEX_SESSIONS_LOCK_FILE))?;
+        let _lock = FileGuard::acquire(lock, Lock::SessionStore)?;
+        let behavior = if changes.is_empty() { TransactionBehavior::Deferred } else { TransactionBehavior::Immediate };
+        let tx = connection.transaction_with_behavior(behavior)?;
+        let current = registration_evidence_in(&tx, &db, agent)?;
+        if current.sessions != expected.sessions || current.explicit_launch_receipts != expected.explicit_launch_receipts {
+            return Ok(None);
+        }
+        if changes.is_empty() {
+            tx.finish()?;
+            return on_current().map(Some);
+        }
+        let next = read_revision(&tx)?.checked_add(1).context("session revision overflow")?;
+        let mut touched = TouchedRows::default();
+        for (key, row) in changes {
+            touched.sessions.insert(key.clone());
+            touched.values.sessions.insert(key, row);
+        }
+        let mut written = Changes::default();
+        write_touched_sessions(&tx, path.parent(), &current, &touched, i64::try_from(next)?, &mut written)?;
+        tx.execute("UPDATE meta SET value=?1 WHERE key='store_revision'", [next.to_string()])?;
+        tx.commit()?;
+        WRITTEN_ROW_BYTES.fetch_add(written.bytes, std::sync::atomic::Ordering::Relaxed);
+        on_current().map(Some)
+    })
 }
 
 fn evidence_receipt<M: ReceiptMap>(
@@ -652,9 +808,9 @@ pub(crate) fn mutate_at<T>(
     let db = ensure_ready(path, true, false)?.context("session database missing")?;
     let parent = path.parent().context("session store has no parent")?;
     let lock = super::super::open_store_lock(&parent.join(super::super::CUTEX_SESSIONS_LOCK_FILE))?;
-    FileExt::lock_exclusive(&lock)?;
-    let (expected, original) = with_connection(&db, |connection| {
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let _lock = FileGuard::acquire(lock, Lock::SessionStore)?;
+    let (expected, original) = session_sqlite(with_connection(&db, |connection| {
+        let tx = session_transaction(connection, TransactionBehavior::Deferred)?;
         let revision = read_revision(&tx)?;
         let (instance, _) = head(&tx)?;
         let row: Option<(i64, String)> = tx
@@ -677,11 +833,11 @@ pub(crate) fn mutate_at<T>(
             },
         );
         Ok((revision, row))
-    })?;
+    }), "read_point_mutation", "deferred")?;
     let mut replacement = original.clone();
     let result = edit(&mut replacement)?;
-    let revision = with_connection(&db, |connection| {
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let revision = session_sqlite(with_connection(&db, |connection| {
+        let tx = session_transaction(connection, TransactionBehavior::Immediate)?;
         let current = read_revision(&tx)?;
         if current != expected {
             return Err(CutexSessionStoreRevisionConflict {
@@ -723,7 +879,7 @@ pub(crate) fn mutate_at<T>(
         tx.commit()?;
         WRITTEN_ROW_BYTES.fetch_add(changes.bytes, std::sync::atomic::Ordering::Relaxed);
         Ok(next)
-    })?;
+    }), "write_point_mutation", "immediate")?;
     Ok((result, revision))
 }
 
@@ -791,9 +947,9 @@ pub(crate) fn put_receipt_at<M: ReceiptMap>(
     let db = ensure_ready(path, true, false)?.context("session database missing")?;
     let parent = path.parent().context("session store has no parent")?;
     let lock = super::super::open_store_lock(&parent.join(super::super::CUTEX_SESSIONS_LOCK_FILE))?;
-    FileExt::lock_exclusive(&lock)?;
-    let (expected, old) = with_connection(&db, |connection| {
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let _lock = FileGuard::acquire(lock, Lock::SessionStore)?;
+    let (expected, old) = session_sqlite(with_connection(&db, |connection| {
+        let tx = session_transaction(connection, TransactionBehavior::Deferred)?;
         let revision = read_revision(&tx)?;
         let old: Option<String> = tx
             .query_row(
@@ -810,7 +966,7 @@ pub(crate) fn put_receipt_at<M: ReceiptMap>(
             },
         );
         Ok((revision, old))
-    })?;
+    }), "read_receipt", "deferred")?;
     let old = old
         .map(|json| {
             note(
@@ -826,8 +982,8 @@ pub(crate) fn put_receipt_at<M: ReceiptMap>(
             serde_json::from_str::<M::Value>(&json)
         })
         .transpose()?;
-    with_connection(&db, |connection| {
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    session_sqlite(with_connection(&db, |connection| {
+        let tx = session_transaction(connection, TransactionBehavior::Immediate)?;
         let current = read_revision(&tx)?;
         if expected != current {
             return Err(CutexSessionStoreRevisionConflict {
@@ -873,7 +1029,7 @@ pub(crate) fn put_receipt_at<M: ReceiptMap>(
         );
         WRITTEN_ROW_BYTES.fetch_add(encoded_bytes, std::sync::atomic::Ordering::Relaxed);
         Ok(next)
-    })
+    }), "write_receipt", "immediate")
 }
 
 /// Host catalog candidates: SQL excludes retired, foreign and unmanaged rows
@@ -978,6 +1134,46 @@ pub struct SessionPage {
     pub next: Option<String>,
     pub change_cursor: ChangeCursor,
     pub oversize_first: bool,
+}
+
+/// Owner candidate and naming tools need a stable walk across both lifecycle
+/// buckets. Page by the raw key under one read snapshot and skip receipt data.
+pub(crate) fn select_session_rows_at(
+    path: &Path,
+    mut include: impl FnMut(&CutexSessionRecord) -> bool,
+) -> anyhow::Result<Vec<(String, Arc<CutexSessionRecord>)>> {
+    let Some(db) = ensure_ready(path, false, false)? else { return Ok(Vec::new()) };
+    with_connection(&db, |connection| {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (instance, _) = head(&tx)?;
+        let mut selected = Vec::new();
+        let mut after = None;
+        loop {
+            let mut stmt = if after.is_some() {
+                tx.prepare_cached("SELECT key,rev,record_json FROM sessions WHERE key>?1 ORDER BY key LIMIT 128")?
+            } else {
+                tx.prepare_cached("SELECT key,rev,record_json FROM sessions ORDER BY key LIMIT 128")?
+            };
+            let mut rows = match &after {
+                Some(last) => stmt.query([last])?,
+                None => stmt.query([])?,
+            };
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let revision = as_rev(row.get(1)?)?;
+                let json: String = row.get(2)?;
+                note(STORE, OpCounts { rows_visited: 1, bytes_read: json.len() as u64, ..Default::default() });
+                let record = decode(&db, &instance, key.clone(), revision, json)?;
+                if include(&record) { selected.push((key.clone(), record)); }
+                after = Some(key);
+                count += 1;
+            }
+            if count < 128 { break; }
+        }
+        tx.commit()?;
+        Ok(selected)
+    })
 }
 
 pub fn page_at(

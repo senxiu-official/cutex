@@ -317,14 +317,14 @@ pub(super) fn artifact_page(id: &str, version: i64, cursor: u64) -> Result<Value
     );
     let mut result = json!({"ok":true,"artifact_id":a.artifact_id,"version":v.version,"name":a.name,
         "bytes":v.bytes,"media_type":v.media_type,"cursor":null,"next_cursor":null,"text":null});
-    let path = crate::artifacts::read::locate(&store, &v)
+    let path = crate::artifacts::read::locate(&store, &v, &a.scope)
         .path
         .ok_or_else(|| anyhow::anyhow!("resourceNotFound"))?;
     if !crate::artifacts::paths::is_text_media(&v.media_type) {
         result["binary"] = json!(true);
         return Ok(result);
     }
-    let (data, total) = crate::artifacts::read::window_for_version(&path, cursor, 8192, &v)?;
+    let (data, total) = crate::artifacts::read::window_for_version(&path, cursor, 8192, &v, &a.scope)?;
     let cursor = cursor.min(total);
     let Some(text) =
         crate::artifacts::read::text_of(&data, cursor.saturating_add(data.len() as u64) < total)

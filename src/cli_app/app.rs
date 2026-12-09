@@ -19,6 +19,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     cutex::app_server::pre_turn_notes::install(super::turn_notes::synchronize_in_lane);
     instance_preflight(&cli)?;
+    let _daemon_instance = acquire_cli_daemon_guard(cli.command.as_ref())?;
     let migrate = !skips_startup_migrations(&cli);
     // 2026-10-15: decide once per home whether it predates the auto-mode
     // agent default (before any command writes into the home). Fatal only
@@ -156,6 +157,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
                     alarm_id:id.unwrap_or_else(||uuid::Uuid::new_v4().to_string()),to:alarms::resolve_local(&to)?,message,at,delay_seconds:after})?,
                 AlarmCommand::List => alarms::list(None)?,
                 AlarmCommand::Cancel {id} => alarms::cancel(None,&id)?,
+                AlarmCommand::RetireLost {apply,before,..} =>
+                    alarms::retire::run(alarms::retire::cli_actor()?,!apply,before)?,
             };
             println!("{}",serde_json::to_string_pretty(&result)?);
         },
@@ -250,6 +253,24 @@ mod tests {
 
     fn parsed(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("CLI should parse")
+    }
+
+    #[test]
+    fn offline_cli_takes_instance_lock_and_online_cli_does_not() {
+        let _home = super::super::test_home::IsolatedTestHome::new("offline-daemon-instance").unwrap();
+        let offline = parsed(&["cutex", "storage", "rollback-export", "--target", "r256", "--daemon-stopped"]);
+        let held = acquire_cli_daemon_guard(offline.command.as_ref()).unwrap().unwrap();
+        let error = acquire_cli_daemon_guard(offline.command.as_ref()).unwrap_err();
+        assert!(error.to_string().contains("management_daemon_already_running"));
+        for args in [
+            &["cutex", "list"][..],
+            &["cutex", "storage", "usage-index"],
+            &["cutex", "storage", "rollback-export", "--target", "r256"],
+        ] {
+            assert!(acquire_cli_daemon_guard(parsed(args).command.as_ref()).unwrap().is_none());
+        }
+        drop(held);
+        assert!(acquire_cli_daemon_guard(offline.command.as_ref()).unwrap().is_some());
     }
 
     #[test]
@@ -418,4 +439,29 @@ fn instance_preflight(cli: &Cli) -> anyhow::Result<()> {
         cutex::config::instance::scrub_inherited_agent_env();
     }
     Ok(())
+}
+
+fn acquire_cli_daemon_guard(command: Option<&CommandKind>) -> anyhow::Result<Option<std::fs::File>> {
+    use cutex::cli::args::{ManagementCommand, StorageCommand};
+    match command {
+        Some(CommandKind::Management { command: ManagementCommand::Serve { port, bind, .. } }) =>
+            management::acquire_daemon_instance(*port, bind).map(Some),
+        Some(CommandKind::Storage { command }) => {
+            let stopped = match command {
+                StorageCommand::SessionRowsImport { daemon_stopped, .. }
+                | StorageCommand::NotificationStore { daemon_stopped, .. }
+                | StorageCommand::ApprovalStore { daemon_stopped, .. }
+                | StorageCommand::AsksArchive { daemon_stopped, .. }
+                | StorageCommand::AsksArchiveRestore { daemon_stopped, .. }
+                | StorageCommand::RosterImport { daemon_stopped }
+                | StorageCommand::OwnerInputImport { daemon_stopped }
+                | StorageCommand::RewriteTemplatesImport { daemon_stopped }
+                | StorageCommand::RosterExport { daemon_stopped }
+                | StorageCommand::RollbackExport { daemon_stopped, .. } => *daemon_stopped,
+                StorageCommand::UsageIndex { .. } | StorageCommand::RosterStatus => false,
+            };
+            stopped.then(management::acquire_instance_lock).transpose()
+        }
+        _ => Ok(None),
+    }
 }

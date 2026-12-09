@@ -13,10 +13,11 @@ pub const RENAME_FEATURE: &str = "formal-agent-name-rename-v1";
 pub const MAX_FORMAL_NAME_CHARS: usize = 128;
 
 pub fn scope_schema() -> serde_json::Value {
-    serde_json::json!({"oneOf":[
-        {"type":"object","properties":{"kind":{"type":"string","enum":["project"]},"projectId":{"type":"string"}},"required":["kind","projectId"],"additionalProperties":false},
-        {"type":"object","properties":{"kind":{"type":"string","enum":["unassigned"]}},"required":["kind"],"additionalProperties":false}
-    ],"description":"Exact name scope, with no fallback. Local bare names search your project first, then directly linked projects. Scope never grants access."})
+    serde_json::json!({"type":"object","properties":{
+        "kind":{"type":"string","enum":["project","unassigned"]},
+        "projectId":{"type":"string","description":"Required for kind project. Omit for kind unassigned."}
+    },"required":["kind"],"additionalProperties":false,
+    "description":"Exact name scope, with no fallback. Local bare names search your project first, then directly linked projects. Scope never grants access."})
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,14 +116,33 @@ pub struct NameResolutionRequest {
     pub scope: Option<NameScope>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum NameScope {
     Project {
         #[serde(rename = "projectId")]
         project_id: String,
     },
     Unassigned,
+}
+
+impl<'de> Deserialize<'de> for NameScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+        enum Scope {
+            Project {
+                #[serde(rename = "projectId")]
+                project_id: String,
+            },
+            // A struct variant lets Serde reject unexpected routing fields.
+            Unassigned {},
+        }
+        Ok(match Scope::deserialize(deserializer)? {
+            Scope::Project { project_id } => Self::Project { project_id },
+            Scope::Unassigned {} => Self::Unassigned,
+        })
+    }
 }
 
 impl NameScope {

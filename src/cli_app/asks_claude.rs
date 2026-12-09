@@ -38,7 +38,6 @@ mod owner_note_evidence;
 /// The adapter's exclusive admission value (input capability `admissions`).
 pub(crate) const ADMISSION: &str = "exclusive_turn";
 /// Source id of events cutex itself submits (owner asks, ANSWER events).
-const CUTEX_SOURCE: &str = "cutex-asks";
 
 /// Capability per session and runtime generation (an adapter restart is a
 /// new generation).
@@ -144,10 +143,7 @@ pub(crate) fn target_status(session: &str, record: &CutexSessionRecord) -> Targe
 /// `views`: the adapter takes the `view` param (claude-r5); older adapters
 /// refuse unknown fields, so the view is left out for them.
 pub(crate) fn submit_params(thread_id: &str, target: &str, submission: &Submission, views: bool) -> Value {
-    let source = match &submission.source_agent {
-        Some(agent) => json!({"kind": "agent", "id": agent}),
-        None => json!({"kind": "service", "id": CUTEX_SOURCE}),
-    };
+    let source = submission.source();
     let mut metadata = json!({
         "cutexSessionId": target,
         "deliveryMode": "after-turn",
@@ -173,6 +169,10 @@ pub(crate) fn submit_params(thread_id: &str, target: &str, submission: &Submissi
         params["metadata"]["deliveryMode"] = json!("soon");
     }
     params
+}
+
+pub(crate) fn supports_delegation_source(session: &str, generation: u64) -> bool {
+    adapter_capabilities(session, generation).is_some_and(|caps| caps["externalInputDelegationSourceV1"] == true)
 }
 
 /// Map the submit result.
@@ -479,7 +479,7 @@ pub(crate) fn stage_owner_results_locked(session: &str, store: &cutex::asks::sto
     if !adapter_capabilities(session, generation).is_some_and(|caps| super::claude_ingress::offers_native(&caps)) {
         return Ok(false);
     }
-    cutex::asks::returns::stage_owner_results(store, session, generation,
+    cutex::asks::returns::stage_owner_results(store, session, generation, supports_delegation_source(session, generation),
         cutex::config::documents::current(), chrono::Utc::now(), |submission| {
             let envelope = owner_note_envelope(session, &thread, generation, submission)?;
             super::claude_ingress::submit(&handle, &envelope, generation)?;
@@ -792,7 +792,7 @@ mod tests {
     #[test]
     fn owner_note_reconnect_preserves_native_key_and_passive_provenance() {
         let submission = Submission {
-            message_id: "cutex-ask-owner-identity".into(), source_agent: None, event_type: "ANSWER",
+            delegation_source_v1: false, message_id: "cutex-ask-owner-identity".into(), source_agent: None, event_type: "ANSWER",
             text: "delegation result".into(), asks: vec!["ask-1".into()], attempt: None,
             view: Some(json!({"schema":"cutex.delegation-results.v1","data":{"items":[]}})),
         };
@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn submit_params_carry_ask_ids_and_admission() {
         let submission = Submission {
-            message_id: "m1".into(),
+            delegation_source_v1: false, message_id: "m1".into(),
             source_agent: Some("cutex.requester".into()),
             event_type: "ASK",
             text: "brief".into(),
@@ -828,6 +828,8 @@ mod tests {
         assert!(offers_agent_messages_v2(&json!({"input": {"views": true, "deliveryModes": ["after-turn", "passive"]}})));
         assert!(!offers_agent_messages_v2(&json!({"input": {"admissions": ["exclusive_turn"]}})));
         assert_eq!(params["source"], json!({"kind": "service", "id": "cutex-asks"}));
+        let current = Submission { delegation_source_v1: true, ..event };
+        assert_eq!(submit_params("thread-1", "cutex.target", &current, true)["source"], json!({"kind": "service", "id": "cutex-delegations"}));
         assert!(params["metadata"].get("attempt").is_none());
         assert!(offers_exclusive(&json!({"input": {"admissions": ["exclusive_turn"]}})));
         assert!(!offers_exclusive(&json!({"input": {"version": 1}})));
@@ -866,7 +868,7 @@ mod tests {
 
     #[test]
     fn next_step_results_preserve_metadata_and_require_context_confirmation() {
-        let submission = Submission { message_id: "cutex-ask-soon-one".into(), source_agent: None,
+        let submission = Submission { delegation_source_v1: false, message_id: "cutex-ask-soon-one".into(), source_agent: None,
             event_type: "ANSWER", text: "result".into(), asks: vec!["ask-1".into()], attempt: None,
             view: Some(json!({"schema":"cutex.delegation-results.v1", "data":{"items":[]}})) };
         let params = submit_params("thread", "owner", &submission, true);

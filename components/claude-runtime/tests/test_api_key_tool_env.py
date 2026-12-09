@@ -47,7 +47,7 @@ def message(blocks, stop):
 
 @pytest.mark.skipif(not os.environ.get('CUTEX_TEST_CLAUDE_CLI'), reason='private native CLI not explicitly selected')
 @pytest.mark.parametrize('key_env', ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'])
-async def test_api_key_stays_out_of_bash_tool_env_and_shell_snapshots(tmp_path, monkeypatch, key_env):
+async def test_api_key_stays_out_of_bash_tool_env_and_shell_snapshots(tmp_path, monkeypatch, native_git_bash, key_env):
     dump = tmp_path / 'tool-env.txt'
     auth_seen, tool_results = [], []
 

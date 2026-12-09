@@ -105,18 +105,15 @@ pub fn native_subagents(account: &StoredAccount) -> Option<bool> {
     })
 }
 
-/// Default of the `delegation_wait` tool: Codex models learned to wait for
-/// subagents, Claude's pattern is "end the turn, get a notification".
-pub fn default_delegation_wait(account: &StoredAccount) -> bool {
-    account.cli_kind == CliKind::Codex
-}
+/// Same-turn delegation waits are opt-in for every runtime.
+pub const DEFAULT_DELEGATION_WAIT: bool = false;
 
 /// Whether agents on this profile are offered `delegation_wait`.
 pub fn delegation_wait(account: &StoredAccount) -> bool {
     account
         .options
         .delegation_wait
-        .unwrap_or_else(|| default_delegation_wait(account))
+        .unwrap_or(DEFAULT_DELEGATION_WAIT)
 }
 
 pub fn browser_tools(account: &StoredAccount) -> bool {
@@ -525,7 +522,7 @@ pub fn profile_item(account: &StoredAccount, config: &CodezConfig, detail: bool)
             "nativeSubagentsExplicit": account.options.native_subagents,
             "nativeSubagentsDefault": codex.then_some(DEFAULT_NATIVE_SUBAGENTS),
             "delegationWaitExplicit": account.options.delegation_wait,
-            "delegationWaitDefault": default_delegation_wait(account),
+            "delegationWaitDefault": DEFAULT_DELEGATION_WAIT,
             "agentTurnQuestionsExplicit": account.options.agent_turn_questions.map(AgentTurnQuestions::as_str),
             "agentTurnQuestionsDefault": (claude).then_some(AgentTurnQuestions::default().as_str()),
             "agentTurnQuestionsOptions": AgentTurnQuestions::ALL.map(AgentTurnQuestions::as_str),

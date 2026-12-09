@@ -3,6 +3,7 @@
 //! responses are relative to the workspace root, which may be a
 //! subdirectory of the repository.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -110,21 +111,21 @@ impl Drop for GitDeadline { fn drop(&mut self) { STATUS_DEADLINE.set(self.0); } 
 // own a kill-on-close job for descendants (see docs/security/workspace-git.md).
 fn git_output(mut command: Command, input: Option<&[u8]>) -> std::io::Result<Output> {
     let Some(deadline) = STATUS_DEADLINE.get() else {
-        if input.is_none() { return command.output(); }
+        if input.is_none() { return checked_operation!(ProcessStart, command.output()); }
         command.stdin(Stdio::piped());
-        let mut child = command.spawn()?;
+        let mut child = checked_operation!(ProcessStart, command.spawn())?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let bytes = input.unwrap_or_default().to_vec();
         let writer = std::thread::spawn(move || { let _ = stdin.write_all(&bytes); });
-        let output = child.wait_with_output();
-        let _ = writer.join();
+        let output = checked_operation!(ProcessWait, child.wait_with_output());
+        let _ = checked_operation!(ThreadWait, writer.join());
         return output;
     };
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git scan timed out"));
     }
     if input.is_some() { command.stdin(Stdio::piped()); }
-    let mut child = command.spawn()?;
+    let mut child = checked_operation!(ProcessStart, command.spawn())?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let out = std::thread::spawn(move || { let mut bytes = Vec::new(); stdout.read_to_end(&mut bytes).map(|_| bytes) });
@@ -137,10 +138,10 @@ fn git_output(mut command: Command, input: Option<&[u8]>) -> std::io::Result<Out
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(10))),
             result => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = checked_operation!(ProcessStop, child.kill());
+                let _ = checked_operation!(ProcessWait, child.wait());
                 break match result {
                     Err(error) => Err(error),
                     _ => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git scan timed out")),
@@ -148,9 +149,9 @@ fn git_output(mut command: Command, input: Option<&[u8]>) -> std::io::Result<Out
             }
         }
     };
-    if let Some(writer) = writer { let _ = writer.join(); }
-    let stdout = out.join().map_err(|_| std::io::Error::other("git stdout reader panicked"))??;
-    let stderr = err.join().map_err(|_| std::io::Error::other("git stderr reader panicked"))??;
+    if let Some(writer) = writer { let _ = checked_operation!(ThreadWait, writer.join()); }
+    let stdout = checked_operation!(ThreadWait, out.join()).map_err(|_| std::io::Error::other("git stdout reader panicked"))??;
+    let stderr = checked_operation!(ThreadWait, err.join()).map_err(|_| std::io::Error::other("git stderr reader panicked"))??;
     Ok(Output { status: status?, stdout, stderr })
 }
 

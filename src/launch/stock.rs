@@ -469,6 +469,9 @@ impl StockBundle {
         Ok(())
     }
     pub fn load(contract: &ExplicitLaunchContract) -> anyhow::Result<Self> {
+        crate::platform::lock_accounting::check_slow_operation(
+            crate::platform::lock_accounting::SlowOperation::RuntimeVerify,
+        );
         Self::load_contract(contract)
     }
 
@@ -1816,7 +1819,7 @@ pub(crate) fn validate_native_with_catalog(
         );
     }
     current_configuration_with_catalog(record, catalog)?.validate_auth_home(&contract.native_home)?;
-    super::native_history::current(&contract.native_home, &contract.native_id)
+    super::native_history::current_for_start(&contract.native_home, &contract.native_id)
 }
 
 #[cfg(test)]

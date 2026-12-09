@@ -3,6 +3,7 @@
 //! shares that login (one `claude_home` per deployment), so this is one
 //! reading for all of them. Shared by the TUI Profiles workspace and the
 //! management quota service.
+use crate::platform::lock_accounting::checked_operation;
 use std::path::Path;
 use std::time::Duration;
 
@@ -158,13 +159,13 @@ pub(crate) fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Resul
 
 /// GET `url` with the account's bearer token (usage endpoints).
 pub(crate) fn http_get_url(url: &str, access_token: &str) -> Result<Value, HttpFailure> {
-    let response = http_agent()?
+    let response = checked_operation!(Http, http_agent()?
         .get(url)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("Accept", "application/json")
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("User-Agent", "cutex")
-        .call()
+        .call())
         .map_err(http_failure)?;
     read_body(response)
 }

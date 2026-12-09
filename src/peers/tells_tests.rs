@@ -403,7 +403,7 @@ fn agent_tell_to_name_at_host_sends_once_and_maps_refusals() {
 
     let sent = call(
         "agent_tell",
-        json!({"to":"cutex.00000000-0000-0000-0000-0000000000d1@beta","text":"fyi: see /tmp/a"}),
+        json!({"to":"cutex.00000000-0000-0000-0000-0000000000d1@beta","targetScope":null,"text":"fyi: see /tmp/a"}),
         "t1",
         &asks,
         &w,
@@ -463,6 +463,10 @@ fn agent_tell_to_name_at_host_sends_once_and_maps_refusals() {
         ),
         (
             json!({"to":"cutex.00000000-0000-0000-0000-0000000000d1@beta","text":"x","supersedes":"v2"}),
+            "revisions",
+        ),
+        (
+            json!({"to":"cutex.00000000-0000-0000-0000-0000000000d1@beta","text":"x","delegation":"not-a-local-delegation"}),
             "revisions",
         ),
     ] {

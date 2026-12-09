@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -225,10 +226,9 @@ impl ArchiveReaderHome {
 
 impl Drop for ArchiveReaderHome {
     fn drop(&mut self) {
-        // Release the lease immediately before cleanup. A concurrent sweep
-        // can win the removal race after this point; both own the same path.
         drop(self.lease.take());
-        if let Err(error) = remove_reader_home(&self.path) {
+        let Some(root) = self.path.parent() else { return };
+        if let Err(error) = retire_reader_home(root, &self.path) {
             eprintln!(
                 "archive reader cleanup for {}: {error:#}",
                 self.path.display()
@@ -244,7 +244,7 @@ fn remove_reader_home(path: &Path) -> anyhow::Result<()> {
                 meta.is_dir() && !super::archive_location::linked(&meta),
                 "archive reader home is not a private directory"
             );
-            match fs::remove_dir_all(path) {
+            match checked_operation!(BulkDelete, fs::remove_dir_all(path)) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
@@ -275,11 +275,16 @@ fn validate_reader_root(root: &Path) -> anyhow::Result<bool> {
 
 fn create_reader_home(root: &Path) -> anyhow::Result<ArchiveReaderHome> {
     validate_reader_root(root)?;
-    let _admission = lock_wait(&root.join(".admission.lock"))?;
     let path = root.join(uuid::Uuid::new_v4().to_string());
-    fs::create_dir(&path)?;
+    let admission_path = root.join(".admission.lock");
+    let lease_path = path.join(".lease");
+    let lease = {
+        let _admission = lock_wait(&admission_path)?;
+        fs::create_dir(&path)?;
+        lock(&lease_path)
+    };
     let mut scratch = ArchiveReaderHome { path, lease: None };
-    scratch.lease = Some(lock(&scratch.path.join(".lease"))?);
+    scratch.lease = Some(lease?);
     Ok(scratch)
 }
 
@@ -291,72 +296,79 @@ fn sweep_reader_homes_at(root: &Path) -> anyhow::Result<()> {
     if !validate_reader_root(root)? {
         return Ok(());
     }
-    let _admission = lock_wait(&root.join(".admission.lock"))?;
-    for entry in fs::read_dir(root)? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(root))? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(id) = name
-            .to_str()
-            .and_then(|name| uuid::Uuid::parse_str(name).ok())
-        else {
-            continue;
-        };
+        let Some(name) = name.to_str() else { continue };
         let path = entry.path();
-        if name.to_str() != Some(&id.to_string()) {
+        let result = if name.strip_prefix(RETIRED_READER).is_some_and(reader_id) {
+            remove_reader_home(&path)
+        } else if reader_id(name) {
+            retire_reader_home(root, &path)
+        } else {
             continue;
-        }
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                eprintln!(
-                    "archive reader startup inspection for {}: {error}",
-                    path.display()
-                );
-                continue;
-            }
         };
-        if !metadata.is_dir() || super::archive_location::linked(&metadata) {
-            continue;
-        }
-        let lease = path.join(".lease");
-        let removable = match fs::symlink_metadata(&lease) {
-            Ok(meta) if meta.is_file() && !super::archive_location::linked(&meta) => {
-                match OpenOptions::new().read(true).write(true).open(&lease) {
-                    Ok(file) => match fs2::FileExt::try_lock_exclusive(&file) {
-                        Ok(()) => true,
-                        Err(error) if error.kind() == fs2::lock_contended_error().kind() => false,
-                        Err(error) => {
-                            eprintln!("archive reader lease for {}: {error}", path.display());
-                            false
-                        }
-                    },
-                    // A reader can drop its home while this sweep is inspecting it.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(error) => {
-                        eprintln!("archive reader lease for {}: {error}", path.display());
-                        false
-                    }
-                }
-            }
-            // Legacy scratch and a crash before lease creation are both stale.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Ok(_) => false,
-            Err(error) => {
-                eprintln!("archive reader lease for {}: {error}", path.display());
-                false
-            }
-        };
-        if removable {
-            if let Err(error) = remove_reader_home(&path) {
-                eprintln!(
-                    "archive reader startup cleanup for {}: {error:#}",
-                    path.display()
-                );
-            }
+        if let Err(error) = result {
+            eprintln!("archive reader startup cleanup for {}: {error:#}", path.display());
         }
     }
     Ok(())
+}
+
+const RETIRED_READER: &str = ".retired-";
+
+fn reader_id(name: &str) -> bool {
+    uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name)
+}
+
+fn reader_lease(path: &Path) -> anyhow::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !super::archive_location::linked(&meta) => {
+            match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => Ok(Some(file)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+        Ok(_) => anyhow::bail!("invalid archive reader lease"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn retire_reader_home(root: &Path, path: &Path) -> anyhow::Result<()> {
+    if !validate_reader_root(path)? {
+        return Ok(());
+    }
+    let lease_path = path.join(".lease");
+    let lease = reader_lease(&lease_path)?;
+    let retired = root.join(format!("{RETIRED_READER}{}", uuid::Uuid::new_v4()));
+    let admission_path = root.join(".admission.lock");
+    {
+        let _admission = lock_wait(&admission_path)?;
+        if let Some(lease) = lease {
+            match fs2::FileExt::try_lock_exclusive(&lease) {
+                Ok(()) => {}
+                Err(error) if crate::platform::file_lock::lock_contended(&error) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            drop(lease);
+        } else {
+            // A creator can be between mkdir and lease creation at scan time.
+            // Leave a newly published lease to the next sweep.
+            match fs::symlink_metadata(&lease_path) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match fs::rename(path, &retired) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    remove_reader_home(&retired)
 }
 
 pub fn open_reader(session: &CutexSessionRecord) -> anyhow::Result<Option<ArchiveReaderHome>> {
@@ -535,6 +547,9 @@ mod tests {
         drop(lock(&stale_path.join(".lease")).unwrap());
         let legacy = root.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&legacy).unwrap();
+        let interrupted = root.join(format!("{RETIRED_READER}{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&interrupted).unwrap();
+        fs::write(interrupted.join("copied-history"), b"private fixture").unwrap();
         let foreign = root.join("foreign");
         fs::create_dir(&foreign).unwrap();
 
@@ -542,6 +557,7 @@ mod tests {
         assert!(active.path().is_dir());
         assert!(!stale_path.exists());
         assert!(!legacy.exists());
+        assert!(!interrupted.exists());
         assert!(foreign.is_dir());
         let active_path = active.path.clone();
         drop(active);

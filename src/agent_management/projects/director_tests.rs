@@ -203,9 +203,9 @@ fn project_without_director_is_listed_joined_archived_and_replayed() {
 
     // Archive / restore / remove need no Director seat.
     for (action, kind) in [
-        ("archive", HumanManagementProjectMutationKind::Archive),
+        ("archive", HumanManagementProjectMutationKind::Archive { archive_members: false }),
         ("restore", HumanManagementProjectMutationKind::Restore),
-        ("archive-2", HumanManagementProjectMutationKind::Archive),
+        ("archive-2", HumanManagementProjectMutationKind::Archive { archive_members: false }),
         ("remove", HumanManagementProjectMutationKind::Remove),
     ] {
         run(&fixture, &request(action, "alpha", kind)).unwrap();
@@ -385,7 +385,7 @@ fn director_role_follows_the_authority_through_clear_and_reassign() {
         summary_of(&fixture, "seated").director_cutex_session_id,
         Some(session("cutex.new"))
     );
-    run(&fixture, &request("archive", "seated", HumanManagementProjectMutationKind::Archive)).unwrap();
+    run(&fixture, &request("archive", "seated", HumanManagementProjectMutationKind::Archive { archive_members: false })).unwrap();
     assert_eq!(summary_of(&fixture, "seated").lifecycle, ProjectLifecycle::Archived);
 }
 
@@ -560,4 +560,181 @@ fn project_icon_is_saved_on_directorless_project_creation() {
     let icon = summary_of(&fixture, "icon-project").presentation.icon.unwrap();
     assert_eq!(icon.kind, ProjectIconKind::Icon);
     assert_eq!(icon.value, "folder-git");
+}
+
+#[test]
+fn project_member_lifecycle_plans_replay_and_restore_only_completed_archives() {
+    use crate::management::control_plane::ProjectMemberLifecycleStatus as Status;
+    let fixture = fixture(&[agent(None, "cutex.first"), agent(None, "cutex.second")]);
+    run(&fixture, &request("create", "alpha", create_kind(None, None))).unwrap();
+    for id in ["cutex.first", "cutex.second"] {
+        run(&fixture, &request(id, "alpha", HumanManagementProjectMutationKind::AddMember {
+            cutex_session_id: session(id),
+        })).unwrap();
+    }
+
+    let archive = request("archive", "alpha", HumanManagementProjectMutationKind::Archive {
+        archive_members: true,
+    });
+    let planned = run(&fixture, &archive).unwrap();
+    assert_eq!(run(&fixture, &archive).unwrap(), planned);
+    let restore = request("restore", "alpha", HumanManagementProjectMutationKind::Restore);
+    assert!(matches!(run(&fixture, &restore), Err(AgentManagementError::Conflict(
+        "project_member_lifecycle_pending"
+    ))));
+
+    let mut members = planned.member_changes.unwrap();
+    assert_eq!(members.len(), 2);
+    members[0].status = Status::Archived;
+    members[1].status = Status::Skipped;
+    members[1].reason = Some("project_member_owner_paused".into());
+    for member in &members {
+        fixture.provider.finish_project_member_lifecycle(&archive.action_id, member).unwrap();
+    }
+    assert_eq!(run(&fixture, &archive).unwrap().member_changes.unwrap(), members);
+
+    let restored = run(&fixture, &restore).unwrap();
+    let plan = restored.member_changes.unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].cutex_session_id, members[0].cutex_session_id);
+    assert_eq!(plan[0].archive_action_id.as_ref(), Some(&members[0].action_id));
+    assert_ne!(plan[0].action_id, members[0].action_id);
+}
+
+#[test]
+fn project_member_lifecycle_preserves_the_legacy_archive_wire() {
+    let wire = serde_json::json!({"kind":"archive"});
+    let operation: HumanManagementProjectMutationKind = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(operation, HumanManagementProjectMutationKind::Archive { archive_members: false });
+    assert_eq!(serde_json::to_value(operation).unwrap(), wire);
+}
+
+#[test]
+fn project_member_lifecycle_recovers_committed_child_and_restores_durable_session() {
+    use crate::agent_management::{
+        AgentArchiveOperation, AgentArchiveRequest, AgentArchiveRuntime, AgentArchiveStage,
+        with_archive_fence_first,
+    };
+    use crate::management::control_plane::ProjectMemberLifecycleStatus as Status;
+    use crate::session::{
+        model::{CutexSessionRecord, CutexSessionStore},
+        store::{load_cutex_session_store_from_path, save_cutex_session_store_to_path},
+    };
+    struct Offline;
+    impl AgentArchiveRuntime for Offline {
+        fn prepare(&mut self, _: &CutexSessionRecord, _: bool) -> anyhow::Result<()> {
+            assert!(!crate::agent_management::host_fence_registered());
+            Ok(())
+        }
+        fn stop_and_verify(&mut self, _: &CutexSessionRecord) -> anyhow::Result<()> {
+            assert!(!crate::agent_management::host_fence_registered());
+            Ok(())
+        }
+        fn verify_offline(&mut self, _: &CutexSessionRecord) -> anyhow::Result<()> {
+            assert!(!crate::agent_management::host_fence_registered());
+            Ok(())
+        }
+    }
+    let id = "cutex.lifecycle-member";
+    let fixture = fixture(&[agent(None, id)]);
+    let path = fixture.root.join("cutex-sessions.json");
+    let mut record = CutexSessionRecord::new_at(
+        id.into(), Some(format!("native-{id}")), crate::platform::host::current_host_name(),
+        fixture.root.to_string_lossy().into_owned(), None, timestamp().as_str().to_string(),
+    ).unwrap();
+    record.registration_class = crate::agent_bus::model::AgentRegistrationClass::Persistent;
+    record.agent_enabled = true;
+    let mut sessions = CutexSessionStore::default();
+    sessions.sessions.insert(id.to_string(), record);
+    save_cutex_session_store_to_path(&path, &sessions).unwrap();
+    run(&fixture, &request("create", "alpha", create_kind(None, None))).unwrap();
+    run(&fixture, &request("add", "alpha", HumanManagementProjectMutationKind::AddMember {
+        cutex_session_id: session(id),
+    })).unwrap();
+
+    let apply = |provider: &AgentManagementProvider, parent: &HumanManagementProjectMutationReceipt,
+        member: &crate::management::control_plane::ProjectMemberLifecycleResult, operation| {
+        let review = provider.review_project_member_archive(parent, &path, member, operation).unwrap();
+        let request = AgentArchiveRequest { action_id: member.action_id.clone(), reason: None, review };
+        with_archive_fence_first(None, || provider.execute_project_member_archive(
+            parent, &path, &request, &mut Offline,
+        )).unwrap()
+    };
+    let archive = run(&fixture, &request("archive", "alpha", HumanManagementProjectMutationKind::Archive {
+        archive_members: true,
+    })).unwrap();
+    let mut member = archive.member_changes.as_ref().unwrap()[0].clone();
+    let child = apply(&fixture.provider, &archive, &member, AgentArchiveOperation::Archive);
+    assert_eq!(child.stage, AgentArchiveStage::Committed);
+    assert!(child.result.unwrap().is_retired());
+
+    // Restart after the child committed and before the parent recorded it.
+    let provider = AgentManagementProvider::open(&fixture.root).unwrap();
+    assert_eq!(provider.pending_project_member_lifecycles(None).unwrap(), vec![archive.clone()]);
+    let snapshot = provider.store().snapshot().unwrap();
+    assert_eq!(snapshot.agent_archive_actions[&member.action_id].stage, AgentArchiveStage::Committed);
+    member.status = Status::Archived;
+    provider.finish_project_member_lifecycle(&archive.action_id, &member).unwrap();
+
+    let restore = run(&fixture, &request("restore", "alpha", HumanManagementProjectMutationKind::Restore)).unwrap();
+    let restore_member = &restore.member_changes.as_ref().unwrap()[0];
+    assert_eq!(restore_member.archive_action_id.as_ref(), Some(&member.action_id));
+    let child = apply(&provider, &restore, restore_member, AgentArchiveOperation::Restore);
+    assert_eq!(child.stage, AgentArchiveStage::Committed);
+    assert!(load_cutex_session_store_from_path(&path).unwrap().sessions[id].is_active());
+    super::super::icon_tests::assert_r320_reads_member_lifecycle_snapshot(&fixture.root, &archive.action_id);
+}
+
+#[test]
+fn project_member_lifecycle_probe_retry_bounds_survive_reopening() {
+    use crate::management::control_plane::ProjectMemberLifecycleStatus as Status;
+    let fixture = fixture(&[agent(None, "cutex.attempts"), agent(None, "cutex.elapsed")]);
+    run(&fixture, &request("create", "alpha", create_kind(None, None))).unwrap();
+    for id in ["cutex.attempts", "cutex.elapsed"] {
+        run(&fixture, &request(id, "alpha", HumanManagementProjectMutationKind::AddMember {
+            cutex_session_id: session(id),
+        })).unwrap();
+    }
+    let archive = request("archive", "alpha", HumanManagementProjectMutationKind::Archive {
+        archive_members: true,
+    });
+    let receipt = run(&fixture, &archive).unwrap();
+    let members = receipt.member_changes.unwrap();
+    let attempts = &members[0];
+    let elapsed = &members[1];
+    let at = "2026-12-06T07:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    let raw_message = format!("fixture\n{}", "测".repeat(250));
+    let fail = |provider: &AgentManagementProvider, member, seconds| {
+        provider.record_project_member_probe_failure(
+            &archive.action_id, member, "fixture_probe_error", &raw_message,
+            at + chrono::TimeDelta::seconds(seconds),
+        ).unwrap()
+    };
+    for seconds in [0, 1, 2, 3, 14, 15, 30, 45] {
+        assert!(fail(&fixture.provider, attempts, seconds).is_none());
+    }
+    assert!(fail(&fixture.provider, elapsed, 0).is_none());
+
+    let reopened = AgentManagementProvider::open(&fixture.root).unwrap();
+    assert_eq!(reopened.pending_project_member_lifecycles(None).unwrap().len(), 1);
+    assert!(fail(&reopened, attempts, 59).is_none());
+    let exhausted = fail(&reopened, attempts, 60).unwrap();
+    assert_eq!(exhausted.status, Status::Skipped);
+    assert_eq!(exhausted.reason.as_deref(), Some("probe_failed_repeatedly"));
+    assert_eq!(exhausted.error_code.as_deref(), Some("fixture_probe_error"));
+
+    let message = exhausted.error_message.as_deref().unwrap();
+    assert_eq!(message.chars().count(), 200);
+    assert_eq!(message, format!("fixture {}", "测".repeat(192)));
+
+    assert!(fail(&reopened, elapsed, 599).is_none());
+    let expired = fail(&reopened, elapsed, 600).unwrap();
+    assert_eq!(expired.status, Status::Skipped);
+    assert_eq!(expired.error_code.as_deref(), Some("fixture_probe_error"));
+    assert!(reopened.pending_project_member_lifecycles(None).unwrap().is_empty());
+
+    let replayed = run(&fixture, &archive).unwrap();
+    assert_eq!(replayed.member_changes.unwrap(), vec![exhausted, expired]);
+    let restored = run(&fixture, &request("restore", "alpha", HumanManagementProjectMutationKind::Restore)).unwrap();
+    assert!(restored.member_changes.unwrap().is_empty());
 }

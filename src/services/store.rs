@@ -7,17 +7,17 @@
 //! Runtime facts (health, last seen, pid) live in `state.json`, written only by
 //! the daemon's supervisor.
 
+use crate::platform::lock_accounting::checked_operation;
 use super::change_notice::{self, Action as NoticeAction, Actor as NoticeActor};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
-use std::net::TcpListener;
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::Context;
 use fs2::FileExt;
@@ -192,11 +192,15 @@ pub struct ServiceRecord {
     /// Absent on older registrations: preserve their forever-running behavior.
     #[serde(default)]
     pub idle_stop_preset: super::idle::IdleStopPreset,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub idle_policy_migrated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_idle_at: Option<String>,
     /// A failed on-demand attempt needs an explicit start/restart before retrying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_wake_failed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_wake_failure_code: Option<String>,
     /// Managed only: the owning agent's latest `service_restart` request.
     /// A change seen by the supervisor restarts the running process once
     /// (not part of the launch fingerprint; ignored on daemon start).
@@ -889,23 +893,17 @@ pub fn allocate_port(
         .find(|port| !super::control_ports::forbidden(*port) && is_free(*port))
 }
 
-/// Free on this host: nothing accepts on loopback and the IPv4 loopback
-/// address can be bound. Never binds a wildcard/LAN address (that would raise
-/// a Windows Firewall prompt for the daemon).
+/// A loopback port must reject a connect and allow a bind.
 pub fn os_port_free(port: u16) -> bool {
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    if TcpStream::connect_timeout(&loopback, Duration::from_millis(50)).is_ok() {
+    if checked_operation!(Http, TcpStream::connect_timeout(&loopback, Duration::from_millis(50))).is_ok() {
         return false;
     }
-    TcpListener::bind(loopback).is_ok()
+    loopback_bindable(port)
 }
 
-/// The current Director of `project` from the live authority (the fenced
-/// request-local projection when the caller holds one), if any.
-fn project_director(project: &str) -> Option<String> {
-    crate::director_address::authority_for_project(project)
-        .ok()
-        .map(|(_, director, _)| director)
+fn loopback_bindable(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
 }
 
 /// Whether `caller` may manage `record` (update / restart / unregister /
@@ -914,30 +912,48 @@ fn project_director(project: &str) -> Option<String> {
 /// manages, its successor does. An agent's project is the one resolved for
 /// this request (`Caller::Agent::project_id`).
 pub fn may_manage(record: &ServiceRecord, caller: &Caller) -> bool {
-    let Caller::Agent {
-        cutex_session_id,
-        project_id,
-    } = caller
-    else {
-        return true;
-    };
-    let registrant = record.owner_cutex_session_id.as_deref() == Some(cutex_session_id.as_str());
-    match (record.owner_scope, record.project_id.as_deref()) {
-        (ServiceOwnerScope::Project, Some(project)) => {
-            (registrant && project_id.as_deref() == Some(project))
-                || project_director(project).as_deref() == Some(cutex_session_id.as_str())
-        }
-        _ => registrant,
+    ManagementAccess::read(caller).permits(record, caller)
+}
+
+pub(super) struct ManagementAccess {
+    directors: std::sync::Arc<BTreeMap<String, (String, u64)>>,
+    pa_projects: std::collections::BTreeSet<String>,
+}
+impl ManagementAccess {
+    fn read(caller: &Caller) -> Self {
+        Self::for_list(match caller {
+            Caller::Agent { cutex_session_id, .. } => super::authority::pa_projects(cutex_session_id),
+            Caller::Owner => Default::default(),
+        })
+    }
+
+    pub(super) fn for_list(pa_projects: std::collections::BTreeSet<String>) -> Self {
+        Self { directors: crate::director_address::project_directors().unwrap_or_default(), pa_projects }
+    }
+
+    pub(super) fn director(&self, record: &ServiceRecord) -> Option<&str> {
+        self.directors.get(record.project_id.as_deref()?).map(|(id, _)| id.as_str())
+    }
+
+    pub(super) fn permits(&self, record: &ServiceRecord, caller: &Caller) -> bool {
+        let Caller::Agent { cutex_session_id, project_id } = caller else {
+            return true;
+        };
+        let registrant = record.owner_cutex_session_id.as_deref() == Some(cutex_session_id.as_str());
+        let Some(project) = record.project_id.as_deref() else { return registrant; };
+        (registrant && (record.owner_scope == ServiceOwnerScope::Session || project_id.as_deref() == Some(project)))
+            || self.director(record) == Some(cutex_session_id.as_str())
+            || self.pa_projects.contains(project)
     }
 }
 
-fn ensure_owns(record: &ServiceRecord, caller: &Caller) -> ServicesResult<()> {
-    if may_manage(record, caller) {
+fn ensure_owns(record: &ServiceRecord, caller: &Caller, access: &ManagementAccess) -> ServicesResult<()> {
+    if access.permits(record, caller) {
         return Ok(());
     }
-    let message = if record.owner_scope == ServiceOwnerScope::Project {
+    let message = if record.project_id.is_some() {
         format!(
-            "project service `{}` is managed by the current Director of its project, its registrant while in the project, and the owner",
+            "service `{}` requires the owner, its eligible registrant, the current Director, or an authorized Personal Assistant",
             record.slug
         )
     } else {
@@ -1161,7 +1177,8 @@ impl ServiceStore {
         request: RegisterRequest,
         caller: &Caller,
     ) -> ServicesResult<(ServiceRecord, bool)> {
-        self.register_inner(request, caller, true, None)
+        let candidate = self.prepare_register_port(&request)?;
+        self.register_inner(request, caller, true, None, candidate)
             .map(|(record, created, _)| (record, created))
     }
 
@@ -1170,8 +1187,9 @@ impl ServiceStore {
         request: RegisterRequest,
         caller: &Caller,
         expected: Option<&ServiceRecord>,
+        candidate: Option<u16>,
     ) -> ServicesResult<(ServiceRecord, bool)> {
-        self.register_inner(request, caller, true, Some(expected))
+        self.register_inner(request, caller, true, Some(expected), candidate)
             .map(|(record, created, _)| (record, created))
     }
 
@@ -1183,7 +1201,8 @@ impl ServiceStore {
         request: RegisterRequest,
         caller: &Caller,
     ) -> ServicesResult<MutationCheck> {
-        self.register_inner(request, caller, false, None)
+        let candidate = self.prepare_register_port(&request)?;
+        self.register_inner(request, caller, false, None, candidate)
             .map(|(_, _, check)| check)
     }
 
@@ -1193,8 +1212,25 @@ impl ServiceStore {
         caller: &Caller,
         expected: Option<&ServiceRecord>,
     ) -> ServicesResult<MutationCheck> {
-        self.register_inner(request, caller, false, Some(expected))
+        let candidate = self.prepare_register_port(&request)?;
+        self.register_inner(request, caller, false, Some(expected), candidate)
             .map(|(_, _, check)| check)
+    }
+
+    /// Network probes precede both the roster and registry fences. Recheck
+    /// the range, registry occupancy and loopback bind at commit.
+    pub(super) fn prepare_register_port(&self, request: &RegisterRequest) -> ServicesResult<Option<u16>> {
+        let runtime = request.runtime.as_deref().map_or(Some(ServiceRuntime::External), ServiceRuntime::parse);
+        if request.port.is_some() || runtime.is_none_or(|runtime| !runtime.has_view() || runtime == ServiceRuntime::Static) {
+            return Ok(None);
+        }
+        let registry = self.load()?;
+        if registry.services.get(&request.slug).is_some_and(|record| record.port != 0) {
+            return Ok(None);
+        }
+        let used = registry.services.values().filter(|record| record.host == self.host)
+            .map(|record| record.port).collect();
+        Ok(allocate_port(&registry.settings, &used, self.port_probe))
     }
 
     fn register_inner(
@@ -1203,6 +1239,7 @@ impl ServiceStore {
         caller: &Caller,
         commit: bool,
         expected: Option<Option<&ServiceRecord>>,
+        candidate: Option<u16>,
     ) -> ServicesResult<(ServiceRecord, bool, MutationCheck)> {
         validate_slug(&request.slug)?;
         let runtime = match request.runtime.as_deref() {
@@ -1306,14 +1343,10 @@ impl ServiceStore {
                 (Some(cutex_session_id.clone()), project_id.clone())
             }
         };
-        if requested_scope == Some(ServiceOwnerScope::Project) && project.is_none() {
-            return Err(project_scope_unavailable(match caller {
-                Caller::Owner => "a project service needs a projectId",
-                Caller::Agent { .. } => "scope project needs a current project; you are not in one",
-            }));
-        }
         let host = self.host.clone();
-        let probe = self.port_probe;
+        let verify_bind = std::ptr::fn_addr_eq(self.port_probe, os_port_free as fn(u16) -> bool);
+        let access = ManagementAccess::read(caller);
+        let actor = NoticeActor::for_caller(caller);
         let apply = |registry: &mut Registry| {
             let existing = registry.services.get(&request.slug).cloned();
             ensure_unchanged(existing.as_ref(), expected)?;
@@ -1323,7 +1356,7 @@ impl ServiceStore {
             validate_idle_ttl(request.idle_ttl_minutes, &registry.settings)?;
             if let Some(existing) = &existing {
                 match caller {
-                    Caller::Agent { .. } => ensure_owns(existing, caller).map_err(|_| {
+                    Caller::Agent { .. } => ensure_owns(existing, caller, &access).map_err(|_| {
                         ServicesError::new(
                             409,
                             "slug_taken",
@@ -1364,7 +1397,9 @@ impl ServiceStore {
                             .map(|record| record.port)
                             .collect();
                         let port =
-                            allocate_port(&registry.settings, &used, probe).ok_or_else(|| {
+                            allocate_port(&registry.settings, &used, |port| {
+                                candidate == Some(port) && (!verify_bind || loopback_bindable(port))
+                            }).ok_or_else(|| {
                                 ServicesError::new(
                                     409,
                                     "no_free_port",
@@ -1380,6 +1415,14 @@ impl ServiceStore {
                 }
             };
             port_conflict(registry, &request.slug, &host, port)?;
+            if let Some(record) = &existing {
+                if matches!(caller, Caller::Agent { cutex_session_id, .. }
+                    if record.owner_cutex_session_id.as_deref() != Some(cutex_session_id.as_str()))
+                    && requested_scope.is_some_and(|scope| scope != record.owner_scope)
+                {
+                    return Err(project_scope_unavailable("re-registering another agent's service preserves its scope"));
+                }
+            }
             let owner_scope = match (requested_scope, &existing) {
                 (Some(ServiceOwnerScope::Session), Some(existing))
                     if existing.owner_scope == ServiceOwnerScope::Project =>
@@ -1401,13 +1444,13 @@ impl ServiceStore {
             // (e.g. its Director) keeps its registrant and its project.
             let (owner, project) = match &existing {
                 Some(existing)
-                    if owner_scope == ServiceOwnerScope::Project
-                        && existing.owner_scope == ServiceOwnerScope::Project
-                        && matches!(caller, Caller::Agent { .. }) =>
+                    if matches!(caller, Caller::Agent { .. })
+                        && (existing.owner_scope == ServiceOwnerScope::Project
+                            || existing.owner_cutex_session_id != owner) =>
                 {
                     (
                         existing.owner_cutex_session_id.clone(),
-                        existing.project_id.clone().or_else(|| project.clone()),
+                        existing.project_id.clone(),
                     )
                 }
                 _ => (owner.clone(), project.clone()),
@@ -1466,6 +1509,7 @@ impl ServiceStore {
             } else {
                 None
             };
+            let idle_stop_preset = super::idle::policy(runtime, lifetime, request.idle_stop_preset.as_deref(), existing.as_ref(), purpose.as_deref())?;
             let mut record = ServiceRecord {
                 remote_access: existing.as_ref().is_some_and(|r| r.remote_access && r.owner_cutex_session_id == owner),
                 proxy_host_header: validate_proxy_host_header(
@@ -1504,10 +1548,12 @@ impl ServiceStore {
                 cwd: cwd.clone(),
                 env: env.clone(),
                 login_link_command: request.login_link_command.clone(),
-                stopped: existing.as_ref().is_some_and(|r| r.archived || (runtime == ServiceRuntime::Worker && r.stopped)),
-                idle_stop_preset: super::idle::policy(runtime, lifetime, request.idle_stop_preset.as_deref(), existing.as_ref())?,
+                stopped: existing.as_ref().is_some_and(|r| r.archived || (runtime.supervised() && r.stopped)),
+                idle_stop_preset,
+                idle_policy_migrated: request.idle_stop_preset.is_some() || existing.as_ref().is_none_or(|record| record.idle_policy_migrated),
                 stopped_idle_at: existing.as_ref().filter(|_| runtime.supervised() && lifetime == ServiceLifetime::Persistent).and_then(|r| r.stopped_idle_at.clone()),
                 idle_wake_failed_at: existing.as_ref().filter(|_| runtime.supervised() && lifetime == ServiceLifetime::Persistent).and_then(|r| r.idle_wake_failed_at.clone()),
+                idle_wake_failure_code: existing.as_ref().filter(|_| runtime.supervised() && lifetime == ServiceLifetime::Persistent).and_then(|r| r.idle_wake_failure_code.clone()),
                 restart_requested_at: existing
                     .as_ref()
                     .and_then(|record| record.restart_requested_at.clone()),
@@ -1519,7 +1565,7 @@ impl ServiceStore {
                 created_at: existing
                     .as_ref()
                     .map(|record| record.created_at.clone())
-                    .unwrap_or_else(|| now.clone()),
+                    .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
                 updated_at: now,
                 notification_instance: existing.as_ref().and_then(|record| record.notification_instance.clone()),
             };
@@ -1537,11 +1583,10 @@ impl ServiceStore {
                 return Ok((existing.unwrap(), false, check));
             }
             if let Some(before) = existing.as_ref().filter(|before| {
-                commit && (before.runtime.supervised() || record.runtime.supervised())
-                    && change_notice::eligible(before, caller)
+                commit && change_notice::eligible(before, caller)
             }) {
-                change_notice::record(registry, before, Some(&record), &NoticeActor::for_caller(caller),
-                    NoticeAction::Update, None, chrono::Utc::now());
+                change_notice::record(registry, before, Some(&record), &actor,
+                    NoticeAction::Update, None, chrono::Utc::now(), access.director(before));
             }
             registry.tombstones.remove(&record.slug);
             if existing.is_none() && commit {
@@ -1646,6 +1691,8 @@ impl ServiceStore {
             .map(ServiceOwnerScope::parse)
             .transpose()?;
         let host = self.host.clone();
+        let access = ManagementAccess::read(caller);
+        let actor = NoticeActor::for_caller(caller);
         let apply = |registry: &mut Registry| {
             let mut check = MutationCheck::default();
             let mut record = registry
@@ -1653,7 +1700,7 @@ impl ServiceStore {
                 .get(slug)
                 .cloned()
                 .ok_or_else(|| ServicesError::not_found(slug))?;
-            ensure_owns(&record, caller)?;
+            ensure_owns(&record, caller, &access)?;
             ensure_unchanged(Some(&record), expected.map(Some))?;
             let before = record.clone();
             if let Some(expected) = &request.if_registration {
@@ -1665,7 +1712,10 @@ impl ServiceStore {
                 }
             }
             if let Some(scope) = requested_scope {
-                if let Caller::Agent { project_id, .. } = caller {
+                if let Caller::Agent { cutex_session_id, project_id } = caller {
+                    if scope != record.owner_scope && record.owner_cutex_session_id.as_deref() != Some(cutex_session_id.as_str()) {
+                        return Err(ServicesError::new(403, "not_service_owner", "Only the owner can change another registrant's service scope"));
+                    }
                     if scope == ServiceOwnerScope::Session
                         && record.owner_scope == ServiceOwnerScope::Project
                     {
@@ -1857,7 +1907,8 @@ impl ServiceStore {
             if record.owner_scope == ServiceOwnerScope::Project && record.project_id.is_none() {
                 return Err(project_scope_unavailable("a project service needs a projectId"));
             }
-            record.idle_stop_preset = super::idle::policy(record.runtime, record.lifetime, request.idle_stop_preset.as_deref(), Some(&before))?;
+            record.idle_policy_migrated |= request.idle_stop_preset.is_some();
+            record.idle_stop_preset = super::idle::policy(record.runtime, record.lifetime, request.idle_stop_preset.as_deref(), Some(&before), record.purpose.as_deref())?;
             if !super::idle::eligible(&record) || record.stopped || record.archived {
                 record.stopped_idle_at = None;
                 record.idle_wake_failed_at = None;
@@ -1869,9 +1920,9 @@ impl ServiceStore {
             record.ceiling = ceiling_for(record.runtime);
             if record != before {
                 record.updated_at = now_rfc3339();
-                if commit && (before.runtime.supervised() || record.runtime.supervised()) && change_notice::eligible(&before, caller) {
-                    change_notice::record(registry, &before, Some(&record), &NoticeActor::for_caller(caller),
-                        NoticeAction::Update, request.reason.as_deref(), chrono::Utc::now());
+                if commit && change_notice::eligible(&before, caller) {
+                    change_notice::record(registry, &before, Some(&record), &actor,
+                        NoticeAction::Update, request.reason.as_deref(), chrono::Utc::now(), access.director(&before));
                 }
                 registry.services.insert(slug.to_string(), record.clone());
             }
@@ -1916,13 +1967,15 @@ impl ServiceStore {
         reason: Option<&str>,
     ) -> ServicesResult<ServiceRecord> {
         change_notice::validate_reason(reason)?;
+        let access = ManagementAccess::read(caller);
+        let actor = NoticeActor::for_caller(caller);
         self.mutate(|registry| {
             let record = registry
                 .services
                 .get(slug)
                 .cloned()
                 .ok_or_else(|| ServicesError::not_found(slug))?;
-            ensure_owns(&record, caller)?;
+            ensure_owns(&record, caller, &access)?;
             if expected.is_some_and(|expected| expected != &record) {
                 return Err(ServicesError::new(
                     409,
@@ -1937,9 +1990,9 @@ impl ServiceStore {
                     "the owner archived this service; only the owner can restore or remove it",
                 ));
             }
-            if record.runtime.supervised() && change_notice::eligible(&record, caller) {
-                change_notice::record(registry, &record, None, &NoticeActor::for_caller(caller),
-                    NoticeAction::Unregister, reason, chrono::Utc::now());
+            if change_notice::eligible(&record, caller) {
+                change_notice::record(registry, &record, None, &actor,
+                    NoticeAction::Unregister, reason, chrono::Utc::now(), access.director(&record));
             }
             registry.services.remove(slug);
             super::lifecycle::for_store(self).forget(slug);
@@ -1980,12 +2033,14 @@ impl ServiceStore {
     pub fn request_restart_with_reason(&self, slug: &str, caller: &Caller,
         reason: Option<&str>) -> ServicesResult<ServiceRecord> {
         change_notice::validate_reason(reason)?;
+        let access = ManagementAccess::read(caller);
+        let actor = NoticeActor::for_caller(caller);
         self.mutate(|registry| {
             let record = registry
                 .services
                 .get_mut(slug)
                 .ok_or_else(|| ServicesError::not_found(slug))?;
-            ensure_owns(record, caller)?;
+            ensure_owns(record, caller, &access)?;
             if !record.runtime.supervised() {
                 return Err(ServicesError::new(
                     409,
@@ -2020,8 +2075,50 @@ impl ServiceStore {
             record.idle_wake_failed_at = None;
             let after = record.clone();
             if change_notice::eligible(&before, caller) {
-                change_notice::record(registry, &before, Some(&after), &NoticeActor::for_caller(caller),
-                    NoticeAction::Restart, reason, chrono::Utc::now());
+                change_notice::record(registry, &before, Some(&after), &actor,
+                    NoticeAction::Restart, reason, chrono::Utc::now(), access.director(&before));
+            }
+            Ok(after)
+        })
+    }
+
+    pub fn authorize_touch(&self, slug: &str, caller: &Caller, reason: Option<&str>) -> ServicesResult<ServiceRecord> {
+        change_notice::validate_reason(reason)?;
+        let access = ManagementAccess::read(caller);
+        let record = self.get(slug)?;
+        ensure_owns(&record, caller, &access)?;
+        if record.archived {
+            return Err(ServicesError::new(409, "service_archived", format!("Service `{slug}` is archived")));
+        }
+        Ok(record)
+    }
+
+    pub fn request_stop(&self, slug: &str, caller: &Caller, reason: Option<&str>) -> ServicesResult<ServiceRecord> {
+        change_notice::validate_reason(reason)?;
+        let access = ManagementAccess::read(caller);
+        let actor = NoticeActor::for_caller(caller);
+        self.mutate(|registry| {
+            let record = registry.services.get_mut(slug).ok_or_else(|| ServicesError::not_found(slug))?;
+            ensure_owns(record, caller, &access)?;
+            if !record.runtime.supervised() {
+                return Err(ServicesError::new(409, "not_managed", format!("Cutex does not run service `{slug}`")));
+            }
+            if record.archived {
+                return Err(ServicesError::new(409, "service_archived", format!("Service `{slug}` is archived")));
+            }
+            if record.stopped {
+                return Ok(record.clone());
+            }
+            let before = record.clone();
+            record.stopped = true;
+            record.stopped_idle_at = None;
+            record.idle_wake_failed_at = None;
+            record.restart_requested_at = None;
+            record.updated_at = now_rfc3339();
+            let after = record.clone();
+            if change_notice::eligible(&before, caller) {
+                change_notice::record(registry, &before, Some(&after), &actor,
+                    NoticeAction::Stop, reason, chrono::Utc::now(), access.director(&before));
             }
             Ok(after)
         })
@@ -2035,6 +2132,7 @@ impl ServiceStore {
     pub(super) fn set_stopped_with_notice(&self, slug: &str, stopped: bool,
         notice: Option<(NoticeAction, Option<&str>)>, preserve_owner_stop: bool) -> ServicesResult<ServiceRecord> {
         change_notice::validate_reason(notice.and_then(|(_, reason)| reason))?;
+        let access = ManagementAccess::read(&Caller::Owner);
         self.mutate(|registry| {
             let record = registry
                 .services
@@ -2055,7 +2153,7 @@ impl ServiceStore {
                 if (before != after || matches!(action, NoticeAction::Start | NoticeAction::Restart))
                     && before.runtime.supervised() && change_notice::eligible(&before, &Caller::Owner) {
                     change_notice::record(registry, &before, Some(&after), &NoticeActor::for_caller(&Caller::Owner),
-                        action, reason, chrono::Utc::now());
+                        action, reason, chrono::Utc::now(), access.director(&before));
                 }
             }
             Ok(after)
@@ -2127,6 +2225,30 @@ impl ServiceStore {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
+    }
+
+    /// Cross-process views combine durable runtime state and fresh samples.
+    pub(crate) fn load_view_state(&self) -> BTreeMap<String, RuntimeSnapshot> {
+        let mut state = self.load_state();
+        if let Some(samples) = std::fs::read(self.dir.join("resources.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, super::resources::CachedSample>>(&bytes).ok())
+        {
+            for (slug, sample) in samples {
+                if let Some(snapshot) = state.get_mut(&slug) {
+                    sample.attach(snapshot);
+                }
+            }
+        }
+        state
+    }
+
+    pub(super) fn save_resources(
+        &self,
+        samples: &BTreeMap<String, super::resources::CachedSample>,
+    ) -> anyhow::Result<()> {
+        let data = serde_json::to_vec(samples)?;
+        crate::config::atomic::write_private_bytes_atomic(&self.dir.join("resources.json"), &data)
     }
 
     pub fn save_state(&self, state: &BTreeMap<String, RuntimeSnapshot>) -> anyhow::Result<()> {
@@ -2228,6 +2350,7 @@ fn migrate_legacy_registry(value: &mut Value) {
 /// Client view of a record: env values redacted (keys only), runtime facts
 /// merged in, and the URLs a client opens.
 pub fn service_view(record: &ServiceRecord, state: Option<&RuntimeSnapshot>) -> Value {
+    let state = state.filter(|state| state.record_created_at.as_ref().is_none_or(|created| created == &record.created_at));
     let traffic = super::traffic::snapshot_for(record);
     let default_health = if record.runtime.supervised() {
         ServiceHealth::Stopped
@@ -2238,7 +2361,8 @@ pub fn service_view(record: &ServiceRecord, state: Option<&RuntimeSnapshot>) -> 
     let mut view = json!({
         "proxyHost": format!("{}.svc.localhost", record.slug),
         "proxyHostHeader": record.proxy_host_header,
-        "activeConnections": traffic.active_connections,
+        "activeConnections": traffic.active_connections.max(state.map_or(0, |state| state.active_connections)),
+        "leases": state.map_or(0, |state| state.leases),
         "lastTrafficAt": traffic.last_traffic_at.or_else(|| {
             super::traffic::current_traffic(record, state.and_then(|s| s.last_traffic_at.clone()))
         }),
@@ -2260,10 +2384,16 @@ pub fn service_view(record: &ServiceRecord, state: Option<&RuntimeSnapshot>) -> 
         "url": record.url_for_host(&record.host),
         "localUrl": record.url_for_host("127.0.0.1"),
     });
+    if let Some(reason) = state.and_then(|state| state.idle_blocked_reason.as_deref()) {
+        view["idleBlockedReason"] = json!(reason);
+    }
     if record.runtime.supervised() {
         view["idleStopPreset"] = json!(record.idle_stop_preset);
         view["idleStopAt"] = json!(if super::idle::eligible(record) && record.idle_stop_preset.seconds().is_some() && !record.stopped && !record.archived && record.stopped_idle_at.is_none() { state.and_then(|s| s.idle_stop_at.as_deref()) } else { None });
         view["stoppedIdleAt"] = json!(record.stopped_idle_at);
+        if record.idle_wake_failed_at.is_some() {
+            view["wakeFailureCode"] = json!(record.idle_wake_failure_code.as_deref().unwrap_or("service_wake_failed"));
+        }
         view["idleWakeFailedAt"] = json!(record.idle_wake_failed_at);
         view["stoppedIdle"] = json!(!record.stopped && record.stopped_idle_at.is_some());
         if !record.stopped && record.stopped_idle_at.is_some() && state.is_none_or(|s| s.pid.is_none()) {
@@ -2285,6 +2415,19 @@ pub fn service_view(record: &ServiceRecord, state: Option<&RuntimeSnapshot>) -> 
             "lastExitAt": state.and_then(|state| state.last_exit_at.clone()),
             "nextRestartAt": state.and_then(|state| state.next_restart_at.clone()),
         });
+        if record.runtime == ServiceRuntime::Managed && !record.stopped && !record.archived && record.stopped_idle_at.is_none() {
+            if let Some(sample) = state.filter(|state| state.pid.is_some())
+                .and_then(|state| state.resources.as_ref()).filter(|sample| sample.current())
+            {
+                if let Some(rss_bytes) = sample.rss_bytes {
+                    view["process"]["rssBytes"] = json!(rss_bytes);
+                }
+                if let Some(cpu_hundredths) = sample.cpu_hundredths {
+                    view["process"]["cpuPercent"] = json!(cpu_hundredths as f64 / 100.0);
+                }
+                view["process"]["sampledAt"] = json!(sample.sampled_at);
+            }
+        }
     }
     if record.runtime == ServiceRuntime::Static {
         view["port"] = Value::Null;
@@ -2899,6 +3042,11 @@ mod tests {
         let old = store.get(&slug).unwrap();
         assert!(service_view(&old, None)["lastTrafficAt"].is_string());
         let state = RuntimeSnapshot {
+            idle_blocked_reason: None,
+            resources: None,
+            record_created_at: None,
+            active_connections: 0,
+            leases: 0,
             idle_stop_at: None,
             last_traffic_at: crate::services::traffic::snapshot(&slug).last_traffic_at,
             health: ServiceHealth::Reachable,
@@ -3263,6 +3411,57 @@ mod tests {
         orphan.project_id = None;
         assert!(may_manage(&orphan, &agent(S1)));
         assert!(!may_manage(&orphan, &member));
+    }
+
+    #[test]
+    fn auto_port_is_probed_before_registry_commit_and_rechecked_after() {
+        let dir = std::env::temp_dir().join(format!("cutex-port-recheck-{}", uuid::Uuid::new_v4()));
+        let store = ServiceStore::new(&dir, "fixture");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        store.mutate(|registry| {
+            registry.settings.port_range_start = port;
+            registry.settings.port_range_end = port;
+            Ok(())
+        }).unwrap();
+        let request = register("port-race");
+        assert_eq!(store.prepare_register_port(&request).unwrap(), None);
+        drop(listener);
+        let candidate = store.prepare_register_port(&request).unwrap();
+        assert_eq!(candidate, Some(port));
+        let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        assert_eq!(store.register_if_unchanged(request.clone(), &Caller::Owner, None, candidate)
+            .unwrap_err().code, "no_free_port");
+        drop(blocked);
+        assert_eq!(store.register(request, &Caller::Owner).unwrap().0.port, port);
+    }
+
+    #[test]
+    fn cross_identity_touch_leaves_registry_readable_by_r320() {
+        // r320 ignores additive fields, but rejects an unknown notice action.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        enum R320Action { Update, Restart, Start, Stop, Wake, Unregister }
+        #[derive(Deserialize)]
+        struct R320Change { action: R320Action }
+        #[derive(Deserialize)]
+        struct R320Notice { changes: Vec<R320Change> }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct R320Registry { pending_service_notices: Vec<R320Notice> }
+
+        let store = temp_store();
+        store.register(register("rollback-touch"), &agent(S1)).unwrap();
+        store.update("rollback-touch", UpdateRequest {
+            display_name: Some("Owner update".into()), ..Default::default()
+        }, &Caller::Owner).unwrap();
+        let before = std::fs::read(store.registry_path()).unwrap();
+        let record = store.authorize_touch("rollback-touch", &Caller::Owner, Some("real use")).unwrap();
+        super::super::usage::record(&store, &record, chrono::Utc::now(), "touch").unwrap();
+        let after = std::fs::read(store.registry_path()).unwrap();
+        assert_eq!(after, before);
+        let parsed: R320Registry = serde_json::from_slice(&after).unwrap();
+        assert!(matches!(parsed.pending_service_notices[0].changes[0].action, R320Action::Update));
     }
 
     #[test]

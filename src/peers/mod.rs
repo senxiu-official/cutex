@@ -21,6 +21,7 @@ pub mod policy;
 pub mod profiles;
 pub(crate) mod receipt;
 pub mod routes;
+pub(crate) mod relay_auth;
 pub mod store;
 pub mod strip;
 pub mod tells;

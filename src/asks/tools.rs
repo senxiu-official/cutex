@@ -80,18 +80,23 @@ pub const TOOLS: &[&str] = &[
     AGENT_PAUSE, AGENT_RESUME, crate::mention_grants::agent::LIST, crate::mention_grants::agent::RESHARE,
 ];
 
-/// Names before the 2026-10 rename (`docs/research/cutex-tool-naming.md`),
-/// still accepted by `tools/call` for one release and never listed. Running
-/// agents relaunch with the new list; drop this table in the release after.
+/// Hidden compatibility names from the 2026-10 rename. Calls still run the
+/// canonical tool, with a migration notice added after execution.
 const OLD_NAMES: &[&str] = &["agent_ask", "agent_wait", "ask_close", "ask_read", "agent_reply", "agent_respond", DOCUMENT_READ];
 
 /// r214 name of [`READ_OVERLENGTH_CONTENT`] (argument `document_id`): a
-/// hidden alias for one release (r215), for agents whose facade still lists
-/// it. Drop it with the r216 cleanup.
+/// hidden compatibility alias for agents whose facade still lists it.
 pub const DOCUMENT_READ: &str = "document_read";
 
 pub fn is_tool(name: &str) -> bool {
     TOOLS.contains(&name) || OLD_NAMES.contains(&name)
+}
+
+pub(crate) fn deprecated_alias(body: &[u8]) -> Option<(&'static str, &'static str)> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let name = value["tool"].as_str()?;
+    let original = OLD_NAMES.iter().copied().find(|alias| *alias == name)?;
+    Some((original, canonical(original, value["arguments"].clone()).0))
 }
 
 /// An old-name call as the new tool with new argument names.
@@ -135,6 +140,13 @@ pub(crate) fn canonical(tool: &str, mut args: Value) -> (&'static str, Value) {
         }
         other => TOOLS.iter().copied().find(|name| *name == other).unwrap_or(""),
     };
+    if let (true, Some(object)) = (matches!(tool, AGENT_TELL | AGENT_DELEGATE), args.as_object_mut()) {
+        for field in ["targetRef", "targetScope"] {
+            if object.get(field).is_some_and(Value::is_null) {
+                object.remove(field);
+            }
+        }
+    }
     (tool, args)
 }
 
@@ -150,7 +162,8 @@ pub enum ToolRuntime {
 /// How a delegation's result arrives (prompt revision A3), with and
 /// without the wait tool.
 pub const ARRIVAL_WAIT: &str = "With notify=turn (default), cutex delivers the result automatically. You can continue other work or end your turn while it runs. Use delegation_wait if you need its result to continue this turn.";
-pub const ARRIVAL_NO_WAIT: &str = "With notify=turn (default), cutex delivers the result automatically. You can continue other work or end your turn while it runs; delegation_wait is unavailable in this session.";
+pub const ARRIVAL_NO_WAIT: &str = "With notify=turn (default), cutex delivers the result automatically. You can continue other work or end your turn while it runs.";
+const WAIT_UNAVAILABLE: &str = "Same-turn delegation waiting is disabled for this session. With notify=turn (default), cutex delivers the result automatically. You can continue other work or end your turn. For notify=passive, check agent_list with sections=[\"notices\"].";
 
 const ACTION_ID: &str = "Idempotency key. Optional: a default is derived from this call. Reuse the echoed action_id when retrying after response_uncertain, even from a new tool call.";
 
@@ -181,6 +194,7 @@ pub fn definitions_for(runtime: ToolRuntime, wait: bool) -> Vec<Value> {
         ARRIVAL_NO_WAIT
     };
     let list_wait = if wait { " Use delegation_wait to wait for results in this turn." } else { "" };
+    let routing_guidance = crate::agent_management::member_scope::ROUTING_GUIDANCE;
     let mut tools = vec![
         json!({"name": AGENT_LIST, "description": format!("List reachable Cutex agents, own project first, excluding yourself. Includes directly linked projects or, outside a project, linked creator families. other_projects counts grant-only and host-only projects. The directory shows profile/model, status, queue, role and pause, and PA contacts. Offline agents are counted; include_offline lists them. name matches as agent_delegate does, including offline, and returns the agent and any rename notes. Use name@host or host+name for a peer; otherHosts lists host labels and counts. Never lists native subagents from {native}. Without name or sections, returns all sections. An omitted section was not requested; use sections=[\"notices\"] for pending questions and results. Finalized Director reviews are omitted. Follow next_cursor with the same filters. An empty project can use agent_create when available. unclaimed_results totals pending_notices. Delivery follows notify and is held while delegation_paused. Read results with delegation_read or mark notices read with delegation_notices_read.{list_wait} Use delegation_resume for waiting.can_resume; a wake or revision alone leaves the wait in place. Sections do not change access. {guidance}"),
             "inputSchema": {"type":"object","properties":{
@@ -208,7 +222,7 @@ pub fn definitions_for(runtime: ToolRuntime, wait: bool) -> Vec<Value> {
                 "if_busy": {"type": "string", "enum": ["queue", "fail"]},
                 "review": {"type": "boolean", "description": "The result waits for your acceptance (delegation_close accepted) or a follow-up."},
                 "questions": {"type": "string", "enum": ["requester", "owner"], "description": "Who answers the handler's questions first (default you; the owner after 10 min or when you are offline)."},
-                "notify": {"type": "string", "enum": ["turn", "passive"], "description": if wait { "turn (default): a result you are not waiting for starts a turn; passive: keep it for delegation_wait / agent_list." } else { "turn (default): the result starts a turn; passive: it waits until your next turn (see agent_list)." }},
+                "notify": {"type": "string", "enum": ["turn", "passive"], "description": if wait { "turn (default) delivers results automatically. Use passive to keep results for delegation_wait or agent_list." } else { "turn (default) delivers results automatically. Use passive to keep results available in agent_list without waking the requester." }},
                 "context": {"type": "string", "enum": ["none", "brief"], "description": "Handoff context (default brief: only this text)."},
                 "attachments": {"type": "array", "items": {"type": "string"}, "description": "Readable delegation artifacts (art-…) or owner image references (cutex:attachment/…) for a member of your local project."},
                 "action_id": action_schema()
@@ -281,7 +295,7 @@ pub fn definitions_for(runtime: ToolRuntime, wait: bool) -> Vec<Value> {
                 "closed":{"type":"boolean"}, "before":{"type":"string","format":"date-time"},
                 "all":{"type":"boolean"}, "action_id":action_schema()
             }, "additionalProperties":false}}),
-        json!({"name": DELEGATION_READ, "description": "Read a result or art- attachment from a delegation you made or handle. Follow overlength notices as written. Without an answer after failure or closure, returns state, reason and actor. Use view=details to inspect running or terminal status. For doc- use read_overlength_content; for files use file tools.",
+        json!({"name": DELEGATION_READ, "description": "Read a result or art- attachment from a delegation you made or handle. Follow overlength notices as written. Without an answer after failure or closure, returns state, reason and actor. Use view=details to inspect status. The current Director can see limited status for a delegation they personally approved. For doc- use read_overlength_content; for files use file tools.",
             "inputSchema": {"type": "object", "properties": {
                 "delegation": delegation_schema("The delegation id (delegation-…)."),
                 "view": {"type":"string","enum":["details"],"description":"Status, activity, jobs and revisions. No notification claim or read receipt. Incompatible with cursor, revision and artifact."},
@@ -322,7 +336,7 @@ pub fn definitions_for(runtime: ToolRuntime, wait: bool) -> Vec<Value> {
     for tool in &mut tools {
         if tool["name"] == AGENT_LIST {
             let description=tool["description"].as_str().unwrap_or("");
-            tool["description"]=json!(format!("{description} Bare local names search your project first, then directly linked projects only; multiple visible matches refuse with their project scopes. An explicit project stays exact. Old names follow the same order and include a rename note."));
+            tool["description"]=json!(format!("{description} For Directors, local member rows include scope or scopeMissing. {routing_guidance} Bare local names search your project first, then directly linked projects only; multiple visible matches refuse with their project scopes. An explicit project stays exact. Old names follow the same order and include a rename note."));
         }
         if tool["name"]==AGENT_PAUSE||tool["name"]==AGENT_RESUME {
             tool["inputSchema"]["properties"]["targetScope"]=crate::agent_names::scope_schema();
@@ -334,7 +348,7 @@ pub fn definitions_for(runtime: ToolRuntime, wait: bool) -> Vec<Value> {
                 "currentStep":{"type":"string","maxLength":300}},"required":["done","total"],"additionalProperties":false,
                 "description":"Structured steps for the current attempt (done <= total); never inferred from note text."});
             tool["inputSchema"]["properties"]["continuation"]=json!({"type":"object","properties":{
-                "expectedAttemptId":{"type":"string","description":"Copy the exact unshortened delegation-id#attempt token from this turn's delegation prompt; it is not a UUID."},"expectedRevision":{"type":"integer","minimum":1},
+                "expectedAttemptId":{"type":"string","description":"Copy the exact unshortened delegation-id#attempt token from this turn's delegation prompt."},"expectedRevision":{"type":"integer","minimum":1,"description":"Omit on the first declaration of this attempt. To replace a declaration in the same attempt, use the current revision returned by the tool."},
                 "note":{"type":"string"},"wake":{"oneOf":[
                     {"type":"object","properties":{"kind":{"type":"string","const":"after"},"delaySeconds":{"type":"integer","minimum":60,"maximum":86400}},"required":["kind","delaySeconds"],"additionalProperties":false},
                     {"type":"object","properties":{"kind":{"type":"string","const":"children"},"children":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["delegation"]},"id":{"type":"string"}},"required":["kind","id"],"additionalProperties":false}},"until":{"type":"string","enum":["all","any"]}},"required":["kind","children","until"],"additionalProperties":false}
@@ -347,19 +361,21 @@ pub fn definitions_for(runtime: ToolRuntime, wait: bool) -> Vec<Value> {
             let field = if tool["name"] == AGENT_DELEGATE { "target" } else { "to" };
             tool["inputSchema"]["properties"][field]["description"] = json!("Concrete agent ID/name, or director for your current project's authoritative Director. Bare local names search your project first, then directly linked projects; one match proceeds, several refuse with visible project candidates. Old names follow the same order and include a rename note. targetScope is exact with no fallback. targetRef selects the role explicitly. director@host is unsupported.");
             if tool["name"] == AGENT_DELEGATE {
+                let description = tool["description"].as_str().unwrap_or("");
+                tool["description"] = json!(format!("{description} For Directors: {routing_guidance}"));
                 tool["inputSchema"]["required"] = json!(["text"]);
-                tool["inputSchema"]["oneOf"] = json!([{"required":["target"],"not":{"required":["targetRef"]}},{"required":["targetRef"],"not":{"required":["target"]}}]);
                 tool["inputSchema"]["properties"]["startDirector"] = json!({"type":"boolean","default":true,
                     "description":"Personal Assistants only. After queuing a task for an offline in-scope local Director, try bringing them online. Set false to skip this extra action."});
                 tool["inputSchema"]["properties"]["ownershipScope"] = json!({"type":"string","enum":["projectDirector","session"],"description":"New facade: defaults to projectDirector only for the unambiguous current Director; session keeps this delegation private to you. Project ownership can be handed over without changing its original requester."});
                 tool["inputSchema"]["properties"]["questions"]["enum"] = json!(["requester","owner","director"]);
-            } else {
-                tool["inputSchema"]["oneOf"] = json!([
-                    {"required":["to"],"not":{"required":["targetRef"]}},
-                    {"required":["targetRef"],"not":{"anyOf":[{"required":["to"]},{"required":["delegation"]}]}},
-                    {"required":["delegation"],"not":{"anyOf":[{"required":["to"]},{"required":["targetRef"]}]}}
-                ]);
             }
+            let rule = if tool["name"] == AGENT_DELEGATE {
+                "Provide exactly one of target or targetRef, plus text."
+            } else {
+                "Provide exactly one of to, targetRef, or delegation, plus text. For a delegation revision, use delegation and omit to."
+            };
+            let description = tool["description"].as_str().unwrap_or("");
+            tool["description"] = json!(format!("{description} {rule}"));
         }
     }
     tools.push(json!({"name":DIRECTOR_START_READ,"description":"Current authenticated project Director only: read a scoped pending start message before accepting it. Pages are at most 4 KiB; never exposes another session private brief.","inputSchema":{"type":"object","properties":{"review_id":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["review_id"],"additionalProperties":false}}));
@@ -465,9 +481,79 @@ pub(crate) fn invalid(detail: impl Into<String>) -> AskError {
     AskError::new("invalid_arguments", detail)
 }
 
+pub(crate) fn delegation_unavailable(code: &'static str) -> AskError {
+    AskError::new(code, "Cannot access this delegation, or the ID did not match. 无法访问此委托，或编号无匹配。")
+}
+
+/// Only the presentation field. Receipt bodies, signed references and
+/// authorization inputs retain the exact stored identity.
+pub(crate) fn display_approval_delegation_id(result: &mut Value) {
+    if let Some(id) = result.get_mut("delegationId") {
+        if let Some(stored) = id.as_str() {
+            *id = json!(crate::short_ids::agent_id(stored));
+        }
+    }
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, AskError> {
     serde_json::from_value(if args.is_null() { json!({}) } else { args })
         .map_err(|error| invalid(truncate_chars(&error.to_string(), 300)))
+}
+
+const TELL_ARGUMENT_EXAMPLE: &str = r#"{"to":"<agent>","text":"<message>"}"#;
+const DELEGATE_ARGUMENT_EXAMPLE: &str = r#"{"target":"<agent>","text":"<task>"}"#;
+
+fn message_argument_error(detail: &str, example: &str) -> AskError {
+    invalid(format!(
+        "Nothing was sent. Use one object with recipient and text fields, for example {example}. Do not add an arguments wrapper. {detail}."
+    ))
+}
+
+pub(crate) fn tell_argument_error(detail: &str) -> AskError {
+    message_argument_error(detail, TELL_ARGUMENT_EXAMPLE)
+}
+
+pub(super) fn route_argument_error(tool: &str, detail: &str) -> AskError {
+    match tool {
+        AGENT_TELL => tell_argument_error(detail),
+        AGENT_DELEGATE => message_argument_error(detail, DELEGATE_ARGUMENT_EXAMPLE),
+        _ => invalid(detail),
+    }
+}
+
+pub(super) fn validate_message_route(tool: &str, args: &Value) -> Result<(), AskError> {
+    let supplied = |field: &str| !args[field].is_null();
+    let role = supplied("targetRef");
+    match tool {
+        AGENT_DELEGATE => {
+            if supplied("target") == role {
+                return Err(route_argument_error(tool, "provide exactly one of target or targetRef"));
+            }
+        }
+        AGENT_TELL => {
+            let to = supplied("to");
+            let revision = supplied("delegation");
+            if !(to || role || revision) || role && (to || revision) {
+                return Err(tell_argument_error("provide exactly one of to, targetRef, or delegation"));
+            }
+            // Legacy clients can repeat the handler as a witness alongside
+            // the delegation. The send path verifies it against the handler.
+            // The peer option check owns revision errors for cross-host notes.
+            let remote = args["to"].as_str().is_some_and(|to| to.contains('@'));
+            if !remote && supplied("supersedes") && !revision {
+                return Err(tell_argument_error("supersedes requires delegation"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_message_arguments<T: for<'de> Deserialize<'de>>(
+    args: Value,
+    example: &str,
+) -> Result<T, AskError> {
+    parse(args).map_err(|error| message_argument_error(&error.detail, example))
 }
 
 fn valid_action_id(action_id: &str) -> bool {
@@ -489,6 +575,14 @@ fn store_error(error: anyhow::Error) -> AskError {
 
 /// Handle one request body `{tool, arguments, action_id}`.
 pub fn handle(ctx: &ToolContext<'_>, body: &[u8]) -> Value {
+    handle_impl(ctx, body, true)
+}
+
+pub(crate) fn handle_unprojected(ctx: &ToolContext<'_>, body: &[u8]) -> Value {
+    handle_impl(ctx, body, false)
+}
+
+fn handle_impl(ctx: &ToolContext<'_>, body: &[u8], project_scope: bool) -> Value {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Body {
@@ -528,8 +622,12 @@ pub fn handle(ctx: &ToolContext<'_>, body: &[u8]) -> Value {
     if body.tool == DELEGATION_ROUTING && arguments["operation"] == "lookup_action" {
         // Own exact receipt lookup is observation, including after rotation.
         // Bypass selector/facade updates and never reserve or retry an action.
-        return with_action(super::routing_policy::tools::handle(ctx, arguments, &action_id)
-            .unwrap_or_else(|error| error.to_json()), &action_id);
+        let mut result = super::routing_policy::tools::handle(ctx, arguments, &action_id)
+            .unwrap_or_else(|error| error.to_json());
+        if let Some(saved_result) = result.get_mut("result") {
+            display_approval_delegation_id(saved_result);
+        }
+        return with_action(result, &action_id);
     }
     if body.tool == crate::owner_notify::tool::OWNER_NOTIFY {
         // Agent → owner messages share this route (identity, action ids).
@@ -556,11 +654,14 @@ pub fn handle(ctx: &ToolContext<'_>, body: &[u8]) -> Value {
             return with_action(
                 AskError::new(
                     "personal_assistant_wait_unavailable",
-                    "Personal Assistants receive delegation results asynchronously. With notify=turn (default), cutex delivers the result automatically. To inspect pending questions or results, call agent_list with sections=[\"notices\"].",
+                    "Personal Assistants receive delegation results asynchronously. With notify=turn (default), cutex delivers the result automatically. You can continue other work or end your turn. To inspect pending questions or results, call agent_list with sections=[\"notices\"].",
                 )
                 .to_json(),
                 &action_id,
             );
+        }
+        if !ctx.wait {
+            return with_action(AskError::new("wait_unavailable", WAIT_UNAVAILABLE).to_json(), &action_id);
         }
     }
     let (arguments,rename_notes) = match super::short_ids::normalize_with_notes(ctx, tool, arguments,Some(&action_id)) {
@@ -581,10 +682,6 @@ pub fn handle(ctx: &ToolContext<'_>, body: &[u8]) -> Value {
             "agent_pause_unsupported", "This facade does not advertise whole-agent pause controls")),
         AGENT_PAUSE | AGENT_RESUME => agent_pause_control(ctx, tool, arguments, &action_id),
         AGENT_DELEGATE => agent_delegate(ctx, arguments, &action_id),
-        DELEGATION_WAIT if !ctx.wait => Err(AskError::new(
-            "wait_unavailable",
-            "delegation_wait is off for your profile; results are delivered according to each delegation's notify setting",
-        )),
         DELEGATION_WAIT => delegation_wait(ctx, arguments, &action_id),
         DELEGATION_STOP => delegation_stop(ctx, arguments, &action_id),
         DELEGATION_CLOSE => delegation_close(ctx, arguments, &action_id),
@@ -606,9 +703,14 @@ pub fn handle(ctx: &ToolContext<'_>, body: &[u8]) -> Value {
         for note in rename_notes {text.push(' ');text.push_str(&note.text());}
         *detail=json!(text);
     }
+    if project_scope && tool == AGENT_DELEGATE {
+        attach_target_scope(ctx.caller, &mut result, None);
+    }
     // Routing control refs/digests are exact immutable wire values. A display
     // short-ID pass must never turn them into alias-based authorization input.
-    if tool != DELEGATION_ROUTING {
+    if tool == DELEGATION_ROUTING {
+        display_approval_delegation_id(&mut result);
+    } else {
         if let Ok(index) = super::short_ids::universe(ctx) {
             crate::short_ids::render_value(&mut result, &index, crate::short_ids::settings());
         }
@@ -683,6 +785,26 @@ fn claude_turn_action_id(ctx: &ToolContext<'_>, action_id: String) -> String {
 
 /// The current requester view of the delegation an agent_delegate action
 /// created (`None`: no such delegation).
+/// Scope is a current, authorized display fact, outside the ask receipt.
+pub(crate) fn attach_target_scope(caller: &str, reply: &mut Value, source: Option<&Value>) {
+    if reply["ok"] != true {
+        return;
+    }
+    let source = source.unwrap_or(reply);
+    if !source["remote"].is_null() {
+        return;
+    }
+    let Some(id) = source["target_id"].as_str().and_then(|id| crate::role_revision::CutexSessionId::new(id).ok()) else { return };
+    let Ok(authority) = super::directory::Directory::director_snapshot_shared() else { return };
+    let Some(project) = crate::memory::project_for_session(&authority, caller) else { return };
+    use crate::agent_management::member_scope;
+    match member_scope::directory_scope(&authority, &project, caller, &id) {
+        Some(Some(scope)) => reply["targetScope"] = json!(scope),
+        Some(None) => reply["scopeHint"] = json!(member_scope::SET_SCOPE_HINT),
+        None => {}
+    }
+}
+
 pub(crate) fn live_delegation_view(store: &AskStore, caller: &str, action_id: &str) -> anyhow::Result<Option<Value>> {
     let state = store.peek()?.unwrap_or_default();
     let requester = super::model::Requester::Agent { cutex_session_id: caller.into(), name: None };
@@ -1103,7 +1225,6 @@ fn list_directory(
                 "profile": same_domain.then_some(&agent.profile),
                 "model": same_domain.then_some(&agent.model),
                 "project": project,
-                "note": agent.note.as_deref().map(|note| truncate_chars(note, 200)),
                 "avatar": agent.avatar,
                 "avatarPicture": agent.avatar_picture,
                 "provider_runtime": if agent.claude { "claude" } else { "codex" },
@@ -1113,6 +1234,17 @@ fn list_directory(
                 "agent_pause": super::agent_pause::view(presence.agent_pause.as_ref()),
                 "pauseReasons": super::project_control::reasons_in(&project_pauses, &agent.cutex_session_id),
             });
+            if same_domain {
+                let scope = caller_project.as_deref()
+                    .and_then(|id| crate::agent_management::ProjectId::new(id).ok())
+                    .zip(crate::role_revision::CutexSessionId::new(agent.cutex_session_id.as_str()).ok())
+                    .and_then(|(project, id)| crate::agent_management::member_scope::directory_scope(authority, &project, ctx.caller, &id));
+                match scope {
+                    Some(Some(scope)) => row["scope"] = json!(scope),
+                    Some(None) => row["scopeMissing"] = json!(true),
+                    None => {}
+                }
+            }
             if args.name.is_some() {
                 let activity = crate::management::v2::activity::agent_projection(
                     crate::management::v2::activity::session_activity(&agent.cutex_session_id).ok().flatten().as_ref(),
@@ -1311,7 +1443,7 @@ fn resolve_role(ctx: &ToolContext<'_>, directory: &super::directory::Directory,
     field: &str, action_id: &str, tool: &str, digest: &str) -> Result<Option<crate::director_address::RoleResolution>, AskError> {
     check_director_peer_alias(args)?;
     let reference: Option<DirectorTargetRef> = args.get("targetRef").cloned().map(parse).transpose()?;
-    if reference.is_some() && args.get(field).is_some() {
+    if reference.is_some() && !args[field].is_null() {
         return Err(invalid("Use a concrete address or targetRef, not both"));
     }
     let alias = ctx.facade >= FACADE_DIRECTOR_ADDRESS && args[field].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("director"));
@@ -1368,7 +1500,6 @@ fn agent_delegate(ctx: &ToolContext<'_>, args: Value, action_id: &str) -> Result
     if args["target"].as_str().is_some_and(|target|target.contains('@')) {
         // This path is about to acquire the broad role fence. Resolve and pin
         // the remote address now; the fenced helper must do no network IO.
-        if args.get("targetRef").is_some() {return Err(invalid("Use a concrete address or targetRef, not both"));}
         let state=ctx.store.snapshot().map_err(store_error)?;
         let requester=Requester::Agent {cutex_session_id:ctx.caller.into(),name:None};
         let receipt=state.actions.get(&format!("{}\u{1f}{action_id}",ctx.caller)).is_some_and(|action|action.result.is_some());
@@ -1391,7 +1522,7 @@ fn agent_delegate(ctx: &ToolContext<'_>, args: Value, action_id: &str) -> Result
             }
             let mut concrete=args.clone();
             concrete.as_object_mut().ok_or_else(||invalid("object arguments required"))?.remove("ownershipScope");
-            let remote:AskArgs=parse(concrete)?;
+            let remote: AskArgs = parse_message_arguments(concrete, DELEGATE_ARGUMENT_EXAMPLE)?;
             let (title,options)=remote_delegate_options(&remote)?;
             crate::peers::asks::prepare_delegate_target(ctx,remote.target.as_deref().unwrap(),&remote.text,
                 title,options,action_id,remote.target_scope.clone())?;
@@ -1402,18 +1533,22 @@ fn agent_delegate(ctx: &ToolContext<'_>, args: Value, action_id: &str) -> Result
     // receipt was finished. The immutable ask is the enqueue witness: reconcile
     // it before a new authority lookup, rather than leave an endless in-flight
     // action or create a second delegation to today's Director.
-    let state = ctx.store.snapshot().map_err(store_error)?;
     let key = format!("{}\u{1f}{action_id}", ctx.caller);
-    let action = state.actions.get(&key);
+    let requester = Requester::Agent { cutex_session_id: ctx.caller.to_owned(), name: None };
+    let (action, hot) = ctx.store.project_snapshot(|state| {
+        (state.actions.get(&key).cloned(), state.find_by_action(&requester, action_id).cloned())
+    }).map_err(store_error)?;
+    let action = action.as_ref();
     if let Some(action) = action {
         if action.tool != AGENT_DELEGATE || action.request_sha256 != digest {
             return Err(AskError::new("idempotency_conflict", "this action_id was used for a different request; use a new one"));
         }
         if let Some(receipt) = &action.result { return Ok(receipt.clone()); }
     }
-    let requester = Requester::Agent { cutex_session_id: ctx.caller.to_owned(), name: None };
-    let recovered=state.find_by_action(&requester,action_id).cloned()
-        .or(ctx.store.archived_by_action(&requester,action_id).map_err(store_error)?);
+    let recovered = match hot {
+        Some(ask) => Some(ask),
+        None => ctx.store.archived_by_action(&requester,action_id).map_err(store_error)?,
+    };
     if let Some(ask) = recovered.as_ref() {
         let role_witness = role_store.role_target_at(ctx.caller, action_id, AGENT_DELEGATE, &digest)?.is_some()
             || role_store.role_target_at(ctx.caller, action_id, "agent_delegate:origin", &digest)?.is_some();
@@ -1477,8 +1612,9 @@ fn agent_tell(ctx: &ToolContext<'_>, args: Value, action_id: &str) -> Result<Val
     if !is_role { return once(ctx, AGENT_TELL, action_id, &args, || agent_tell_inner(ctx, args.clone(), action_id, false, None)); }
     let digest = crate::approvals::request_digest(&args);
     crate::director_address::with_role_action(|snapshot, role_store| {
-        let state = ctx.store.snapshot().map_err(store_error)?;
-        let action = state.actions.get(&format!("{}\u{1f}{action_id}", ctx.caller));
+        let key = format!("{}\u{1f}{action_id}", ctx.caller);
+        let action = ctx.store.project_snapshot(|state| state.actions.get(&key).cloned()).map_err(store_error)?;
+        let action = action.as_ref();
         if let Some(action) = action {
             if action.tool != AGENT_TELL || action.request_sha256 != digest {
                 return Err(AskError::new("idempotency_conflict", "this action_id was used for a different request; use a new one"));
@@ -1501,9 +1637,6 @@ fn agent_tell(ctx: &ToolContext<'_>, args: Value, action_id: &str) -> Result<Val
         }
         once(ctx, AGENT_TELL, action_id, &args, || {
             let directory = ctx.world.directory()?;
-            if args.get("targetRef").is_some() && args.get("delegation").is_some() {
-                return Err(invalid("A delegation revision goes to its concrete handler, not targetRef"));
-            }
             let role = resolve_role(ctx, &directory, snapshot, role_store, &args, "to", action_id, AGENT_TELL, &digest)?;
             let mut concrete = args.clone();
             if let Some(role) = role {
@@ -1828,8 +1961,10 @@ fn remote_delegate_options(args:&AskArgs)->Result<(Option<String>,AskOptions),As
 }
 
 fn agent_delegate_inner(ctx: &ToolContext<'_>, args: Value, action_id: &str, origin: Option<&DelegationOrigin>, authority: Option<&crate::agent_management::AgentManagementSnapshot>) -> Result<Value, AskError> {
-    let args: AskArgs = parse(args)?;
-    let target_address = args.target.as_deref().ok_or_else(|| invalid("target or targetRef is required"))?;
+    let args: AskArgs = parse_message_arguments(args, DELEGATE_ARGUMENT_EXAMPLE)?;
+    let target_address = args.target.as_deref().ok_or_else(|| {
+        message_argument_error("target or targetRef is required", DELEGATE_ARGUMENT_EXAMPLE)
+    })?;
     let title = args.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).map(|title| truncate_chars(title, 80));
     if target_address.contains('@') {
         let (title,options)=remote_delegate_options(&args)?;
@@ -2352,6 +2487,43 @@ enum ReadView {
 fn delegation_read(ctx: &ToolContext<'_>, args: Value) -> Result<Value, AskError> {
     delegation_read_with_receipt(ctx,args,true)
 }
+
+pub(crate) fn supervised_delegations<'a>(
+    ctx: &ToolContext<'_>,
+    state: &'a AskState,
+) -> std::collections::BTreeSet<&'a str> {
+    use super::routing_policy::{integration, ApprovalState, DecisionAuthority, RoutingActor, RoutingRef};
+    let host = integration::local_host_id();
+    let approvals: Vec<_> = state.routing.approvals.values().filter(|approval| {
+        approval.state == ApprovalState::Approved
+            && approval.decision_authority == Some(DecisionAuthority::Director)
+            && approval.delegation_ref.host_id() == host
+            && approval.decided_by.as_ref().is_some_and(|actor| {
+                !actor.redacted && actor.session_id.as_deref() == Some(ctx.caller)
+                    && actor.host_id.as_deref() == Some(host.as_str())
+            })
+    }).collect();
+    if approvals.is_empty() {
+        return Default::default();
+    }
+    let Ok(reference) = RoutingRef::new(&host, ctx.caller) else { return Default::default(); };
+    let snapshot = super::directory::Directory::director_snapshot_shared();
+    #[cfg(test)]
+    let snapshot = ctx.world.routing_fixture().map(|fixture| Ok(std::sync::Arc::new(fixture.snapshot))).unwrap_or(snapshot);
+    let Ok(snapshot) = snapshot else { return Default::default(); };
+    let actor = RoutingActor::Agent { reference: reference.clone(), name: None };
+    approvals.into_iter().filter_map(|approval| {
+        let id = approval.delegation_ref.id();
+        let ask = state.asks.get(id)?;
+        if ask.project_id.as_deref() != Some(approval.project_id.as_str()) || ask.remote.is_some() {
+            return None;
+        }
+        integration::trusted_context(&snapshot, &approval.project_id, actor.clone(), &host).ok()
+            .filter(|context| context.current_director.as_ref() == Some(&reference))
+            .map(|_| id)
+    }).collect()
+}
+
 fn delegation_read_with_receipt(ctx: &ToolContext<'_>, args: Value, settle_receipt:bool) -> Result<Value, AskError> {
     let args: ReadArgs = parse(args)?;
     if args.view.is_some() && (args.artifact.is_some() || args.cursor.is_some()
@@ -2363,11 +2535,22 @@ fn delegation_read_with_receipt(ctx: &ToolContext<'_>, args: Value, settle_recei
         return read_document(ctx, &args.delegation, args.cursor);
     }
     let state = ctx.store.lookup_snapshot(&[&args.delegation]).map_err(store_error)?;
-    let ask = state
-        .asks
-        .get(&args.delegation)
-        .filter(|ask| crate::director_address::can_read(ask, ctx.caller) || (ask.remote.is_none() && ask.target_cutex_session_id == ctx.caller))
-        .ok_or_else(|| AskError::new("ask_not_found", "no such delegation you made or handle"))?;
+    let ask = state.asks.get(&args.delegation).ok_or_else(|| delegation_unavailable("ask_not_found"))?;
+    if !crate::director_address::can_read(ask, ctx.caller)
+        && !(ask.remote.is_none() && ask.target_cutex_session_id == ctx.caller)
+    {
+        if args.artifact.is_none() && args.cursor.is_none() && args.revision.is_none()
+            && supervised_delegations(ctx, &state).contains(ask.ask_id.as_str())
+        {
+            return Ok(json!({
+                "ok": true, "view": "details", "ask_id": ask.ask_id,
+                "execution": ask.execution, "closed": ask.closed, "title": ask.title,
+                "target": ask.target_cutex_session_id, "has_result":
+                    state.answers.values().any(|answer| answer.ask_id == ask.ask_id),
+            }));
+        }
+        return Err(delegation_unavailable("ask_not_found"));
+    }
     if matches!(args.view, Some(ReadView::Details)) {
         let mut detail = requester_view(&state, ask);
         list_output::slim_requester_row(&mut detail);
@@ -2408,7 +2591,14 @@ fn delegation_read_with_receipt(ctx: &ToolContext<'_>, args: Value, settle_recei
             }
             return Ok(value);
         }
-        return Err(AskError::new("answer_not_found","the delegation has no result yet; it is delivered according to the delegation's notify setting"));
+        let detail = if args.revision.is_some() && ask.closed.is_some() && !state.answers.values().any(|answer| answer.ask_id == ask.ask_id) {
+            "The delegation closed without an answer. Omit revision to read its final state.".into()
+        } else if let Some(revision) = args.revision {
+            format!("Answer revision {revision} is unavailable. Omit revision to read the latest answer or check the delegation with view=details.")
+        } else {
+            "The delegation has no answer yet. Results are delivered according to its notify setting. Use view=details to check its current state.".into()
+        };
+        return Err(AskError::new("answer_not_found", detail));
     };
     let bytes = match answer.artifact_id.as_deref() {
         Some(artifact) => ctx.store.read_artifact(artifact, None).map_err(store_error)?.map(|(_, bytes)| bytes).unwrap_or_default(),
@@ -2568,7 +2758,10 @@ fn attach_progress_steps(state:&mut AskState,id:&str,steps:&StepProgress,text:&s
 }
 
 fn delegation_progress(ctx: &ToolContext<'_>, args: Value, action_id: &str) -> Result<Value, AskError> {
-    let args: ReplyArgs = parse(args)?;
+    let args: ReplyArgs = parse(args).map_err(|error| invalid(format!(
+        "Supply text for the progress note. For a continuation, include continuation.expectedAttemptId and continuation.note. {}",
+        error.detail,
+    )))?;
     if let Some(steps)=&args.steps {steps.validate()?;}
     super::awaits::check_len("text", args.text.trim(), super::awaits::PROGRESS_MAX_CHARS)?;
     if args.continuation.is_some() { return progress_with_continuation(ctx,args,action_id); }
@@ -2826,12 +3019,9 @@ fn agent_tell_inner(ctx: &ToolContext<'_>, args: Value, action_id: &str, dedupe:
     if args["to"].as_str().is_some_and(|to| to.contains('@')) {
         return crate::peers::tells::send(ctx, &args, action_id);
     }
-    let args: TellArgs = parse(args)?;
+    let args: TellArgs = parse_message_arguments(args, TELL_ARGUMENT_EXAMPLE)?;
     if args.text.trim().is_empty() || args.text.len() > 16 * 1024 {
-        return Err(invalid("text: 1 byte to 16 KiB"));
-    }
-    if args.supersedes.is_some() && args.delegation.is_none() {
-        return Err(invalid("supersedes needs delegation (the delegation the revision belongs to)"));
+        return Err(tell_argument_error("text must be 1 byte to 16 KiB and nonempty after trimming"));
     }
     let directory = ctx.world.directory()?;
     // A revision of one of the caller's delegations goes to its handler
@@ -2849,7 +3039,9 @@ fn agent_tell_inner(ctx: &ToolContext<'_>, args: Value, action_id: &str, dedupe:
     let to = match (&args.to, &revision) {
         (Some(to), _) => to.clone(),
         (None, Some((_, handler, _, _))) => handler.clone(),
-        (None, None) => return Err(invalid("to: the agent to tell (or delegation, for a revision to its handler)")),
+        (None, None) => return Err(tell_argument_error(
+            "to is required for a note, or delegation for a revision to its handler",
+        )),
     };
     let granted = directory.grant_contact(ctx.caller,&to,crate::mention_grants::Contact::Message);
     let contact = if revision.is_none() { crate::personal_assistants::project_contacts::lookup(
@@ -2879,7 +3071,7 @@ fn agent_tell_inner(ctx: &ToolContext<'_>, args: Value, action_id: &str, dedupe:
     }
     if let Some((_, handler, _, _)) = &revision {
         if &target.cutex_session_id != handler {
-            return Err(invalid("to: a revision goes to the delegation's handler (leave to out)"));
+            return Err(tell_argument_error("a revision goes to the delegation's handler; omit to"));
         }
     }
     let requester_name = directory.get(ctx.caller).and_then(|info| info.name.clone()).unwrap_or_else(|| ctx.caller.to_string());
@@ -3502,6 +3694,21 @@ mod director_tool_tests {
         assert_eq!(approved["ok"],true,"{approved}");
         assert_eq!(approved["routingApproval"]["decidedBy"]["sessionId"],f.director);
         assert_eq!(approved["routingApproval"]["decidedBy"].as_object().unwrap().len(),5);
+        assert_eq!(approved["delegationId"], crate::short_ids::agent_id(&id));
+        assert_eq!(approved["routingApproval"]["delegationRef"]["id"], id);
+        let supervisor_view = f.call(&f.director, 3, DELEGATION_READ,
+            json!({"delegation": id, "view": "details"}), "supervision-read");
+        assert_eq!(supervisor_view["view"], "details", "{supervisor_view}");
+        assert!(supervisor_view["title"].is_string());
+        assert!(supervisor_view["target"].is_string());
+        assert_eq!(supervisor_view["has_result"], false);
+        assert!(supervisor_view.get("body").is_none());
+        let page = f.call(&f.director, 3, DELEGATION_READ,
+            json!({"delegation": id, "cursor": 0}), "supervision-content");
+        let missing = f.call(&f.director, 3, DELEGATION_READ,
+            json!({"delegation": "delegation-ffffffffffffffffffffffffffffffff"}), "supervision-missing");
+        assert_eq!(page["code"], missing["code"]);
+        assert_eq!(page["detail"], missing["detail"]);
         let notifications=f.store.snapshot().unwrap();
         let decision_notices:Vec<_>=notifications.notices.iter().skip(notices_before_decision)
             .filter(|notice|notice.method==route::ROUTING_CHANGED &&notice.params["resourceId"]==approval_id).collect();
@@ -3544,6 +3751,10 @@ mod director_tool_tests {
             state.begin_action(&f.director,"routing-unknown","delegation-control:delegation_routing","pending-digest",Utc::now());
         }).unwrap();
         f.set_director(&f.next);
+        let former = f.call(&f.director, 3, DELEGATION_READ,
+            json!({"delegation": id, "view": "details"}), "supervision-former");
+        assert_eq!(former["code"], missing["code"]);
+        assert_eq!(former["detail"], missing["detail"]);
         let before_lookup=f.store.snapshot().unwrap();
         let pending=f.call(&f.director,3,DELEGATION_ROUTING,json!({"operation":"lookup_action","lookup_action_id":"routing-unknown"}),"lookup-unknown");
         assert_eq!(pending["status"],"unknown","{pending}");
@@ -3815,7 +4026,7 @@ mod director_tool_tests {
     fn create_task_attachment_uses_actual_routing_registration() {
         let f=Fixture::new();
         let mut response=json!({"outcome":{"status":"complete","receipt":{"result":{"kind":"created","agent":{"cutex_session_id":f.next}}}}});
-        crate::asks::create_task::attach_with(&mut response,&f.store,&f.world,&f.caller,"review after create","routing-create",true,3);
+        crate::asks::create_task::attach_with(&mut response,&f.store,&f.world,&f.caller,"review after create",None,"routing-create",true,3);
         let task=crate::asks::create_task::delegation_action_id("routing-create");
         let state=f.store.snapshot().unwrap();
         let requester=Requester::Agent{cutex_session_id:f.caller.clone(),name:None};
@@ -3899,6 +4110,22 @@ mod director_tool_tests {
         assert_eq!(state.asks[&id].requester.session(),Some(f.director.as_str()));
         assert_eq!(state.asks[&id].current_attempt().unwrap().progress.len(),1);
         assert_eq!(state.asks[&id].bounded_continuation.current.as_ref().unwrap().state,super::super::continuation::Phase::Declared);
+        drop(state);
+        let conflict=f.call(&f.caller,3,DELEGATION_PROGRESS,args.clone(),"progress-replace");
+        assert_eq!(conflict["code"],"continuation_revision_conflict","{conflict}");
+        assert!(conflict["detail"].as_str().unwrap().contains("expectedRevision to 1"));
+        let mut replacement=args.clone();
+        replacement["continuation"]["expectedRevision"]=json!(1);
+        let updated=f.call(&f.caller,3,DELEGATION_PROGRESS,replacement.clone(),"progress-replace-current");
+        assert_eq!(updated["continuation"]["revision"],2,"{updated}");
+        let stale=f.call(&f.caller,3,DELEGATION_PROGRESS,replacement,"progress-replace-stale");
+        assert_eq!(stale["code"],"continuation_revision_conflict","{stale}");
+        assert!(stale["detail"].as_str().unwrap().contains("expectedRevision to 2"));
+        let mut bad_delay=args.clone();
+        bad_delay["continuation"]["wake"]["delaySeconds"]=json!(5);
+        let invalid=f.call(&f.caller,3,DELEGATION_PROGRESS,bad_delay,"progress-bad-delay");
+        assert_eq!(invalid["code"],"invalid_arguments","{invalid}");
+        assert!(invalid["detail"].as_str().unwrap().contains("delaySeconds"));
         let mut forged=args.clone();forged["continuation"]["guards"]=json!({"online":true});
         assert_eq!(f.call(&f.caller,3,DELEGATION_PROGRESS,forged,"progress-forged")["code"],"invalid_arguments");
         f.store.with_state(|s|s.presence.get_mut(&f.caller).unwrap().runtime_generation=Some(2)).unwrap();
@@ -3935,6 +4162,7 @@ mod director_tool_tests {
         let before=f.store.snapshot().unwrap().asks[&id].clone();
         let rejected=f.call(&f.caller,3,DELEGATION_PROGRESS,forged,"child-forged-parent");
         assert_eq!(rejected["code"],"continuation_child_unverified","{rejected}");
+        assert!(rejected["detail"].as_str().unwrap().contains("created in this attempt"));
         assert_eq!(f.store.snapshot().unwrap().asks[&id],before);
         let first=f.call(&f.caller,3,DELEGATION_PROGRESS,args.clone(),"child-declare");
         assert_eq!(first["accepted"],true,"{first}");
@@ -3944,6 +4172,124 @@ mod director_tool_tests {
         let state=f.store.snapshot().unwrap();
         let wake=state.asks[&id].bounded_continuation.current.as_ref().unwrap().declaration.wake.as_ref().unwrap();
         assert_eq!(serde_json::to_value(wake).unwrap()["children"][0]["id"],child);
+    }
+
+    #[test]
+    fn member_scope_agent_list_never_returns_private_note_and_only_director_sees_scope() {
+        use crate::agent_bus::boundary::AgentBoundary;
+        use crate::agent_management::{AgentManagementStore, ProjectId, member_scope};
+        use crate::config::agent_security::{AgentSecurityConfig, DomainKey, DomainLink};
+        use crate::role_revision::CutexSessionId;
+        use crate::session::{model::CutexSessionRecord, store::{load_cutex_session_store, save_cutex_session_store}};
+
+        let mut f = Fixture::new();
+        f.store = AskStore::open_default().unwrap();
+        let id = CutexSessionId::new(f.next.as_str()).unwrap();
+        let project = ProjectId::new(f.project.as_str()).unwrap();
+        let mut sessions = load_cutex_session_store().unwrap();
+        for (session, name) in [(&f.director, "chief"), (&f.caller, "member"), (&f.next, "worker")] {
+            let mut record = CutexSessionRecord::new(session.clone(), None,
+                crate::platform::host::current_host_name(), std::env::temp_dir().display().to_string(), None).unwrap();
+            record.formal_agent_name = Some(name.into());
+            record.agent_enabled = true;
+            if session == &f.next { record.note = Some("owner-private-note".into()); }
+            sessions.sessions.insert(session.clone(), record);
+        }
+        save_cutex_session_store(&sessions).unwrap();
+        let store = AgentManagementStore::open_default().unwrap();
+        store.with_state(true, |mut state| {
+            let changed = member_scope::set(&mut state, &project, &id, Some("Backend release".into()))?;
+            Ok((state, (), changed))
+        }).unwrap();
+        f.world.directory = super::super::directory::Directory::load().unwrap();
+
+        let query = |f: &Fixture, caller: &str, requested: &str, action: &str| {
+            let value = f.call(caller, 3, AGENT_LIST, json!({"name":requested}), action);
+            assert_eq!(value["ok"], true, "{value}");
+            let row = &value["agents"][0];
+            assert!(row.is_object(), "{value}");
+            assert!(row.get("note").is_none(), "{value}");
+            row.clone()
+        };
+        let director = query(&f, &f.director, "worker", "director-scope");
+        assert_eq!(director["scope"], "Backend release");
+        assert!(query(&f, &f.caller, "worker", "member-scope").get("scope").is_none());
+        f.store.with_state(|state| {
+            state.presence.insert(f.next.clone(), super::super::store::Presence { online: true, ..Default::default() });
+        }).unwrap();
+        let visible = f.call(&f.director, 3, AGENT_LIST, json!({}), "scope-list");
+        assert!(visible["agents"].as_array().unwrap().iter().any(|row| row["scope"] == "Backend release"));
+
+        let full = f.call(&f.director, 3, AGENT_LIST, json!({"include_offline":true}), "scope-full-list");
+        let member = full["agents"].as_array().unwrap().iter().find(|row| row["name"] == "member").unwrap();
+        assert_eq!(member["scopeMissing"], true);
+        assert!(member.get("scope").is_none());
+        assert!(query(&f, &f.caller, "worker", "member-no-marker").get("scopeMissing").is_none());
+
+        let args = json!({"target":f.next,"text":"Check release","title":"Release check"});
+        let reply = f.call(&f.director, 3, AGENT_DELEGATE, args.clone(), "delegate-scope");
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["title"], "Release check");
+        assert_eq!(reply["targetScope"], "Backend release");
+        let status = || crate::agent_bus::mcp::action_receipts::query(
+            &f.director, json!({"tool":"agent_delegate","action_id":"delegate-scope"}),
+        );
+        assert_eq!(status()["result"]["targetScope"], "Backend release");
+        let state = f.store.snapshot().unwrap();
+        let key = format!("{}\u{1f}delegate-scope", f.director);
+        assert!(state.actions[&key].result.as_ref().unwrap().get("targetScope").is_none());
+        let unscoped = f.call(&f.director, 3, AGENT_DELEGATE,
+            json!({"target":f.caller,"text":"Fixture brief"}), "delegate-no-scope");
+        assert_eq!(unscoped["scopeHint"], member_scope::SET_SCOPE_HINT);
+        let other = f.call(&f.caller, 3, AGENT_DELEGATE, args.clone(), "delegate-from-member");
+        assert_eq!(other["ok"], true, "{other}");
+        assert!(other.get("targetScope").is_none());
+        assert!(other.get("scopeHint").is_none());
+
+        for (kind, field) in [("created", "agent"), ("replaced", "successor")] {
+            let make_reply = |target| json!({"outcome":{"status":"complete","receipt":{
+                "project_id":f.project,"result":{"kind":kind,(field):{"cutex_session_id":target}}
+            }}});
+            let mut absent = make_reply(&f.caller);
+            member_scope::attach_creation_hint(&mut absent);
+            assert_eq!(absent["outcome"]["receipt"]["result"]["scopeHint"], member_scope::SET_SCOPE_HINT);
+            let mut present = make_reply(&f.next);
+            member_scope::attach_creation_hint(&mut present);
+            assert!(present["outcome"]["receipt"]["result"].get("scopeHint").is_none());
+        }
+
+        let projects = [(&f.caller, "outside"), (&f.next, f.project.as_str())].into_iter()
+            .map(|(id, project)| (id.clone(), project.into())).collect();
+        let linked = AgentSecurityConfig {
+            links: vec![DomainLink(DomainKey::Project("outside".into()), DomainKey::Project(f.project.clone()))],
+            ..Default::default()
+        };
+        f.world.directory.boundary = AgentBoundary::new(&linked, projects, Default::default());
+        assert!(query(&f, &f.caller, "worker", "linked-scope").get("scope").is_none());
+
+        f.world.directory.boundary = AgentBoundary::new(&Default::default(),
+            [(f.caller.clone(), "outside".into()), (f.next.clone(), f.project.clone())].into(), Default::default());
+        let db = crate::mention_grants::open(&crate::config::paths::runtime_dir().unwrap().join("mention-grants")).unwrap();
+        db.execute("INSERT INTO grants(id,issuer_host,recipient_host,recipient_session,resource_host,resource_kind,resource_id,version,rights,message_id,created_ms)
+            VALUES (?1,?2,?2,?3,?2,'agent',?4,0,1,'msg',1)",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(),crate::peers::pair::host(),f.caller,f.next]).unwrap();
+        let only_granted = query(&f, &f.caller, &f.next, "grant-only-scope");
+        assert_eq!(only_granted["mentionGrant"], true);
+        assert!(only_granted.get("scope").is_none());
+        assert_eq!(crate::session::store::shared_session_row(&f.next).unwrap().unwrap().note.as_deref(), Some("owner-private-note"));
+
+        let mut sessions = load_cutex_session_store().unwrap();
+        sessions.sessions.get_mut(&f.next).unwrap().formal_agent_name = Some("renamed-worker".into());
+        save_cutex_session_store(&sessions).unwrap();
+        f.world.directory = super::super::directory::Directory::load().unwrap();
+        let renamed = query(&f, &f.director, "renamed-worker", "renamed-scope");
+        assert_eq!(renamed["scope"], "Backend release");
+        f.set_director(&f.caller);
+        let replay = f.call(&f.director, 3, AGENT_DELEGATE, args, "delegate-scope");
+        assert_eq!(replay["delegation"], reply["delegation"]);
+        assert!(replay.get("targetScope").is_none());
+        assert!(status()["result"].get("targetScope").is_none());
+
     }
 
     #[test]
@@ -4078,7 +4424,18 @@ mod director_tool_tests {
         let tools = schemas["tools"].as_array().unwrap();
         let delegate = tools.iter().find(|s| s["name"] == AGENT_DELEGATE).unwrap();
         assert_eq!(delegate["inputSchema"]["properties"]["targetRef"]["properties"]["kind"]["enum"], json!(["projectDirector"]));
-        assert!(delegate["inputSchema"]["oneOf"].is_array());
+        for runtime in [ToolRuntime::Codex, ToolRuntime::Claude] {
+            let exposed = crate::agent_bus::mcp::tools_for(runtime, false);
+            for name in [AGENT_TELL, AGENT_DELEGATE, "pa_project_read", "pa_request_prepare"] {
+                let tool = exposed["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == name).unwrap();
+                let schema = &tool["inputSchema"];
+                for keyword in ["oneOf", "anyOf", "not"] {
+                    assert!(schema.get(keyword).is_none(), "{name}: {schema}");
+                    assert!(schema["properties"]["targetScope"].get(keyword).is_none());
+                }
+                assert!(tool["description"].as_str().unwrap().contains("exactly one"));
+            }
+        }
         assert!(delegate["inputSchema"]["properties"]["questions"]["enum"].as_array().unwrap().contains(&json!("director")));
         let progress = tools.iter().find(|s| s["name"] == DELEGATION_PROGRESS).unwrap();
         assert!(progress["description"].as_str().unwrap().contains("With continuation"));
@@ -4502,6 +4859,55 @@ mod director_tool_tests {
     }
 
     #[test]
+    fn message_routes_accept_null_optional_selectors() {
+        let f = Fixture::new();
+        let role = json!({"kind":"projectDirector","projectId":f.project});
+        for (facade, tool, args, action) in [
+            (2, AGENT_TELL, json!({"to":f.director,"targetRef":null,"targetScope":null,"delegation":null,"text":"note"}), "concrete-note"),
+            (3, AGENT_TELL, json!({"to":null,"targetRef":role,"delegation":null,"text":"note"}), "role-note"),
+            (2, AGENT_DELEGATE, json!({"target":f.director,"targetRef":null,"targetScope":null,"text":"task"}), "concrete-task"),
+            (3, AGENT_DELEGATE, json!({"target":null,"targetRef":role,"text":"task"}), "role-task"),
+        ] {
+            let result = f.call(&f.caller, facade, tool, args, action);
+            assert_eq!(result["ok"], true, "{action}: {result}");
+        }
+        assert_eq!(*f.sent.borrow(), vec![f.director.clone(), f.director.clone()]);
+        let state = f.store.snapshot().unwrap();
+        assert_eq!(state.asks.len(), 2);
+        assert!(state.asks.values().all(|ask| ask.target_cutex_session_id == f.director));
+
+        let result = f.call(&f.caller, 3, AGENT_TELL,
+            json!({"to":null,"targetRef":null,"delegation":null,"text":"note"}), "missing-route");
+        assert_eq!(result["status"], "no_write", "{result}");
+        assert_eq!(result["code"], "invalid_arguments", "{result}");
+    }
+
+    #[test]
+    fn delegation_revision_refuses_a_different_recipient_without_writing() {
+        let f = Fixture::new();
+        let delegated = f.call(&f.caller, 3, AGENT_DELEGATE,
+            json!({"target":f.director,"text":"task"}), "task");
+        assert_eq!(delegated["ok"], true, "{delegated}");
+        let id = f.ask_id("task");
+        let before = f.store.snapshot().unwrap();
+
+        let result = f.call(&f.caller, 3, AGENT_TELL,
+            json!({"to":f.next,"delegation":id,"text":"revision"}), "wrong-recipient");
+        assert_eq!(result["status"], "no_write", "{result}");
+        assert_eq!(result["code"], "invalid_arguments", "{result}");
+        assert!(result["detail"].as_str().unwrap().contains("a revision goes to the delegation's handler"));
+        assert!(f.sent.borrow().is_empty());
+        let after = f.store.snapshot().unwrap();
+        assert_eq!(after.actions, before.actions);
+        assert_eq!(after.asks, before.asks);
+
+        let revision = f.call(&f.caller, 3, AGENT_TELL,
+            json!({"to":null,"delegation":id,"text":"revision"}), "correct-recipient");
+        assert_eq!(revision["ok"], true, "{revision}");
+        assert_eq!(*f.sent.borrow(), vec![f.director.clone()]);
+    }
+
+    #[test]
     fn delegate_role_retries_and_director_questions_keep_requester_wire_enum() {
         let f = Fixture::new();
         let args = json!({"target":"director","text":"task","questions":"director"});
@@ -4577,6 +4983,9 @@ pub(crate) mod tests {
         let (world,dir)=world("terminal-tool-read");
         let (store,store_dir)=temp_store("terminal-tool-read");let now=Utc::now();
         let id=store.with_state(|s|s.create_ask(crate::asks::store::tests::new_ask("terminal-tool-read","work"),now).unwrap().0.ask_id).unwrap();
+        let pending = call(&world,&store,REQUESTER,DELEGATION_READ,json!({"delegation":id}),"pending-read");
+        assert_eq!(pending["code"], "answer_not_found");
+        assert!(pending["detail"].as_str().unwrap().contains("no answer yet"));
         close_ask(&store,None,&id,"stop",now).unwrap();
         store.with_state(|s| {for d in s.deliveries.values_mut(){d.owner_hold=true;}}).unwrap();
         let listed=call(&world,&store,REQUESTER,AGENT_LIST,json!({}),"terminal-list");
@@ -4593,6 +5002,9 @@ pub(crate) mod tests {
             json!({"delegation":id,"view":"details"}),"terminal-details-foreign")["code"],"id_not_found");
         assert_eq!(call(&world,&store,REQUESTER,DELEGATION_READ,
             json!({"delegation":id,"view":"details","cursor":0}),"terminal-details-page")["code"],"invalid_arguments");
+        let absent = call(&world,&store,REQUESTER,DELEGATION_READ,json!({"delegation":id,"revision":1}),"terminal-missing-revision");
+        assert_eq!(absent["code"], "answer_not_found");
+        assert!(absent["detail"].as_str().unwrap().contains("closed without an answer"));
         let read=call(&world,&store,REQUESTER,DELEGATION_READ,json!({"delegation":id}),"terminal-read");
         assert_eq!(read["ok"],true,"{read}");assert_eq!(read["kind"],"state");assert_eq!(read["closed"],"stopped");
         assert_eq!(read["actor"]["kind"],"owner");assert_eq!(read["reason"],"stop");
@@ -4600,6 +5012,61 @@ pub(crate) mod tests {
         assert_eq!(call(&world,&store,REQUESTER,AGENT_LIST,json!({}),"terminal-list-after")["unclaimed_results"],0);
         assert_eq!(call(&world,&store,"cutex.unrelated",DELEGATION_READ,json!({"delegation":id}),"terminal-foreign")["code"],"id_not_found");
         let _=std::fs::remove_dir_all(dir);std::fs::remove_dir_all(store_dir).unwrap();
+    }
+
+    #[test]
+    fn agent_message_argument_feedback() {
+        let (world, world_dir) = world("message-arguments");
+        let (store, store_dir) = temp_store("message-arguments");
+        let before = store.snapshot().unwrap();
+        for (tool, recipient, example) in [
+            (AGENT_TELL, "to", TELL_ARGUMENT_EXAMPLE),
+            (AGENT_DELEGATE, "target", DELEGATE_ARGUMENT_EXAMPLE),
+        ] {
+            for args in [
+                json!({}),
+                json!({(recipient): "Kimi"}),
+                json!({"text": "fixture body"}),
+                json!({"arguments": {(recipient): "Kimi", "text": "fixture body"}}),
+            ] {
+                let result = call(&world, &store, REQUESTER, tool, args, "same-action");
+                assert_eq!(result["status"], "no_write", "{result}");
+                assert_eq!(result["code"], "invalid_arguments", "{result}");
+                let detail = result["detail"].as_str().unwrap();
+                assert!(detail.starts_with("Nothing was sent."), "{detail}");
+                assert!(detail.contains(example), "{detail}");
+                assert!(detail.contains("Do not add an arguments wrapper."), "{detail}");
+            }
+        }
+        for args in [
+            json!({"to": "Kimi@fixture"}),
+            json!({"to": "Kimi@fixture", "arguments": {"text": "fixture body"}}),
+        ] {
+            let result = call(&world, &store, REQUESTER, AGENT_TELL, args, "same-action");
+            assert_eq!(result["status"], "no_write", "{result}");
+            assert_eq!(result["code"], "invalid_arguments", "{result}");
+            let detail = result["detail"].as_str().unwrap();
+            assert!(detail.starts_with("Nothing was sent."), "{detail}");
+            assert!(detail.contains(TELL_ARGUMENT_EXAMPLE), "{detail}");
+        }
+        for (tool, args) in [
+            (AGENT_TELL, json!({"to":"Kimi@fixture","targetRef":{"kind":"projectDirector","projectId":"fixture"},"text":"note"})),
+            (AGENT_TELL, json!({"delegation":"fixture","targetRef":{"kind":"projectDirector","projectId":"fixture"},"text":"note"})),
+            (AGENT_TELL, json!({"to":"Kimi","supersedes":"v2","text":"note"})),
+            (AGENT_DELEGATE, json!({"target":"Kimi@fixture","targetRef":{"kind":"projectDirector","projectId":"fixture"},"text":"task"})),
+            (AGENT_TELL, json!({"to":"Kimi","targetScope":{"kind":"unassigned","projectId":"fixture"},"text":"note"})),
+            (AGENT_DELEGATE, json!({"target":"Kimi","targetScope":{"kind":"project"},"text":"task"})),
+        ] {
+            let result = call(&world, &store, REQUESTER, tool, args, "route-argument");
+            assert_eq!(result["status"], "no_write", "{result}");
+            assert_eq!(result["code"], "invalid_arguments", "{result}");
+            assert!(result["detail"].as_str().unwrap().starts_with("Nothing was sent."));
+        }
+        let after = store.snapshot().unwrap();
+        assert_eq!(after.actions, before.actions);
+        assert_eq!(after.asks, before.asks);
+        let _ = std::fs::remove_dir_all(world_dir);
+        std::fs::remove_dir_all(store_dir).unwrap();
     }
 
     pub fn call(world: &FakeWorld, store: &AskStore, caller: &str, tool: &str, args: Value, action_id: &str) -> Value {
@@ -4729,8 +5196,9 @@ pub(crate) mod tests {
         let text = |tools: &[Value]| tools.iter().map(|tool| tool["description"].as_str().unwrap()).collect::<Vec<_>>().join("\n");
         assert!(text(&codex).contains("spawn_agent") && !text(&codex).contains("Agent tool"));
         assert!(text(&claude).contains("your Agent tool") && !text(&claude).contains("spawn_agent"));
-        let told_to_wait = |text: &str| text.contains("Use delegation_wait") || text.contains("delegation_wait(") || text.contains("delegation_wait /");
-        assert!(!told_to_wait(&text(&claude)), "Claude without the wait tool must not be told to call it");
+        for runtime in [ToolRuntime::Codex, ToolRuntime::Claude] {
+            assert!(!serde_json::to_string(&definitions_for(runtime, false)).unwrap().contains(DELEGATION_WAIT));
+        }
         assert!(text(&claude).contains(ARRIVAL_NO_WAIT) && text(&codex).contains(ARRIVAL_WAIT));
         // Prompt revision A2 / A3: facts and protocol, no use preferences.
         for text in [text(&codex), text(&claude)] {
@@ -4776,7 +5244,7 @@ pub(crate) mod tests {
         // Without the wait tool the detail never mentions it.
         let no_wait = call_as(&world, &store, REQUESTER, AGENT_DELEGATE, json!({"target": "Kimi", "text": "y"}), "act-6", false);
         let detail = no_wait["detail"].as_str().unwrap();
-        assert!(detail.ends_with(ARRIVAL_NO_WAIT) && !detail.contains("delegation_wait("), "{no_wait}");
+        assert!(detail.ends_with(ARRIVAL_NO_WAIT) && !detail.contains(DELEGATION_WAIT), "{no_wait}");
         // ... and the hidden wait tool (or its old name) is refused when called anyway.
         for tool in [DELEGATION_WAIT, "agent_wait"] {
             let refused = call_as(&world, &store, REQUESTER, tool, json!({"timeout_ms": 0}), "act-7", false);
@@ -4798,6 +5266,51 @@ pub(crate) mod tests {
         assert_eq!(busy["code"], "busy");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn disabled_wait_in_an_old_thread_preserves_both_result_delivery_modes() {
+        for (notify, automatic) in [("turn", true), ("passive", false)] {
+            let (world, dir) = world("disabled-wait-delivery");
+            let (store, store_dir) = temp_store("disabled-wait-delivery");
+            let runtime = FakeRuntime::idle(&[TARGET, REQUESTER]);
+            let now = Utc::now();
+            let created = call_as(&world, &store, REQUESTER, AGENT_DELEGATE,
+                json!({"target": TARGET, "text": "Review", "notify": notify}), "delegate", false);
+            let id = created["delegation"].as_str().unwrap();
+            crate::asks::scheduler::tick(&world, &runtime, &store, now).unwrap();
+            let turn = store.snapshot().unwrap().leases[TARGET].turn_id.clone().unwrap();
+            crate::asks::observe::observe(&store, TARGET, "item/completed",
+                &json!({"turnId": turn, "item": {"type": "agentMessage", "text": "Review complete"}}), now).unwrap();
+            crate::asks::observe::observe(&store, TARGET, "turn/completed",
+                &json!({"turn": {"id": turn, "status": "completed"}}), now).unwrap();
+            crate::asks::scheduler::tests::finish_turn(&runtime, &store, TARGET);
+
+            for (tool, action_id) in [(DELEGATION_WAIT, "remembered-wait"), ("agent_wait", "legacy-wait")] {
+                let refused = call_as(&world, &store, REQUESTER, tool,
+                    json!({"delegations": [id], "timeout_ms": 0}), action_id, false);
+                assert_eq!(refused["code"], "wait_unavailable", "{refused}");
+                assert_eq!(refused["detail"], WAIT_UNAVAILABLE);
+            }
+            assert!(store.snapshot().unwrap().waits.is_empty());
+            let report = crate::asks::scheduler::tick(&world, &runtime, &store, now).unwrap();
+            assert_eq!(report.events.len(), usize::from(automatic), "{notify}");
+            if automatic {
+                let submitted = runtime.submitted.borrow();
+                let (recipient, event) = submitted.last().unwrap();
+                assert_eq!(recipient, REQUESTER);
+                assert!(event.text.contains("Review complete"));
+            } else {
+                let list = call_as(&world, &store, REQUESTER, AGENT_LIST,
+                    json!({"sections": ["notices"]}), "list", false);
+                assert_eq!(list["unclaimed_results"], 1, "{list}");
+                let result = call_as(&world, &store, REQUESTER, DELEGATION_READ,
+                    json!({"delegation": id}), "read", false);
+                assert!(result.to_string().contains("Review complete"), "{result}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_dir_all(store_dir);
+        }
     }
 
     #[test]
@@ -5365,7 +5878,15 @@ pub fn handle_native_child_read(ctx:&ToolContext<'_>,body:&[u8])->Value {
         return json!({"ok":false,"status":"no_write","code":"native_subagent_read_only","detail":error.to_string()});
     }
     match request.tool.as_str() {
-        AGENT_LIST=>agent_list(ctx,args).unwrap_or_else(|error|error.to_json()),
+        AGENT_LIST => {
+            let mut result = agent_list(ctx, args).unwrap_or_else(|error| error.to_json());
+            if let Some(rows) = result["agents"].as_array_mut() {
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    row.remove("scope");
+                }
+            }
+            result
+        }
         AGENT_NAME_HISTORY=>agent_name_history(ctx,args).unwrap_or_else(|error|error.to_json()),
         DELEGATION_READ=>delegation_read_with_receipt(ctx,args,false).unwrap_or_else(|error|error.to_json()),
         "artifact_list"|"artifact_read"=>crate::artifacts::tools::handle_from_asks(ctx,&request.tool,args,"native-child-read",None),

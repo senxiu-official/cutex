@@ -783,18 +783,16 @@ pub(super) fn due_messages(
     target: &str,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    let mut sends = db.prepare("SELECT body FROM pa_communication_messages
-        WHERE json_extract(body,'$.sender.instanceId')=?1 AND json_extract(body,'$.recipient.instanceId')=?2
-          AND json_extract(body,'$.state') IN ('queued','final')
+    let mut sends = db.prepare("SELECT body FROM pa_communication_messages WHERE json_extract(body,'$.sender.instanceId')=?1
+          AND json_extract(body,'$.recipient.instanceId')=?2 AND json_extract(body,'$.state') IN ('queued','final')
         ORDER BY last_attempt_ms,seq LIMIT 4")?;
     let mut messages = sends
         .query_map(params![origin, target], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // One receipt slot preserves progress without delaying fresh deliveries
     // behind an arbitrarily large history of unanswered messages.
-    let receipt:Option<String> = db.query_row("SELECT body FROM pa_communication_messages
-        WHERE json_extract(body,'$.sender.instanceId')=?1 AND json_extract(body,'$.recipient.instanceId')=?2
-          AND json_extract(body,'$.state') IN ('delivered','accepted')
+    let receipt:Option<String> = db.query_row("SELECT body FROM pa_communication_messages WHERE json_extract(body,'$.sender.instanceId')=?1
+          AND json_extract(body,'$.recipient.instanceId')=?2 AND json_extract(body,'$.state') IN ('delivered','accepted')
           AND receipt_poll_stopped=0 AND updated_at>=?3 AND last_attempt_ms<=?4
         ORDER BY last_attempt_ms,seq LIMIT 1",
         params![origin,target,(now-Duration::days(30)).timestamp_millis(),

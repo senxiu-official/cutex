@@ -9,13 +9,160 @@ use crate::management::{
 };
 use serde_json::{json, Value};
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     time::Duration,
 };
 
 const ROOT: &str = "access-http-test-root-credential";
+
+#[test]
+fn operation_notice_owner_http_response_is_independent_of_the_delivery_writer() {
+    let _home = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let directory = crate::config::paths::runtime_dir().unwrap().join("operation-notices");
+    crate::management::client_tokens::ensure_private_dir(&directory).unwrap();
+    let mut blocked = rusqlite::Connection::open(directory.join("outbox.sqlite3")).unwrap();
+    let claim = blocked.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive).unwrap();
+    let update = json!({"agentSecurity":{"links":[["project:alpha","project:beta"]]}});
+    let (status, value) = exchange("PATCH", "/v2/settings", Some(ROOT), &update);
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["changed"], true);
+    let saved = crate::config::store::load_codez_config_checked().unwrap();
+    assert_eq!(saved.operation_link_facts.len(), 1);
+    assert_eq!(saved.operation_link_facts[0]["projects"], json!(["alpha", "beta"]));
+    let (status, _) = exchange("PATCH", "/v2/settings", Some(ROOT), &update);
+    assert_eq!(status, 200);
+    assert_eq!(crate::config::store::load_codez_config_checked().unwrap().operation_link_facts.len(), 1);
+    claim.rollback().unwrap();
+}
+
+#[test]
+fn operation_notice_owner_online_has_one_fact_and_marked_maintenance_has_none() {
+    // The event, request, and Bus repositories stay pinned while their old
+    // home exists. Isolate the complete HTTP-to-outbox fixture in a child.
+    if crate::test_support::test_runs_in_private_home(
+        "management::v2::access::tests::http::operation_notice_owner_online_has_one_fact_and_marked_maintenance_has_none",
+    ) {
+        return;
+    }
+    use crate::agent_bus::operation_notices::{Fact, SuppressStockRuntimeNotice, UPGRADE_MAINTENANCE_REASON};
+    use crate::session::{model::CutexSessionRecord, store::{load_cutex_session_store, save_cutex_session_store}};
+    let _home = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    let sid = "cutex.00000000-0000-4000-8000-000000000053";
+    let mut sessions = load_cutex_session_store().unwrap();
+    let mut row = CutexSessionRecord::new(sid.into(), None,
+        crate::platform::host::current_host_name(), instance.root.display().to_string(), None).unwrap();
+    row.agent_enabled = true;
+    row.exposed_to_backend = true;
+    sessions.sessions.insert(sid.into(), row);
+    save_cutex_session_store(&sessions).unwrap();
+
+    let mut ctx = p2_context();
+    ctx.online_session = |owner, _, _| {
+        assert!(owner.is_some());
+        assert!(SuppressStockRuntimeNotice::active());
+        Ok(json!({"status":"online","runtimeGeneration":1,"runtimeAgentId":"stock.fixture","actionId":"stock-fixture"}))
+    };
+    let request = |id, reason: Option<&str>| {
+        let params = reason.map_or_else(|| json!({}), |reason| json!({"reason":reason}));
+        let body = json!({"requestId":id,"method":"cutex/runtime/online","params":params});
+        let (status, _, bytes) = exchange_with(ctx, "POST", &format!("/v2/sessions/{sid}/cutex/requests"),
+            Some(ROOT), body.to_string().into_bytes(), "application/json", "");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    };
+    request("owner-online-fact", None);
+    request("owner-online-fact", None);
+    request("maintenance-no-fact", Some(UPGRADE_MAINTENANCE_REASON));
+    request("desktop-upgrade-no-fact", Some("desktop runtime package run"));
+    request("desktop-upgrade-rollback-no-fact", Some("desktop runtime package run rollback"));
+    let db = rusqlite::Connection::open(crate::config::paths::runtime_dir().unwrap()
+        .join("management-v2/request-idempotency.sqlite3")).unwrap();
+    let mut stmt = db.prepare("SELECT fact FROM operation_notice_facts").unwrap();
+    let facts = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(facts.len(), 1);
+    let fact: Fact = serde_json::from_str(&facts[0]).unwrap();
+    assert_eq!(fact.change, crate::agent_bus::operation_notices::Change::Online);
+    assert_eq!(fact.subject.as_deref(), Some(sid));
+    assert!(fact.id.ends_with(":owner-online-fact"));
+    let events = crate::management::v2::repository::management_v2_repository().unwrap();
+    let audit = std::fs::read_to_string(events.root().join("events.jsonl")).unwrap();
+    assert!(audit.contains(UPGRADE_MAINTENANCE_REASON));
+    for (request_id, reason) in [
+        ("desktop-upgrade-no-fact", "desktop runtime package run"),
+        ("desktop-upgrade-rollback-no-fact", "desktop runtime package run rollback"),
+    ] {
+        assert!(audit.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).any(|event| {
+            event["correlation"]["managementRequestId"] == request_id
+                && event["cutex"]["method"] == "cutex/runtime/online"
+                && event["cutex"]["params"]["reason"] == reason
+        }), "missing terminal audit event for {request_id}");
+    }
+
+    db.execute("UPDATE operation_notice_facts SET fact=json_set(fact,'$.at',?)",
+        [chrono::Utc::now().timestamp() - 31]).unwrap();
+    let messages = crate::management::v2::agent_bus_state::agent_bus_message_repository().unwrap();
+    assert_eq!(crate::agent_bus::operation_notices::drain(messages).unwrap(), 1);
+    let pending = messages.pending_v2().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].target_cutex_session_id, sid);
+    assert!(!pending[0].canonical_envelope.trigger_turn);
+
+    ctx.mutate_session = |_, method, _| {
+        match method {
+            "cutex/runtime/offline" => Ok(json!({"status":"offline","runtimeGeneration":0})),
+            crate::management::v2::profile_switch::METHOD => Ok(json!({"revision":2, "configuredProfile":"fixture-b"})),
+            _ => panic!("unexpected action in Profile switch: {method}"),
+        }
+    };
+    let owner = crate::management::control_plane::HumanManagementPrincipal::authenticated();
+    let online = json!({"runtime":{"status":"online","runtimeGeneration":0,"backend":"host"}});
+    for id in ["profile-immediate", "profile-scheduled:afterTurn"] {
+        let result = crate::management::v2::profile_switch::perform(events, ctx, Some(&owner),
+            sid, &online, id, "fixture-a", "fixture-b", true).unwrap();
+        assert_eq!(result["status"], "switched");
+    }
+    let profile_count: i64 = db.query_row("SELECT count(*) FROM operation_notice_facts WHERE
+        json_extract(fact,'$.change')='liveProfile'", [], |row| row.get(0)).unwrap();
+    let total: i64 = db.query_row("SELECT count(*) FROM operation_notice_facts", [], |row| row.get(0)).unwrap();
+    assert_eq!((profile_count, total), (2, 3));
+}
+
+#[test]
+fn project_workspace_root_reads_as_host_info_but_only_owner_can_set_it() {
+    let _lock = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let users = UserStore::open_default().unwrap();
+    let member = users.create_user("Member", None, Grant::default(), "root").unwrap();
+    let device = tokens.issue("member-workspace").unwrap();
+    users.bind_token(&device.token_id, Some(&member.id), "root").unwrap();
+    let path = "/v2/settings/project-workspace-root";
+    let (status, default) = exchange("GET", path, Some(&device.token), &json!({}));
+    assert_eq!(status, 200, "{default}");
+    assert!(default["root"].as_str().unwrap().ends_with(".cutex-project-workspaces"));
+    assert!(default["configuredRoot"].is_null());
+    assert_eq!(exchange("PUT", path, Some(&device.token), &json!({"root":null})).0, 403);
+    let (status, refused) = exchange("PUT", path, Some(ROOT), &json!({"root":crate::config::paths::config_dir().unwrap().join("projects")}));
+    assert_eq!((status, code(&refused)), (400, "project_workspace_root_inside_cutex_home"));
+    let (status, refused) = exchange("PUT", path, Some(ROOT), &json!({"root":r"\\unreachable.invalid\share\workspaces"}));
+    assert_eq!((status, code(&refused)), (400, "project_workspace_root_network"));
+    assert_eq!(refused["error"]["retryable"], false);
+    let root = instance.root.join("workspace-root");
+    let (status, configured) = exchange("PUT", path, Some(ROOT), &json!({"root":root}));
+    assert_eq!(status, 200, "{configured}");
+    assert_eq!(configured["root"], configured["configuredRoot"]);
+    assert!(!root.exists());
+    // If GET resolves or stats the saved folder, a file here would make the
+    // host preference unreadable. The operation needs the stored path only.
+    std::fs::write(&root, b"unavailable as a directory").unwrap();
+    let (_, host) = exchange("GET", "/v2/host", Some(ROOT), &json!({}));
+    assert_eq!(host["projectWorkspaceRoot"], configured["root"]);
+    assert_eq!(exchange("PUT", path, Some(ROOT), &json!({"root":null})), (200, default));
+}
 
 #[test]
 fn owner_image_history_projects_only_the_bound_owner_item() {
@@ -1127,6 +1274,411 @@ fn exchange(method: &str, path: &str, bearer: Option<&str>, body: &Value) -> (u1
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
+#[test]
+fn chat_bubble_library_and_appearance_use_assigned_user_credentials() {
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let users = UserStore::open_default().unwrap();
+    users.snapshot().unwrap();
+    let alice = users.create_user("Fixture", None, Grant::default(), "root").unwrap();
+    let alice_token = tokens.issue("fixture-client").unwrap();
+    users.bind_token(&alice_token.token_id, Some(&alice.id), "root").unwrap();
+    let bob = users.create_user("Second fixture", None, Grant::default(), "root").unwrap();
+    let bob_token = tokens.issue("fixture-second-client").unwrap();
+    users.bind_token(&bob_token.token_id, Some(&bob.id), "root").unwrap();
+    let (owner_device, _) = tokens.issue_device("bubble-owner", "Owner phone", "android").unwrap();
+    users.bind_token(&owner_device.token_id, Some(OWNER), "root").unwrap();
+    let pending = tokens.issue("fixture-pending").unwrap();
+    let repository = crate::management::v2::repository::management_v2_repository().unwrap();
+    let checkpoint = repository.checkpoint().unwrap();
+    let public = crate::chat_bubbles::tests::pack("qq.unmarked", "1.0.0", false);
+    let marked = crate::chat_bubbles::tests::pack("qq.fixture", "1.0.0", true);
+    let upload = |token, path, pack: &Vec<u8>| {
+        let (status, _, reply) = exchange_with(context(), "POST", path, token, pack.clone(), "application/zip", "");
+        (status, serde_json::from_slice::<Value>(&reply).unwrap())
+    };
+    let library = "/v1/appearance/bubbles";
+    assert_eq!(upload(None, library, &public).0, 401);
+    assert_eq!(upload(Some(&pending.token), library, &public).0, 403);
+    let (status, created) = upload(Some(&alice_token.token), library, &public);
+    assert_eq!(status, 201, "{created}");
+    let sha = created["sha256"].as_str().unwrap();
+    let public_path = format!("{library}/{sha}");
+    assert_eq!(upload(Some(&alice_token.token), &public_path, &public).0, 200);
+    let selected_fixture = instance::selected().unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let _selection = instance::scoped_test_selection(selected_fixture.clone());
+                let (status, _, body) = exchange_raw("GET", &public_path, Some(&alice_token.token), &Value::Null, "");
+                assert_eq!(status, 200);
+                assert_eq!(body, public);
+            });
+        }
+    });
+    let (status, _, body) = exchange_raw("GET", &format!("/v2/appearance/bubbles/{sha}"), Some(ROOT), &Value::Null, "");
+    assert_eq!(status, 200);
+    assert_eq!(body, public);
+    let (status, headers, body) = exchange_raw("HEAD", &format!("{library}/{sha}"), Some(ROOT), &Value::Null, "");
+    assert_eq!(status, 200);
+    assert!(headers.contains(&format!("Content-Length: {}", public.len())));
+    assert!(body.is_empty());
+
+    let (status, created) = upload(Some(&alice_token.token), library, &marked);
+    assert_eq!(status, 201, "{created}");
+    let marked_sha = created["sha256"].as_str().unwrap();
+    let marked_path = format!("{library}/{marked_sha}");
+    REMOTE.with(|remote| remote.set(true));
+    let owner_read = exchange_raw("GET", &marked_path, Some(&owner_device.token), &Value::Null, "");
+    let owner_head = exchange_raw("HEAD", &marked_path, Some(&owner_device.token), &Value::Null, "");
+    REMOTE.with(|remote| remote.set(false));
+    assert_eq!((owner_read.0, owner_read.2), (200, marked.clone()));
+    assert_eq!(owner_head.0, 200);
+    assert!(owner_head.2.is_empty());
+    let (status, _, bytes) = exchange_raw("GET", &marked_path, Some(&bob_token.token), &Value::Null, "");
+    assert_eq!((status, bytes), (200, marked));
+    assert_eq!(exchange_raw("HEAD", &marked_path, Some(&bob_token.token), &Value::Null, "").0, 200);
+    assert_eq!(exchange_raw("HEAD", &marked_path, None, &Value::Null, "").0, 401);
+    assert_eq!(exchange("DELETE", &marked_path, Some(&bob_token.token), &Value::Null).0, 403);
+    let absent = format!("{library}/{}", "0".repeat(64));
+    for method in ["HEAD", "GET", "DELETE"] {
+        assert_eq!(exchange_raw(method, &absent, Some(&alice_token.token), &Value::Null, "").0, 404, "{method}");
+    }
+    let (_, list) = exchange("GET", library, Some(&alice_token.token), &Value::Null);
+    let items = list["bubbles"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item["uploadedBy"] == alice.id && item.get("private").is_none()));
+
+    let owner = "/v1/users/owner/appearance";
+    let mine = "/v1/users/me/appearance";
+    let them = format!("/v2/users/{}/appearance", alice.id);
+    let bob_path = format!("/v2/users/{}/appearance", bob.id);
+    let bubble = json!({"chatBubble": {"id": "qq.unmarked", "sha256": sha}});
+    assert_eq!(exchange("PATCH", owner, Some(&alice_token.token), &bubble).0, 403);
+    assert!(matches!(exchange("PATCH", &bob_path, Some(&alice_token.token), &bubble).0, 403 | 404));
+    assert_eq!(exchange("PATCH", mine, Some(&alice_token.token), &bubble).0, 200);
+    assert_eq!(exchange("PATCH", &them, Some(ROOT), &json!({"chatBubble": null})).0, 200);
+    let selection = json!({"id": "qq.fixture", "sha256": marked_sha});
+    assert_eq!(exchange("PATCH", mine, Some(&alice_token.token), &json!({"chatBubble": selection})).0, 200);
+    let (_, appearance) = exchange("PATCH", mine, Some(ROOT), &json!({"chatBubble": selection, "chatBubbleEnabled": false}));
+    assert_eq!(appearance["user"]["chatBubble"]["sha256"], marked_sha);
+    assert_eq!(appearance["user"]["chatBubbleEnabled"], false);
+    let (_, appearance) = exchange("GET", owner, Some(&alice_token.token), &Value::Null);
+    assert_eq!(appearance["user"]["chatBubble"], selection);
+    let (status, refusal) = exchange("DELETE", &marked_path, Some(ROOT), &Value::Null);
+    assert_eq!(status, 409, "{refusal}");
+    assert_eq!(refusal["error"]["code"], "bubble_in_use");
+
+    let store = crate::personal_assistants::Store::open_default().unwrap();
+    let assistant = store.begin("owner", "fixture-create-pa", crate::personal_assistants::Config {
+        name: "Bubble fixture".into(), profile: "fixture".into(), home_instance_id: "fixture-home".into(),
+        project_ids: Default::default(),
+    }, |_| Ok(())).unwrap();
+    let assistant = store.bind(&assistant.id, "cutex.bubble-fixture").unwrap();
+    let pa_path = format!("/v2/personal-assistants/{}", assistant.id);
+    let edit = json!({"actionId": "fixture-pa-bubble", "expectedRevision": assistant.revision,
+        "change": {"kind": "chatBubble", "chatBubble": selection}});
+    assert_eq!(exchange("PATCH", &pa_path, Some(&alice_token.token), &edit).0, 403);
+    let (status, updated) = exchange("PATCH", &pa_path, Some(&owner_device.token), &edit);
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["assistant"]["config"]["chatBubble"], selection);
+    assert_eq!(exchange("PATCH", &pa_path, Some(&owner_device.token), &edit).0, 200);
+    assert_eq!(exchange("DELETE", &public_path, Some(&alice_token.token), &Value::Null).0, 200);
+
+    let edit = json!({"actionId": "fixture-pa-default", "expectedRevision": assistant.revision + 1,
+        "change": {"kind": "chatBubble", "chatBubble": null}});
+    assert_eq!(exchange("PATCH", &pa_path, Some(ROOT), &edit).0, 200);
+    assert_eq!(exchange("PATCH", mine, Some(&alice_token.token), &json!({"chatBubble": null})).0, 200);
+    assert_eq!(exchange("PATCH", mine, Some(ROOT), &json!({"chatBubble": null})).0, 200);
+    assert_eq!(exchange("DELETE", &marked_path, Some(ROOT), &Value::Null).0, 200);
+
+    let event_method = crate::chat_bubbles::CHANGED_EVENT;
+    let library_event = json!({"area": "library"});
+    let alice_event = json!({"area": "user", "userId": alice.id});
+    let owner_event = json!({"area": "user", "userId": OWNER});
+    let pa_event = json!({"area": "personalAssistant", "assistantId": assistant.id});
+    let all = host_events(&checkpoint, event_method);
+    assert_eq!(all, [library_event.clone(), library_event.clone(), alice_event.clone(), alice_event.clone(),
+        alice_event.clone(), owner_event.clone(), pa_event.clone(), library_event.clone(), pa_event,
+        alice_event.clone(), owner_event, library_event.clone()]);
+    for params in &all {
+        crate::management::v2::contract_validation::validate_cutex_event_message(
+            &json!({"method": event_method, "params": params})).unwrap();
+    }
+    let since = checkpoint.cursor.as_ref().map_or_else(String::new, |cursor| format!("&after={cursor}"));
+    let replay_path = format!("/v2/events?cutexSessionId=cutex.host&limit=1000&streamId={}{since}", checkpoint.stream_id);
+    for (token, expected) in [
+        (&alice_token.token, vec![library_event.clone(), library_event.clone(), alice_event.clone(), alice_event.clone(),
+            alice_event.clone(), library_event.clone(), alice_event, library_event.clone()]),
+        (&bob_token.token, vec![library_event; 4]),
+        (&owner_device.token, all),
+    ] {
+        let (status, page) = exchange("GET", &replay_path, Some(token), &Value::Null);
+        assert_eq!(status, 200, "{page}");
+        let received: Vec<_> = page["events"].as_array().unwrap().iter().filter_map(|event| {
+            (event["cutex"]["method"] == event_method).then(|| event["cutex"]["params"].clone())
+        }).collect();
+        assert_eq!(received, expected);
+    }
+}
+
+#[test]
+fn chat_bubble_http_errors_report_retry_delay_and_committed_host_usage() {
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let library = "/v1/appearance/bubbles";
+    let upload = |id| {
+        let bytes = crate::chat_bubbles::tests::pack(id, "1.0.0", false);
+        let (status, _, raw) = exchange_with(context(), "POST", library, Some(ROOT), bytes, "application/zip", "");
+        (status, serde_json::from_slice::<Value>(&raw).unwrap())
+    };
+    let (status, first) = upload("fixture.first");
+    assert_eq!(status, 201, "{first}");
+    let path = format!("{library}/{}", first["sha256"].as_str().unwrap());
+    crate::chat_bubbles::tests::with_library_writer(|| {
+        for (status, body) in [exchange("GET", &path, Some(ROOT), &Value::Null), upload("fixture.busy")] {
+            assert_eq!(status, 503, "{body}");
+            assert_eq!(body["error"]["code"], "bubble_library_busy");
+            assert_eq!(body["error"]["retryable"], true);
+            assert_eq!(body["error"]["details"], json!({"retryAfterMs": 250}));
+        }
+    });
+    let host_limit = 1024 * 1024 * 1024;
+    crate::personal_assistants::Store::open_default().unwrap().connection().unwrap().execute(
+        "UPDATE cutex_chat_bubble_migration SET stored_bytes=?1 WHERE version=1", [host_limit],
+    ).unwrap();
+    let (status, refused) = upload("fixture.excess");
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"], "bubble_host_quota_exceeded");
+    assert_eq!(refused["error"]["retryable"], false);
+    assert_eq!(refused["error"]["details"], json!({
+        "limit": {"packs": null, "bytes": host_limit},
+        "usage": {"packs": 1, "bytes": host_limit},
+    }));
+    let (status, _, _) = exchange_raw("GET", &path, Some(ROOT), &Value::Null, "");
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn chat_bubble_colors_are_private_versioned_and_follow_the_pack_series() {
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let users = UserStore::open_default().unwrap();
+    users.snapshot().unwrap();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let member = users.create_user("Bubble colors", None, Grant::default(), "root").unwrap();
+    let member_token = tokens.issue("colors-member").unwrap();
+    users.bind_token(&member_token.token_id, Some(&member.id), "root").unwrap();
+    let chat = tokens.issue_scoped("colors-chat", crate::management::client_tokens::DeviceScope::Chat).unwrap();
+    users.bind_token(&chat.token_id, Some(&member.id), "root").unwrap();
+    let read = tokens.issue_scoped("colors-read", crate::management::client_tokens::DeviceScope::Read).unwrap();
+    users.bind_token(&read.token_id, Some(&member.id), "root").unwrap();
+    let repository = crate::management::v2::repository::management_v2_repository().unwrap();
+    let checkpoint = repository.checkpoint().unwrap();
+    let library = "/v2/appearance/bubbles";
+    let color_path = |token: &str, version, marked| {
+        let bytes = crate::chat_bubbles::tests::pack("fixture.colors", version, marked);
+        let (status, _, raw) = exchange_with(context(), "POST", library, Some(token), bytes, "application/zip", "");
+        let reply: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(status, 201, "{reply}");
+        format!("/v2/users/me/bubble-colors/{}", reply["sha256"].as_str().unwrap())
+    };
+    let old = color_path(ROOT, "1.0.0", false);
+    let collision = color_path(&member_token.token, "1.0.0", true);
+    let (status, defaults) = exchange("GET", &old, Some(&read.token), &Value::Null);
+    assert_eq!(status, 200, "{defaults}");
+    assert_eq!(defaults["revision"], 0);
+    assert_eq!(defaults["light"], json!({"text":null,"fill":null}));
+    let (status, owner_colors) = exchange("PATCH", &old, Some(ROOT),
+        &json!({"expectedRevision":0,"light":{"text":"#212121"}}));
+    assert_eq!(status, 200, "{owner_colors}");
+    assert_eq!(owner_colors["revision"], 1);
+    let patch = json!({"expectedRevision":0,"light":{"text":"#aabbcc","fill":"#11112280"},"dark":{"text":"#FFFFFF"}});
+    assert_eq!(exchange("PATCH", &old, Some(&read.token), &patch).0, 403);
+    let (status, _, raw) = exchange_with(context(), "PATCH", &old, Some(&chat.token),
+        b"{".to_vec(), "application/json", "");
+    let malformed: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!((status, code(&malformed)), (400, "invalid_request"));
+    let (status, missing_revision) = exchange("PATCH", &old, Some(&chat.token), &json!({"light":{"text":"#FFFFFF"}}));
+    assert_eq!((status, code(&missing_revision)), (400, "invalid_request"));
+    for bad in [
+        json!({"light":{"text":"#FFFFFF80"}}),
+        json!({"light":{"text":"var(--color)"}}),
+        json!({"dark":{"fill":"url(https://example.com)"}}),
+        json!({"light":{"fill":"#abcdef\n"}}),
+    ] {
+        let mut bad = bad;
+        bad["expectedRevision"] = json!(0);
+        let (status, invalid_color) = exchange("PATCH", &old, Some(&chat.token), &bad);
+        assert_eq!((status, code(&invalid_color)), (400, "invalid_bubble_color"));
+    }
+    let (status, changed) = exchange("PATCH", &old, Some(&chat.token), &patch);
+    assert_eq!(status, 200, "{changed}");
+    assert_eq!(changed["revision"], 1);
+    assert_eq!(changed["light"], json!({"text":"#AABBCC","fill":"#11112280"}));
+    assert_eq!(changed["dark"], json!({"text":"#FFFFFF","fill":null}));
+    assert_eq!(exchange("GET", &old, Some(ROOT), &Value::Null).1, owner_colors);
+    assert_eq!(exchange("GET", &collision, Some(&member_token.token), &Value::Null).1["revision"], 0);
+    let next = color_path(ROOT, "2.0.0", false);
+    assert_eq!(exchange("GET", &next, Some(&read.token), &Value::Null).1, changed);
+    let (status, stale) = exchange("PATCH", &next, Some(&chat.token), &patch);
+    assert_eq!(status, 409, "{stale}");
+    assert_eq!(stale["error"]["code"], "bubble_colors_revision_conflict");
+    assert_eq!(stale["error"]["details"]["current"], changed);
+    let (status, partial) = exchange("PATCH", &next, Some(&chat.token),
+        &json!({"expectedRevision":1,"light":{"text":null}}));
+    assert_eq!(status, 200, "{partial}");
+    assert_eq!(partial["revision"], 2);
+    assert_eq!(partial["light"], json!({"text":null,"fill":"#11112280"}));
+    assert_eq!(partial["dark"], changed["dark"]);
+    let (status, reset) = exchange("PATCH", &next, Some(&chat.token), &json!({
+        "expectedRevision":2,"light":{"text":null,"fill":null},"dark":{"text":null,"fill":null}
+    }));
+    assert_eq!(status, 200, "{reset}");
+    assert_eq!(reset["revision"], 3);
+    assert_eq!(reset["light"], defaults["light"]);
+    assert_eq!(reset["dark"], defaults["dark"]);
+    let list = "/v2/users/me/bubble-colors?limit=1";
+    assert_eq!(exchange("GET", list, Some(&read.token), &Value::Null).1, json!({"colors":[reset],"nextCursor":null}));
+    assert_eq!(exchange("GET", list, Some(ROOT), &Value::Null).1, json!({"colors":[owner_colors],"nextCursor":null}));
+    let (status, other_series) = exchange("PATCH", &collision, Some(&chat.token),
+        &json!({"expectedRevision":0,"dark":{"fill":"#222222"}}));
+    assert_eq!(status, 200, "{other_series}");
+    assert_eq!(other_series["publisherId"], member.id);
+    let (status, page) = exchange("GET", list, Some(&read.token), &Value::Null);
+    assert_eq!(status, 200, "{page}");
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let page_two = exchange("GET", &format!("{list}&after={cursor}"), Some(&read.token), &Value::Null).1;
+    assert_eq!(page_two["nextCursor"], Value::Null);
+    let first = &page["colors"][0];
+    let second = &page_two["colors"][0];
+    assert!((first == &reset && second == &other_series) || (first == &other_series && second == &reset));
+
+    let since = checkpoint.cursor.as_ref().map_or_else(String::new, |cursor| format!("&after={cursor}"));
+    let events = format!("/v2/events?cutexSessionId=cutex.host&limit=1000&streamId={}{since}", checkpoint.stream_id);
+    for (token, viewer, expected) in [(ROOT, "owner", 1), (member_token.token.as_str(), member.id.as_str(), 4)] {
+        let (status, page) = exchange("GET", &events, Some(token), &Value::Null);
+        assert_eq!(status, 200, "{page}");
+        let colors: Vec<_> = page["events"].as_array().unwrap().iter()
+            .filter(|event| event["cutex"]["params"]["area"] == "colors").collect();
+        assert_eq!(colors.len(), expected);
+        for event in colors {
+            assert_eq!(event["cutex"]["params"]["userId"], viewer);
+            assert_eq!(event["cutex"]["params"]["packId"], "fixture.colors");
+            crate::management::v2::contract_validation::validate_cutex_event_message(
+                &json!({"method":event["cutex"]["method"],"params":event["cutex"]["params"]})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn chat_bubble_colors_event_stream_only_exposes_the_viewers_events() {
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let users = UserStore::open_default().unwrap();
+    users.snapshot().unwrap();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let shared_user = |name| {
+        let user = users.create_user(name, None, Grant::default(), "root").unwrap();
+        let token = tokens.issue(name).unwrap();
+        users.bind_token(&token.token_id, Some(&user.id), "root").unwrap();
+        (user.id, token.token)
+    };
+    let (viewer_id, viewer_token) = shared_user("Colors viewer");
+    let (other_id, other_token) = shared_user("Colors other viewer");
+    let repository = crate::management::v2::repository::management_v2_repository().unwrap();
+    let checkpoint = repository.checkpoint().unwrap();
+    let publish = |params| crate::management::v2::documents::publish_host_event(
+        crate::chat_bubbles::CHANGED_EVENT, params,
+    );
+    for user_id in [viewer_id.as_str(), other_id.as_str(), OWNER] {
+        publish(json!({"area":"colors","userId":user_id,"publisherId":OWNER,"packId":"fixture.colors"}));
+    }
+    // All viewers receive this marker after their visible colour events.
+    publish(json!({"area":"library"}));
+    let since = checkpoint.cursor.as_ref().map_or_else(String::new, |cursor| format!("&after={cursor}"));
+    let path = format!("/v2/events/stream?cutexSessionId=cutex.host&streamId={}{since}", checkpoint.stream_id);
+    for (token, user_id) in [
+        (viewer_token.as_str(), viewer_id.as_str()),
+        (other_token.as_str(), other_id.as_str()),
+        (ROOT, OWNER),
+    ] {
+        let (status, headers, body) = exchange_with_response(
+            context(), "GET", &path, Some(token), Vec::new(), "application/json", "", (Some(ROOT), Some(ROOT)),
+            |stream| {
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut response = Vec::new();
+                loop {
+                    let offset = response.len();
+                    if reader.read_until(b'\n', &mut response).expect("read through library notice") == 0 {
+                        break;
+                    }
+                    if let Some(data) = response[offset..].strip_prefix(b"data: ") {
+                        let event: Value = serde_json::from_slice(data).unwrap();
+                        if event["cutex"]["params"]["area"] == "library" {
+                            break;
+                        }
+                    }
+                }
+                response
+            },
+        );
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert!(headers.to_ascii_lowercase().contains("content-type: text/event-stream"));
+        let body = String::from_utf8(body).unwrap();
+        let params: Vec<_> = body.lines().filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .filter(|event| event["cutex"]["method"] == crate::chat_bubbles::CHANGED_EVENT)
+            .map(|event| event["cutex"]["params"].clone())
+            .collect();
+        assert_eq!(params, vec![
+            json!({"area":"colors","userId":user_id,"publisherId":OWNER,"packId":"fixture.colors"}),
+            json!({"area":"library"}),
+        ]);
+    }
+}
+
+#[test]
+fn chat_bubble_upload_rejects_before_waiting_for_the_body() {
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let users = UserStore::open_default().unwrap();
+    users.snapshot().unwrap();
+    let pending = tokens.issue("header-only-pending").unwrap();
+    users.bind_token(&pending.token_id, None, "root").unwrap();
+    assert_eq!(users.principal_for_token(&pending.token_id), crate::management::users::Principal::Pending);
+    let read_only = tokens.issue_scoped("header-only-reader", crate::management::client_tokens::DeviceScope::Read).unwrap();
+    users.bind_token(&read_only.token_id, Some(OWNER), "root").unwrap();
+    for (bearer, expected) in [
+        (None, 401),
+        (Some(pending.token.as_str()), 403),
+        (Some(read_only.token.as_str()), 403),
+        (Some(ROOT), 413),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let bearer = bearer.map(|bearer| format!("Authorization: Bearer {bearer}\r\n")).unwrap_or_default();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(stream, "POST /v1/appearance/bubbles HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/zip\r\nContent-Length: 4194305\r\nExpect: 100-continue\r\n{bearer}\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        handle_management_request(&mut server, Some(ROOT), Some(ROOT), context()).unwrap();
+        drop(server);
+        let response = client.join().unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {expected} ")), "expected {expected} before body: {response}");
+        listeners::set_current_client_token(None);
+        crate::management::users::set_current_principal(None);
+    }
+}
+
 /// `exchange` with extra request headers; returns the response head and raw body.
 fn exchange_raw(method: &str, path: &str, bearer: Option<&str>, body: &Value, extra: &str) -> (u16, String, Vec<u8>) {
     exchange_with(context(), method, path, bearer, body.to_string().into_bytes(), "application/json", extra)
@@ -1155,6 +1707,30 @@ fn exchange_with_tokens(
     extra: &str,
     credentials: (Option<&str>, Option<&str>),
 ) -> (u16, String, Vec<u8>) {
+    let label = format!("{method} {path}");
+    exchange_with_response(context, method, path, bearer, body, content_type, extra, credentials, move |mut stream| {
+        let started = std::time::Instant::now();
+        // Native Git scans have their own 30-second budget. Let the handler close the socket.
+        let mut response = vec![];
+        stream.read_to_end(&mut response).unwrap_or_else(|error| panic!("{label} client read after {:?}: {error}", started.elapsed()));
+        if started.elapsed() >= Duration::from_secs(10) {
+            eprintln!("HTTP test completed {label} after {:?}", started.elapsed());
+        }
+        response
+    })
+}
+
+fn exchange_with_response(
+    context: ManagementRequestContext,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Vec<u8>,
+    content_type: &str,
+    extra: &str,
+    credentials: (Option<&str>, Option<&str>),
+    read: impl FnOnce(TcpStream) -> Vec<u8> + Send + 'static,
+) -> (u16, String, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let mut request = format!(
@@ -1167,20 +1743,10 @@ fn exchange_with_tokens(
     request.extend_from_slice(extra.as_bytes());
     request.extend_from_slice(b"\r\n");
     request.extend_from_slice(&body);
-    let label = format!("{method} {path}");
     let client = std::thread::spawn(move || {
-        let started = std::time::Instant::now();
         let mut stream = TcpStream::connect(address).unwrap();
-        // The main-thread handler owns the server socket and closes it below.
-        // Drain until that EOF: native Git scans have their own 30-second budget,
-        // so a shorter client timer can abort a valid response under host load.
         stream.write_all(&request).unwrap();
-        let mut response = vec![];
-        stream.read_to_end(&mut response).unwrap_or_else(|error| panic!("{label} client read after {:?}: {error}", started.elapsed()));
-        if started.elapsed() >= Duration::from_secs(10) {
-            eprintln!("HTTP test completed {label} after {:?}", started.elapsed());
-        }
-        response
+        read(stream)
     });
     let (mut server, _) = listener.accept().unwrap();
     listeners::set_current_connection(Some(ConnectionInfo {
@@ -4088,4 +4654,101 @@ fn attention_accepts_paired_owner_devices_at_narrowed_scope_only() {
     assert_eq!((status, code(&value)), (403, "device_scope_denied"), "{value}");
     let (status, value) = exchange("POST", "/v2/summary/read", Some(&chat), &json!({"agentId":"cutex.a"}));
     assert_eq!((status, code(&value)), (403, "device_scope_denied"), "{value}");
+}
+#[test]
+fn member_scope_owner_http_and_metadata_only_director_updates_are_local() {
+    use crate::agent_management::{AgentManagementInvocation, AgentManagementStore, ProjectId};
+    use crate::management::v2::{member_scope, member_settings, repository::management_v2_repository};
+    use crate::role_revision::CutexSessionId;
+    use crate::session::{model::CutexSessionRecord, store::{load_cutex_session_store, save_cutex_session_store}};
+
+    let _lock = crate::config::paths::test_home_env_lock();
+    let instance = PrivateInstance::new();
+    let director = "cutex.scope-chief";
+    let member = "cutex.scope-worker";
+    let project = ProjectId::new("scope-team").unwrap();
+    let member_id = CutexSessionId::new(member).unwrap();
+    let mut sessions = load_cutex_session_store().unwrap();
+    for (id, name) in [(director, "Chief"), (member, "Worker")] {
+        let mut row = CutexSessionRecord::new(id.to_owned(), None,
+            crate::platform::host::current_host_name(), instance.root.display().to_string(), None).unwrap();
+        row.formal_agent_name = Some(name.into());
+        row.agent_enabled = true;
+        row.current_runtime_agent_id = (id == director).then(|| "chief-runtime".into());
+        sessions.sessions.insert(id.to_owned(), row);
+    }
+    save_cutex_session_store(&sessions).unwrap();
+    let roster = AgentManagementStore::open_default().unwrap();
+    roster.with_state(true, |mut state| {
+        state.projects.insert(project.clone(), serde_json::from_value(json!({
+            "project_id": project, "authorized_director_session": director,
+            "authority_epoch":1, "updated_at":"2026-12-05T00:00:00Z"
+        })).unwrap());
+        state.agents.insert(member_id.clone(), serde_json::from_value(json!({
+            "project_id":project, "cutex_session_id":member, "native_session_id":"native-worker",
+            "created_at":"2026-12-05T00:00:00Z",
+            "spec":{"name":"Worker","cwd":instance.root,"profile":"fake","runtime_backend":"codex",
+                "model":"fake","reasoning":"medium","permissions":"full-access","approval_policy":"never",
+                "sandbox_mode":"danger-full-access","groups":["default"]}
+        })).unwrap());
+        Ok((state, (), true))
+    }).unwrap();
+
+    let request = |action: &str, target: &str, scope: Value| member_settings::Forward {
+        invocation: AgentManagementInvocation {
+            caller_cutex_session: CutexSessionId::new(director).unwrap(),
+            caller_runtime_agent_id: "chief-runtime".into(),
+        },
+        args: serde_json::from_value(json!({"action_id":action,"target":target,"scope":scope})).unwrap(),
+    };
+    let repo = management_v2_repository().unwrap();
+    // Context panics on any runtime callback. Test once offline and once with
+    // a busy occurrence reservation held by another thread.
+    let offline = member_settings::invoke(request("scope-offline", "Worker", json!("  Validation  ")), context(), repo).unwrap();
+    assert_eq!(offline["state"], "applied");
+    assert_eq!(offline["effectiveWhen"], "immediate");
+    let (ready, waiter) = std::sync::mpsc::sync_channel(0);
+    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let busy = std::thread::spawn(move || {
+        let lane = crate::management::v2::server::cutex_request_lock(member).unwrap();
+        let _reservation = lane.reserve().unwrap();
+        ready.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    waiter.recv().unwrap();
+    let busy_result = member_settings::invoke(request("scope-busy", member, json!("Release")), context(), repo);
+    release.send(()).unwrap();
+    busy.join().unwrap();
+    assert_eq!(busy_result.unwrap()["state"], "applied");
+    let mut unauthorized = request("scope-unauthorized", member, json!("Forbidden"));
+    unauthorized.invocation.caller_cutex_session = member_id.clone();
+    sessions.sessions.get_mut(member).unwrap().current_runtime_agent_id = Some("worker-runtime".into());
+    save_cutex_session_store(&sessions).unwrap();
+    unauthorized.invocation.caller_runtime_agent_id = "worker-runtime".into();
+    assert_eq!(member_settings::invoke(unauthorized, context(), repo).unwrap()["code"], "director_required");
+
+    let path = member_scope::PATH;
+    let (status, listing) = exchange("GET", path, Some(ROOT), &Value::Null);
+    assert_eq!(status, 200, "{listing}");
+    assert_eq!(listing["members"], json!([{"projectId":project, "sessionId":member, "scope":"Release"}]));
+    let tokens = ClientTokenStore::open_default().unwrap();
+    let users = UserStore::beside(&tokens);
+    let (device, _) = tokens.issue_device_scoped("Scope reader", "Unit test", "android",
+        crate::management::client_tokens::DeviceScope::Read).unwrap();
+    users.bind_token(&device.token_id, Some(OWNER), "root").unwrap();
+    assert_eq!(exchange("GET", path, Some(&device.token), &Value::Null), (200, listing));
+    let clear = json!({"projectId":project, "sessionId":member, "scope":null});
+    assert_eq!(exchange("POST", path, Some(&device.token), &clear).0, 403);
+    let coworker = users.create_user("Project reader", None, Grant {
+        projects: Projects::All, ..Grant::default()
+    }, "root").unwrap();
+    let coworker_device = tokens.issue("Scope coworker").unwrap();
+    users.bind_token(&coworker_device.token_id, Some(&coworker.id), "root").unwrap();
+    assert_eq!(exchange("GET", path, Some(&coworker_device.token), &Value::Null).0, 403);
+    assert_eq!(exchange("POST", path, Some(&coworker_device.token), &clear).0, 403);
+    assert_eq!(exchange("POST", path, Some(ROOT), &clear), (200, clear));
+    assert_eq!(exchange("GET", path, Some(ROOT), &Value::Null).1["members"], json!([]));
+    // An exact replay must not restore a scope after the owner clears it.
+    assert_eq!(member_settings::invoke(request("scope-busy", member, json!("Release")), context(), repo).unwrap()["state"], "applied");
+    assert_eq!(exchange("GET", path, Some(ROOT), &Value::Null).1["members"], json!([]));
 }

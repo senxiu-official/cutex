@@ -9,13 +9,15 @@ use serde_json::Value;
 
 pub(super) const REGISTER: &str = "service_register";
 pub(super) const UPDATE: &str = "service_update";
+pub(super) const TOUCH: &str = "service_touch";
+pub(super) const STOP: &str = "service_stop";
 pub(super) const RESTART: &str = "service_restart";
 pub(super) const UNREGISTER: &str = "service_unregister";
 pub(super) const LIST: &str = "service_list";
 pub(super) const PATH: &str = "/api/services/v1";
 
 pub(super) fn is_tool(name: &str) -> bool {
-    matches!(name, REGISTER | UPDATE | RESTART | UNREGISTER | LIST)
+    matches!(name, REGISTER | UPDATE | RESTART | STOP | TOUCH | UNREGISTER | LIST)
 }
 
 fn tile_schema(nullable: bool) -> Value {
@@ -41,7 +43,7 @@ fn command_schema() -> Value {
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        json!({"name":REGISTER,"description":"Register a service the owner can open and monitor. Omit port to allocate one. Bind to 127.0.0.1; managed commands receive PORT and HOST. With external (default), run the process yourself. Managed runs command, restarts on crash, and starts on owner open. Vite requires --port {port} --strictPort. For a single page, chart or image, use artifact_publish show:true. Static serves an absolute root with no port, command or env. Roots outside your cwd or project require owner approval. The user home, filesystem roots and Cutex home are refused except for your Cutex scratch cwd. Validation precedes approval. Ephemeral services expire when idle or archived. Persistent may need owner approval. Proxy visits and viewing leases count as use; only proxy visits wake an idle stop. Use idle_stop_preset forever for direct-port-only services. Link the returned cutex:service/ link. Re-register your slug to update it while preserving owner organization. Managed commands run outside your sandbox. Unless you have full access and approval never, the owner must approve. Waits up to 2 minutes, then may return approval_required and approval_id. Retry the identical call after approval. Use service_unregister to remove a retired service.","inputSchema":{"type":"object","properties":{
+        json!({"name":REGISTER,"description":"Register a service the owner can open and monitor. Omit port to allocate one. Bind to 127.0.0.1; managed commands receive PORT and HOST. With external (default), run the process yourself. Managed runs command, restarts on crash, and starts on owner open. Vite requires --port {port} --strictPort. For a single page, chart or image, use artifact_publish show:true. Static serves an absolute root with no port, command or env. Roots outside your cwd or project require owner approval. The user home, filesystem roots and Cutex home are refused except for your Cutex scratch cwd. Validation precedes approval. Ephemeral services expire when idle or archived. Persistent may need owner approval. Specify purpose background for infrastructure: new persistent managed services default to 24h for foreground or unspecified, and forever for background. Workers default to forever. Proxy visits and viewing leases count as use; only proxy visits wake an idle stop. Use idle_stop_preset forever for direct-port-only services. Link the returned cutex:service/ link. Re-register your slug to update it while preserving owner organization. Managed commands run outside your sandbox. Unless you have full access and approval never, the owner must approve. Waits up to 2 minutes, then may return approval_required and approval_id. Retry the identical call after approval. Use service_unregister to remove a retired service.","inputSchema":{"type":"object","properties":{
             "slug":{"type":"string","description":"Stable id, unique on this host: a-z, 0-9 and '-', e.g. `myapp-web`."},
             "display_name":{"type":"string","description":"Human name; defaults to the slug."},
             "reveal":{"type":"boolean","description":"Request that the owner see this page (rate limited)."},
@@ -51,7 +53,7 @@ pub(super) fn tools() -> Vec<Value> {
             "root":{"type":"string","description":"Absolute static directory or .html file. Inside your cwd or project workspace: no approval; elsewhere (outside the cutex home, not a filesystem root or the user home): owner approval."},
             "lifetime":{"type":"string","enum":["ephemeral","persistent"]},
             "purpose":{"type":"string","enum":["foreground","background"],"description":"Optional hint for a persistent service only. Foreground is something the owner opens or uses; background is infrastructure."},
-            "idle_stop_preset":{"type":"string","enum":["1h","24h","7d","forever"],"description":"Persistent managed or worker only. New services default to 24h; idle stops the process but preserves registration and port. Proxy visits wake it. Direct port traffic cannot wake or renew it; use forever for direct-port-only services or always-needed backends."},
+            "idle_stop_preset":{"type":"string","enum":["1h","24h","7d","forever"],"description":"Persistent managed or worker only. New persistent managed services with foreground or unspecified purpose default to 24h. Background and workers default to forever; idle stops the process but preserves registration and port. Proxy visits wake it. Direct port traffic cannot wake or renew it; use forever for direct-port-only services or always-needed backends."},
             "idle_ttl_minutes":{"type":"integer","minimum":5,"description":"Ephemeral idle TTL to request, in minutes. The host refuses values above its configured maximum."},
             "command":command_schema(),
             "cwd":{"type":"string","description":"Absolute working directory for managed."},
@@ -60,7 +62,7 @@ pub(super) fn tools() -> Vec<Value> {
             "tile_path":tile_path_schema(false),
             "scope":scope_schema(false)
         },"required":["slug"],"additionalProperties":false}}),
-        json!({"name":UPDATE,"description":"Change a service you manage (port, path, name, command, cwd, env, lifetime, idle TTL, tile, scope): your own, or a project service of the project you direct or registered while in it (service_list youMayManage). Upgrading lifetime to persistent may require owner approval (owner setting); approvals follow your own permissions. `path`/`cwd`/`command`/`tile`/`tile_path` null clears; env entries merge, null removes a key. Changing what a managed service runs (runtime, command, cwd, env) needs the owner's approval like registering it; restating unchanged values does not. To restart it unchanged (e.g. after editing its code) use service_restart.","inputSchema":{"type":"object","properties":{
+        json!({"name":UPDATE,"description":"Change a service you manage (port, path, name, command, cwd, env, lifetime, idle TTL, tile, scope): Check service_list youMayManage for the services you can change. Upgrading lifetime to persistent may require owner approval (owner setting); approvals follow your own permissions. `path`/`cwd`/`command`/`tile`/`tile_path` null clears; env entries merge, null removes a key. Changing what a managed service runs (runtime, command, cwd, env) needs the owner's approval like registering it; restating unchanged values does not. To restart it unchanged (e.g. after editing its code) use service_restart.","inputSchema":{"type":"object","properties":{
             "slug":{"type":"string"},
             "reason":{"type":"string","maxLength":500},
             "display_name":{"type":"string"},
@@ -69,7 +71,7 @@ pub(super) fn tools() -> Vec<Value> {
             "runtime":{"type":"string","enum":["external","managed","worker","static"]},
             "root":{"type":"string","description":"Absolute static directory or .html file. Inside your cwd or project workspace: no approval; elsewhere (outside the cutex home, not a filesystem root or the user home): owner approval."},
             "lifetime":{"type":"string","enum":["ephemeral","persistent"]},
-            "idle_stop_preset":{"type":"string","enum":["1h","24h","7d","forever"],"description":"Persistent managed or worker only. New services default to 24h; idle stops the process but preserves registration and port. Proxy visits wake it. Direct port traffic cannot wake or renew it; use forever for direct-port-only services or always-needed backends."},
+            "idle_stop_preset":{"type":"string","enum":["1h","24h","7d","forever"],"description":"Persistent managed or worker only. New persistent managed services with foreground or unspecified purpose default to 24h. Background and workers default to forever; idle stops the process but preserves registration and port. Proxy visits wake it. Direct port traffic cannot wake or renew it; use forever for direct-port-only services or always-needed backends."},
             "idle_ttl_minutes":{"type":"integer","minimum":5,"description":"Ephemeral idle TTL to request, in minutes. The host refuses values above its configured maximum."},
             "command":command_schema(),
             "cwd":{"type":["string","null"]},
@@ -78,9 +80,11 @@ pub(super) fn tools() -> Vec<Value> {
             "tile_path":tile_path_schema(true),
             "scope":scope_schema(true)
         },"required":["slug"],"additionalProperties":false}}),
-        json!({"name":RESTART,"description":"Restart a managed service you registered (e.g. after editing its code), or wake it from idle sleep, with its unchanged command, cwd and env. No owner approval: the approval that let the command run covers its restarts. The call returns once the restart is requested; cutex stops the running process and starts it again about a second later (check service_list for health and process.startedAt). Refused for external and static services (not_managed: restart your own process) and for a service the owner stopped (service_stopped: only the owner starts it again). To change what it runs, use service_update instead (it restarts the service itself). Only services you manage (service_list youMayManage).","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"reason":{"type":"string","maxLength":500}},"required":["slug"],"additionalProperties":false}}),
-        json!({"name":UNREGISTER,"description":"Remove a service you manage (managed ones are stopped): your own, or a project service you manage (service_list youMayManage). Removing a persistent project service another agent registered needs the owner's confirmation (waits like other approvals, else approval_required).","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"reason":{"type":"string","maxLength":500}},"required":["slug"],"additionalProperties":false}}),
-        json!({"name":LIST,"description":"List web services you may use, with lifetime, cutex:service/ link, port, URL and health (reachable/unreachable/starting/stopped/stoppedIdle): your own, your project's (outside a project: those of the cutex agents you created and the ones they created; native subagents are not cutex agents) and the owner's shared ones. Each has ownerScope (session: managed by its registrant; project: also by the project's current Director) and youMayManage (whether you may update, restart or unregister it). Command, cwd and env keys are shown only for services you may manage. Persistent managed views include idleStopPreset, lastTrafficAt, idleStopAt and stoppedIdleAt. Idle sleep keeps the registration and port; proxy traffic wakes it, but direct port access cannot wake it or count as use. Use forever for direct-port-only services. Check it before starting a server to reuse an existing one.","inputSchema":{"type":"object","properties":{"mine":{"type":"boolean","description":"Only services you registered."}},"required":[],"additionalProperties":false}}),
+        json!({"name":TOUCH,"description":"Record real use of a service you manage. Returns the use time and idle deadline. Touch preserves sleeping, stopped and running states. Use it after publishing static content or completing an update to externally written files.","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"reason":{"type":"string","maxLength":500}},"required":["slug"],"additionalProperties":false}}),
+        json!({"name":STOP,"description":"Stop a managed service or worker you may manage. Stops it until the owner starts it again. Check service_list for youMayManage.","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"reason":{"type":"string","maxLength":500}},"required":["slug"],"additionalProperties":false}}),
+        json!({"name":RESTART,"description":"Restart a managed service you may manage (e.g. after editing its code), or wake it from idle sleep, with its unchanged command, cwd and env. No owner approval: the approval that let the command run covers its restarts. The call returns once the restart is requested; cutex stops the running process and starts it again about a second later (check service_list for health and process.startedAt). Refused for external and static services (not_managed: restart your own process) and for a service the owner stopped (service_stopped: only the owner starts it again). To change what it runs, use service_update instead (it restarts the service itself). Only services you manage (service_list youMayManage).","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"reason":{"type":"string","maxLength":500}},"required":["slug"],"additionalProperties":false}}),
+        json!({"name":UNREGISTER,"description":"Remove a service you manage (managed ones are stopped): Check service_list youMayManage for the services you can remove. Removing a persistent project service another agent registered needs the owner's confirmation (waits like other approvals, else approval_required).","inputSchema":{"type":"object","properties":{"slug":{"type":"string"},"reason":{"type":"string","maxLength":500}},"required":["slug"],"additionalProperties":false}}),
+        json!({"name":LIST,"description":"List web services you may use, with lifetime, cutex:service/ link, port, URL and health (reachable/unreachable/starting/stopped/stoppedIdle): your own, your project's (outside a project: those of the cutex agents you created and the ones they created; native subagents are not cutex agents) and the owner's shared ones. Each has ownerScope and youMayManage for updates, restart, stop, touch and unregister. Current Directors and project-admin Personal Assistants can manage their projects' services in either scope. Command, cwd and env keys are shown only for services you may manage. Persistent managed views include idleStopPreset, lastUsedAt, lastUseKind, lastTrafficAt, idleStopAt and stoppedIdleAt. Idle sleep keeps the registration and port; proxy traffic wakes it, but direct port access cannot wake it or count as use. Use forever for direct-port-only services. Check it before starting a server to reuse an existing one.","inputSchema":{"type":"object","properties":{"mine":{"type":"boolean","description":"Only services you registered."}},"required":[],"additionalProperties":false}}),
     ]
 }
 
@@ -139,6 +143,8 @@ pub(super) fn request_body(name: &str, args: Value) -> anyhow::Result<Value> {
         REGISTER => "register",
         UPDATE => "update",
         RESTART => "restart",
+        STOP => "stop",
+        TOUCH => "touch",
         UNREGISTER => "unregister",
         LIST => "list",
         _ => anyhow::bail!("unsupported services tool"),
@@ -176,11 +182,11 @@ pub(super) fn request_body(name: &str, args: Value) -> anyhow::Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("slug is required"))?;
     out.insert("slug".into(), json!(slug));
     if let Some(reason) = parsed.reason {
-        anyhow::ensure!(matches!(op, "update" | "restart" | "unregister"), "reason is only for update, restart or unregister");
+        anyhow::ensure!(matches!(op, "update" | "restart" | "stop" | "touch" | "unregister"), "reason is only for update, restart, stop, touch or unregister");
         crate::services::change_notice::validate_reason(Some(&reason)).map_err(|e| anyhow::anyhow!(e))?;
         out.insert("reason".into(), json!(reason));
     }
-    if op == "unregister" || op == "restart" {
+    if matches!(op, "unregister" | "restart" | "stop" | "touch") {
         anyhow::ensure!(
             parsed.display_name.is_none()
                 && parsed.port.is_none()

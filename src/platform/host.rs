@@ -1,5 +1,6 @@
 //! Host identity helpers.
 
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -10,14 +11,50 @@ pub fn current_host_name() -> String {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DETECTED_HOST_NAME.get_or_init(|| {
-            Command::new("hostname")
-                .output()
-                .ok()
-                .and_then(|output| String::from_utf8(output.stdout).ok())
+            os_host_name()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "unknown".to_string())
         }).clone())
+}
+
+#[cfg(unix)]
+fn os_host_name() -> Option<String> {
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer is writable for the supplied length. Require a NUL
+    // in the buffer so a truncated result never becomes the host identity.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return None;
+    }
+    let end = name.iter().position(|&byte| byte == 0)?;
+    String::from_utf8(name[..end].to_vec()).ok()
+}
+
+#[cfg(windows)]
+fn os_host_name() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+
+    // Preserve the documented hostname.exe cluster override and spelling.
+    if let Some(cluster_name) = std::env::var_os("_CLUSTER_NETWORK_NAME_")
+        .filter(|name| !name.is_empty())
+    {
+        return cluster_name.into_string().ok();
+    }
+    let mut name = [0u16; 256];
+    let mut length = name.len() as u32;
+    // SAFETY: length describes the writable UTF-16 buffer, including room
+    // for the terminator. On success the returned length excludes it.
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, name.as_mut_ptr(), &mut length) } == 0 {
+        return None;
+    }
+    String::from_utf16(name.get(..length as usize)?).ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_host_name() -> Option<String> {
+    None
 }
 
 static OS_DESCRIPTION: OnceLock<String> = OnceLock::new();
@@ -183,9 +220,9 @@ fn detect_os_version() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn detect_os_description() -> String {
-    Command::new("sw_vers")
+    crate::checked_operation!(ProcessStart, Command::new("sw_vers")
         .arg("-productVersion")
-        .output()
+        .output())
         .ok()
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|value| value.trim().to_string())
@@ -238,6 +275,41 @@ pub fn agent_shell_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cold_hostname_matches_command_under_asks_write() {
+        use crate::platform::lock_accounting::{FileGuard, Lock};
+        use std::process::Command;
+
+        const CHILD: &str = "CUTEX_TEST_COLD_HOSTNAME";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "platform::host::tests::cold_hostname_matches_command_under_asks_write"])
+                .env(CHILD, "1")
+                .env_remove("HOSTNAME")
+                .env_remove("_CLUSTER_NETWORK_NAME_")
+                .env_remove("CUTEX_TEST_LOCK_INVENTORY");
+            assert!(child.status().unwrap().success());
+            #[cfg(windows)]
+            assert!(child.env("_CLUSTER_NETWORK_NAME_", "  Cluster-Node  ")
+                .status().unwrap().success());
+            return;
+        }
+
+        let old = Command::new("hostname").output().unwrap();
+        let old = String::from_utf8(old.stdout).unwrap();
+        assert!(!old.trim().is_empty());
+        assert!(super::DETECTED_HOST_NAME.get().is_none());
+        let path = std::env::temp_dir().join(format!("cutex-host-{}.lock", uuid::Uuid::new_v4()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let actual = {
+            let _guard = FileGuard::acquire(file, Lock::AsksWrite).unwrap();
+            super::current_host_name()
+        };
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(actual, old.trim());
+    }
+
     #[test]
     fn os_release_pretty_name_parses_quoted_values() {
         let text = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";

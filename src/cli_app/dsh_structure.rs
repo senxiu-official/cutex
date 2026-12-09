@@ -18,6 +18,7 @@
 //!   copied under a new native ID into the NEW agent's own DSH home, with its
 //!   attachments; the source runtime, online or not, is not touched. The fork
 //!   keeps the source Profile, model, effort and pinned DSH deployment.
+use cutex::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -103,7 +104,7 @@ fn run_ops_within(session: &DshSession, config: Value, timeout: Duration) -> any
                 command.env(key, value);
             }
         }
-        let child = command.spawn().context("starting the DSH session operation")?;
+        let child = checked_operation!(ProcessStart, command.spawn()).context("starting the DSH session operation")?;
         let output = wait_for_ops(child, timeout, OPS_MAX_RESULT)?;
         let text = String::from_utf8_lossy(&output.stdout);
         let line = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
@@ -157,8 +158,8 @@ fn wait_for_ops(mut child: std::process::Child, timeout: Duration, max_result: u
         receiver
     }
     let reap = |child: &mut std::process::Child| {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = checked_operation!(ProcessStop, child.kill());
+        let _ = checked_operation!(ProcessWait, child.wait());
     };
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         reap(&mut child);
@@ -180,13 +181,13 @@ fn wait_for_ops(mut child: std::process::Child, timeout: Duration, max_result: u
             reap(&mut child);
             anyhow::bail!("the DSH session operation timed out");
         }
-        std::thread::sleep(Duration::from_millis(20));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(20)));
     };
     // The pipes close with the child; a leftover holder of them does not
     // keep this past the deadline.
     let collect = |receiver: mpsc::Receiver<std::io::Result<Vec<u8>>>| -> anyhow::Result<Vec<u8>> {
         let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
-        Ok(receiver.recv_timeout(wait).context("the DSH session operation's output did not end")??)
+        Ok(checked_operation!(ThreadWait, receiver.recv_timeout(wait)).context("the DSH session operation's output did not end")??)
     };
     let stdout = collect(stdout)?;
     ensure!(!too_large.load(Ordering::SeqCst), "the DSH session operation's result exceeds {max_result} bytes");

@@ -17,6 +17,22 @@ CREATE TABLE IF NOT EXISTS image_chunks (
     PRIMARY KEY(digest,ordinal,offset)
 ) WITHOUT ROWID;";
 
+fn reserved_bytes(db: &Connection) -> Result<u64> {
+    let mut page = db.prepare_cached(
+        "SELECT coalesce(sum(reserved),0),max(digest) FROM (
+         SELECT reserved,digest FROM image_reservations WHERE digest>?1 ORDER BY digest LIMIT 128)",
+    )?;
+    let mut after = String::new();
+    let mut total = 0u64;
+    loop {
+        let (bytes, next): (i64, Option<String>) =
+            page.query_row([&after], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let Some(next) = next else { return Ok(total) };
+        total = total.saturating_add(u64::try_from(bytes)?);
+        after = next;
+    }
+}
+
 fn expire(db: &Connection, now: i64) -> Result<()> {
     db.execute(
         "DELETE FROM image_reservations WHERE touched<=?1",
@@ -59,13 +75,8 @@ pub(crate) fn reserve(
     if let Some(prior) = prior {
         ensure!(prior == digest, "attachmentMessageConflict");
     } else {
-        let used: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(reserved),0) FROM image_reservations",
-            [],
-            |r| r.get(0),
-        )?;
         ensure!(
-            u64::try_from(used)?.saturating_add(size) <= STAGING_BYTES,
+            reserved_bytes(&tx)?.saturating_add(size) <= STAGING_BYTES,
             "attachmentStagingBusy"
         );
         tx.execute(
@@ -168,8 +179,8 @@ pub(crate) fn verified_bytes(
     ensure!(image.size <= super::IMAGE_BYTES, "invalid_image_manifest");
     let digest = manifest.digest().map_err(|e| anyhow::anyhow!(e.code))?;
     let mut query = db.prepare(
-        "SELECT c.offset,c.bytes FROM image_reservations r JOIN image_chunks c USING(digest)
-        WHERE c.digest=?1 AND c.ordinal=?2 AND r.touched>?3 ORDER BY c.offset",
+        "SELECT c.offset,c.bytes FROM image_reservations r JOIN image_chunks c USING(digest) WHERE c.digest=?1
+         AND c.ordinal=?2 AND r.touched>?3 ORDER BY c.offset",
     )?;
     let mut rows = query.query(params![
         digest,

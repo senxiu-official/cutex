@@ -1,4 +1,5 @@
 //! Read-only discovery and reference authority for owner-triggered runtime pruning.
+use crate::platform::lock_accounting::checked_operation;
 #[path = "runtime_prune_budget.rs"]
 pub(super) mod budget;
 #[path = "runtime_prune_path_index.rs"]
@@ -392,7 +393,7 @@ fn rollback(home: &Path, layout: Option<&Layout>, out: &mut Vec<PathBuf>) -> any
     let runs = home.join("package-upgrade-runs");
     if runs.exists() {
         let mut all = Vec::new();
-        for entry in std::fs::read_dir(runs)? {
+        for entry in checked_operation!(DirectoryScan, std::fs::read_dir(runs))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "json") {
                 all.push(serde_json::from_value::<super::runtime_packages::Run>(
@@ -417,7 +418,7 @@ fn direct_children(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let mut paths = Vec::new();
-    for entry in std::fs::read_dir(root)? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(root))? {
         budget::check()?;
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -516,7 +517,7 @@ pub fn tree_bytes(path: &Path) -> anyhow::Result<u64> {
     }
     ensure!(metadata.is_dir(), "special runtime artifact");
     let mut bytes = 0u64;
-    for entry in std::fs::read_dir(path)? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(path))? {
         bytes = bytes
             .checked_add(tree_bytes(&entry?.path())?)
             .context("runtime size overflow")?;

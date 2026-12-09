@@ -4,6 +4,7 @@ use serde_json::json;
 use serde_json::Value;
 
 pub(super) const PROJECT_COLOR_HEX: (&str, &str) = ("project-color-hex", "projectColorHex");
+pub(super) const PROJECT_WORKSPACE_ROOT: (&str, &str) = ("project-workspace-root", "projectWorkspaceRoot");
 
 /// Additive Management features beyond the frozen v2 baseline. Clients
 /// feature-detect on these strings (and the boolean `features` map).
@@ -238,6 +239,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Owner PATCH /v2/services/{slug} {remoteAccess: bool}; list/view field.
     ("services-remote-access-v1", "servicesRemoteAccessV1"),
     ("service-idle-presets-v1", "serviceIdlePresetsV1"),
+    (crate::services::usage::CAPABILITY, "serviceUseRenewalV1"),
     ("services-workers-v1", "servicesWorkersV1"),
     // Owner Management GET /v2/services/{slug}/eligible-owners: all known
     // non-archived sessions, including hidden, unnamed and offline sessions.
@@ -599,6 +601,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Shared presentation icon; omission keeps it, explicit null clears it.
     ("project-icon", "projectIcon"),
     PROJECT_COLOR_HEX,
+    PROJECT_WORKSPACE_ROOT,
     // ?compact=1 on bootstrap / history: tool item strings > 2 KB cut, item
     // gets truncated: true (full text = same request without compact).
     ("compact-history", "compactHistory"),
@@ -780,6 +783,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // assign_director {cutex_session_id}, clear_director; project summaries /
     // workspaces omit director_cutex_session_id / director when there is none
     // (docs/agent-management-provider.md §Projects without a Director).
+    ("project-archive-members", "projectArchiveMembers"),
     ("project-optional-director", "projectOptionalDirector"),
     // r219 removed the legacy Task Service (docs/r219-removals.md): no
     // session-tasks / task-detail; /v2/task-service/*, /v2/tasks/{id},
@@ -826,6 +830,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("artifact-library", "artifactLibrary"),
     ("artifact-audience", "artifactAudience"),
     ("artifact-raw-download", "artifactRawDownload"),
+    ("file-transfer-binary-v1", "fileTransferBinaryV1"),
     // MCP artifact_publish {show: true}: after the publish, host event
     // cutex/artifact/showRequested {artifactId, version, ref, scope, name,
     // kind, mediaType, cutexSessionId, displayName, hostId, newVersion,
@@ -883,6 +888,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // cutex/workflow/run/changed, cutex/workflow/step/changed,
     // cutex/workflow/log; settings block `workflows` in config.json.
     ("workflows", "workflows"),
+    ("workflow-agent-proposal-v1", "workflowAgentProposalV1"),
     // Runs survive a daemon restart (live steps re-attach; otherwise
     // stopped(interrupted)) and resume from a finished run's journal
     // (resume_from_run_id / POST …/{id}/resume).
@@ -960,6 +966,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // avatarEtag in /v2/users items, /v2/capabilities user and actingUser.
     // Stored in runtime/users/profiles-v1.json + avatars/ (never config.json).
     ("users-self-profile", "usersSelfProfile"),
+    ("chat-bubbles-v1", "chatBubbles"),
+    ("chat-bubble-colors-v1", "chatBubbleColors"),
     // Person identity (P2): GET /v2/identity/challenge + POST
     // /v2/identity/claim (Ed25519 over a one-use 30 s nonce; any
     // authenticated principal, own credential only; a known key auto-binds a
@@ -1141,6 +1149,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("project-badge-wide", "projectBadgeWide"),
     ("host-storage", "hostStorage"),
     ("storage-cleanup", "storageCleanup"),
+    ("archived-workspace-stats", "archivedWorkspaceStats"),
     // r236: browser_open (a page in the agent login pool) needs no owner
     // approval for an agent whose session runs with full access (native
     // sandbox danger-full-access + approval never, the desktop's 完全访问;
@@ -1213,6 +1222,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // {serviceTier} on a model whose model/list serviceTiers offer it.
     ("session-fast-mode", "sessionFastMode"),
     ("project-member-settings-v1", "projectMemberSettingsV1"),
+    ("project-member-scope-v1", "projectMemberScopeV1"),
     ("session-member-settings-history-v1", "sessionMemberSettingsHistoryV1"),
     // 2026-10-15: new agents default to the composer's auto mode
     // (workspace-write + on-request + network on) when the agent new-thread
@@ -1333,6 +1343,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // whether it now sits at the edge in the requested direction (e.g. the
     // bottom for `down`). The desktop sends it only when advertised.
     ("browser-scroll-outcome", "browserScrollOutcome"),
+    ("browser-action-batch-v1", "browserActionBatchV1"),
+    ("browser-action-batch-readback-v1", "browserActionBatchReadbackV1"),
     // 2026-10-16: Kimi Code membership plan. Quota reader `kimi_code_plan`
     // (quota-config `presetOptions`): GET <profile base URL>/usages on the
     // Kimi Code API (api.kimi.com / api.kimi.ai `/coding/v1`, Bearer key),
@@ -1434,6 +1446,10 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Claude runtime does not offer answer 400 unsupported_launch_option.
     // Profiles (Claude) list the offered modes as `claudeLaunchPermissionModes`.
     ("claude-launch-permission-mode", "claudeLaunchPermissionMode"),
+    // Owner agent creation resolves saved sandbox/approval defaults for every
+    // runtime. DSH and Antigravity accept explicit sandbox/approval overrides.
+    // Successful runtime-specific fallbacks are reported as permissionFallback.
+    ("runtime-create-permissions-v1", "runtimeCreatePermissionsV1"),
     // 2026-10-17: owner-only import of Claude Code skills into the host's
     // shared ~/.cutex/claude-skills (management/v2/claude_skills_import.rs).
     // GET /v2/claude/skills/import[?source=<abs dir>] -> {source,
@@ -1737,6 +1753,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
 
 pub fn capabilities_resource() -> Value {
     let mut value = capabilities_with_jobs(super::human_jobs::cached_capabilities());
+    value["fileTransfer"] = super::file_data::advertised_limits();
     if crate::asks::store::AskStore::open_default().is_ok_and(|store| store.short_id_lookup_ready()) {
         value["features"]["asksShortIdLookupV1"] = Value::Bool(true);
         if let Some(list) = value["featureList"].as_array_mut() {
@@ -1885,6 +1902,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workflow_agent_proposal_advertises_approval_details() {
+        let value = capabilities_with_optional_dsh(super::super::human_jobs::JobCapabilities::default(), false);
+        assert_eq!(value["features"]["workflowAgentProposalV1"], true);
+        assert!(value["featureList"].as_array().unwrap().iter().any(|feature| feature == "workflow-agent-proposal-v1"));
+    }
+
+    #[test]
     fn input_ledger_v1_is_last_and_only_while_the_switch_is_on() {
         let base = capabilities_with_optional_dsh(super::super::human_jobs::JobCapabilities::default(), true);
         let mut off = base.clone();
@@ -1912,6 +1936,20 @@ mod tests {
             assert_eq!(value["features"].get("dshRuntime"), installed.then_some(&Value::Bool(true)));
             assert!(value["featureList"].as_array().unwrap().iter().any(|feature| feature == "components"));
             assert_eq!(value["features"]["liveTextDeltas"], true);
+        }
+    }
+
+    #[test]
+    fn runtime_create_permissions_v1_matches_manifest_and_host_capabilities() {
+        let name = "runtime-create-permissions-v1";
+        assert!(crate::components::index::capabilities().contains(name));
+        for installed in [false, true] {
+            let snapshot = capabilities_with_optional_dsh(Default::default(), installed);
+            assert_eq!(snapshot["features"]["runtimeCreatePermissionsV1"], true);
+            assert_eq!(
+                snapshot["featureList"].as_array().unwrap().iter().filter(|flag| *flag == name).count(),
+                1,
+            );
         }
     }
 

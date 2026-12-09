@@ -72,7 +72,10 @@ pub enum HumanManagementProjectMutationKind {
     DetachMember {
         cutex_session_id: CutexSessionId,
     },
-    Archive,
+    Archive {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        archive_members: bool,
+    },
     Restore,
     Remove,
     /// Set (absolute path; canonicalized and required to be an existing
@@ -156,8 +159,35 @@ pub struct HumanManagementProjectMutationReceipt {
     pub membership: Option<CurrentProjectMembership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tombstone: Option<ProjectTombstone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_changes: Option<Vec<ProjectMemberLifecycleResult>>,
     pub audit_event: ProjectAuditEvent,
     pub committed_at: Rfc3339,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMemberLifecycleResult {
+    pub cutex_session_id: CutexSessionId,
+    pub action_id: AgentActionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_action_id: Option<AgentActionId>,
+    pub status: ProjectMemberLifecycleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectMemberLifecycleStatus {
+    Pending,
+    Archived,
+    Restored,
+    Skipped,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

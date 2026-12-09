@@ -15,6 +15,7 @@
 //! confirmed delete, also when a retire deleted an empty session
 //! (`viaRetire: true`, no `cutex/session/retired` then).
 
+use crate::platform::lock_accounting::checked_operation;
 use serde_json::{json, Value};
 
 use crate::management::control_plane::HumanManagementPrincipal;
@@ -138,7 +139,7 @@ fn delete_stopping_first(
         if std::time::Instant::now() >= deadline {
             return Err(stop_timeout("route", "the session was stopped but is still busy; nothing was deleted, retry shortly".into(), Some(&last)));
         }
-        std::thread::sleep(STOP_FIRST_POLL.min(settle));
+        checked_operation!(RetrySleep, std::thread::sleep(STOP_FIRST_POLL.min(settle)));
     }
 }
 
@@ -284,6 +285,9 @@ fn append_deleted_event(
     result: &Value,
     via_retire: bool,
 ) -> Result<(), UserInputExecutionError> {
+    if let Some(epoch) = session["createdAt"].as_str() {
+        super::file_data::session_deleted(cutex_session_id,epoch);
+    }
     append_cutex_event(
         event_repository,
         cutex_session_id,

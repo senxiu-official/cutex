@@ -309,6 +309,14 @@ class Control:
     fast: bool | None = None
     # Model / effort / fast mode go to the running child (live_settings); False = replace the child.
     live: bool = False
+    defer_coupled: bool = False
+
+
+@dataclass(frozen=True)
+class PendingModelEffort:
+    after_turn_id: str
+    prior_model: str
+    prior_effort: str | None
 
 
 @dataclass
@@ -360,6 +368,7 @@ class RuntimeOwner:
         self.resolved_models: dict[str, str] = {}
         self.resolved_model_display: dict[str, dict] = {}
         self.applied_effort: dict | None = None
+        self.pending_model_effort: PendingModelEffort | None = None
         self.effort_resolution_deadline: float | None = None
         self.effort_resolution_unreported = False
         self.native_connection_generation = 1
@@ -476,14 +485,16 @@ class RuntimeOwner:
         await self.mailbox.put(Control('model', future, model=model))
         await asyncio.shield(future)
 
-    async def set_model_effort(self, model: str, effort: str | None, fast: bool | None = None, *, live: bool = False) -> None:
+    async def set_model_effort(self, model: str, effort: str | None, fast: bool | None = None, *,
+                               live: bool = False, defer_coupled: bool = False) -> str | None:
         await asyncio.shield(self.ready)
         if not self.accepting or self.task.done():
             raise ProviderError('Runtime is offline; start it before changing effort')
         future = asyncio.get_running_loop().create_future()
         future.add_done_callback(self._observe)
-        await self.mailbox.put(Control('model_effort', future, model=model, effort=effort, fast=fast, live=live))
-        await asyncio.shield(future)
+        await self.mailbox.put(Control('model_effort', future, model=model, effort=effort, fast=fast,
+                                       live=live, defer_coupled=defer_coupled))
+        return await asyncio.shield(future)
 
     async def interrupt(self, turn_id: str) -> None:
         if self.task.done():
@@ -501,24 +512,55 @@ class RuntimeOwner:
         await asyncio.shield(self.task)
         return self.snapshot()
 
-    async def _apply_live(self, command: Control) -> None:
-        """Model / effort / fast mode (and the model's auto-compaction) on the running child, also while a
-        turn runs: Claude Code uses them from its next model request (live_settings)."""
-        engine, tid = self.engine, self.tid
-        current, effort = engine.store.thread(tid)['model'], engine.thread_effort(tid)
+    def _live_flags(self, current: str, model: str, effort: str | None, fast: bool | None):
         inherited = self.applied_effort
-        if (inherited is not None and inherited['requestedModel'] == command.model
-                and command.model == current and command.effort is None):
+        if (inherited is not None and inherited['requestedModel'] == model
+                and (model == current or self.pending_model_effort) and effort is None):
             settings: dict = {'effortLevel': inherited['effort']}
         else:
             inherited = None
-            settings = {'effortLevel': command.effort}
-        if command.fast is not None:
-            settings['fastMode'] = command.fast
-        compaction = getattr(engine, 'compaction', None)
-        env = compaction.switch_env(current, command.model) if compaction is not None else None
+            settings = {'effortLevel': effort}
+        if fast is not None:
+            settings['fastMode'] = fast
+        compaction = getattr(self.engine, 'compaction', None)
+        env = compaction.switch_env(current, model) if compaction is not None else None
         if env:
             settings['env'] = env
+        return settings, inherited
+
+    async def _apply_live(self, command: Control) -> None:
+        """Apply settings to the running child, possibly during a turn."""
+        engine, tid = self.engine, self.tid
+        current, effort = engine.store.thread(tid)['model'], engine.thread_effort(tid)
+        if self.pending_model_effort or (command.defer_coupled and self.active
+                and command.model != current and command.effort != effort):
+            # Save the selected values for resume and successive patches.
+            # The current SDK turn retains its own model and effort.
+            engine.save_model_effort(tid, command.model, command.effort, command.fast)
+            if self.pending_model_effort is None:
+                inherited = self.applied_effort
+                if effort is None and inherited and inherited['requestedModel'] == current:
+                    effort = inherited['effort']
+                self.pending_model_effort = PendingModelEffort(self.active.turn_id, current, effort)
+            if command.effort is not None:
+                self.effort_resolution_deadline = None
+                self.effort_resolution_unreported = False
+            if self.active or engine.store.turn(self.pending_model_effort.after_turn_id)['status'] == 'inProgress':
+                command.future.set_result('nextTurn')
+                await self.status(self.state)
+            else:
+                try:
+                    await self._apply_pending_model_effort()
+                except OutcomeUncertain as exc:
+                    try:
+                        await self._recover(exc)
+                    except BaseException:
+                        command.future.set_exception(exc)
+                        raise
+                command.future.set_result(None)
+                await self.status('waiting')
+            return
+        settings, inherited = self._live_flags(current, command.model, command.effort, command.fast)
         stage = 'set_model'
         try:
             async with asyncio.timeout(self.driver.control_timeout):
@@ -548,6 +590,34 @@ class RuntimeOwner:
         command.future.set_result(None)
         if not self.active:
             await self.status('waiting')
+
+    async def _apply_pending_model_effort(self) -> None:
+        pending = self.pending_model_effort
+        if pending is None:
+            return
+        engine, tid = self.engine, self.tid
+        model = engine.store.thread(tid)['model']
+        effort = engine.thread_effort(tid)
+        settings, inherited = self._live_flags(pending.prior_model, model, effort, engine.thread_fast(tid))
+        settings['model'] = model
+        try:
+            async with asyncio.timeout(self.driver.control_timeout):
+                await self.client._query._send_control_request({'subtype': 'apply_flag_settings', 'settings': settings})
+        except Exception:
+            raise OutcomeUncertain('Claude Code did not confirm the selected model and effort. '
+                                   'If automatic recovery fails, restart the Claude runtime.') from None
+        self.pending_model_effort = None
+        if pending.prior_model != model:
+            self.model_selection_id = str(uuid.uuid4())
+        self.applied_effort = inherited
+        if effort is not None:
+            self.effort_resolution_deadline = None
+            self.effort_resolution_unreported = False
+
+    async def model_effort_after_completion(self, turn_id: str) -> None:
+        pending = self.pending_model_effort
+        if pending and pending.after_turn_id == turn_id and self.accepting:
+            await self.mailbox.put(Control('apply_completed_model_effort', turn_id=turn_id))
 
     async def _read(self) -> None:
         """The only application reader for this client. No ResultMessage break."""
@@ -732,6 +802,16 @@ class RuntimeOwner:
         if terminal:
             if field(message, 'session_id') != self.session_id:
                 raise OutcomeUncertain('Terminal result omitted the bound native session ID.')
+            boundary_error = None
+            success = (not field(message, 'is_error') and field(message, 'subtype') == 'success'
+                       and field(message, 'terminal_reason') in (None, 'completed'))
+            if self.pending_model_effort and (success or active.interrupted):
+                # Send the pair as soon as the CLI proves this turn ended.
+                # The CLI can start an autonomous wake before acknowledging it.
+                try:
+                    await self._apply_pending_model_effort()
+                except OutcomeUncertain as exc:
+                    boundary_error = exc
             if checkpoint is not None:
                 from .queue_recovery import owner_stamp
                 checkpoint.empty_terminal_stamp = owner_stamp(self)
@@ -763,6 +843,8 @@ class RuntimeOwner:
                 else:
                     active.future.set_result(None)
             self._complete_interrupts()
+            if boundary_error is not None:
+                await self._recover(boundary_error)
         else:
             await active.callback(message)
 
@@ -791,6 +873,14 @@ class RuntimeOwner:
                 return True
             self.autonomous_until = None
             await self._publish_notification_hold()
+            pending = self.pending_model_effort
+            if pending and pending.after_turn_id != command.turn_id:
+                try:
+                    await self._apply_pending_model_effort()
+                except OutcomeUncertain as exc:
+                    command.future.set_exception(ProviderError(f'{exc} The input was not sent.'))
+                    await self._recover(exc)
+                    return True
             checkpoint = getattr(self.engine, 'checkpoints', {}).get(command.turn_id)
             if checkpoint is not None and checkpoint.pending_note is not None and not checkpoint.stable(self):
                 command.future.set_exception(ProviderError('Continuation checkpoint changed; no request was submitted.'))
@@ -876,7 +966,7 @@ class RuntimeOwner:
                                 raise ProviderError('Claude inherited effort configuration changed')
                             effort = args['effort']
                             previous = self.applied_effort
-                            if effort is not None or previous is not None:
+                            if not self.pending_model_effort and (effort is not None or previous is not None):
                                 await self.client._query._send_control_request({
                                     'subtype': 'apply_flag_settings', 'settings': {'effortLevel': effort}})
                             self.applied_effort = {
@@ -925,6 +1015,18 @@ class RuntimeOwner:
             except Exception as exc:
                 if not command.future.done():
                     command.future.set_exception(ProviderError(f'Metrics unavailable ({type(exc).__name__})'))
+            return True
+        if command.kind == 'apply_completed_model_effort':
+            pending = self.pending_model_effort
+            if pending and pending.after_turn_id == command.turn_id and not self.active and self.accepting:
+                # Error results may lead to a same-turn retry. The engine asks
+                # for this control only once that logical turn has finished.
+                try:
+                    await self._apply_pending_model_effort()
+                except OutcomeUncertain as exc:
+                    await self._recover(exc)
+                else:
+                    await self.status('waiting')
             return True
         if command.kind == 'model_effort' and command.live:
             if not self.accepting:
@@ -1113,6 +1215,8 @@ class RuntimeOwner:
         if self.process is None:
             raise OutcomeUncertain('Replacement child has no observable process; refusing an unleased writer.')
         self.lease.record_process(self.process.pid)
+        # Replacement launch already uses the saved selection.
+        self.pending_model_effort = None
         await self.restore_model_handshake()
         self.process_exit_confirmed = None
         self.native_connection_generation += 1

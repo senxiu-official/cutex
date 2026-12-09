@@ -33,6 +33,7 @@
 //! `GET /v2/runtime-packages/runs/{runId}`). A record left `running` by an
 //! earlier daemon process becomes `interrupted` the first time it is read.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -888,7 +889,7 @@ impl Coordinator {
     pub fn runs(&self) -> Vec<Run> {
         let active = self.active.lock().ok().and_then(|active| active.clone());
         let mut runs = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+        let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&self.dir)) else {
             return active.into_iter().collect();
         };
         let mut seen_active = false;
@@ -1460,7 +1461,7 @@ impl RunOps for DaemonOps {
     }
 
     fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
+        checked_operation!(RetrySleep, std::thread::sleep(duration));
     }
 
     fn record(&self, run: &Run) {

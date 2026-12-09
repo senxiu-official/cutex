@@ -1,6 +1,7 @@
 """One result turn may cross Stop without reopening the runtime inbox."""
 import asyncio
 import copy
+import pytest
 
 
 def answer(tid, mid='cutex-ask-event-result-1'):
@@ -19,22 +20,25 @@ async def stop(h, tid):
     return active
 
 
-async def test_stop_answer_starts_once_and_leaves_older_owner_and_external_inputs_held(h):
+@pytest.mark.parametrize('source_id', ['cutex-asks', 'cutex-delegations'])
+async def test_stop_answer_starts_once_and_leaves_older_owner_and_external_inputs_held(h, source_id):
     tid = await h.thread()
     stopped = await stop(h, tid)
     for mid, source in [('owner-old', 'user'), ('external-old', 'agent')]:
         h.store.enqueue(tid, mid, {'source': {'kind': source, 'id': 'old'},
                                   'eventType': 'message', 'text': 'Stay held.', 'metadata': {}}, 100)
-    first = await h.call('claude/input/submit', answer(tid))
+    params = answer(tid)
+    params['source']['id'] = source_id
+    first = await h.call('claude/input/submit', params)
     assert first['state'] == 'processing'
-    replay = await h.call('claude/input/submit', answer(tid))
+    replay = await h.call('claude/input/submit', params)
     assert replay['duplicate'] and replay['turnId'] == first['turnId']
     await h.drain()
     assert h.store.thread(tid)['halted'] == 1
     assert h.store.input_status(tid, 'owner-old')['state'] == 'queued'
     assert h.store.input_status(tid, 'external-old')['state'] == 'queued'
     assert h.store.input_status(tid, first['messageId'])['state'] == 'completed'
-    completed_replay = await h.call('claude/input/submit', answer(tid))
+    completed_replay = await h.call('claude/input/submit', params)
     assert completed_replay['duplicate']
     await h.drain()
     started = [m['params']['turn']['id'] for m in h.out if m.get('method') == 'turn/started']
@@ -89,7 +93,8 @@ async def test_stop_answer_does_not_bypass_active_turn_plan_mode_or_tool_pause(h
 async def test_stop_answer_rejects_other_sources_and_kinds_without_input_or_resume(h):
     tid = await h.thread()
     await stop(h, tid)
-    for change in [{'eventType': 'QUESTION'}, {'source': {'kind': 'agent', 'id': 'pretend'}},
+    for change in [{'eventType': 'QUESTION'}, {'source': {'kind': 'agent', 'id': 'cutex-delegations'}},
+                   {'source': {'kind': 'service', 'id': 'pretend'}},
                    {'source': {'kind': 'user', 'id': 'owner'}}, {'messageId': 'arbitrary'},
                    {'view': None}, {'metadata': {'asks': [], 'deliveryMode': 'after-turn'}}]:
         params = copy.deepcopy(answer(tid)); params.update(change)

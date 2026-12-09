@@ -9,6 +9,7 @@
 //! only for loopback) or a local absolute directory, and only the owner sets
 //! it (CLI `cutex upgrade config --source`, never the HTTP API).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -99,11 +100,11 @@ impl Source {
                     .context("host proxy setting")?
                     .build()
                     .new_agent();
-                let response = agent
+                let response = checked_operation!(Http, agent
                     .get(&url)
                     .header("User-Agent", concat!("cutex-upgrade/", env!("CARGO_PKG_VERSION")))
                     .header("Accept", "application/octet-stream")
-                    .call()
+                    .call())
                     .map_err(|error| match crate::config::proxy_outbound::proxy_error_message(&error) {
                         Some(message) => anyhow::anyhow!("cannot reach {url}: {message}"),
                         None => anyhow::Error::new(error).context(format!("cannot reach {url}")),

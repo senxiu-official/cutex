@@ -530,6 +530,11 @@ impl RequestIdempotencyRepository {
         reason: &str,
         body: Value,
     ) -> anyhow::Result<()> {
+        self.complete_with_notice(claim, status, reason, body, None)
+    }
+
+    pub(super) fn complete_with_notice(&self, claim: &RequestClaim, status: u16, reason: &str, body: Value,
+        notice: Option<&crate::agent_bus::operation_notices::Fact>) -> anyhow::Result<()> {
         if !claim.durable {
             return Ok(());
         }
@@ -571,7 +576,7 @@ impl RequestIdempotencyRepository {
         if !settle_browser_claim(claim) {
             return Ok(());
         }
-        self.update_claim(claim, |connection| {
+        let update = |connection: &Connection| -> anyhow::Result<usize> {
             Ok(connection.execute(
                 "UPDATE requests SET state = ?5, updated_at = ?6, response_status = ?7,
                         response_reason = ?8, response_body = ?9, response_sha256 = ?10
@@ -590,11 +595,31 @@ impl RequestIdempotencyRepository {
                     sha
                 ],
             )?)
-        })
+        };
+        if let Some(notice) = notice {
+            self.with_connection(|connection| {
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                anyhow::ensure!(update(&tx)? == 1, "idempotency claim no longer exists or its ownership changed");
+                crate::agent_bus::operation_notices::append(&tx, notice)?;
+                tx.commit()?;
+                Ok(())
+            })
+        } else {
+            self.update_claim(claim, update)
+        }
     }
 
     pub fn mark_outcome_unknown(&self, claim: &RequestClaim) -> anyhow::Result<()> {
         self.mark_unknown_with_metadata(claim, None)
+    }
+
+    pub(super) fn record_operation_notice(&self, fact: &crate::agent_bus::operation_notices::Fact) -> anyhow::Result<()> {
+        self.with_connection(|connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            crate::agent_bus::operation_notices::append(&tx, fact)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Diagnostic metadata is not a replayable response. The state, CAS,

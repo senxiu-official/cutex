@@ -8,6 +8,7 @@
 //! to a direct tool call. Steps are admitted only while the script call
 //! that started them is running. Variables live in the kernel process; an
 //! idle kernel is reclaimed (pages and leases are not touched).
+use crate::platform::lock_accounting::checked_operation;
 use super::{auth, model::*};
 use crate::{
     http::server::SimpleHttpRequest,
@@ -182,7 +183,7 @@ fn spawn(node: &Path, epoch: u64) -> anyhow::Result<Kernel> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn()?;
+    let mut child = checked_operation!(ProcessStart, command.spawn())?;
     let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("kernel stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("kernel stdout"))?;
     let (sender, lines) = mpsc::channel();
@@ -203,7 +204,7 @@ fn spawn(node: &Path, epoch: u64) -> anyhow::Result<Kernel> {
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         let left = deadline.checked_duration_since(Instant::now()).ok_or_else(|| anyhow::anyhow!("kernel start timeout"))?;
-        let line = kernel.lines.recv_timeout(left)?;
+        let line = checked_operation!(ThreadWait, kernel.lines.recv_timeout(left))?;
         if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["t"] == "ready") { return Ok(kernel); }
     }
 }
@@ -446,7 +447,7 @@ pub fn run(session: &str, request: &str, title: &str, code: &str, send: &mut dyn
         writeln!(guard.stdin, "{started}").and_then(|_| guard.stdin.flush()).map_err(|_| "kernel_lost")?;
         loop {
             let left = deadline.checked_duration_since(Instant::now()).ok_or("script_timeout")?;
-            let line = match guard.lines.recv_timeout(left) {
+            let line = match checked_operation!(ThreadWait, guard.lines.recv_timeout(left)) {
                 Ok(line) => line,
                 Err(mpsc::RecvTimeoutError::Timeout) => return Err("script_timeout"),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("kernel_lost"),

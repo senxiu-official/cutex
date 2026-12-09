@@ -1,5 +1,6 @@
 //! Owner-only host storage inventory. Walks inspect metadata, never file contents.
 //! Directory results are persisted; GET only reads the cache and stats named files.
+use crate::platform::lock_accounting::checked_operation;
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use anyhow::Context;
 use rusqlite::{params, Connection};
@@ -753,7 +754,7 @@ fn walk(
         }
         let store = classify(&rel);
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() && !link(&meta) => match fs::read_dir(&path) {
+            Ok(meta) if meta.is_dir() && !link(&meta) => match checked_operation!(DirectoryScan, fs::read_dir(&path)) {
                 Ok(entries) => {
                     for entry in entries {
                         match entry {
@@ -790,7 +791,7 @@ fn walk(
         visited += 1;
         if visited % 2000 == 0 {
             progress.lock().unwrap().visited = visited;
-            std::thread::sleep(Duration::from_millis(1));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(1)));
         }
     }
     for store in STORES {
@@ -1044,6 +1045,24 @@ pub fn overview(
         "walk":{"state":if guard.running {"running"} else {"idle"},"startedAt":guard.started,"finishedAt":finished,"durationMs":guard.duration_ms,"nextAutoAt":Value::Null,"progress":if guard.running {json!({"entries":guard.visited})} else {Value::Null},"stale":stale,"error":guard.error},
         "groups":groups.into_iter().map(|(id,bytes)| json!({"id":id,"labelKey":format!("storage.group.{id}"),"label":label(id),"bytes":bytes})).collect::<Vec<_>>(),"stores":stores}),
     )
+}
+
+pub(super) fn overlapping_workspace_buckets(home: &Path, root: &Path) -> Vec<&'static str> {
+    use super::archived_workspace::path_within;
+    let beneath_home = path_within(root, home);
+    let relative = beneath_home.then(|| {
+        let offset = home.components().count();
+        root.components().skip(offset).map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>().join("/")
+    });
+    let parent = relative.as_deref().map(classify).map(|store| store.id);
+    STORES.iter().filter(|store| {
+        if store.id == "other" {
+            return parent == Some("other") || path_within(home, root);
+        }
+        let path = home.join(store.path);
+        path_within(root, &path) || path_within(&path, root) || parent == Some(store.id)
+    }).map(|store| store.id).collect()
 }
 
 pub fn is_path(path: &str) -> bool {

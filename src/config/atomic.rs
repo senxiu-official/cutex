@@ -235,7 +235,7 @@ pub(crate) fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::File::open(parent)?.sync_all()?;
     }
@@ -243,7 +243,7 @@ fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir_after_atomic_replace(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir_after_atomic_replace(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 

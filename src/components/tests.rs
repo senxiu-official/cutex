@@ -882,7 +882,7 @@ fn the_registry_lists_job_service_from_its_component_json() {
     );
 }
 
-fn index_tool(layout: &Layout, source: &Path, key: &TestKey, version: &str) -> Value {
+fn index_tool_document(source: &Path, key: &TestKey, version: &str) -> Value {
     let archive = tar_gz(&[Item::File {
         path: "tool",
         data: b"independent-tool",
@@ -897,10 +897,14 @@ fn index_tool(layout: &Layout, source: &Path, key: &TestKey, version: &str) -> V
         key.sign(&archive, true, "component fixture"),
     )
     .unwrap();
-    let doc = json!({"schema":"cutex/components-index/v1","channel":"public-stable","sequence":1,"publishedAt":"2026-10-29T00:00:00Z",
+    json!({"schema":"cutex/components-index/v1","channel":"public-stable","sequence":1,"publishedAt":"2026-10-29T00:00:00Z",
         "components":[{"name":FAKE,"recommended":version,"releases":[{"version":version,"payload":"bundled-v1","compatible":{"allCapabilities":[]},
         "assetTag":tag,"platforms":{platform_key():{"name":name,"sha256":manifest::sha256_hex(&archive),"size":archive.len(),"signatureName":format!("{name}.minisig")}},
-        "yanked":false,"yankReason":null,"externalRuntime":null,"externalRuntimeSha256":null}]}]});
+        "yanked":false,"yankReason":null,"externalRuntime":null,"externalRuntimeSha256":null}]}]})
+}
+
+fn index_tool(layout: &Layout, source: &Path, key: &TestKey, version: &str) -> Value {
+    let doc = index_tool_document(source, key, version);
     index::Policy {
         policy: "componentIndex".into(),
         source: Some(source.display().to_string()),
@@ -921,6 +925,59 @@ fn accept_index(layout: &Layout, key: &TestKey, doc: &Value) {
         &key.sign(&bytes, true, "index fixture"),
     )
     .unwrap();
+}
+
+#[test]
+fn private_kit_default_install_uses_only_a_verified_component_offer() {
+    use crate::upgrade::{integrity, layout::FACADE_EXE, stage::MANIFEST_FILE};
+
+    register();
+    let key = TestKey::new(97);
+    let keys = [key.public()];
+    let release = "r321";
+    let layout = installed_layout(release, 50);
+    let source = temp("private-kit-component");
+    let dir = layout.release_dir(release);
+    let manifest_path = dir.join(MANIFEST_FILE);
+    std::fs::write(dir.join(FACADE_EXE), b"matching facade").unwrap();
+    let files = integrity::file_hashes(&layout, release).unwrap();
+    let bytes = serde_json::to_vec(&json!({
+        "schema": "cutex/private-kit-release-manifest/v1",
+        "release": release,
+        "files": files
+    })).unwrap();
+    std::fs::write(&manifest_path, &bytes).unwrap();
+    integrity::record(&layout, release, integrity::SOURCE_SERVICE_INSTALL,
+        files.clone(), Some(&bytes), None).unwrap();
+
+    assert!(release_manifest(&layout, &keys).unwrap().is_none());
+    assert!(fetch_release_manifest(&layout, &keys).unwrap().is_none());
+    let install_default = || install(
+        Some(&layout), &keys, FAKE, &InstallRequest::default(), &FakeExec::default(), Lock::Acquire,
+    );
+    assert_eq!(code(&install_default().unwrap_err()), "component_offer_changed");
+    index_tool(&layout, &source, &key, "r3");
+    let result = install_default().unwrap();
+    assert_eq!(result["component"]["selected"], "r3");
+    assert_eq!(result["component"]["selectionSource"]["kind"], "componentIndex");
+
+    // A kit-carried older receipt may not have selectionSource.
+    let installed_dir = version_dir(&layout, FAKE, "r3");
+    let mut receipt = read_receipt(&installed_dir).unwrap();
+    receipt.selection_source = None;
+    std::fs::write(installed_dir.join(RECEIPT_FILE), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let mut newer = index_tool_document(&source, &key, "r4");
+    newer["sequence"] = json!(2);
+    accept_index(&layout, &key, &newer);
+    assert_eq!(code(&install_default().unwrap_err()), "component_version_required");
+    assert_eq!(installed(&layout, FAKE).unwrap().selected, "r3");
+
+    std::fs::write(dir.join(FACADE_EXE), b"changed").unwrap();
+    assert_eq!(code(&install_default().unwrap_err()), "release_unverified");
+    std::fs::write(dir.join(FACADE_EXE), b"matching facade").unwrap();
+    integrity::record(&layout, release, integrity::SOURCE_STAGE, files, Some(&bytes), None).unwrap();
+    assert_eq!(code(&release_manifest(&layout, &keys).unwrap_err()), "release_unverified");
+    cleanup([layout.base.clone(), source]);
 }
 
 #[test]

@@ -22,8 +22,13 @@ pub struct ExportedSchema {
 
 pub const SCHEMAS: &[ExportedSchema] = &[
     ExportedSchema {
+        name: "member-scopes", title: "Project member scopes",
+        routes: &["GET /v2/agent-management/member-scopes", "POST /v2/agent-management/member-scopes"],
+        text: include_str!("schema/export/member-scopes.json"),
+    },
+    ExportedSchema {
         name: "personal-assistant-project-creation", title: "Personal Assistant project creation",
-        routes: &["GET|PATCH /v2/personal-assistants/{id}", "GET /v2/approvals",
+        routes: &["GET|PATCH /v2/personal-assistants/{id}", "POST /v2/personal-assistants", "GET /v2/approvals",
             "POST /v2/approvals/{id}/approve", "POST /v2/approvals/{id}/deny",
             "pa_project_manage createProject", "pa_project_action_status"],
         text: include_str!("schema/export/personal-assistant-project-creation.json"),
@@ -146,6 +151,12 @@ pub const SCHEMAS: &[ExportedSchema] = &[
         name: "profile-relay-runtimes", title: "Profile provider interface addresses",
         routes: &["GET /v2/profiles", "GET|PATCH /v2/profiles/{profile}", "POST /v2/profiles", "GET /v2/profile-presets", "GET /v2/capabilities profile-relay-runtimes"],
         text: include_str!("schema/export/profile-relay-runtimes.json"),
+    },
+    ExportedSchema {
+        name: "archived-workspace-stats", title: "Archived workspace statistics",
+        routes: &["GET /v2/storage/archived-workspaces", "GET /v2/storage/archived-workspaces/{projectId}",
+            "POST /v2/storage/archived-workspaces/{projectId}/scan", "DELETE /v2/storage/archived-workspaces/{projectId}/scan/{scanId}"],
+        text: include_str!("schema/export/archived-workspace-stats.json"),
     },
     ExportedSchema {
         name: "storage-cleanup", title: "Owner desktop storage cleanup",
@@ -584,7 +595,7 @@ mod tests {
         assert!(!validator("sessions", "newAgentMemoryInjection").unwrap().is_valid(&json!({"memoryInjection":null})));
         use sha2::{Digest,Sha256};
         for (name,expected) in [
-            ("sessions","130e6d55f96513cc2b51d9b85df17c82a25d8df771bf09913ecc808e7ba6b155".to_string()),
+            ("sessions","bc74ea26b97a8d35c2d994ed7cc164b85325e7e190832d8e55b909132cdfc2c4".to_string()),
             ("events","8896b6e8967e149d6445abe47a5af4f3b52435993660e10c877e7a27261abe45".to_string()),
         ] {
             let text=SCHEMAS.iter().find(|s|s.name==name).unwrap().text;

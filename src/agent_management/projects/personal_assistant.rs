@@ -62,10 +62,15 @@ pub(super) enum CommitContext<'a> {
         proposal: &'a pa::creation::Proposal,
         director: &'a ManagedAgentRecord,
         plan: &'a pa::creation::CreationPlan,
+        workspace: &'a str,
     },
 }
 
 impl CommitContext<'_> {
+    pub(super) fn prepared_workspace(&self, root: &str) -> bool {
+        matches!(self, Self::ApprovedCreation { workspace, .. } if *workspace == root)
+    }
+
     pub(super) fn actor(&self) -> Value {
         match self {
             Self::Scoped { grant, .. } => json!({
@@ -320,7 +325,10 @@ impl AgentManagementProvider {
                 return Ok(json!(prior.receipt));
             }
             return authorize(&snapshot, &mut || {
-                Ok(json!(self.execute_operator_action_locked(&request, false)?))
+                Ok(json!(self.execute_operator_action_locked(&request,
+                    crate::agent_bus::operation_notices::Actor::PersonalAssistant {
+                        session: plan.caller_session_id.as_str().into(),
+                    })?))
             });
         }
         let request = plan.rotation_request()
@@ -391,6 +399,16 @@ impl AgentManagementProvider {
     ) -> Result<Value> {
         let key = pa::receipt_key_for(proposal.assistant_id(), proposal.session_id(), &proposal.request.action_id);
         let digest = pa::request_digest(&proposal.request)?;
+        if let Some(reply) = prior(self.store().snapshot_shared()?.as_ref(), &key, &digest)? {
+            return Ok(reply);
+        }
+        let workspace = match proposal.prepare_workspace_publication(store) {
+            Ok(workspace) => workspace,
+            Err(error) => return match prior(self.store().snapshot_shared()?.as_ref(), &key, &digest)? {
+                Some(reply) => Ok(reply),
+                None => Err(error),
+            },
+        };
         let _execution = super::super::provider::provider_execution_lock().lock()
             .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
         let _mutation = self.store().lock_mutations()?;
@@ -398,7 +416,7 @@ impl AgentManagementProvider {
         if let Some(reply) = prior(&snapshot, &key, &digest)? {
             return Ok(reply);
         }
-        proposal.with_current_approval(store, &snapshot, director_id, |assistant, plan, directory| {
+        proposal.with_current_approval(store, &snapshot, director_id, &workspace, |assistant, plan, directory| {
             if proposal.decision.as_ref().is_some_and(|value| value.decided_by.by == "owner-setting") {
                 crate::personal_assistants::require(pa::creation::can_auto_confirm(assistant, &plan.director)?,
                     "project_creation_approval_changed")?;
@@ -417,7 +435,7 @@ impl AgentManagementProvider {
                     create_workspace_root: false,
                 },
             };
-            let context = CommitContext::ApprovedCreation { key:&key, digest:&digest, proposal, director:&director, plan };
+            let context = CommitContext::ApprovedCreation { key:&key, digest:&digest, proposal, director:&director, plan, workspace: directory.path() };
             self.execute_project_mutation_as_locked(&action, Some(&context))?;
             let committed = self.store().snapshot_shared()?;
             prior(&committed, &key, &digest)?
@@ -559,7 +577,7 @@ impl AgentManagementProvider {
                             create_workspace_root: false,
                         }
                     }
-                    pa::Operation::Archive => HumanManagementProjectMutationKind::Archive,
+                    pa::Operation::Archive => HumanManagementProjectMutationKind::Archive { archive_members: false },
                     pa::Operation::Restore => HumanManagementProjectMutationKind::Restore,
                     pa::Operation::AddMember { cutex_session_id } => {
                         self.require_not_reversibly_archived(cutex_session_id)?;

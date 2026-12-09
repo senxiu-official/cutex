@@ -1,6 +1,7 @@
 # Optional DeepSeek Harness adapter
 
-The signed adapter archive uses cutex's `external-runtime-root-v1` interface and a separately installed upstream CLI. The detailed guide is maintained in this
+This source-only layout requires the cutex 0.2.1 `external-runtime-root-v1` interface.
+The bundled-r2 installer cannot use it. The detailed guide is maintained in this
 repository, outside the immutable adapter archive; componentGuideUrl links here.
 
 ## What ships

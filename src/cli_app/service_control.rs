@@ -1,4 +1,5 @@
 //! Explicit Human service operations. Never invoked by runtime discovery.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use std::process::Command;
 
@@ -40,7 +41,7 @@ fn keep_bus_children_before_stop(unit: &str) -> anyhow::Result<()> {
         return Ok(());
     };
     if cutex::upgrade::service::keep_bus_children(&dir, unit)? {
-        let status = Command::new("systemctl").args(["--user", "daemon-reload"]).status().context("Cannot run systemctl --user")?;
+        let status = checked_operation!(ProcessStart, Command::new("systemctl").args(["--user", "daemon-reload"]).status()).context("Cannot run systemctl --user")?;
         ensure!(status.success(), "systemctl --user daemon-reload failed after patching {unit}");
     }
     Ok(())
@@ -70,7 +71,7 @@ fn run_inner(service: Service, action: Action) -> anyhow::Result<String> {
         if action == Action::Status {
             command.args(["--property=LoadState,ActiveState,SubState,MainPID", "--no-pager"]);
         }
-        let output = command.output().context("Cannot run systemctl --user")?;
+        let output = checked_operation!(ProcessStart, command.output()).context("Cannot run systemctl --user")?;
         ensure!(output.status.success(), "{}: {}", service.name(), String::from_utf8_lossy(&output.stderr));
         if action != Action::Status { return run_inner(service, Action::Status); }
         Ok(format!("{}\n{}", service.name(), String::from_utf8_lossy(&output.stdout).trim()))

@@ -1,6 +1,7 @@
 //! Explicitly pinned, bounded HTTP transport. No redirects or proxy environment.
 use super::{
     policy::Settings,
+    relay_auth,
     store::{Peer, Store},
     Error, Result,
 };
@@ -67,6 +68,22 @@ pub fn addresses(raw: &str) -> Result<(url::Url, Vec<SocketAddr>)> {
     addresses_until(raw, Instant::now() + Duration::from_secs(Settings::default().connect_timeout_secs.into()))
 }
 
+pub(super) fn validate_relay_url(raw: &str) -> Result<()> {
+    let url = url::Url::parse(raw).map_err(|_| Error::new("peer_url_insecure", 400))?;
+    // A relay grant is for a literal loopback address with a port. It cannot
+    // authorize a callback name that resolves to loopback later.
+    if !matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        && !matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+    {
+        return Err(Error::new("peer_url_insecure", 400));
+    }
+    if !url.port().is_some_and(|port| port != 0) {
+        return Err(Error::new("peer_url_insecure", 400));
+    }
+    addresses(raw)?;
+    Ok(())
+}
+
 fn addresses_until(raw: &str, deadline: Instant) -> Result<(url::Url, Vec<SocketAddr>)> {
     let u = url::Url::parse(raw).map_err(|_| Error::new("peer_url_insecure", 400))?;
     if u.scheme() != "http"
@@ -87,8 +104,9 @@ fn addresses_until(raw: &str, deadline: Instant) -> Result<(url::Url, Vec<Socket
     {
         url::Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
         url::Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
-        url::Host::Domain(host) => resolver::resolve(host, port, deadline)
-            .map_err(|_| Error::new("peer_unreachable", 503))?,
+        url::Host::Domain(host) => crate::platform::lock_accounting::checked_operation!(
+            Http, resolver::resolve(host, port, deadline)
+        ).map_err(|_| Error::new("peer_unreachable", 503))?,
     };
     if addrs.is_empty() || addrs.iter().any(|a| !permitted(a.ip())) {
         return Err(Error::new("peer_url_insecure", 400));
@@ -130,12 +148,33 @@ fn request_resolved(
     allow_loopback: bool,
 ) -> Result<Value> {
     validate_callback_addresses(&addrs, allow_loopback)?;
-    if !path.starts_with("/peer/v1/")
-        || path.chars().any(|c| c.is_control() || c.is_whitespace())
-        || !matches!(method, "GET" | "POST" | "PUT" | "DELETE")
-    {
+    let bytes = exchange(&url, &addrs, method, path, token, body, settings, MAX_RESPONSE)?;
+    decode_response(&bytes).map_err(|error| request_error(method, path, error))
+}
+
+pub(super) fn valid_rpc(method: &str, path: &str) -> bool {
+    path.starts_with("/peer/v1/")
+        && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+        && matches!(method, "GET" | "POST" | "PUT" | "DELETE")
+}
+
+const MAX_RESPONSE: usize = 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+fn exchange(
+    url: &url::Url,
+    addrs: &[SocketAddr],
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+    settings: &Settings,
+    response_limit: usize,
+) -> Result<Vec<u8>> {
+    if !valid_rpc(method, path) {
         return Err(Error::new("invalid_request", 400));
     }
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::Http);
     let connect_timeout = Duration::from_secs(settings.connect_timeout_secs.into());
     let read_timeout = Duration::from_secs(settings.read_timeout_secs.into());
     let deadline = Instant::now() + connect_timeout;
@@ -174,8 +213,47 @@ fn request_resolved(
         Ok(())
     };
     send().map_err(|_| Error::new("peer_unreachable", 503))?;
-    let bytes = read_response(&mut stream, read_timeout)?;
-    decode_response(&bytes).map_err(|error| request_error(method, path, error))
+    read_response(&mut stream, read_timeout, response_limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_exchange(
+    url: &url::Url,
+    addrs: &[SocketAddr],
+    peer: &Peer,
+    secret: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    settings: &Settings,
+) -> Result<Vec<u8>> {
+    let result = (|| {
+        if !valid_rpc(method, path) || addrs.iter().any(|address| !address.ip().is_loopback()) {
+            return Err(Error::new("invalid_request", 400));
+        }
+        let auth = relay_auth::Outbound::new(peer, secret)?;
+        let mut challenge_settings = settings.clone();
+        challenge_settings.connect_timeout_secs = settings.connect_timeout_secs.min(2);
+        challenge_settings.read_timeout_secs = settings.read_timeout_secs.min(2);
+        let challenge = auth.challenge()?;
+        let reply = exchange(
+            url, addrs, "POST", relay_auth::CHALLENGE_PATH, None, Some(&challenge),
+            &challenge_settings, 4096,
+        )?;
+        let (request, response_key) = auth.request(decode_response(&reply)?, method, path, body)?;
+        let reply = exchange(
+            url, addrs, "POST", relay_auth::REQUEST_PATH, None, Some(&request),
+            settings, MAX_RESPONSE * 2,
+        )?;
+        let (status, value) = response_key.open(decode_response(&reply)?)?;
+        let mut bytes = format!("HTTP/1.1 {status}\r\n\r\n").into_bytes();
+        serde_json::to_writer(&mut bytes, &value)?;
+        if bytes.len() > MAX_RESPONSE {
+            return Err(Error::new("peer_response_too_large", 502));
+        }
+        Ok(bytes)
+    })();
+    result.map_err(|_: Error| Error::new("peer_unreachable", 503))
 }
 
 // A remote schema rejection describes this mutation, not the peer's negotiated
@@ -213,7 +291,7 @@ pub fn validate_callback_addresses(addrs: &[SocketAddr], allow_loopback: bool) -
     Ok(())
 }
 
-fn read_response(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>> {
+fn read_response(stream: &mut TcpStream, timeout: Duration, response_limit: usize) -> Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
@@ -232,7 +310,7 @@ fn read_response(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>> {
         if count == 0 {
             return Ok(bytes);
         }
-        if bytes.len() + count > 1024 * 1024 {
+        if bytes.len() + count > response_limit {
             return Err(Error::new("peer_response_too_large", 502));
         }
         bytes.extend_from_slice(&buffer[..count]);
@@ -262,7 +340,9 @@ fn decode_response(bytes: &[u8]) -> Result<Value> {
     // or claims a non-retryable / protocol error. The remote retryable bit never
     // controls our retry policy.
     if status >= 500 {
-        return Err(Error::new("peer_unreachable", status));
+        let mut error = Error::new("peer_unreachable", status);
+        error.details["remoteStatus"] = serde_json::Value::from(status);
+        return Err(error);
     }
     if (300..400).contains(&status) {
         return Err(Error::new("peer_protocol_error", 502));
@@ -384,8 +464,14 @@ fn call_with_lookup(
         }
     }
     let settings = store.snapshot()?.settings;
+    let relay_port = peer.relay_url.as_deref()
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .and_then(|url| url.port());
     let mut urls: Vec<_> = peer.urls.iter().collect();
-    if let Some(preferred) = &peer.last_successful_url {
+    if let Some(relay) = &peer.relay_url {
+        urls.retain(|url| *url != relay);
+        urls.insert(0, relay);
+    } else if let Some(preferred) = &peer.last_successful_url {
         if let Some(index) = urls.iter().position(|url| *url == preferred) {
             let url = urls.remove(index);
             urls.insert(0, url);
@@ -394,12 +480,27 @@ fn call_with_lookup(
     let dns_share = Duration::from_secs(settings.connect_timeout_secs.into()) / urls.len().max(1) as u32;
     let mut result = Err(Error::new("peer_unreachable", 503));
     for url in urls {
-        let resolved = lookup(url, Instant::now() + dns_share);
+        let is_relay = peer.relay_url.as_ref() == Some(url);
+        let resolved = if is_relay {
+            validate_relay_url(url).and_then(|()| lookup(url, Instant::now() + dns_share))
+        } else {
+            lookup(url, Instant::now() + dns_share)
+        };
         let _serial = gate.lock().unwrap_or_else(|poison| poison.into_inner());
         // Resolve outside all store locks, then read current credentials and
         // pin exactly those addresses through policy checking and connect.
         result = match resolved {
-            Ok((url, addresses)) => {
+            Ok((resolved_url, mut addresses)) => {
+                if !is_relay {
+                    // A differently spelled fallback must not send a bearer
+                    // to the same local listener as the protected relay.
+                    addresses.retain(|address| {
+                        !address.ip().is_loopback() || relay_port != Some(address.port())
+                    });
+                    if addresses.is_empty() {
+                        continue;
+                    }
+                }
                 let secret = store.secret(&peer.peer_id)?;
                 let wire;
                 let body = if crate::mention_grants::peer_envelope::applies(path) {
@@ -411,16 +512,36 @@ fn call_with_lookup(
                     wire = crate::mention_grants::peer_envelope::send(method,path,peer,&secret,body.ok_or_else(||Error::new("invalidIntent",400))?)?;
                     Some(&wire)
                 } else {body};
-                request_resolved(url, addresses, method, path, Some(&secret), body, &settings, peer.allow_loopback)
+                if is_relay {
+                    if body.map(serde_json::to_vec).transpose()?.is_some_and(|bytes| {
+                        bytes.len() > super::routes::MAX_REQUEST_BODY
+                    }) {
+                        continue;
+                    }
+                    let Some(attempt) = relay_auth::RelayAttempt::start(store, peer, url) else {
+                        continue;
+                    };
+                    let response = relay_exchange(
+                        &resolved_url, &addresses, peer, &secret, method, path, body, &settings,
+                    );
+                    attempt.finish(response.is_ok());
+                    response.and_then(|bytes| {
+                        decode_response(&bytes).map_err(|error| request_error(method, path, error))
+                    })
+                } else {
+                    request_resolved(
+                        resolved_url, addresses, method, path, Some(&secret), body, &settings, peer.allow_loopback,
+                    )
+                }
             }
             Err(error) => Err(error),
         };
         match &result {
             Ok(_) => {
-                if peer.last_successful_url.as_ref() != Some(url) {
+                if peer.relay_url.is_none() && peer.last_successful_url.as_ref() != Some(url) {
                     store.with(|state| {
                         if let Some(current) = state.peers.get_mut(&peer.peer_id) {
-                            if current.urls.contains(url) {
+                            if current.relay_url.is_none() && current.urls.contains(url) {
                                 current.last_successful_url = Some(url.clone());
                             }
                         }
@@ -616,6 +737,8 @@ mod tests {
         .unwrap_err();
         assert!(failed.is_transport());
         assert!(failed.retryable);
+        assert_eq!(failed.details["remoteStatus"], 503);
+        assert!(decode_response(b"").unwrap_err().details.get("remoteStatus").is_none());
         assert!(
             !decode_response(&http_response(404, "gone"))
                 .unwrap_err()
@@ -644,7 +767,7 @@ mod tests {
         });
         let mut stream = TcpStream::connect(address).unwrap();
         let start = Instant::now();
-        let result = read_response(&mut stream, Duration::from_millis(80));
+        let result = read_response(&mut stream, Duration::from_millis(80), MAX_RESPONSE);
         done.send(()).unwrap();
         server.join().unwrap();
         assert_eq!(result.unwrap_err().code, "peer_unreachable");

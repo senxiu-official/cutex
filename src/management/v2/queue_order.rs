@@ -1,5 +1,6 @@
 //! Atomic shared admission reordering and immediate owner delivery.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -64,7 +65,7 @@ pub(super) fn dispatch(
     loop {
         // Leave the lane free for native events and queue changes. The next
         // attempt checks the original item and revision before calling native.
-        std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        checked_operation!(RetrySleep, std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now()))));
         if Instant::now() >= deadline {
             return result;
         }

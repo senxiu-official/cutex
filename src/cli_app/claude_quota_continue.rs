@@ -2,6 +2,7 @@
 //! (`cutex::management::v2::quota_continue`, capability
 //! `claude-quota-auto-continue`): observes Claude turn ends, finds when the
 //! exhausted limit resets, and sends the due continuations.
+use cutex::platform::lock_accounting::checked_operation;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -288,7 +289,7 @@ pub(super) fn spawn_worker() -> anyhow::Result<()> {
             .map(|until| until.min(MAX_SLEEP))
             .unwrap_or(MAX_SLEEP)
             .max(Duration::from_millis(200));
-        std::thread::sleep(sleep);
+        checked_operation!(RetrySleep, std::thread::sleep(sleep));
     })?;
     Ok(())
 }

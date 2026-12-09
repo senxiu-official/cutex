@@ -7,6 +7,7 @@ acknowledgement; recovery never retries a claimed or uncertain request.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -132,6 +133,8 @@ class ExternalInputService:
             self.store.db.execute('CREATE INDEX IF NOT EXISTS external_notes_turn ON notes(thread_id,turn_id,message_id)')
         self._maintenance_at = time.monotonic()
         self._recovery_cache = OrderedDict()
+        self._receipt_recovery_lock = asyncio.Lock()
+        self._deferred_receipt_task: asyncio.Task | None = None
         self.store.db.execute('''CREATE TABLE IF NOT EXISTS external_input_recovery(
             thread_id TEXT NOT NULL, message_id TEXT NOT NULL, native_session_id TEXT NOT NULL,
             request_id TEXT NOT NULL, output_uuid TEXT NOT NULL, turn_id TEXT NOT NULL,
@@ -210,7 +213,8 @@ class ExternalInputService:
                 'externalInputControlVersion': 1,
                 **self._image_capability(),
                 **({'ownerInputCarries': 1, 'ownerCarryReturn': 1, 'ownerInputBatch': 1,
-                    'externalInputOrderedBatch': 1, 'externalInputTurnNotice': 1} if self.settings.backend == 'subscription' else {})}
+                    'externalInputOrderedBatch': 1, 'externalInputTurnNotice': 1,
+                    'externalInputDeferredRecovery': 1} if self.settings.backend == 'subscription' else {})}
 
     def _image_binding(self):
         if self.enabled and self.settings.backend == 'subscription':
@@ -288,7 +292,7 @@ class ExternalInputService:
                     return {**dict(note), 'state': turn[0]}
         return note
 
-    def _status(self, tid: str, mid: str, digest: str, *, recover: bool = False) -> dict:
+    def _status(self, tid: str, mid: str, digest: str) -> dict:
         result = {'messageId': mid, 'semanticSha256': digest, 'deliveryState': 'unknown', 'receipt': None,
                   'processing': {'state': 'none', 'attemptId': None, 'reason': None}}
         row = self._row(tid, mid)
@@ -313,9 +317,6 @@ class ExternalInputService:
             # proves that the selected model context contains this input.
             result['processing'] = {'state': 'held', 'attemptId': row['attempt_id'], 'reason': 'context_missing'}
             return result
-        if recover and row['receipt'] is None and inbox['state'] in {'failed', 'interrupted', 'uncertain', 'completed', 'injected'}:
-            self._recover_receipts(tid, mid)
-            row = self._row(tid, mid)
         result['receipt'] = json.loads(row['receipt']) if row['receipt'] else None
         result['deliveryState'] = 'context_persisted' if row['receipt'] else 'pending'
         if inbox['passive']:
@@ -354,6 +355,38 @@ class ExternalInputService:
             processing, reason = 'held', 'interrupted'
         result['processing'] = {'state': processing, 'attemptId': attempt, 'reason': reason}
         return result
+
+    def _can_recover_status(self, tid: str, mid: str, status: dict) -> bool:
+        if status['deliveryState'] != 'pending' or status['processing']['reason'] == 'attachmentUnavailable':
+            return False
+        inbox = self._inbox(tid, mid)
+        return inbox is not None and inbox['state'] in {'failed', 'interrupted', 'uncertain', 'completed', 'injected'}
+
+    async def _status_with_recovery(self, tid: str, mid: str, digest: str) -> dict:
+        status = self._status(tid, mid, digest)
+        if not self._can_recover_status(tid, mid, status):
+            return status
+        async with self._receipt_recovery_lock:
+            status = self._status(tid, mid, digest)
+            if self._can_recover_status(tid, mid, status):
+                await self._recover_receipts(tid, mid)
+                status = self._status(tid, mid, digest)
+        return status
+
+    def _defer_receipt_recovery(self, tid: str, statuses: list[dict]) -> None:
+        if self._deferred_receipt_task is not None and not self._deferred_receipt_task.done():
+            return
+        keys = [(s['messageId'], s['semanticSha256']) for s in statuses
+                if self._can_recover_status(tid, s['messageId'], s)]
+        if not keys:
+            return
+
+        async def repair() -> None:
+            for mid, digest in keys:
+                await self._status_with_recovery(tid, mid, digest)
+
+        task = self._deferred_receipt_task = asyncio.create_task(repair())
+        task.add_done_callback(lambda finished: None if finished.cancelled() else finished.result())
 
     def _return_carries(self, tid: str, keys: list[dict]) -> list[str]:
         """Give back the notes whose carrier steer is proven never read: they
@@ -394,7 +427,7 @@ class ExternalInputService:
         for row in rows:
             self._take_back(tid, row['message_id'], json.loads(row['envelope'])['semanticSha256'])
 
-    def _recover_receipts(self, tid: str, wanted: str) -> None:
+    async def _recover_receipts(self, tid: str, wanted: str) -> None:
         """One bounded native scan per file/mapping version, without replay."""
         if self.settings.backend != 'subscription':
             return
@@ -475,7 +508,16 @@ class ExternalInputService:
                     duplicates.add(encoded)
                 else:
                     expected[mid] = frame
-            proofs = recover(path, session['session_id'], expected, mapped, bindings) if expected else {}
+            # Native transcript scanning can take longer than controller RPC
+            # deadlines. Keep the adapter loop available for capacity and input.
+            # The adapter owns this SQLite connection. If anything writes while
+            # the worker scans, the snapshot no longer proves the current state.
+            change_count = self.store.db.total_changes
+            proofs = await asyncio.to_thread(
+                recover, path, session['session_id'], expected, mapped, bindings
+            ) if expected else {}
+            if self.store.db.total_changes != change_count or tid in self.store.history_mutations:
+                return
             after = path.stat()
             if (after.st_size, after.st_mtime_ns) != (metadata.st_size, metadata.st_mtime_ns):
                 return
@@ -617,7 +659,7 @@ class ExternalInputService:
         require(method in METHODS, 'unsupported native external input method')
         action = method.rsplit('/', 1)[-1]
         extra = {'submit': {'message', 'view', 'semanticSha256', 'admission'}, 'submitBatch': {'messages', 'triggerId', 'notesAtStart'},
-                 'status': {'messages'}, 'returnCarries': {'messages'}, 'batchCapacity': set(),
+                 'status': {'messages', 'deferRecovery'}, 'returnCarries': {'messages'}, 'batchCapacity': set(),
                  'retry': {'messageId', 'semanticSha256', 'expectedAttemptId', 'retryId'},
                  'resume': set(), 'interrupt': {'turnId'},
                  'turnNotice': {'turnId', 'noticeId', 'text'}}[action]
@@ -644,10 +686,19 @@ class ExternalInputService:
         if action == 'status':
             keys = params.get('messages')
             require(isinstance(keys, list) and 1 <= len(keys) <= 100, 'status requires 1..100 message keys')
+            defer_recovery = params.get('deferRecovery', False)
+            require(type(defer_recovery) is bool, 'deferRecovery must be a boolean')
             statuses = []
             for key in keys:
                 require(isinstance(key, dict) and set(key) == {'messageId', 'semanticSha256'}, 'invalid message key')
-                statuses.append(self._status(tid, text(key['messageId'], 'messageId', limit=256), _digest(key['semanticSha256']), recover=True))
+                mid = text(key['messageId'], 'messageId', limit=256)
+                digest = _digest(key['semanticSha256'])
+                statuses.append(self._status(tid, mid, digest) if defer_recovery else
+                                await self._status_with_recovery(tid, mid, digest))
+            if defer_recovery:
+                # Requests on one transport are handled in order. This client
+                # polls again for proof, so let its next capacity query run now.
+                self._defer_receipt_recovery(tid, statuses)
             peer.subscriptions.add(tid)
             return {**self._response(tid), 'statuses': statuses}, None
         if action == 'returnCarries':

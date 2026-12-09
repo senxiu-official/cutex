@@ -28,6 +28,7 @@ use super::{
 };
 
 mod director;
+mod member_lifecycle;
 mod personal_assistant;
 pub(crate) use personal_assistant::CreationOutbox;
 pub(super) mod self_record;
@@ -797,16 +798,18 @@ impl AgentManagementProvider {
             .lock()
             .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
         let _mutation = self.store().lock_mutations()?;
-        self.execute_operator_action_locked(request, true)
+        self.execute_operator_action_locked(request, crate::agent_bus::operation_notices::Actor::Owner)
     }
 
     fn execute_operator_action_locked(
         &self,
         request: &HumanManagementOperatorActionRequest,
-        performed_by_human_management: bool,
+        actor: crate::agent_bus::operation_notices::Actor,
     ) -> Result<HumanManagementOperatorReceipt, AgentManagementError> {
         let digest = super::store::request_sha256(request)?;
-        self.store().with_state(true, |mut state| {
+        use crate::agent_bus::operation_notices::{Actor, Change, Fact, OperatorChange};
+        let performed_by_human_management = actor == Actor::Owner;
+        self.store().with_operation_state(true, |mut state, facts| {
             if let Some(record) = state
                 .human_management_operator_actions
                 .get(&request.action_id)
@@ -943,6 +946,18 @@ impl AgentManagementProvider {
             {
                 return Err(AgentManagementError::InvalidStore);
             }
+            facts.push(Fact::member(
+                audit_event.event_id.clone(),
+                chrono::Utc::now().timestamp(),
+                Some(revision),
+                actor,
+                Change::PermissionsChanged,
+                request.operator_cutex_session_id.as_str().into(),
+                Some(request.project_id.as_str().into()),
+            ).with_operator_change(match request.operation {
+                HumanManagementOperatorKind::Grant => OperatorChange::Granted,
+                HumanManagementOperatorKind::Revoke => OperatorChange::Revoked,
+            }));
             let roster = management_operator_roster(&state, &request.project_id);
             let receipt = HumanManagementOperatorReceipt {
                 schema: request.schema,
@@ -978,11 +993,18 @@ impl AgentManagementProvider {
         _principal: &HumanManagementPrincipal,
         request: &HumanManagementProjectMutationRequest,
     ) -> Result<HumanManagementProjectMutationReceipt, AgentManagementError> {
-        let _execution = super::provider::provider_execution_lock()
-            .lock()
-            .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
-        let _mutation = self.store().lock_mutations()?;
-        self.execute_project_mutation_locked(request)
+        let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(crate::agent_bus::operation_notices::Actor::Owner);
+        let receipt = {
+            let _execution = super::provider::provider_execution_lock()
+                .lock()
+                .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
+            let _mutation = self.store().lock_mutations()?;
+            self.execute_project_mutation_locked(request)?
+        };
+        if request.operation.is_optional_director_operation() {
+            self.publish_authority_events();
+        }
+        Ok(receipt)
     }
 
     pub(super) fn execute_project_mutation_locked(
@@ -1051,7 +1073,7 @@ impl AgentManagementProvider {
                 return Err(AgentManagementError::Conflict("project_revision_conflict"));
             }
             match &request.operation {
-                HumanManagementProjectMutationKind::Archive => {
+                HumanManagementProjectMutationKind::Archive { .. } => {
                     require_state_lifecycle(&project_state, ProjectLifecycle::Active)?
                 }
                 HumanManagementProjectMutationKind::Restore
@@ -1075,14 +1097,15 @@ impl AgentManagementProvider {
                 | HumanManagementProjectMutationKind::RepairDirectorSeat { .. } => {}
             }
         }
-        self.store().with_state(true, |mut state| {
+        self.store().with_operation_state(true, |mut state, facts| {
             if let Some(record) = state
                 .human_management_project_mutations
                 .get(&request.action_id)
                 .cloned()
             {
                 return if record.request_sha256 == digest {
-                    Ok((state, record.receipt, false))
+                    let receipt = member_lifecycle::with_member_changes(&state, record.receipt)?;
+                    Ok((state, receipt, false))
                 } else {
                     Err(AgentManagementError::Conflict("action_id_payload_conflict"))
                 };
@@ -1100,8 +1123,15 @@ impl AgentManagementProvider {
                 return Err(AgentManagementError::Conflict("project_revision_conflict"));
             }
             let previous_revision = project_state.revision;
+            let old_workspace = project_state.workspace_root.clone();
+            let old_ultrafast = project_state.allow_director_ultrafast;
             let revision = next_project_revision(previous_revision)?;
             let committed_at = now();
+            let member_changes = if assistant.is_none() {
+                member_lifecycle::plan(&state, request)?
+            } else {
+                None
+            };
             let mut membership = None;
             let mut tombstone = None;
             let (kind, member_cutex_session_id) = match &request.operation {
@@ -1213,7 +1243,7 @@ impl AgentManagementProvider {
                         .transpose()?;
                     (ProjectAuditKind::WorkspaceRootUpdated, None)
                 }
-                HumanManagementProjectMutationKind::Archive => {
+                HumanManagementProjectMutationKind::Archive { .. } => {
                     require_state_lifecycle(&project_state, ProjectLifecycle::Active)?;
                     project_state.lifecycle = ProjectLifecycle::Archived;
                     project_state.archived_at = Some(committed_at.clone());
@@ -1281,6 +1311,17 @@ impl AgentManagementProvider {
                 "human-management:{}:project:{}",
                 request.action_id, revision
             );
+            if let Some(actor) = crate::agent_bus::operation_notices::Actor::current() {
+                use crate::agent_bus::operation_notices::{Change, Fact};
+                let change = if old_workspace != project_state.workspace_root { Some(Change::ProjectWorkspace) }
+                    else if old_ultrafast != project_state.allow_director_ultrafast { Some(Change::ProjectPolicy) }
+                    else { None };
+                if let Some(change) = change {
+                    facts.push(Fact { id: event_id.clone(), at: chrono::Utc::now().timestamp(), version: Some(revision),
+                        actor, change, subject: None, other_subject: None, projects: [request.project_id.as_str().to_owned()].into(),
+                        settings_summary: None, operator_change: None });
+                }
+            }
             let audit_event = ProjectAuditEvent {
                 event_id: event_id.clone(),
                 action_id: request.action_id.clone(),
@@ -1304,12 +1345,17 @@ impl AgentManagementProvider {
                 action_id: request.action_id.clone(),
                 request_sha256: digest.clone(),
                 project_id: request.project_id.clone(),
-                operation: mutation_receipt_operation(&request.operation),
+                operation: match request.operation {
+                    HumanManagementProjectMutationKind::Archive { .. } =>
+                        HumanManagementProjectMutationKind::Archive { archive_members: false },
+                    _ => mutation_receipt_operation(&request.operation),
+                },
                 previous_project_revision: previous_revision,
                 project_revision: revision,
                 project_state: Some(project_state),
                 membership,
                 tombstone,
+                member_changes: None,
                 audit_event,
                 committed_at,
             };
@@ -1320,9 +1366,14 @@ impl AgentManagementProvider {
                     receipt: receipt.clone(),
                 },
             );
+            if let Some(members) = member_changes {
+                member_lifecycle::save_members(&mut state, &request.action_id, &members)?;
+            }
             let receipt = if let Some(assistant) = assistant {
                 assistant.finish_mutation(&mut state, receipt)?
-            } else { receipt };
+            } else {
+                member_lifecycle::with_member_changes(&state, receipt)?
+            };
             Ok((state, receipt, true))
         })
     }
@@ -1442,6 +1493,7 @@ impl AgentManagementProvider {
                 project_state: Some(project_state.clone()),
                 membership: Some(membership.clone()),
                 tombstone: None,
+                member_changes: None,
                 audit_event: audit_event.clone(),
                 committed_at,
             };
@@ -1602,12 +1654,23 @@ pub fn ensure_workspace_root(input: &str) -> Result<String, AgentManagementError
                 "workspace_root_not_directory",
             ));
         }
-        std::fs::create_dir_all(path).map_err(|error| {
+        create_private_workspace_root(path).map_err(|error| {
             eprintln!("project workspace root {input}: create failed: {error}");
             AgentManagementError::InvalidRequest("workspace_root_create_failed")
         })?;
     }
     canonical_workspace_root(input)
+}
+
+pub(crate) fn create_private_workspace_root(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 /// `\\?\C:\x` -> `C:\x`, `\\?\UNC\h\s` -> `\\h\s`; other paths unchanged.
@@ -2498,7 +2561,15 @@ mod tests {
 
     #[test]
     fn management_operator_grant_revoke_are_idempotent_cas_and_fully_audited() {
+        use crate::agent_bus::operation_notices::{Fact, OperatorChange};
         let (provider, root, project_id) = provider_with_project();
+        let notices = || {
+            let db = rusqlite::Connection::open(provider.store().root().join("roster.sqlite3")).unwrap();
+            let mut query = db.prepare("SELECT fact FROM operation_notice_facts ORDER BY seq").unwrap();
+            query.query_map([], |row| row.get::<_, String>(0)).unwrap()
+                .map(|row| serde_json::from_str::<Fact>(&row.unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        };
         let principal = HumanManagementPrincipal::authenticated();
         let operator = session("cutex.worker-online");
         let grant = HumanManagementOperatorActionRequest {
@@ -2525,6 +2596,10 @@ mod tests {
         let after_grant = provider.store().snapshot().unwrap();
         assert_eq!(after_grant.operator_audit_events.len(), 1);
         assert_eq!(after_grant.human_management_operator_actions.len(), 1);
+        let granted = notices();
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0].operator_change, Some(OperatorChange::Granted));
+        assert_eq!(granted[0].subject.as_deref(), Some(operator.as_str()));
         let revision = after_grant.store_revision;
         assert_eq!(
             provider
@@ -2558,6 +2633,14 @@ mod tests {
                 "operator_grant_revision_conflict"
             ))
         );
+        let duplicate = HumanManagementOperatorActionRequest {
+            action_id: AgentActionId::new("human-grant-duplicate").unwrap(),
+            expected_grant_revision: Some(1),
+            ..grant.clone()
+        };
+        assert_eq!(provider.execute_operator_action_for_management(&principal, &duplicate),
+            Err(AgentManagementError::Conflict("operator_already_granted")));
+        assert_eq!(notices(), granted);
         let revoke = HumanManagementOperatorActionRequest {
             schema: crate::management::control_plane::HumanManagementOperatorSchema::V1,
             action_id: AgentActionId::new("human-revoke-1").unwrap(),
@@ -2573,6 +2656,17 @@ mod tests {
         assert_eq!(revoked.grant_revision, 2);
         assert!(revoked.grant.is_none());
         assert!(provider.store().snapshot().unwrap().operator_grants[&project_id].is_empty());
+        let absent = HumanManagementOperatorActionRequest {
+            action_id: AgentActionId::new("human-revoke-absent").unwrap(),
+            expected_grant_revision: Some(2),
+            ..revoke.clone()
+        };
+        assert_eq!(provider.execute_operator_action_for_management(&principal, &absent),
+            Err(AgentManagementError::Conflict("operator_not_granted")));
+        assert_eq!(provider.execute_operator_action_for_management(&principal, &revoke).unwrap(), revoked);
+        let completed = notices();
+        assert_eq!(completed.len(), 2);
+        assert_eq!(completed[1].operator_change, Some(OperatorChange::Revoked));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2858,7 +2952,7 @@ mod tests {
             project_id: project_id.clone(),
             expected_authority_epoch: Some(7),
             expected_project_revision: Some(1),
-            operation: HumanManagementProjectMutationKind::Archive,
+            operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
         };
         provider
             .execute_project_mutation_for_management(&principal, &archive)
@@ -2909,7 +3003,7 @@ mod tests {
             project_id: project_id.clone(),
             expected_authority_epoch: Some(7),
             expected_project_revision: Some(3),
-            operation: HumanManagementProjectMutationKind::Archive,
+            operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
         };
         provider
             .execute_project_mutation_for_management(&principal, &archive_again)
@@ -2977,7 +3071,7 @@ mod tests {
                 project_id: project_id.clone(),
                 expected_authority_epoch: Some(1),
                 expected_project_revision: Some(0),
-                operation: HumanManagementProjectMutationKind::Archive,
+                operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
             };
             let receipt = provider
                 .execute_project_mutation_for_management(&principal, &request)
@@ -3046,7 +3140,7 @@ mod tests {
             project_id: first.clone(),
             expected_authority_epoch: Some(1),
             expected_project_revision: Some(0),
-            operation: HumanManagementProjectMutationKind::Archive,
+            operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
         };
         let receipt = provider
             .execute_project_mutation_for_management(
@@ -3317,7 +3411,7 @@ mod tests {
                     project_id: project("project-alpha"),
                     expected_authority_epoch: Some(7),
                     expected_project_revision: Some(1),
-                    operation: HumanManagementProjectMutationKind::Archive,
+                    operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                 },
             )
             .unwrap();
@@ -3442,6 +3536,12 @@ mod tests {
             cleared.project_state.and_then(|state| state.workspace_root),
             None
         );
+        let db = rusqlite::Connection::open(provider.store().root().join("roster.sqlite3")).unwrap();
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM operation_notice_facts WHERE json_extract(fact,'$.change')='projectWorkspace'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 2);
+        drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

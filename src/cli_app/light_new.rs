@@ -1,4 +1,5 @@
 //! Human new-agent bootstrap: persist an empty native thread, then adopt it.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use cutex::app_server::client::{AppServerClient, AppServerClientOptions, AppServerEndpoint};
 use cutex::launch::local_deployment::LocalDeployment;
@@ -294,7 +295,7 @@ pub(super) fn create_native(
         }
     }
     #[cfg(unix)]
-    let owned = Owned(command.spawn()?);
+    let owned = Owned(checked_operation!(ProcessStart, command.spawn())?);
     #[cfg(windows)]
     let owned = {
         let lease = std::fs::File::create(directory.join("bootstrap.lock"))?;

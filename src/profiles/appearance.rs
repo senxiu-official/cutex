@@ -225,8 +225,7 @@ pub struct ProfileOptions {
     /// this profile; absent keeps the native default (enabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_subagents: Option<bool>,
-    /// Agents on this profile get the `delegation_wait` tool; absent = on
-    /// for Codex, off for Claude (naming doc §Waiting).
+    /// Agents on this profile get the `delegation_wait` tool when explicitly enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegation_wait: Option<bool>,
     /// Agents may launch agents on this profile only with the owner's

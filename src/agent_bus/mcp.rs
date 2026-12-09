@@ -1,4 +1,5 @@
 //! Narrow outbound MCP protocol adapter. Authority and receipts remain in Cutex.
+use crate::platform::lock_accounting::checked_operation;
 use crate::role_revision::RuntimeAgentId;
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
@@ -11,6 +12,9 @@ mod management;
 mod services;
 #[path = "mcp_result.rs"]
 mod result_projection;
+#[path = "mcp_tool_catalog.rs"]
+mod tool_catalog;
+pub(crate) use tool_catalog::ToolCatalog;
 #[path = "action_receipts.rs"]
 pub mod action_receipts;
 #[path = "archive_mcp.rs"]
@@ -146,11 +150,9 @@ fn preflight_rejection(result: Value) -> Value {
 }
 
 /// `tools/list` for this agent: only the tools its roles admit (asked from
-/// the Agent Bus once per list). If the Bus cannot answer (an older daemon,
-/// or not reachable yet), every tool is listed: calls are still authorised
-/// server-side, so this only affects visibility.
+/// the Agent Bus once per list). If the Bus cannot answer, use the fallback
+/// tool set with opt-in tools hidden. Calls are still authorised server-side.
 fn listed_tools(port: u16, token: &str, runtime: &RuntimeAgentId) -> Value {
-    let mut list = tools();
     for _ in 0..2 {
         let Ok(toolset) = crate::agent_bus::client::fetch_mcp_toolset(port, token, runtime) else {
             continue;
@@ -164,12 +166,13 @@ fn listed_tools(port: u16, token: &str, runtime: &RuntimeAgentId) -> Value {
             // descriptor); the toolset omits delegation_wait when the
             // profile turned it off, and the descriptions follow.
             let wait = allowed.iter().any(|name| name == crate::asks::tools::DELEGATION_WAIT);
-            list = tools_for(crate::asks::tools::ToolRuntime::Codex, wait);
+            let mut list = tools_for(crate::asks::tools::ToolRuntime::Codex, wait);
             crate::agent_bus::tool_policy::retain_tools(&mut list, &allowed);
             return list;
         }
     }
     // Fail closed for opt-in tools when the Bus cannot say.
+    let mut list = tools_for(crate::asks::tools::ToolRuntime::Codex, false);
     super::mcp_browser::filter_listing(&mut list, None);
     crate::agent_bus::tool_policy::retain_tools_except(&mut list, crate::personal_assistants::tools::ASSISTANT);
     crate::agent_bus::tool_policy::retain_tools_except(&mut list, crate::personal_assistants::tools::DIRECTOR);
@@ -537,6 +540,7 @@ pub fn run() -> anyhow::Result<()> {
                     thread_id: thread,
                     generation,
                 };
+                let original_name = name;
                 let (name, mut args) = legacy_call(name, args).map_err(anyhow::Error::msg)?;
                 if let Some(child)=child {
                     if !super::native_subagent::allowed(name) {return Ok(super::native_subagent::refusal());}
@@ -693,6 +697,11 @@ pub fn run() -> anyhow::Result<()> {
                         crate::short_ids::render_value(&mut result,&index,crate::short_ids::settings());
                     }
                 }
+                if original_name != name {
+                    if let Ok(caller) = crate::agent_bus::alarms::caller_owner(runtime.as_str()) {
+                        super::deprecated_tools::annotate(&mut result, &caller, original_name, name);
+                    }
+                }
                 result_projection::slim(name, &mut result);
                 Ok(normalize_bus_rejection(result))
             })()
@@ -742,7 +751,11 @@ pub fn run() -> anyhow::Result<()> {
         if let Some(trace) = timing.as_mut() { trace.stage(crate::management::v2::control_timing::Stage::LockWait); }
         let mut output = output.lock().map_err(|_| anyhow::anyhow!("MCP output lock poisoned"))?;
         if let Some(trace) = timing.as_mut() { trace.stage(crate::management::v2::control_timing::Stage::ResponseWrite); }
-        serde_json::to_writer(&mut *output, &response)?;
+        if message["method"] == "tools/list" {
+            serde_json::to_writer(&mut *output, &ToolCatalog(&response))?;
+        } else {
+            serde_json::to_writer(&mut *output, &response)?;
+        }
         output.write_all(b"\n")?;
         output.flush()?;
         if let Some(trace) = timing.as_mut() { trace.status(timing_status); }
@@ -759,7 +772,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     for call in calls {
-        let _ = call.join();
+        let _ = checked_operation!(ThreadWait, call.join());
     }
     Ok(())
 }
@@ -767,6 +780,16 @@ pub fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreachable_bus_fallback_lists_delegation_without_wait() {
+        let runtime = RuntimeAgentId::new("unreachable-bus-fixture").unwrap();
+        // Port zero is reserved and cannot address a live Agent Bus listener.
+        let fallback = listed_tools(0, "test-token", &runtime);
+        let tools = fallback["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == crate::asks::tools::AGENT_DELEGATE));
+        assert!(!fallback.to_string().contains(crate::asks::tools::DELEGATION_WAIT));
+    }
 
     #[test]
     fn rename_notes_leave_strict_business_receipt_json_unchanged() {

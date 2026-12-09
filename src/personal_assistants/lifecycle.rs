@@ -258,22 +258,44 @@ fn alarm_disposition_at(conn: &mut Connection, alarm: &Alarm) -> Result<Option<A
 /// through every intermediate state, including the restored session's first
 /// availability before the final registry commit.
 pub fn holds_session(session: &str) -> Result<bool> {
+    holds_session_with_timeout(session, std::time::Duration::ZERO)
+}
+
+/// Wait for the lifecycle store before acquiring runtime locks. The final
+/// authority check decides the hold with `holds_session` and no busy wait.
+pub fn preflight_runtime_start(session: &str) -> Result<()> {
+    if crate::management::v2::session_coordination::thread_holds_lane()
+        || crate::agent_management::host_fence_registered()
+    {
+        return Ok(());
+    }
+    holds_session_for_runtime_start(session).map(drop)
+}
+
+pub(crate) fn holds_session_for_runtime_start(session: &str) -> Result<bool> {
+    let timeout = if crate::management::v2::session_coordination::thread_holds_lane()
+        || crate::agent_management::host_fence_registered()
+    {
+        std::time::Duration::ZERO
+    } else {
+        crate::store::sqlite_contention::RUNTIME_BUSY_TIMEOUT
+    };
+    holds_session_with_timeout(session, timeout)
+}
+
+fn holds_session_with_timeout(session: &str, timeout: std::time::Duration) -> Result<bool> {
     let root = Store::default_root()?;
     if !root.join(super::store::DB).try_exists()? {
         return Ok(false);
     }
-    let conn = Store::read_only(&root)?;
-    let assistant: Option<String> = conn
-        .query_row(
-            "SELECT id FROM pa_assistants WHERE session=?1",
-            [session],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(id) = assistant else {
-        return Ok(false);
-    };
-    Ok(read(&conn, &id)?.is_some())
+    crate::store::sqlite_contention::context((|| {
+        let conn = Store::read_only_with_timeout(&root, timeout)?;
+        let assistant: Option<String> = conn
+            .query_row("SELECT id FROM pa_assistants WHERE session=?1", [session], |row| row.get(0))
+            .optional()?;
+        let Some(id) = assistant else { return Ok(false) };
+        Ok(read(&conn, &id)?.is_some())
+    })(), "personal_assistants", "read_runtime_lifecycle", "autocommit", timeout.as_millis())
 }
 
 fn owned_alarm(alarm: &Alarm, session: &str) -> bool {

@@ -593,6 +593,9 @@ fn occurrence_in(
         *contract == artifacts.contract,
         "ingress launch contract changed"
     );
+    crate::platform::lock_accounting::check_slow_operation(
+        crate::platform::lock_accounting::SlowOperation::RuntimeVerify,
+    );
     artifacts.check()?;
     let bundle = &artifacts.bundle;
     ensure!(
@@ -792,6 +795,35 @@ impl ExternalInputClient {
         );
         Ok(())
     }
+
+    /// Take the filesystem/process evidence before the business commit
+    /// fences. The commit still verifies the same durable session generation
+    /// and receipt set, and checks retirement against current authority.
+    pub(crate) fn prepare_commit_fence(&self) -> anyhow::Result<impl FnOnce(&crate::agent_management::AgentManagementSnapshot) -> anyhow::Result<()>> {
+        #[cfg(test)]
+        let skip = self.test_loopback;
+        #[cfg(not(test))]
+        let skip = false;
+        let prepared = if skip {
+            None
+        } else {
+            Some(prepare_occurrence_revision(&self.path, |sessions| {
+                let found = crate::platform::lock_accounting::checked_operation!(RuntimeVerify,
+                    occurrence_in(sessions, &self.binding.owner_id,
+                        self.binding.runtime_generation, &self.artifacts))?;
+                ensure!(found == (self.binding.clone(), self.runtime.clone()),
+                    "ingress occurrence changed; reconcile exact key on current owner");
+                Ok(sessions.sessions[&self.binding.owner_id].clone())
+            })?)
+        };
+        Ok(move |roster: &crate::agent_management::AgentManagementSnapshot| {
+            if let Some((check, row)) = prepared {
+                check()?;
+                crate::agent_management::ensure_agent_not_permanently_retired_in(roster, &row)?;
+            }
+            Ok(())
+        })
+    }
     fn params(&self) -> serde_json::Value {
         serde_json::json!({"version":1,"ownerId":self.binding.owner_id,"threadId":self.binding.thread_id,
             "runtimeGeneration":self.binding.runtime_generation})
@@ -947,6 +979,9 @@ impl ExternalInputClient {
     }
     pub fn supports_structured_view(&self) -> bool {
         structured_view_supported(self.initialize_response())
+    }
+    pub fn supports_delegation_source(&self) -> bool {
+        self.initialize_response()["externalInputDelegationSourceV1"] == true
     }
     /// N1 exclusive admission: reserve a dedicated turn for this item now,
     /// or refuse with a typed `busy` reason (nothing queued). The turn id is
@@ -1139,6 +1174,21 @@ impl ExternalInputClient {
         }
         anyhow::bail!("ingress event drain bound reached; reconnect and reconcile")
     }
+}
+
+fn prepare_occurrence_revision<T>(
+    path: &Path,
+    verify: impl FnOnce(&crate::session::model::CutexSessionStore) -> anyhow::Result<T>,
+) -> anyhow::Result<(Box<dyn FnOnce() -> anyhow::Result<()>>, T)> {
+    let read_revision = crate::session::store::prepare_session_revision_read(path)?;
+    let (revision, evidence) = crate::session::store::with_cutex_session_store_at(path, |sessions| {
+        (sessions.store_revision.get(), verify(sessions))
+    })?;
+    Ok((Box::new(move || {
+        ensure!(read_revision()? == revision,
+            "ingress durable occurrence changed; reconcile exact key on current owner");
+        Ok(())
+    }), evidence?))
 }
 
 #[cfg(test)]

@@ -413,6 +413,38 @@ fn cached_manifest_path(layout: &Layout, release: &str) -> PathBuf {
         .join(format!("{release}.json"))
 }
 
+/// Identify a local release-kit inventory using the service-install record.
+fn private_kit_release(layout: &Layout, release: &str) -> anyhow::Result<Option<crate::upgrade::integrity::ReleaseFiles>> {
+    use crate::upgrade::{integrity, manifest};
+    let path = layout.release_dir(release).join(crate::upgrade::stage::MANIFEST_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("read installed release manifest"),
+    };
+    let inventory: Value = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) if value["schema"] == "cutex/private-kit-release-manifest/v1" => value,
+        _ => return Ok(None),
+    };
+    let record = integrity::read(layout, release)
+        .context("private release kit has no valid release file record")?;
+    let files: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(inventory["files"].clone()).context("private kit file hashes")?;
+    ensure!(
+        record.source == integrity::SOURCE_SERVICE_INSTALL
+            && record.artifact_sha256.is_none()
+            && inventory["release"] == release
+            && record.manifest_sha256.as_deref() == Some(&manifest::sha256_hex(&bytes))
+            && files == record.files,
+        "private release kit inventory does not match its service-install record"
+    );
+    Ok(Some(record))
+}
+
+fn manifest_unverified(release: &str, e: anyhow::Error) -> anyhow::Error {
+    upgrade_error(409, "release_unverified", format!("the manifest of release {release} does not verify: {e:#}"))
+}
+
 /// The running release's verified manifest (its release dir, else the
 /// cached copy); `None` without one.
 pub fn release_manifest(
@@ -425,13 +457,10 @@ pub fn release_manifest(
         return Ok(None);
     }
     let release = layout.active_release()?;
-    let unverified = |e: anyhow::Error| {
-        upgrade_error(
-            409,
-            "release_unverified",
-            format!("the manifest of release {release} does not verify: {e:#}"),
-        )
-    };
+    let unverified = |e| manifest_unverified(&release, e);
+    if private_kit_release(layout, &release).map_err(unverified)?.is_some() {
+        return Ok(None);
+    }
     if layout
         .release_dir(&release)
         .join(crate::upgrade::stage::MANIFEST_FILE)
@@ -477,7 +506,12 @@ pub fn fetch_release_manifest(
         return Ok(Some(manifest));
     }
     let release = layout.active_release()?;
-    if dev_build(&release) || keys.is_empty() {
+    if private_kit_release(layout, &release)
+        .map_err(|e| manifest_unverified(&release, e))?
+        .is_some()
+        || dev_build(&release)
+        || keys.is_empty()
+    {
         return Ok(None);
     }
     let settings = crate::upgrade::state::Settings::load(layout);
@@ -849,26 +883,48 @@ pub fn install_with(
             let offer = if let Some(version) = &request.version {
                 index::resolve(layout, keys, &name, Some(version))?
             } else {
-                fetch_release_manifest(layout, keys)?.ok_or_else(|| {
-                    let candidate = index::resolve(layout, keys, &name, None).ok();
-                    match candidate {
-                        Some(candidate) => UpgradeError::boxed(409, "component_source_only",
-                            format!("this source build has no release manifest; choose verified component version {} explicitly", candidate.offer.version),
-                            json!({"name":name,"offeredVersion":candidate.offer.version,
-                                "suggestedRequest":{"version":candidate.offer.version}})),
-                        None => UpgradeError::boxed(409, "component_source_only",
-                            format!("this cutex release has no signed manifest (source install): use `cutex component install {name} --from-source <checkout>`"), json!({"name":name})),
+                let private = if layout.is_managed() {
+                    let release = layout.active_release()?;
+                    private_kit_release(layout, &release)
+                        .map_err(|e| manifest_unverified(&release, e))?
+                } else {
+                    None
+                };
+                let private_install = private.is_some();
+                let offer = if let Some(record) = private {
+                    let release = record.release;
+                    let files = crate::upgrade::integrity::file_hashes(layout, &release)
+                        .map_err(|e| manifest_unverified(&release, e))?;
+                    if files != record.files {
+                        return Err(manifest_unverified(
+                            &release,
+                            anyhow::anyhow!("installed binaries do not match the private release kit"),
+                        ));
                     }
-                })?;
-                let offer = index::legacy_resolve(layout, keys, &name)?;
+                    index::resolve(layout, keys, &name, None)?
+                } else {
+                    fetch_release_manifest(layout, keys)?.ok_or_else(|| {
+                        let candidate = index::resolve(layout, keys, &name, None).ok();
+                        match candidate {
+                            Some(candidate) => UpgradeError::boxed(409, "component_source_only",
+                                format!("this source build has no release manifest; choose verified component version {} explicitly", candidate.offer.version),
+                                json!({"name":name,"offeredVersion":candidate.offer.version,
+                                    "suggestedRequest":{"version":candidate.offer.version}})),
+                            None => UpgradeError::boxed(409, "component_source_only",
+                                format!("this cutex release has no signed manifest (source install): use `cutex component install {name} --from-source <checkout>`"), json!({"name":name})),
+                        }
+                    })?;
+                    index::legacy_resolve(layout, keys, &name)?
+                };
                 if let Some(previous) = &previous {
                     let provenance = read_receipt(&version_dir(layout, &name, &previous.selected))
                         .and_then(|r| r.selection_source);
-                    if provenance
+                    let independent_selection = provenance
                         .as_ref()
                         .and_then(|v| v["kind"].as_str())
-                        .is_some_and(|kind| kind != "releaseManifest")
-                        && previous.selected != offer.offer.version
+                        .is_some_and(|kind| kind != "releaseManifest");
+                    if previous.selected != offer.offer.version
+                        && (private_install || independent_selection)
                     {
                         return Err(upgrade_error(
                             409,
@@ -947,6 +1003,8 @@ pub fn install_with(
         let current = if let Some(initial) = &resolved {
             let current = if request.version.is_some() {
                 index::resolve(layout, keys, &name, Some(&version))?
+            } else if initial.provenance["kind"] != "releaseManifest" {
+                index::resolve(layout, keys, &name, None)?
             } else {
                 index::legacy_resolve(layout, keys, &name)?
             };

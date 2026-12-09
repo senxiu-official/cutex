@@ -425,7 +425,7 @@ impl CutexProjectsModel {
                 );
                 actions.push(ProjectMutationTarget {
                     label: "Archive Project (recoverable)".to_string(),
-                    operation: HumanManagementProjectMutationKind::Archive,
+                    operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                 });
                 actions
             }
@@ -1041,7 +1041,7 @@ fn project_mutation_summary(request: &HumanManagementProjectMutationRequest) -> 
             Some(root) => format!("Set Project {} workspace root to {}", request.project_id, root),
             None => format!("Clear Project {} workspace root", request.project_id),
         },
-        HumanManagementProjectMutationKind::Archive => {
+        HumanManagementProjectMutationKind::Archive { .. } => {
             format!("Archive Project {}", request.project_id)
         }
         HumanManagementProjectMutationKind::Restore => {
@@ -1226,7 +1226,7 @@ fn execute_project_mutation(model: &mut CutexProjectsModel) -> anyhow::Result<()
         .project_mutation(&request)?;
     let leaves_active_list = matches!(
         operation,
-        HumanManagementProjectMutationKind::Archive | HumanManagementProjectMutationKind::Remove
+        HumanManagementProjectMutationKind::Archive { .. } | HumanManagementProjectMutationKind::Remove
     );
     model.pending_project_mutation = None;
     model.confirm_selected = false;
@@ -3837,7 +3837,7 @@ mod tests {
                         project_id: project.project_id.clone(),
                         expected_authority_epoch: Some(project.authority_epoch),
                         expected_project_revision: Some(project.project_revision),
-                        operation: HumanManagementProjectMutationKind::Archive,
+                        operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                     })
                     .unwrap();
                 assert!(

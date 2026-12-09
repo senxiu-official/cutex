@@ -1,5 +1,6 @@
 //! Long-lived app-server client ownership for the host management process.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -139,7 +140,7 @@ impl Drop for AppServerControlConnection {
         let _ = self.handle.shutdown();
         let _ = self.stop_tx.try_send(());
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = checked_operation!(ThreadWait, worker.join());
         }
     }
 }
@@ -1372,8 +1373,8 @@ fn stop_managed_runtime(mut runtime: ManagedRuntime) -> anyhow::Result<()> {
     #[cfg(feature = "stock-launch-test-hook")]
     super::private_restart_phase("manager.event_join.begin");
     let worker_result = if let Some(worker) = runtime.worker.take() {
-        worker
-            .join()
+        checked_operation!(ThreadWait, worker
+            .join())
             .map_err(|_| anyhow::anyhow!("app-server event worker panicked"))
     } else {
         Ok(())

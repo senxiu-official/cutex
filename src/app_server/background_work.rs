@@ -2,6 +2,7 @@
 //! Notification and snapshot mutations run on the same transport actor, in wire
 //! order. In particular an exit after a list response cannot be overwritten by
 //! that response, even when the durable event consumer is backlogged.
+use crate::platform::lock_accounting::checked_operation;
 use super::client::{AppServerEvent, AppServerHandle};
 use super::manager::{
     AppServerManagedRuntimeStatus, AppServerRuntimeEventContext, AppServerRuntimeEventSink,
@@ -326,7 +327,7 @@ fn attach_observation(
                 }
                 mutate(&status, &context, &sink, |s| s.complete = ok);
             }
-            while let Ok(thread) = rx.recv() {
+            while let Ok(thread) = checked_operation!(ThreadWait, rx.recv()) {
                 if !status
                     .status
                     .lock()

@@ -16,6 +16,7 @@
 //! projections and diffs the synthesised rows every few seconds; events go to
 //! a journal (`<cutex home>/summary/summary.sqlite3`) kept for 7 days.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::net::TcpStream;
@@ -986,15 +987,10 @@ fn collect_need_sources(sessions: &[Value], meta: &HashMap<String, AgentMeta>) -
 
 fn collect(
     context: ManagementRequestContext,
-    repository: &EventRepository,
     projections: &HashMap<String, AgentProjection>,
 ) -> anyhow::Result<Synthesis> {
     let registry = (context.load_registry)()?;
-    let mut list = super::session::session_list_resource(&registry, context.load_runtime_status, repository)?;
-    let sessions: Vec<Value> = match list.get_mut("sessions").map(Value::take) {
-        Some(Value::Array(sessions)) => sessions,
-        _ => Vec::new(),
-    };
+    let sessions = super::session::summary_inputs(&registry, context.load_runtime_status)?;
     let (meta, projects) = collect_meta_and_projects();
     let sources = collect_need_sources(&sessions, &meta);
     Ok(synthesize(&sessions, &meta, &projects, &sources, projections))
@@ -1164,7 +1160,7 @@ impl Journal {
         events: &[PendingSummaryEvent],
         attention_tick: AttentionTick<'_>,
     ) -> anyhow::Result<Vec<JournalEvent>> {
-        let tx = self.db.transaction()?;
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (id, projection) in projections {
             tx.execute(
                 "INSERT INTO agents(id, projection) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET projection=excluded.projection",
@@ -1247,7 +1243,7 @@ impl Journal {
         use attention::MutationError::Database;
         let rows = self.load_rows().map_err(Database)?;
         let unlisted = self.unlisted_attention().map_err(Database)?;
-        let tx = self.db.transaction()?;
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (changed, affected) = mutation.apply(&tx, person, &rows, &unlisted)?;
         let events = if changed == 0 {
             Vec::new()
@@ -1513,7 +1509,7 @@ pub fn start(context: ManagementRequestContext) -> anyhow::Result<()> {
                         }
                     }
                 }
-                std::thread::sleep(TICK);
+                checked_operation!(RetrySleep, std::thread::sleep(TICK));
             }
         })?;
     Ok(())
@@ -1676,7 +1672,7 @@ fn tick(hub: &Hub, context: ManagementRequestContext, state: &mut TickState) -> 
     }
     if full_due {
         *last_full = Some(Instant::now());
-        let synthesis = collect(context, repository, &projections)?;
+        let synthesis = collect(context, &projections)?;
         if synthesis.attention_unlisted != unlisted {
             unlisted = synthesis.attention_unlisted.clone();
             meta.push((attention::UNLISTED, serde_json::to_string(&unlisted)?));
@@ -1882,7 +1878,7 @@ pub(super) fn summary_resource(
 
 pub(super) fn summary_resource_with_table(
     context: ManagementRequestContext,
-    repository: &EventRepository,
+    _repository: &EventRepository,
     include_table: bool,
 ) -> anyhow::Result<Value> {
     let (projections, stream_id, latest) = match hub() {
@@ -1896,7 +1892,7 @@ pub(super) fn summary_resource_with_table(
         }
         None => (HashMap::new(), String::new(), None),
     };
-    let mut synthesis = collect(context, repository, &projections)?;
+    let mut synthesis = collect(context, &projections)?;
     if !include_table {
         for project in &mut synthesis.projects {
             if let Some(row) = project.as_object_mut() { row.remove("last_activity_at"); row.remove("online_member_count"); }
@@ -2052,7 +2048,7 @@ pub fn stream_summary_filtered(
             crate::management::listeners::write_revoked_frame(stream, &token_id)?;
             return Ok(());
         }
-        match receiver.recv_timeout(crate::management::listeners::STREAM_TICK) {
+        match checked_operation!(ThreadWait, receiver.recv_timeout(crate::management::listeners::STREAM_TICK)) {
             Ok(event) => {
                 if last.is_some_and(|seq| event.seq <= seq) {
                     continue;

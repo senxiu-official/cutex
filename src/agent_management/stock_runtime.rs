@@ -169,11 +169,42 @@ impl std::fmt::Display for AutomaticRuntimeStartOwnerStopped {
 }
 impl std::error::Error for AutomaticRuntimeStartOwnerStopped {}
 
+thread_local! {
+    static AUTOMATIC_START: std::cell::RefCell<Option<(AgentManagementStore, CutexSessionId)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Recheck an automatic start after unlocked preparation and before writing
+/// its runtime claim. An explicit owner start has no automatic context.
+pub fn recheck_automatic_runtime_start(id: &str) -> anyhow::Result<()> {
+    AUTOMATIC_START.with(|active| {
+        let active = active.borrow();
+        let Some((store, target)) = active.as_ref() else { return Ok(()) };
+        anyhow::ensure!(target.as_str() == id, "automatic start target changed");
+        require_stock_fence()?;
+        automatic_start_unpaused(store, target)
+    })
+}
+
+fn automatic_start_unpaused(store: &AgentManagementStore, id: &CutexSessionId) -> anyhow::Result<()> {
+    let roster = store.directory_snapshot_shared()?;
+    let asks = crate::asks::store::AskStore::open_default()?;
+    asks.inspect(|state| {
+        if state.owner_offline.contains(id.as_str()) {
+            Err(AutomaticRuntimeStartOwnerStopped.into())
+        } else if state.pauses.contains_key(id.as_str())
+            || crate::asks::pause_admission::is_paused_in(state, &roster, id.as_str()) {
+            Err(AutomaticRuntimeStartPaused.into())
+        } else {
+            Ok(())
+        }
+    })?
+}
+
 impl AgentManagementProvider {
     /// Trusted daemon automatic-wake entry only, never an HTTP parameter or
-    /// an owner/maintenance restriction. Keep the provider authority guard
-    /// through the actual start callback so a pause cannot land between a
-    /// preflight and lifecycle launch. A held lifecycle lock defers without
+    /// an owner/maintenance restriction. Lifecycle adapters must recheck the
+    /// pause state under authority after unlocked preparation and before they
+    /// commit their launch claim. A held lifecycle lock defers without
     /// running the callback. Caller first owns the session lane and management
     /// lifecycle barrier, in the same order as owner online. Do not wrap the
     /// outer online function (which takes that barrier), or another provider
@@ -196,6 +227,14 @@ impl AgentManagementProvider {
         // intent. Each effect compares its claim again before publication.
         let _hold = super::host_hold::HostHold::enter(self.store(), Some(_execution), mutation);
         self.require_automatic_runtime_start_unpaused(id)?;
+        let previous = AUTOMATIC_START.with(|active| active.replace(Some((self.store().clone(), id.clone()))));
+        struct Restore(Option<(AgentManagementStore, CutexSessionId)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                AUTOMATIC_START.with(|active| { active.replace(self.0.take()); });
+            }
+        }
+        let _restore = Restore(previous);
         start()
     }
 
@@ -203,15 +242,7 @@ impl AgentManagementProvider {
     /// read against that exact protected roster; never recursively call gate()
     /// (which would attempt to acquire the same fence again).
     fn require_automatic_runtime_start_unpaused(&self,id:&CutexSessionId)->anyhow::Result<()> {
-        let roster=self.store().directory_snapshot_shared()?;
-        let asks=crate::asks::store::AskStore::open_default()?;
-        if asks.inspect(|state| state.owner_offline.contains(id.as_str()))? {
-            return Err(AutomaticRuntimeStartOwnerStopped.into());
-        }
-        let paused=asks.inspect(|state|state.pauses.contains_key(id.as_str())
-            ||crate::asks::pause_admission::is_paused_in(state,&roster,id.as_str()))?;
-        if paused { return Err(AutomaticRuntimeStartPaused.into()); }
-        Ok(())
+        automatic_start_unpaused(self.store(), id)
     }
 
     pub fn review_stock_runtime(
@@ -264,10 +295,19 @@ impl AgentManagementProvider {
         };
         let record = sessions.sessions.get(id.as_str()).ok_or_else(|| anyhow::anyhow!("stock durable record missing"))?;
         let catalog = StockCatalogRead::Locked(prepared.as_ref());
-        sanitize_shared_projection_marker(&contract)?;
-        StockBundle::load(&contract)?;
-        validate_native_with_catalog(record, &sessions, &contract, catalog)?;
-        let configuration = current_configuration_with_catalog(record, catalog)?;
+        let check = || -> anyhow::Result<_> {
+            sanitize_shared_projection_marker(&contract)?;
+            StockBundle::load(&contract)?;
+            validate_native_with_catalog(record, &sessions, &contract, catalog)?;
+            current_configuration_with_catalog(record, catalog)
+        };
+        let configuration = if super::host_hold::host_fence_registered() {
+            self.prepare_stock_effect("stock runtime review", check, || {
+                Ok(session_record_at(path, id.as_str())?.as_ref() == Some(record))
+            })?
+        } else {
+            check()?
+        };
         let formal_name = record
             .formal_agent_name
             .clone()
@@ -303,6 +343,8 @@ impl AgentManagementProvider {
         review: &StockRuntimeReview,
         runtime: &mut dyn StockRuntimeExecutor,
     ) -> anyhow::Result<StockRuntimeReceipt> {
+        crate::personal_assistants::lifecycle::preflight_runtime_start(review.subject.cutex_session_id.as_str())?;
+        let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(crate::agent_bus::operation_notices::Actor::Owner);
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         // r271 (051 §2): fence-first when the owner route opted in.
         let lane = super::fence_first::fence_first_session_lane(Some(review.subject.cutex_session_id.as_str()))?;
@@ -379,10 +421,10 @@ impl AgentManagementProvider {
             configuration => configuration,
         };
         let prior = reviewed_relaunch_receipt_with(&sessions, record, |_| configuration).ok_or_else(|| {
-            anyhow::anyhow!(
-                "owner_start_required: no reviewed launch of {} matches its current configuration; the owner has to start it",
+            anyhow::Error::new(crate::schedules::runtime::RuntimeOnlineFailure::OwnerReviewRequired).context(format!(
+                "no reviewed launch of {} matches its current configuration; the owner has to start it",
                 id.as_str()
-            )
+            ))
         })?;
         let mut review = prior.review.clone();
         review.restart = false;
@@ -446,21 +488,31 @@ impl AgentManagementProvider {
         mut check: impl FnMut(StockCatalogRead<'_>) -> anyhow::Result<()>,
         confirm: impl Fn() -> anyhow::Result<bool>,
     ) -> anyhow::Result<Option<PreparedStockCatalog>> {
-        let mut prepared = None;
-        // A configuration can request a server capability and then bundled
-        // CLI rows. Each successful preparation supplies one of those two.
-        for _ in 0..2 {
-            let Err(error) = check(StockCatalogRead::Locked(prepared.as_ref())) else {
-                return Ok(prepared);
-            };
-            let Some(required) = error.downcast_ref::<StockCatalogRequired>() else {
-                // The caller retains its configuration validation/error order.
-                return Ok(prepared);
-            };
-            let evidence = prepared.get_or_insert_with(PreparedStockCatalog::default);
-            self.prepare_stock_effect("stock profile probe", || required.prepare(evidence), &confirm)?;
+        let registered = super::host_hold::host_fence_registered();
+        let mut prepare = || {
+            // Even a warm configuration lookup reads and verifies files.
+            // A capability and the bundled model catalog are the two probes
+            // a checked configuration can ask to prepare.
+            let mut prepared = None;
+            for _ in 0..2 {
+                let Err(error) = check(StockCatalogRead::Locked(prepared.as_ref())) else {
+                    return Ok(prepared);
+                };
+                let Some(required) = error.downcast_ref::<StockCatalogRequired>() else {
+                    return Ok(prepared);
+                };
+                if !registered {
+                    return Err(crate::asks::pause_admission::Deferred.into());
+                }
+                required.prepare(prepared.get_or_insert_with(PreparedStockCatalog::default))?;
+            }
+            Ok(prepared)
+        };
+        if registered {
+            self.prepare_stock_effect("stock configuration preparation", prepare, confirm)
+        } else {
+            prepare()
         }
-        Ok(prepared)
     }
 
     pub(crate) fn prepare_stock_effect<T>(
@@ -470,11 +522,11 @@ impl AgentManagementProvider {
         confirm: impl FnOnce() -> anyhow::Result<bool>,
     ) -> anyhow::Result<T> {
         require_stock_fence()?;
-        let authority_revision = self.store().snapshot_shared()?.store_revision;
+        let authority_revision = self.store().directory_snapshot_shared()?.store_revision;
         let result = super::host_hold::outside_host_fence(name, prepare);
         require_stock_fence()?;
         let result = result??;
-        if self.store().snapshot_shared()?.store_revision != authority_revision || !confirm()? {
+        if self.store().directory_snapshot_shared()?.store_revision != authority_revision || !confirm()? {
             return Err(crate::asks::pause_admission::Deferred.into());
         }
         Ok(result)
@@ -497,7 +549,12 @@ impl AgentManagementProvider {
         let mut operation = || -> anyhow::Result<_> {
             review.configuration.validate_job_requirement(review.job_mcp.is_some())?;
             let id = &review.subject.cutex_session_id;
-            let mut sessions = load_cutex_session_store_from_path(path)?;
+            let mut sessions = match session_record_at(path, id.as_str())? {
+                Some(record) => stock_launch_evidence_at(path, &record, Some(action_id), true)?,
+                // An exact saved action may still replay after its session was
+                // removed. Keep that exceptional path's receipt semantics.
+                None => load_cutex_session_store_from_path(path)?,
+            };
             let prior = crate::session::receipt_retention::explicit_launch_receipt(&sessions, action_id.as_str())?;
             let prepared = if inherited_catalog.is_none()
                 && !matches!(prior, Some(ExplicitLaunchActionReceipt::Runtime(previous)) if previous.stage == StockRuntimeStage::Ready)
@@ -620,18 +677,6 @@ impl AgentManagementProvider {
                 current_configuration_with_catalog(record, catalog)? == review.configuration,
                 "stock configuration changed; fresh review required"
             );
-            sanitize_shared_projection_marker(&review.contract)?;
-            let bundle = StockBundle::load(&review.contract)?;
-            if let Some(job) = &review.job_mcp {
-                job.validate(&bundle)?;
-            } else {
-                anyhow::ensure!(!sessions.explicit_launch_receipts.values().any(|r| matches!(r,
-                    ExplicitLaunchActionReceipt::Runtime(r) if r.review.subject.cutex_session_id == *id && r.review.job_mcp.is_some())),
-                    "previously reviewed Job MCP cannot be silently omitted; provide an explicit descriptor");
-            }
-            anyhow::ensure!(bundle.common_ingress() || review.receiver_canonical_byte_limit.is_default(),
-                "unchanged stock is registration-only; receiver ingress policy unsupported");
-            validate_native_with_catalog(record, &sessions, &review.contract, catalog)?;
             let verify_authority = || -> anyhow::Result<_> {
                 let authority = self.store().snapshot_shared()?;
                 #[cfg(target_os = "linux")]
@@ -647,6 +692,39 @@ impl AgentManagementProvider {
                 }
                 Ok(authority)
             };
+            let verify_bundle = || -> anyhow::Result<StockBundle> {
+                sanitize_shared_projection_marker(&review.contract)?;
+                let bundle = StockBundle::load(&review.contract)?;
+                if let Some(job) = &review.job_mcp {
+                    job.validate(&bundle)?;
+                } else {
+                    anyhow::ensure!(!sessions.explicit_launch_receipts.values().any(|r| matches!(r,
+                        ExplicitLaunchActionReceipt::Runtime(r) if r.review.subject.cutex_session_id == *id && r.review.job_mcp.is_some())),
+                        "previously reviewed Job MCP cannot be silently omitted; provide an explicit descriptor");
+                }
+                anyhow::ensure!(bundle.common_ingress() || review.receiver_canonical_byte_limit.is_default(),
+                    "unchanged stock is registration-only; receiver ingress policy unsupported");
+                validate_native_with_catalog(record, &sessions, &review.contract, catalog)?;
+                Ok(bundle)
+            };
+            let had_fence = super::host_hold::host_fence_registered();
+            // Native files and digests do not need the authority fence. The
+            // indexed witness includes the target, native identity, and all
+            // receipts that can affect this launch, including an exact replay.
+            let bundle = super::host_hold::verify_claim_outside_host_fence(
+                "stock bundle verification",
+                || {
+                    let current = stock_launch_evidence_at(path, record, Some(action_id), true)?;
+                    Ok((current.sessions.len(),
+                        current.explicit_launch_receipts.iter().map(|(key, receipt)| (key.clone(), receipt.clone())).collect::<Vec<_>>(),
+                        current.explicit_launch_tombstones.iter().map(|(key, receipt)| (key.clone(), receipt.clone())).collect::<Vec<_>>()))
+                },
+                verify_bundle,
+            )?;
+            if had_fence {
+                require_stock_fence()?;
+                verify_authority()?;
+            }
             let published_owner_absent = if receipt.stage == StockRuntimeStage::Spawned
                 && record.runtime_generation == review.subject.runtime_generation
             {
@@ -707,14 +785,17 @@ impl AgentManagementProvider {
                     && before_execution.runtime_generation == review.subject.runtime_generation
                     && current_configuration_with_catalog(&before_execution, catalog)? == review.configuration,
                     "stock confirmation stale before execution; owner unchanged");
-                super::creator_paths::before_start(&before_execution)?;
+                let claim_started = std::time::Instant::now();
+                crate::store::sqlite_contention::runtime_phase(
+                    super::creator_paths::before_start(&before_execution), "stock_preclaim", claim_started,
+                )?;
                 if review.restart {
                     crate::session::runtime_stop::RequestedStop::run(
                         &before_execution.cutex_session_id, before_execution.runtime_generation,
                         || runtime.stop(&before_execution), |_| true)?;
                 }
                 receipt.publication = Some(runtime.publication(&receipt)?);
-                with_locked_session_rows(path, |rows| {
+                let claimed = with_locked_session_rows(path, |rows| {
                     if let Some(job) = &review.job_mcp { job.validate(&bundle)?; }
                     let current = rows
                         .session_mut(id.as_str())
@@ -745,9 +826,11 @@ impl AgentManagementProvider {
                         ExplicitLaunchActionReceipt::Runtime(receipt.clone()),
                     );
                     rows.commit().map(drop)
-                })?;
+                });
+                crate::store::sqlite_contention::runtime_phase(claimed, "stock_claim", claim_started)?;
             }
             if receipt.stage == StockRuntimeStage::Claimed {
+                let spawn_started = std::time::Instant::now();
                 self.check_automatic_online()?;
                 anyhow::ensure!(receipt.publication.is_some(), "publication_missing: legacy uncertain claim has no absence proof; no automatic retry");
                 runtime.publication(&receipt)?;
@@ -758,7 +841,9 @@ impl AgentManagementProvider {
                     && current.runtime_generation == review.subject.runtime_generation
                     && current.revision == review.subject.revision,
                     "publication conflict: claim/configuration or runtime changed; no spawn");
-                super::creator_paths::before_start(&current)?;
+                crate::store::sqlite_contention::runtime_phase(
+                    super::creator_paths::before_start(&current), "stock_spawn_preflight", spawn_started,
+                )?;
                 // Claim and publication lease are durable. The child stays
                 // gated while filesystem, capability and process setup run
                 // outside the authority fence. No native code starts here.
@@ -798,10 +883,10 @@ impl AgentManagementProvider {
                     super::creator_paths::before_start(&observed)?;
                     Ok(())
                 };
-                if let Err(error) = recheck() {
+                if let Err(error) = crate::store::sqlite_contention::runtime_phase(recheck(), "stock_spawn_recheck", spawn_started) {
                     return Err(discard_staged_child(runtime, error));
                 }
-                let (binding, stamp) = match staged {
+                let (binding, stamp) = match crate::store::sqlite_contention::runtime_phase(staged, "stock_spawn", spawn_started) {
                     Ok(staged) => staged,
                     Err(error) => {
                         receipt.error = Some(format!("spawn failed: {error:#}; claim retained"));
@@ -821,6 +906,7 @@ impl AgentManagementProvider {
                     eprintln!("private precommit creator death; owned child PID {}", binding.pid);
                     unsafe { libc::_exit(86); }
                 }
+                let finalize_started = std::time::Instant::now();
                 let persisted = with_locked_session_rows(path, |rows| {
                     if let Some(job) = &review.job_mcp { job.validate(&bundle)?; }
                     #[cfg(feature = "stock-launch-test-hook")]
@@ -862,7 +948,7 @@ impl AgentManagementProvider {
                     );
                     rows.commit().map(drop)
                 });
-                if let Err(error) = persisted {
+                if let Err(error) = crate::store::sqlite_contention::runtime_phase(persisted, "stock_finalize_binding", finalize_started) {
                     return Err(discard_staged_child(runtime,
                         error.context("spawned child commit uncertain, claim retained")));
                 }
@@ -957,6 +1043,7 @@ impl AgentManagementProvider {
                 receipt.stage = StockRuntimeStage::Ready;
                 receipt.error = None;
                 receipt.updated_at = chrono::Utc::now().to_rfc3339();
+                stock_runtime_notice(rows, &receipt, false);
                 rows.insert_receipt::<crate::session::store::ExplicitLaunchReceipts>(
                     action_id.to_string(),
                     ExplicitLaunchActionReceipt::Runtime(receipt.clone()),
@@ -1047,6 +1134,7 @@ pub(super) fn abandon_unready_spawn(
             "readiness failed: {detail}; the spawned runtime was stopped and its launch claim released; start the agent again"
         ));
         receipt.updated_at = chrono::Utc::now().to_rfc3339();
+        stock_runtime_notice(rows, &receipt, true);
         rows.insert_receipt::<crate::session::store::ExplicitLaunchReceipts>(
             receipt.action_id.to_string(),
             ExplicitLaunchActionReceipt::Runtime(receipt.clone()),
@@ -1054,6 +1142,24 @@ pub(super) fn abandon_unready_spawn(
         rows.commit().map(drop)
     })?;
     Ok(receipt)
+}
+
+fn stock_runtime_notice(rows: &mut crate::session::store::SessionRows<'_>, receipt: &StockRuntimeReceipt, failed: bool) {
+    use crate::agent_bus::operation_notices::{Actor, Change, Fact, SuppressStockRuntimeNotice};
+    if SuppressStockRuntimeNotice::active() {
+        return;
+    }
+    if let Some(actor) = Actor::current() {
+        let change = match (receipt.review.restart, failed) {
+            (true, false) => Change::Restarted,
+            (false, false) => Change::Online,
+            (true, true) => Change::RestartFailed,
+            (false, true) => Change::OnlineFailed,
+        };
+        rows.operation_fact(Fact::member(format!("runtime:{}", receipt.action_id), chrono::Utc::now().timestamp(),
+            Some(receipt.expected_generation), actor, change, receipt.review.subject.cutex_session_id.as_str().into(),
+            receipt.review.subject.current_project_id.as_ref().map(|project| project.as_str().into())));
+    }
 }
 
 /// The owner's reviewed launch an offline explicit-launch agent may be
@@ -1837,6 +1943,27 @@ mod review_digest_tests {
     fn schedule_automatic_start_rechecks_owner_stop_under_start_fence() {
         schedule_stop_at_start_fence(false);
     }
+    #[test]
+    fn automatic_start_rechecks_owner_stop_after_unlocked_preparation() {
+        let _home = AutomaticStartHome::new();
+        let provider = AgentManagementProvider::open_default().unwrap();
+        let asks = crate::asks::store::AskStore::open_default().unwrap();
+        let id = CutexSessionId::new(format!("cutex.{}", uuid::Uuid::new_v4())).unwrap();
+
+        let result = provider.with_automatic_runtime_start(&id, || {
+            super::super::host_hold::outside_host_fence("test start preparation", || {
+                let _authority = provider.store().try_lock_delivery_mutations().unwrap().unwrap();
+                asks.with_state(|state| {
+                    state.owner_offline.insert(id.as_str().to_owned());
+                }).unwrap();
+            })?;
+            recheck_automatic_runtime_start(id.as_str())
+        });
+
+        let error = result.unwrap_err();
+        assert!(error.is::<AutomaticRuntimeStartOwnerStopped>(), "{error:#}");
+    }
+
     #[test]
     fn schedule_explicit_relaunch_rechecks_owner_stop_under_start_fence() {
         schedule_stop_at_start_fence(true);

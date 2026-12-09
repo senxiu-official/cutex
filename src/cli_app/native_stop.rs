@@ -1,4 +1,5 @@
 //! Stop the proven native occurrence, independently of next-launch settings.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{Context, ensure};
 use cutex::platform::process::ProcessTerminateOutcome;
 use cutex::session::model::CutexSessionRecord;
@@ -98,6 +99,9 @@ fn stop_processes_inner(
             detail: "already_offline".into(),
         });
     };
+    cutex::platform::lock_accounting::check_slow_operation(
+        cutex::platform::lock_accounting::SlowOperation::RuntimeStop,
+    );
     // An occurrence recorded before this boot cannot be running. Its PIDs and
     // a captured stop scope (pid + birth ticks restart at boot) may now match
     // unrelated processes: never signal anything for it.
@@ -484,7 +488,7 @@ fn stop_systemd_publication(
                 if std::time::Instant::now() >= deadline {
                     return Ok(ProcessTerminateOutcome { stopped: false, forced, detail: "stock_scope_gate_stop_timeout".into() });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50)));
             }
         }
     }
@@ -540,7 +544,7 @@ fn stop_captured_scope(
             if std::time::Instant::now() >= until {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(20)));
         }
     }
     Ok(ProcessTerminateOutcome {
@@ -730,6 +734,10 @@ mod tests {
 /// Kernel observation after stop; never emits a signal.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn verify_stopped(record: &CutexSessionRecord) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    cutex::platform::lock_accounting::check_slow_operation(
+        cutex::platform::lock_accounting::SlowOperation::RuntimeVerify,
+    );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(binding) = &record.app_server_runtime {
         #[cfg(target_os = "linux")]

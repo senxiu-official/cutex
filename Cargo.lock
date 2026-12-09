@@ -584,13 +584,14 @@ dependencies = [
 
 [[package]]
 name = "cutex"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "clap",
+ "crossbeam-channel",
  "crossterm",
  "dirs",
  "flate2",
@@ -603,6 +604,7 @@ dependencies = [
  "libc",
  "mail-auth",
  "notify",
+ "once_cell",
  "portable-pty",
  "proc-macro2",
  "qrcode",
@@ -612,6 +614,7 @@ dependencies = [
  "rquickjs",
  "rrule",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "same-file",

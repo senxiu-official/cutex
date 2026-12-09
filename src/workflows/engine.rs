@@ -7,6 +7,7 @@
 //! owner ask), polls them, validates schema-shaped answers (one repair ask),
 //! and finally notifies the author.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -229,6 +230,8 @@ pub struct StartRequest {
     pub draft_path: Option<String>,
     pub args: Value,
     pub name: Option<String>,
+    pub reason: Option<String>,
+    pub initiated: Option<WorkflowInitiator>,
     pub limits: LimitsRequest,
     pub default_profile: Option<String>,
     pub resume_from_run_id: Option<String>,
@@ -532,8 +535,9 @@ impl WorkflowService {
                 self.emit_run(&run);
             }
             if let Ok(Some(reason)) = self.store.stop_request(&run.run_id) {
-                let _ = self.store.clear_stop_request(&run.run_id);
-                let _ = self.stop(&run.run_id, reason);
+                if self.stop(&run.run_id, reason).is_ok() {
+                    let _ = self.store.clear_stop_request(&run.run_id);
+                }
                 continue;
             }
             match run.state {
@@ -623,6 +627,11 @@ impl WorkflowService {
         let mut run = self.store.run(run_id).map_err(internal)?.ok_or_else(|| ApiError::new(404, "run_not_found", format!("no workflow run {run_id}")))?;
         match run.state {
             RunState::PendingApproval => {
+                if let (Some(approvals), Some(id)) = (&self.approvals, &run.approval_id) {
+                    if let Some(record) = approvals.withdraw_workflow(id, run_id, chrono::Utc::now()).map_err(internal)? {
+                        self.emit("cutex/approvals/changed", json!({"reason": "withdrawn", "approval": record}));
+                    }
+                }
                 run.state = RunState::Stopped;
                 run.stop_reason = Some(reason);
                 run.ended_at = Some(now_rfc3339());
@@ -671,6 +680,8 @@ impl WorkflowService {
             draft_path: previous.draft_path.clone(),
             args: previous.args.clone(),
             name: Some(previous.name.clone()),
+            reason: None,
+            initiated: None,
             limits: LimitsRequest {
                 max_agents: Some(previous.limits.max_agents),
                 max_concurrency: Some(previous.limits.max_concurrency),
@@ -932,6 +943,13 @@ pub fn submit_run(
     request: StartRequest,
 ) -> Result<StartOutcome, ApiError> {
     let author = request.author.clone().unwrap_or(Author::Owner);
+    let reason = request.reason.as_deref().map(str::trim);
+    if reason.is_some_and(str::is_empty)
+        || request.reason.as_ref().is_some_and(|text| text.chars().count() > MAX_WORKFLOW_REASON_CHARS)
+        || (request.initiated == Some(WorkflowInitiator::AgentProposal) && reason.is_none())
+    {
+        return Err(ApiError::new(400, "invalid_reason", "A workflow reason must be 1–300 characters and is required for an agent proposal."));
+    }
     let author_facts = match author.session() {
         Some(session) => {
             let facts = facts_source.author_facts(session).ok_or_else(|| ApiError::new(404, "author_not_found", "the author session is unknown"))?;
@@ -1003,12 +1021,23 @@ pub fn submit_run(
                 && previous.step_profiles.iter().all(|p| step_profiles.contains(p))
                 && step_profiles.iter().all(|p| previous.step_profiles.contains(p))
         }));
+    let now_utc = chrono::Utc::now();
+    let pending_error = || ApiError::new(
+        409, "workflow_approval_pending", crate::approvals::WorkflowApprovalPending.to_string(),
+    );
+    if let (false, Some(session), Some(approvals)) = (needs_approval, author.session(), approvals) {
+        if approvals.has_pending_workflow(session, now_utc).map_err(internal)? {
+            return Err(pending_error());
+        }
+    }
     let now = now_rfc3339();
     let mut run = RunRecord {
         run_id: new_run_id(),
         seq: 0,
         name: request.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or(checked.meta.name.clone()),
         description: checked.meta.description.clone(),
+        reason: reason.map(str::to_owned),
+        initiated: request.initiated.or_else(|| author.session().is_none().then_some(WorkflowInitiator::OwnerRequest)),
         phases: checked.meta.phases.clone(),
         author: match (&author, &author_facts) {
             (Author::Agent { cutex_session_id, .. }, Some(facts)) => Author::Agent { cutex_session_id: cutex_session_id.clone(), name: facts.name.clone() },
@@ -1052,7 +1081,9 @@ pub fn submit_run(
             request.details["unconfirmedSteps"] = json!(true);
             run.warnings.push("A previous attempt may have made changes. Review its step records before approving the retry.".into());
         }
-        match approvals.gate(request, chrono::Utc::now()).map_err(internal)? {
+        match approvals.gate(request, now_utc).map_err(|error| {
+            if error.is::<crate::approvals::WorkflowApprovalPending>() { pending_error() } else { internal(error) }
+        })? {
             GateOutcome::Pending { record, created } => {
                 run.approval_id = Some(record.approval_id.clone());
                 approval_created = created;
@@ -1104,6 +1135,21 @@ pub(crate) fn approval_request(run: &RunRecord, profiles: &[ProfileFact]) -> App
         "limits": run.limits, "stepProfiles": run.step_profiles, "models": run.models,
     });
     let phases: Vec<Value> = run.phases.iter().map(|p| json!({"title": p.title, "detail": p.detail})).collect();
+    let mut details = json!({
+        "runId": run.run_id, "seq": run.seq, "name": run.name, "description": run.description,
+        "phases": phases, "stepProfiles": run.step_profiles, "claudeProfiles": claude, "models": run.models,
+        "defaultProfile": run.default_profile,
+        "maxAgents": run.limits.max_agents, "maxConcurrency": run.limits.max_concurrency,
+        "maxTokens": run.limits.max_tokens, "hardStop": run.limits.hard_stop,
+        "cwd": run.cwd, "scriptSha256": run.script_sha256, "args": run.args, "draftPath": run.draft_path,
+        "resumedFrom": run.resumed_from,
+    });
+    if let Some(reason) = &run.reason {
+        details["reason"] = json!(reason);
+    }
+    if let Some(initiated) = run.initiated {
+        details["initiated"] = json!(initiated);
+    }
     ApprovalRequest {
         kind: ApprovalKind::WorkflowRun,
         reason: "workflow_run".into(),
@@ -1114,15 +1160,7 @@ pub(crate) fn approval_request(run: &RunRecord, profiles: &[ProfileFact]) -> App
         },
         project_id: run.project_id.clone(),
         summary: format!("Run workflow {}: {}", run.name, run.description.lines().next().unwrap_or("")),
-        details: json!({
-            "runId": run.run_id, "seq": run.seq, "name": run.name, "description": run.description,
-            "phases": phases, "stepProfiles": run.step_profiles, "claudeProfiles": claude, "models": run.models,
-            "defaultProfile": run.default_profile,
-            "maxAgents": run.limits.max_agents, "maxConcurrency": run.limits.max_concurrency,
-            "maxTokens": run.limits.max_tokens, "hardStop": run.limits.hard_stop,
-            "cwd": run.cwd, "scriptSha256": run.script_sha256, "args": run.args, "draftPath": run.draft_path,
-            "resumedFrom": run.resumed_from,
-        }),
+        details,
         request_sha256: crate::approvals::request_digest(&bound),
     }
 }
@@ -1215,14 +1253,14 @@ fn spawn_child(mode: &ExecMode, tx: Sender<Msg>) -> anyhow::Result<ChildIo> {
     };
     match mode {
         ExecMode::Process(exe) => {
-            let mut child = std::process::Command::new(exe)
+            let mut child = checked_operation!(ProcessStart, std::process::Command::new(exe)
                 .args(["workflow", "exec"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .env_clear()
                 .envs(std::env::vars().filter(|(k, _)| matches!(k.as_str(), "PATH" | "SYSTEMROOT" | "TEMP" | "TMP")))
-                .spawn()?;
+                .spawn())?;
             let stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
             forward(Box::new(stdout), tx);
@@ -1276,7 +1314,7 @@ struct PipeReader {
 impl std::io::Read for PipeReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.at >= self.buffer.len() {
-            match self.rx.recv() {
+            match checked_operation!(ThreadWait, self.rx.recv()) {
                 Ok(next) => {
                     self.buffer = next;
                     self.at = 0;
@@ -1406,7 +1444,7 @@ impl RunDriver {
         let poll_every = *self.service.poll_every.lock().unwrap();
         let mut last_poll = Instant::now() - poll_every;
         loop {
-            match rx.recv_timeout(poll_every.min(Duration::from_millis(250))) {
+            match checked_operation!(ThreadWait, rx.recv_timeout(poll_every.min(Duration::from_millis(250)))) {
                 Ok(message) => self.handle(message),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -1879,7 +1917,7 @@ impl RunDriver {
         self.run.stop_reason = Some(reason);
         self.service.save_run(&mut self.run);
         if let Some(child) = self.child.as_mut() {
-            child.kill();
+            checked_operation!(ProcessStop, child.kill());
         }
         self.child = None;
         self.queue.clear();
@@ -1895,7 +1933,7 @@ impl RunDriver {
         let deadline = Instant::now() + STOP_SETTLE;
         let poll_every = *self.service.poll_every.lock().unwrap();
         while self.steps.values().any(|s| s.state.is_live()) && Instant::now() < deadline {
-            if let Ok(message) = rx.recv_timeout(poll_every.min(Duration::from_millis(250))) {
+            if let Ok(message) = checked_operation!(ThreadWait, rx.recv_timeout(poll_every.min(Duration::from_millis(250)))) {
                 if let Msg::Started { key, result } = message {
                     self.on_started(key, result);
                 }
@@ -1913,7 +1951,7 @@ impl RunDriver {
 
     fn finish(&mut self, state: RunState, reason: Option<StopReason>) {
         if let Some(child) = self.child.as_mut() {
-            child.kill();
+            checked_operation!(ProcessStop, child.kill());
         }
         self.child = None;
         // Steps the script never awaited.

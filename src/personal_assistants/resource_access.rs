@@ -1,6 +1,6 @@
 //! Current read-only project grants and the PA's registered private workspace.
-use super::{project_scope, Assistant, Fault, Store};
-use std::{collections::BTreeSet, path::PathBuf};
+use super::{project_scope, Assistant, Fault, Store, Tier};
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
 
 fn assistant(session: &str) -> Option<(rusqlite::Connection, Assistant)> {
     if !Store::present().ok()? {
@@ -30,22 +30,56 @@ fn assistant(session: &str) -> Option<(rusqlite::Connection, Assistant)> {
 /// as ConfirmForYou is irrelevant to reads and never grants service operations.
 /// Unavailable PA state grants no additional access to any caller.
 pub(crate) fn projects(session: &str) -> BTreeSet<String> {
+    read_access(session).0
+}
+
+/// One PA snapshot for the list's visibility and management decisions.
+pub(crate) fn read_access(session: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let Some((db, row)) = assistant(session) else {
-        return BTreeSet::new();
+        return Default::default();
     };
+    scope_access(&db, &row)
+}
+
+fn scope_access(db: &rusqlite::Connection, row: &Assistant) -> (BTreeSet<String>, BTreeSet<String>) {
     if !row.enabled
         || row.config.home_instance_id != crate::management::instance::instance_id()
-        || super::lifecycle::ensure_configurable(&db, &row.id).is_err()
+        || super::lifecycle::ensure_configurable(db, &row.id).is_err()
     {
-        return BTreeSet::new();
+        return Default::default();
     }
-    project_scope::projection(&db, &row)
-        .ok()
-        .into_iter()
-        .flat_map(|selection| selection.projects)
+    let Ok(selection) = project_scope::projection(db, row) else {
+        return Default::default();
+    };
+    let resolved = selection.unresolved.is_empty();
+    let projects: BTreeSet<_> = selection.projects.into_iter()
         .filter(|reference| reference.instance_id == row.config.home_instance_id)
         .map(|reference| reference.project_id)
-        .collect()
+        .collect();
+    let manages = if resolved && matches!(row.grants.tier, Tier::ProjectAdmin | Tier::Operational) {
+        projects.clone()
+    } else {
+        BTreeSet::new()
+    };
+    (projects, manages)
+}
+
+/// The owner list gathers all effective PA managers in one read transaction.
+pub(crate) fn service_managers() -> BTreeMap<String, Vec<String>> {
+    let load = || -> super::Result<_> {
+        let db = Store::read_only(&Store::default_root()?)?;
+        db.execute_batch("BEGIN DEFERRED")?;
+        let mut result: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in project_scope::rows(&db)? {
+            if row.session_id.is_some() && matches!(row.grants.tier, Tier::ProjectAdmin | Tier::Operational) {
+                for project in scope_access(&db, &row).1 {
+                    result.entry(project).or_default().push(row.id.clone());
+                }
+            }
+        }
+        Ok(result)
+    };
+    load().unwrap_or_default()
 }
 
 /// Registration is server-owned. The declared cwd and the fixed PA workspace

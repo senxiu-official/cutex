@@ -104,10 +104,10 @@ fn default_director_name(display_name: &str, project: &str) -> String {
 }
 
 fn available_director_name(project: &str, base: &str) -> Result<String> {
-    use crate::session::store::{assert_formal_name_available_at, cutex_sessions_path, load_cutex_session_store_shared};
+    use crate::session::store::{assert_formal_name_available_at, cutex_sessions_path, select_session_rows_at};
 
     let path = cutex_sessions_path()?;
-    let sessions = load_cutex_session_store_shared()?;
+    let sessions = select_session_rows_at(&path, |record| record.formal_agent_name.is_some())?;
     let scope = NameScope::for_project(Some(project));
     select_director_name(base, |candidate| {
         // The Director is staged outside the roster before it is seated in the project.
@@ -115,7 +115,7 @@ fn available_director_name(project: &str, base: &str) -> Result<String> {
             &path,
             &NameScope::Unassigned,
             None,
-            sessions.sessions.values(),
+            sessions.iter().map(|(_, record)| record.as_ref()),
             candidate,
         )?;
         assert_formal_name_available_at(&path, &scope, candidate, None)
@@ -220,16 +220,13 @@ impl WorkspacePlan {
                     })
                 }
                 None => {
-                    let home = crate::config::paths::config_dir()?;
-                    let path = home
-                        .to_str()
-                        .ok_or_else(|| fault("invalid_workspace_root"))?;
-                    let canonical = crate::agent_management::canonical_workspace_root(path)?;
-                    let host_home = workspace::DirectoryAnchor::capture(canonical)?;
-                    let existing_root = workspace::existing_managed_project_root(&host_home)?;
-                    Ok(Self::ManagedRootNew {
-                        host_home,
-                        existing_root,
+                    // The root is the owner-selected host setting. Create only
+                    // that parent here so approval bodies keep r320's anchored
+                    // "new" format. The project's directory still needs approval.
+                    let root = crate::config::project_workspace_root::creation_root()?;
+                    crate::config::project_workspace_root::materialize(&root)?;
+                    Ok(Self::New {
+                        parent: workspace::DirectoryAnchor::capture(root)?,
                         directory_name: directory_name.clone(),
                     })
                 }
@@ -255,6 +252,17 @@ impl WorkspacePlan {
     }
 
     pub(crate) fn revalidate_choice(&self, policy: &ProjectCreationPolicy) -> Result<()> {
+        if let (Self::New { parent, .. }, None) = (self, &policy.default_project_root) {
+            let current = crate::config::project_workspace_root::creation_root()
+                .map_err(|_| fault("project_workspace_changed"))?;
+            require(parent.path() == current, "project_workspace_changed")?;
+            parent.reopen()?;
+            return Ok(());
+        }
+        // The previous implicit Cutex-home root needs a fresh proposal.
+        if matches!(self, Self::ManagedRootNew { .. }) {
+            return Err(fault("project_workspace_changed"));
+        }
         let choice = match self {
             Self::Existing { directory } => ProjectWorkspace::Existing {
                 path: directory.path().into(),
@@ -266,20 +274,7 @@ impl WorkspacePlan {
             }
         };
         let actual = Self::resolve(policy, &choice)?;
-        let same = match (self, &actual) {
-            (
-                Self::ManagedRootNew {
-                    host_home: expected,
-                    existing_root: None,
-                    ..
-                },
-                Self::ManagedRootNew {
-                    host_home: actual, ..
-                },
-            ) => expected == actual,
-            _ => self == &actual,
-        };
-        require(same, "project_workspace_changed")
+        require(self == &actual, "project_workspace_changed")
     }
 
     pub(crate) fn stage(&self, policy: &ProjectCreationPolicy) -> Result<PreparedWorkspace> {
@@ -294,19 +289,8 @@ impl WorkspacePlan {
             } => Ok(PreparedWorkspace::Staged {
                 receipt: workspace::StagedWorkspace::prepare(parent, directory_name)?,
             }),
-            Self::ManagedRootNew {
-                host_home,
-                existing_root,
-                directory_name,
-            } => {
-                let parent = match existing_root {
-                    Some(parent) => parent.clone(),
-                    None => workspace::managed_project_root(host_home)?,
-                };
-                Ok(PreparedWorkspace::Staged {
-                    receipt: workspace::StagedWorkspace::prepare(&parent, directory_name)?,
-                })
-            }
+            // A pending proposal at the old implicit root must be reviewed again.
+            Self::ManagedRootNew { .. } => Err(fault("project_workspace_changed")),
         }
     }
 }
@@ -512,11 +496,28 @@ impl Proposal {
         Ok(row)
     }
 
+    pub(crate) fn prepare_workspace_publication(&self, store: &Store) -> Result<WorkspacePublication> {
+        let db = store.connection()?;
+        let durable = by_approval(&db, &self.approval_id)?
+            .ok_or_else(|| fault("project_creation_approval_changed"))?;
+        let assistant = Store::by_session(&db, self.session_id.as_str())?;
+        let policy = assistant.project_creation.unwrap_or_default();
+        let plan = self.decision.as_ref().and_then(|value| value.approved_plan.as_ref())
+            .ok_or_else(|| fault("project_creation_approval_pending"))?;
+        let anchor = durable.workspace_progress.as_ref().and_then(|progress| progress.published.as_ref())
+            .ok_or_else(|| fault("project_workspace_changed"))?;
+        require(Path::new(anchor.path()) == plan.workspace.path(), "project_workspace_changed")?;
+        plan.workspace.revalidate_choice(&policy)?;
+        let handle = anchor.reopen()?;
+        Ok(WorkspacePublication { policy, anchor: anchor.clone(), handle })
+    }
+
     pub(crate) fn with_current_approval<T>(
         &self,
         store: &Store,
         directory: &crate::agent_management::AgentManagementSnapshot,
         director_id: &CutexSessionId,
+        workspace: &WorkspacePublication,
         apply: impl FnOnce(&Assistant, &CreationPlan, &workspace::DirectoryAnchor) -> Result<T>,
     ) -> Result<T> {
         let plan = self
@@ -525,6 +526,9 @@ impl Proposal {
             .and_then(|value| value.approved_plan.as_ref())
             .ok_or_else(|| fault("project_creation_approval_pending"))?;
         let mut db = store.connection()?;
+        // The recovery worker retries this intent. Never wait for a PA
+        // transaction while holding host lifecycle authority.
+        db.busy_timeout(std::time::Duration::ZERO)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let durable = by_approval(&tx, &self.approval_id)?
             .ok_or_else(|| fault("project_creation_approval_changed"))?;
@@ -553,18 +557,17 @@ impl Proposal {
         let project =
             crate::agent_management::ProjectId::new(&self.request.project_ref.project_id)?;
         super::authorize_project(directory, &project, &self.request)?;
-        let policy = assistant.project_creation.clone().unwrap_or_default();
-        plan.workspace.revalidate_choice(&policy)?;
         let published = durable
             .workspace_progress
             .as_ref()
             .and_then(|progress| progress.published.as_ref())
             .ok_or_else(|| fault("project_workspace_changed"))?;
         require(
-            Path::new(published.path()) == plan.workspace.path(),
+            published == &workspace.anchor
+                && assistant.project_creation.clone().unwrap_or_default() == workspace.policy,
             "project_workspace_changed",
         )?;
-        let _workspace = published.reopen()?;
+        published.check_current_identity(&workspace.handle)?;
         apply(&assistant, plan, published)
     }
 
@@ -758,6 +761,12 @@ impl Proposal {
             decided_at,
         })
     }
+}
+
+pub(crate) struct WorkspacePublication {
+    policy: ProjectCreationPolicy,
+    anchor: workspace::DirectoryAnchor,
+    handle: std::fs::File,
 }
 
 pub(super) fn approved_director(
@@ -1008,6 +1017,13 @@ pub(crate) fn materialize_workspace(
         )?;
     }
     let policy = assistant.project_creation.unwrap_or_default();
+    if matches!(&plan.workspace, WorkspacePlan::ManagedRootNew { .. }) {
+        if let Some(published) = proposal.workspace_progress.as_ref().and_then(|progress| progress.published.as_ref()) {
+            require(Path::new(published.path()) == plan.workspace.path(), "project_workspace_changed")?;
+            published.reopen()?;
+            return Ok(published.clone());
+        }
+    }
     plan.workspace.revalidate_choice(&policy)?;
 
     let mut progress = match proposal.workspace_progress.clone() {

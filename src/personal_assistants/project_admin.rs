@@ -164,7 +164,17 @@ pub struct ProjectCreationPolicy {
     default_project_root: Option<workspace::DirectoryAnchor>,
 }
 
+pub(crate) struct PreparedCreationPolicy {
+    pub input: ProjectCreationPolicyInput,
+    pub policy: Result<ProjectCreationPolicy>,
+}
+
 impl ProjectCreationPolicyInput {
+    pub(crate) fn prepare(self) -> PreparedCreationPolicy {
+        let policy = self.canonicalized();
+        PreparedCreationPolicy { input: self, policy }
+    }
+
     pub(super) fn canonicalized(&self) -> Result<ProjectCreationPolicy> {
         use crate::agent_management::canonical_workspace_root;
         let capture = |root: &str| workspace::DirectoryAnchor::capture(canonical_workspace_root(root)?);
@@ -1288,6 +1298,56 @@ mod tests {
         std::fs::write(occupied.join("owner.txt"), "keep").unwrap();
         assert!(second.publish().is_err());
         assert_eq!(std::fs::read_to_string(occupied.join("owner.txt")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn pa_created_with_policy_prefers_explicit_then_pa_root_and_preserves_existing_path() {
+        use crate::config::{instance::{scoped_test_selection, Selection}, project_workspace_root};
+        let _home = crate::config::paths::test_home_env_lock();
+        let f = Fixture::new();
+        let _selection = scoped_test_selection(Selection::Custom(f.root.join("instance")));
+        let host_root = f.root.join("host-projects");
+        let pa_root = f.root.join("assistant-projects");
+        let existing = f.root.join("existing-project");
+        for path in [&pa_root, &existing] { std::fs::create_dir(path).unwrap(); }
+        let host_setting = project_workspace_root::set(Some(host_root.to_str().unwrap().into())).unwrap();
+        let policy_input = ProjectCreationPolicyInput {
+            allowed_workspace_roots: [existing.to_str().unwrap().into()].into(),
+            default_project_root: Some(pa_root.to_str().unwrap().into()),
+            ..Default::default()
+        };
+        let create = || f.store.begin_agent_with_creation_options(
+            "owner", "pa-policy-at-create", Config { name: "Policy at create".into(), ..f.row.config.clone() },
+            None, None, Some(policy_input.clone().prepare()), |_| Ok(()),
+        ).unwrap();
+        let assistant = create();
+        assert_eq!(create(), assistant);
+        let policy = assistant.project_creation.unwrap();
+        let resolve = |policy, choice| creation::WorkspacePlan::resolve(policy, choice).unwrap();
+        let new = ProjectWorkspace::New { directory_name: "next".into() };
+        let explicit = ProjectWorkspace::Existing { path: existing.to_str().unwrap().into() };
+        let existing_canonical = crate::agent_management::canonical_workspace_root(existing.to_str().unwrap()).unwrap();
+        let pa_canonical = crate::agent_management::canonical_workspace_root(pa_root.to_str().unwrap()).unwrap();
+        assert_eq!(resolve(&policy, &explicit).path(), PathBuf::from(existing_canonical.clone()));
+        assert_eq!(resolve(&policy, &new).path(), Path::new(&pa_canonical).join("next"));
+        let host_policy = ProjectCreationPolicy::default();
+        let plan = resolve(&host_policy, &new);
+        // A pending proposal must decode on r320 using its existing New
+        // variant and anchored parent. Only the host setting exists so far.
+        let parent = workspace::DirectoryAnchor::capture(host_setting.root.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&plan).unwrap(), serde_json::json!({
+            "kind": "new", "parent": parent, "directoryName": "next",
+        }));
+        assert!(!host_root.join("next").exists());
+        let published = plan.stage(&host_policy).unwrap().publish().unwrap();
+        assert_eq!(Path::new(published.path()), Path::new(&host_setting.root).join("next"));
+        let artifact = Path::new(published.path()).join("result.md");
+        std::fs::write(&artifact, b"project output").unwrap();
+        assert!(crate::artifacts::paths::forbidden_reason_with_workspace(&artifact, None).is_none());
+        project_workspace_root::set(Some(f.root.join("other-projects").to_str().unwrap().into())).unwrap();
+        assert!(plan.revalidate_choice(&host_policy).is_err());
+        assert_eq!(resolve(&policy, &explicit).path(), PathBuf::from(existing_canonical));
+        assert!(Path::new(published.path()).is_dir());
     }
 
     #[test]

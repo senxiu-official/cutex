@@ -118,7 +118,7 @@ fn store_unavailable(error: anyhow::Error) -> RouteError {
     RouteError {
         status: 503,
         code: "asks_unavailable",
-        message: "the ask store could not be read".into(),
+        message: "the delegation store could not be read".into(),
         details: json!({ "diagnostic": format!("{error:#}") }),
     }
 }
@@ -278,7 +278,7 @@ fn route_json_with_receipt_loader(
             let ask = state
                 .asks
                 .get(ask_id)
-                .ok_or_else(|| not_found("ask_not_found", "no ask has this id", json!({"askId": ask_id})))?;
+                .ok_or_else(|| not_found("ask_not_found", "no delegation matches this ID", json!({"askId": ask_id})))?;
             let positions = admission_positions(store, &state, &[ask]).map_err(unavailable)?;
             let receipts = read_receipts(&[ask]);
             let view = crate::asks::view::owner_view_with_receipts(
@@ -291,7 +291,7 @@ fn route_json_with_receipt_loader(
             let ask = state
                 .asks
                 .get(ask_id)
-                .ok_or_else(|| not_found("ask_not_found", "no ask has this id", json!({"askId": ask_id})))?;
+                .ok_or_else(|| not_found("ask_not_found", "no delegation matches this ID", json!({"askId": ask_id})))?;
             let cursor = match query("cursor") {
                 None => 0,
                 Some(value) => value.parse::<usize>().map_err(|_| bad_request("cursor must be a byte offset"))?,
@@ -496,7 +496,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
         Ok(store) => store,
         Err(error) => {
             return super::server::write_v2_error(stream, 503, "Service Unavailable", "asks_unavailable",
-                "the ask store is unavailable", true, json!({"diagnostic": format!("{error:#}")}))
+                "the delegation store is unavailable", true, json!({"diagnostic": format!("{error:#}")}))
         }
     };
     match route_json(&store, &request.path, &route) {

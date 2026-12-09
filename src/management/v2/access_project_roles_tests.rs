@@ -52,7 +52,7 @@ fn publish(work: &std::path::Path, scope: crate::artifacts::Scope, name: &str) -
     use crate::artifacts::publish::{publish, PublishRequest};
     let request = PublishRequest {
         scope, path: work.join("result.md").to_string_lossy().into_owned(), base: None,
-        roots: vec![work.to_path_buf()], pa_workspace: None, name_bases: vec![work.to_path_buf()], name: Some(name.into()),
+        roots: vec![work.to_path_buf()], private_workspaces: Vec::new(), name_bases: vec![work.to_path_buf()], name: Some(name.into()),
         kind: None,
         audience: None,
         purpose: None,

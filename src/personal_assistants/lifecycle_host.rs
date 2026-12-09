@@ -192,7 +192,7 @@ impl HostEffects<'_> {
             .context("assistant coordination project missing")?;
         let (operation, target) = if archived {
             (
-                HumanManagementProjectMutationKind::Archive,
+                HumanManagementProjectMutationKind::Archive { archive_members: false },
                 ProjectLifecycle::Archived,
             )
         } else {

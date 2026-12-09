@@ -217,8 +217,22 @@ pub fn handle_agent_bus_request(
     token: Option<&str>,
     job_service_token: Option<&str>,
     handlers: AgentBusRequestHandlers,
+    service_identity: Option<super::service_identity::ServiceIdentity>,
 ) -> anyhow::Result<()> {
     let request = read_simple_http_request(stream)?;
+    if let Some((path, query)) = request.path.split_once('?') {
+        if request.method == "GET" && matches!(path, super::service_identity::PROOF_PATH | super::service_identity::DAEMON_PROOF_PATH) {
+            if let (Some(identity), Some(token)) = (service_identity, token.filter(|value| !value.is_empty())) {
+                let local = stream.local_addr()?;
+                if local.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback() {
+                    if let Some(proof) = identity.answer(token, query, local.port(), path) {
+                        return write_http_response(stream, 200, "OK", "text/plain", proof.as_bytes());
+                    }
+                }
+            }
+            return write_http_response(stream, 400, "Bad Request", "text/plain", b"Agent Bus identity proof unavailable");
+        }
+    }
     // Removed routes answer before authentication and before any state access.
     if let Some(message) = removed_route(&request.path) {
         return write_json_response(
@@ -560,9 +574,18 @@ pub fn handle_agent_bus_request(
                                 crate::asks::tools::handle_native_child_read(&ctx,&request.body)
                             } else if request.path == crate::asks::short_ids::PATH {
                                 timing.stage(ControlStage::ContextRead);
-                                crate::asks::short_ids::handle(&ctx, &request.body)
+                                let mut result = crate::asks::short_ids::handle(&ctx, &request.body);
+                                if result["ok"] != true {
+                                    if let Some((alias, replacement)) = crate::asks::tools::deprecated_alias(&request.body) {
+                                        super::deprecated_tools::annotate(&mut result, &caller, alias, replacement);
+                                    }
+                                }
+                                result
                             } else {
-                                let result = crate::asks::tools::handle(&ctx, &request.body);
+                                let mut result = crate::asks::tools::handle(&ctx, &request.body);
+                                if let Some((alias, replacement)) = crate::asks::tools::deprecated_alias(&request.body) {
+                                    super::deprecated_tools::annotate(&mut result, &caller, alias, replacement);
+                                }
                                 attach_pa_director_start(state, handlers, &request, &invocation, result)
                             }
                         }
@@ -1235,6 +1258,7 @@ pub fn handle_agent_bus_request(
                         .as_ref()
                         .and_then(|sparse| crate::agent_management::delegated_task(sparse, &payload))
                         .map(str::to_string);
+                    let title = sparse.as_ref().and_then(|s| s.operation.delegation_title());
                     let caller = invocation.caller_cutex_session.clone();
                     let action_id = payload.action_id.clone();
                     let facade = crate::asks::tools::facade_level(
@@ -1244,7 +1268,7 @@ pub fn handle_agent_bus_request(
                     let pending = match &delegated {
                         Some(task) => Some(crate::agent_management::AgentManagementStore::open_default().and_then(|store| {
                             crate::asks::create_task::remember_pending(&store, action_id.as_str(), crate::asks::create_task::PendingTask {
-                                caller: caller.as_str().to_owned(), task: task.clone(), facade,
+                                caller: caller.as_str().to_owned(), task: task.clone(), title: title.map(str::to_owned), facade,
                                 recorded_at: chrono::Utc::now().to_rfc3339() })?;
                             Ok(store)
                         })?),
@@ -1252,7 +1276,7 @@ pub fn handle_agent_bus_request(
                     };
                     let mut response = (handlers.agent_management)(state, invocation, payload)?;
                     if let Some(task) = delegated {
-                        crate::asks::create_task::attach(&mut response, caller.as_str(), &task, action_id.as_str(), facade);
+                        crate::asks::create_task::attach(&mut response, caller.as_str(), &task, title, action_id.as_str(), facade);
                     }
                     if let Some(store) = pending {
                         if let Err(error) = crate::asks::create_task::settle_pending(&store, action_id.as_str(), &response) {
@@ -1275,6 +1299,7 @@ pub fn handle_agent_bus_request(
                         }
                     }
                     attach_launch_approval_note(&mut response, approval_note);
+                    crate::agent_management::member_scope::attach_creation_hint(&mut response);
                     return write_control_response(stream, &mut timing, &response);
                 }
                 Err(_) => {
@@ -3826,6 +3851,7 @@ mod tests {
             Some("route-token"),
             Some("job-service-route-token"),
             handlers,
+            None,
         ) {
             write_http_response(
                 &mut server,

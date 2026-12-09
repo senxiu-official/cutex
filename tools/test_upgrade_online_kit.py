@@ -82,6 +82,7 @@ class FakeApi:
             return json.loads(json.dumps(self.sessions[sid]))
         assert body['method'] == 'cutex/runtime/online' and path.endswith('/cutex/requests'), body
         assert body['params']['expectedRuntimeGeneration'] == 3 and body['params']['openVisibleTerminal'] is False
+        assert body['params']['reason'] == 'cutex:upgrade-maintenance'
         with self.lock:
             self.online_requests.append((sid, body['requestId']))
             self.in_flight += 1

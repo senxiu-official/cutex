@@ -1,4 +1,5 @@
 //! The only external device authority boundary. Keys stay in request headers.
+use crate::platform::lock_accounting::checked_operation;
 use super::{
     auth,
     model::*,
@@ -372,9 +373,9 @@ fn stream_events(
         if relay.check_binding_cached(binding).is_err() {
             break;
         }
-        match subscription
+        match checked_operation!(ThreadWait, subscription
             .receiver
-            .recv_timeout(Duration::from_millis(250))
+            .recv_timeout(Duration::from_millis(250)))
         {
             Ok(value) => {
                 if relay.check_binding(binding).is_err() {

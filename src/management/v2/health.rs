@@ -1,5 +1,6 @@
 //! Owner-only host diagnostics. A finding is an observation, never permission
 //! to kill a process. Fixes recheck the observed occurrence under writer locks.
+use crate::platform::lock_accounting::checked_operation;
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use crate::management::server::ManagementRequestContext;
 use crate::session::model::{CutexSessionRecord, CutexSessionRuntimeBackend, CutexSessionStore};
@@ -262,7 +263,7 @@ fn profile_directory_findings(root: &Path) -> anyhow::Result<Vec<Finding>> {
         Err(error) => return Err(error).context("inspect profiles directory permissions"),
     };
     let mut directories = vec![(root.to_path_buf(), metadata)];
-    for entry in std::fs::read_dir(root).context("list profile directories for health scan")? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(root)).context("list profile directories for health scan")? {
         let entry = entry?;
         let metadata = std::fs::symlink_metadata(entry.path())?;
         if metadata.is_dir() {
@@ -410,15 +411,18 @@ pub fn scan() -> anyhow::Result<Value> {
         &|_| None,
     )?;
     let alarms = crate::agent_bus::alarms::list(None)?;
-    findings.extend(bus_findings(&stuck, &alarms, &|id| {
-        Ok(repository.message_state(id)?.is_some())
-    })?);
+    let ids: Vec<_> = alarms.as_array().into_iter().flatten().filter_map(|alarm| {
+        crate::agent_bus::alarms::retire::queued_id(alarm["state"].as_str()?, alarm["message_id"].as_str()?)
+            .map(str::to_owned)
+    }).collect();
+    let present = repository.present_alarm_ids(&ids)?;
+    findings.extend(bus_findings(&stuck, &alarms, &|id| Ok(present.contains(id)))?);
     Ok(
         json!({"contractVersion":super::model::CONTRACT_VERSION,"scannedAt":chrono::Utc::now().to_rfc3339(),"findings":findings,"claudeObservers":super::claude_observer::diagnostics()}),
     )
 }
 
-fn bus_findings(
+pub(crate) fn bus_findings(
     stuck: &Value,
     alarms: &Value,
     exists: &dyn Fn(&str) -> anyhow::Result<bool>,
@@ -428,12 +432,12 @@ fn bus_findings(
         findings.push(finding("stuck_bus_messages", None, json!({"count":stuck["total"],"nextAction":super::agent_bus_stuck::LIST_PATH,"liveQueue":stuck["liveQueue"]}), None));
     }
     for alarm in alarms.as_array().into_iter().flatten() {
-        if alarm["state"] == "queued" {
-            if let Some(message_id) = alarm["message_id"].as_str() {
-                if !exists(message_id)? {
-                    findings.push(finding("lost_alarms", None, json!({"alarmId":alarm["alarm_id"],"messageId":message_id,"to":alarm["to"],
-                        "criterion":"queued alarm without durable Bus record; report only, no replay"}), None));
-                }
+        if let Some(message_id) = crate::agent_bus::alarms::retire::queued_id(
+            alarm["state"].as_str().unwrap_or_default(), alarm["message_id"].as_str().unwrap_or_default(),
+        ) {
+            if !exists(message_id)? {
+                findings.push(finding("lost_alarms", None, json!({"alarmId":alarm["alarm_id"],"messageId":message_id,"to":alarm["to"],
+                    "criterion":"queued alarm without durable Bus record; no replay"}), None));
             }
         }
     }

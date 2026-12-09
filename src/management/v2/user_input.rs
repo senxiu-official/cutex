@@ -146,6 +146,54 @@ pub struct UserInputSubmitCommand {
     pub params: UserInputSubmitParams,
 }
 
+#[derive(PartialEq)]
+struct OwnerSubmitIdentity {
+    session: String,
+    thread: String,
+    request: String,
+    message: String,
+}
+
+thread_local! {
+    static FRESH_OWNER_SUBMIT: std::cell::RefCell<Option<OwnerSubmitIdentity>> = const { std::cell::RefCell::new(None) };
+}
+
+impl UserInputSubmitCommand {
+    fn submit_identity(&self) -> OwnerSubmitIdentity {
+        OwnerSubmitIdentity {
+            session: self.cutex_session_id.clone(),
+            thread: self.thread_id.clone(),
+            request: self.management_request_id.clone(),
+            message: self.params.client_user_message_id.clone(),
+        }
+    }
+
+    pub fn has_fresh_registration_proof(&self) -> bool {
+        FRESH_OWNER_SUBMIT.with(|current| current.borrow().as_ref().is_some_and(|proof|
+            proof.session == self.cutex_session_id && proof.thread == self.thread_id
+                && proof.request == self.management_request_id
+                && proof.message == self.params.client_user_message_id))
+    }
+}
+
+/// Scope the proof that the ingress first registered this exact input.
+/// The route still checks its current delivery and queue under the lane.
+pub fn with_owner_submit_registration<T>(
+    fresh: bool,
+    command: UserInputSubmitCommand,
+    submit: impl FnOnce(UserInputSubmitCommand) -> T,
+) -> T {
+    struct Restore(Option<OwnerSubmitIdentity>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FRESH_OWNER_SUBMIT.with(|current| { current.replace(self.0.take()); });
+        }
+    }
+    let _restore = Restore(FRESH_OWNER_SUBMIT.with(|current|
+        current.replace(fresh.then(|| command.submit_identity()))));
+    submit(command)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum UserInputDisposition {
@@ -909,6 +957,32 @@ impl UserInputRepository {
         self.set_delivery_inner(cutex_session_id, client_user_message_id, expected, new, None)
     }
 
+    /// Reserve an identity while another store protects the admission gate.
+    /// The ordinary queue mutations handle retention; a reservation needs only
+    /// the target identity and may defer when the writer is busy.
+    pub fn try_reserve_delivery(
+        &self,
+        session: &str,
+        id: &str,
+        expected: Option<&InputDelivery>,
+        sending: InputDelivery,
+    ) -> anyhow::Result<Option<bool>> {
+        let result = self.db.try_write(|tx| {
+            let (before, revision) = sql::selected(tx.sql(), session, &[id], false)?;
+            let mut state = before.clone().context("the user input has no registered clientUserMessageId")?;
+            let identity = state.identities.get_mut(id).context("the user input has no registered clientUserMessageId")?;
+            if identity.delivery.as_ref() != expected {
+                return Ok(false);
+            }
+            identity.delivery = Some(sending);
+            identity.stop_steer = None;
+            sql::apply(tx, session, revision, before.as_ref(), Some(&state))?;
+            Ok(true)
+        })?;
+        if result == Some(true) { super::admission::changed(session); }
+        Ok(result)
+    }
+
     pub fn accept_steer(
         &self,
         session: &str,
@@ -1025,7 +1099,9 @@ impl UserInputRepository {
         // Owner decision 1 (input ledger switch): the idle agent takes the
         // owner's message before ride-alongs that are already eligible.
         // Read before the fence (the switch may read config.json).
-        let owner_first = super::admission::owner_first(session);
+        // Once the held worker has the lane, it must not wait for the
+        // ride-along whose independent admission is waiting on this claim.
+        let owner_first = super::admission::owner_first(session) || super::owner_held::has_claim(session)?;
         // r274 decision 1 (051): the admission projection (bus reads, config)
         // is computed before the fence; under it only the pause
         // reconciliation and the start predicate run.
@@ -1199,21 +1275,43 @@ impl UserInputRepository {
     pub(crate) fn sync_asks(&self, before: &crate::asks::store::AskState, asks: &crate::asks::store::AskState) -> anyhow::Result<()> {
         let prior_revision = before.revision;
         let mut sessions = std::collections::BTreeSet::new();
+        let mut metadata_only = std::collections::BTreeSet::new();
         use crate::agent_management::roster_map::Delta;
         let changed = asks.asks.diff(&before.asks);
         for change in &changed {
             let id = match change {
-                Delta::Put(id, ask) => { sessions.insert(ask.target_cutex_session_id.clone()); *id }
+                Delta::Put(id, ask) => {
+                    if before.asks.get(*id).is_some_and(|old| {
+                        old.target_cutex_session_id == ask.target_cutex_session_id
+                            && old.execution == ask.execution
+                            && old.resume_pending() == ask.resume_pending()
+                            && super::admission::is_numbered_ask(old) == super::admission::is_numbered_ask(ask)
+                            && old.seq == ask.seq
+                            && old.created_at == ask.created_at
+                            && old.hold == ask.hold
+                    }) {
+                        // Activity, token usage and artifact observations do
+                        // not change the numbered projection. Keep the wake
+                        // signal without taking the owner DB writer under AskStore.
+                        metadata_only.insert(ask.target_cutex_session_id.clone());
+                        continue;
+                    }
+                    sessions.insert(ask.target_cutex_session_id.clone());
+                    *id
+                }
                 Delta::Delete(id) => *id,
             };
             if let Some(old) = before.asks.get(id) { sessions.insert(old.target_cutex_session_id.clone()); }
         }
-        for (id, delivery) in asks.deliveries.iter().chain(before.deliveries.iter()) {
-            if before.deliveries.get(id) != asks.deliveries.get(id) { sessions.insert(delivery.requester_cutex_session_id.clone()); }
+        if !crate::asks::shared::Shared::ptr_eq(&before.deliveries, &asks.deliveries) {
+            for (id, delivery) in asks.deliveries.iter().chain(before.deliveries.iter()) {
+                if before.deliveries.get(id) != asks.deliveries.get(id) { sessions.insert(delivery.requester_cutex_session_id.clone()); }
+            }
         }
         for session in asks.pauses.keys().chain(before.pauses.keys()).chain(asks.leases.keys()).chain(before.leases.keys()) {
             if before.pauses.get(session) != asks.pauses.get(session) || before.leases.get(session) != asks.leases.get(session) { sessions.insert(session.clone()); }
         }
+        for session in metadata_only.difference(&sessions) { super::admission::changed(session); }
         if sessions.is_empty() { return Ok(()); }
         let approved: std::collections::BTreeSet<String> = changed.into_iter().filter_map(|change| {
             let Delta::Put(id, ask) = change else { return None; };
@@ -2357,6 +2455,8 @@ drop(repository);
         };
         repository.enqueue(untouched, "other-thread", "other-owner", &params("other owner")).unwrap();
         let asks = repository.ask_store();
+        // Resolve the host before the writer transaction in this standalone fixture.
+        let _ = crate::platform::host::current_host_name();
         let ask_id = asks.with_state(|state| {
             let mut ask = crate::asks::store::tests::new_ask("changing", "changing ask");
             ask.target_cutex_session_id = active.into();

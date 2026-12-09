@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs::OpenOptions, path::Path};
 
 mod agenda;
+pub mod retire;
 pub(crate) use agenda::{scheduled_alarm_counts, self_reminders_for_range, visit_self_reminders_for_range};
 
 pub const ALARM_SYSTEM_SENDER: &str = "Cutex Alarm";
@@ -48,6 +49,8 @@ pub struct Alarm {
     pub last_attempt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_notice_data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<retire::Retirement>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +107,7 @@ pub(crate) fn export_pa_briefs_r298(home:&Path,displaced:&Path)->anyhow::Result<
 #[derive(Debug)]
 pub enum OwnerCancelError {
     NotFound,
+    Retired,
     /// Already handed to the Agent Bus: the message cannot be retracted.
     AlreadyQueued(Alarm),
     Store(anyhow::Error),
@@ -118,6 +122,10 @@ pub fn cancel_by_message_id_at(path: &Path, message_id: &str) -> Result<Alarm, O
             refusal = Some(OwnerCancelError::NotFound);
             anyhow::bail!("alarm not found");
         };
+        if alarm.state == retire::STATE {
+            refusal = Some(OwnerCancelError::Retired);
+            anyhow::bail!("alarm already retired");
+        }
         if alarm.state == "queued" {
             refusal = Some(OwnerCancelError::AlreadyQueued(alarm.clone()));
             anyhow::bail!("alarm already queued");
@@ -131,17 +139,21 @@ pub fn cancel_by_message_id_at(path: &Path, message_id: &str) -> Result<Alarm, O
         (Err(error), None) => Err(OwnerCancelError::Store(error)),
     }
 }
-fn locked<T>(
-    path: &Path,
-    f: impl FnOnce(&mut BTreeMap<String, Alarm>) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
+fn open_writer_lock(path: &Path) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(path.parent().context("alarm directory missing")?)?;
-    let lock = OpenOptions::new()
+    Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path.with_extension("lock"))?;
+        .open(path.with_extension("lock"))?)
+}
+
+fn locked<T>(
+    path: &Path,
+    f: impl FnOnce(&mut BTreeMap<String, Alarm>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let lock = open_writer_lock(path)?;
     lock.try_lock_exclusive()
         .context("Alarm store busy; retry shortly")?;
     let mut data = match std::fs::read(path) {
@@ -302,6 +314,7 @@ fn create(
         last_error: None,
         last_attempt: None,
         system_notice_data: None,
+        retirement: None,
     };
     data.insert(key, alarm.clone());
     Ok(alarm)
@@ -488,6 +501,7 @@ pub fn cancel(owner: Option<&str>, id: &str) -> anyhow::Result<Value> {
             a.state != "queued",
             "alarm already queued; cannot retract the message"
         );
+        ensure!(a.state != retire::STATE, "alarm already retired");
         a.state = "cancelled".into();
         Ok(json!(a))
     })

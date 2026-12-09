@@ -2,6 +2,8 @@
   "schema": "cutex/component-release-policy/v1",
   "omit": {
     "job-service": "Reuse the original production-signed Job Service 0.1.3 archive.",
-    "antigravity-runtime": "No signed Antigravity component is allocated for this release."
+    "antigravity-runtime": "No signed Antigravity component is allocated for this release.",
+    "dsh-runtime": "Reuse the original production-signed public package.",
+    "kimi-runtime": "Reuse the original production-signed public package."
   }
 }

@@ -1,5 +1,6 @@
 //! Shared reversible archive and owner-confirmed permanent retirement transaction.
 use super::*;
+use anyhow::Context as _;
 
 impl AgentManagementProvider {
     pub(super) fn execute_agent_archive_locked(
@@ -40,16 +41,15 @@ impl AgentManagementProvider {
             }
         }
         let outcome = (|| -> anyhow::Result<AgentArchiveReceipt> {
-            // Native runtime adapters update the session store themselves.
-            // Keep provider locks, but do not hold the session lock during IO.
-            let sessions = crate::session::store::load_cutex_session_store_from_path(path)?;
-            let before = sessions
-                .sessions
-                .get(id.as_str())
-                .ok_or_else(|| anyhow::anyhow!("durable_agent_missing"))?
-                .clone();
+            let before = crate::session::store::session_record_at(path, id.as_str())?
+                .ok_or_else(|| anyhow::anyhow!("durable_agent_missing"))?;
+            let prior = state.agent_archive_actions.get(&request.action_id);
+            if let Some(original) = prior.filter(|_| !finishing_permanent).and_then(|receipt| receipt.result.as_ref()) {
+                check_archive_occurrence(&before, original)?;
+            }
             anyhow::ensure!(
-                before.agent_enabled
+                before.cutex_session_id == id.as_str()
+                    && before.agent_enabled
                     && before.registration_class
                         == crate::agent_bus::model::AgentRegistrationClass::Persistent,
                 "requires_exact_persistent_durable_agent"
@@ -83,7 +83,11 @@ impl AgentManagementProvider {
                     &before,
                     before.durable_revision(),
                 )?;
-                require_free_restore_name(&sessions, &before)?;
+                archive_effect("restore name scan", || {
+                    crate::session::store::with_cutex_session_store_at(path, |store| {
+                        require_free_restore_name(store, &before)
+                    })?
+                })??;
                 if let Some(name) = before.formal_agent_name.as_deref() {
                     crate::session::store::assert_formal_name_available_at(
                         path, &crate::agent_names::mutation_scope::current(), name, Some(id.as_str()),
@@ -102,41 +106,66 @@ impl AgentManagementProvider {
                     before.runtime_generation,
                 )?;
             }
-            if let Some(check) = authorize {
-                check(ArchiveAuthorizationBoundary::Prepare,&self.store().snapshot()?,id,request.review.operation)?;
-            }
+            let recheck = |boundary| -> anyhow::Result<()> {
+                let current_state = self.store().snapshot_shared()?;
+                let current = crate::session::store::session_record_at(path, id.as_str())?
+                    .ok_or_else(|| anyhow::anyhow!("durable_agent_missing"))?;
+                check_archive_occurrence(&current, &before)?;
+                let current_project = current_state.agents.get(id)
+                    .and_then(|agent| super::super::current_project_id(&current_state, agent));
+                anyhow::ensure!(current_project == project, "archive_project_changed");
+                if !restoring {
+                    if let Some(blocked) = archive_blockers_in(&current_state, id).conflict() {
+                        return Err(blocked.into());
+                    }
+                }
+                if permanent {
+                    occurrence.ok_or_else(|| anyhow::anyhow!("archive_confirmation_occurrence_missing"))?.validate(&current)?;
+                    anyhow::ensure!(current.formal_agent_name == before.formal_agent_name,
+                        "permanent_retirement_name_confirmation_required");
+                }
+                if restoring {
+                    anyhow::ensure!(current.formal_agent_name == before.formal_agent_name,
+                        "archive_name_changed");
+                }
+                if let Some(check) = authorize {
+                    check(boundary, &current_state, id, request.review.operation)?;
+                }
+                Ok(())
+            };
+            recheck(ArchiveAuthorizationBoundary::Prepare)?;
             let mut receipt = AgentArchiveReceipt {
                 request: request.clone(),
                 request_sha256: super::super::store::request_sha256(request)?,
                 stage: AgentArchiveStage::Prepared,
-                result: None,
+                result: Some(before.clone()),
                 error: None,
-                committed_at: super::super::store::now(),
+                committed_at: prior.map(|receipt| receipt.committed_at.clone()).unwrap_or_else(super::super::store::now),
                 archive_kind: None,
                 restorable: None,
             };
-            // A delegated witness without a canonical receipt must mean that
-            // no runtime or history preparation has started. Persist the intent
-            // before restore preparation can move any history files.
-            if authorize.is_some() {
+            // Restore preparation can move history. An ordinary archive's
+            // prepare is an observation and can refuse without a receipt.
+            let persist_before_prepare = restoring || commit_authorized.is_some();
+            if persist_before_prepare && !finishing_permanent {
                 self.save_agent_archive_receipt(&receipt)?;
             }
-            runtime.prepare(&before, restoring)?;
-            if authorize.is_none() && !finishing_permanent {
-                self.save_agent_archive_receipt(&receipt)?;
-            }
+            archive_effect("archive prepare", || {
+                if restoring {
+                    crate::platform::lock_accounting::check_slow_operation(
+                        crate::platform::lock_accounting::SlowOperation::ArchiveRestore,
+                    );
+                }
+                runtime.prepare(&before, restoring)
+            })??;
             if !restoring {
-                if permanent {
-                    // Keep the reviewed thread through the stop boundary, even if prepare changed storage.
-                    let current = crate::session::store::load_cutex_session_store_from_path(path)?;
-                    let current = current.sessions.get(id.as_str())
-                        .ok_or_else(|| anyhow::anyhow!("durable_agent_missing"))?;
-                    occurrence.ok_or_else(|| anyhow::anyhow!("archive_confirmation_occurrence_missing"))?.validate(current)?;
+                recheck(ArchiveAuthorizationBoundary::Stop)?;
+                if !persist_before_prepare && !finishing_permanent {
+                    self.save_agent_archive_receipt(&receipt)?;
                 }
-                if let Some(check) = authorize {
-                    check(ArchiveAuthorizationBoundary::Stop,&self.store().snapshot()?,id,request.review.operation)?;
-                }
-                if let Err(error) = runtime.stop_and_verify(&before) {
+                if let Err(error) = archive_effect("archive stop", || {
+                    crate::platform::lock_accounting::checked_operation!(RuntimeStop, runtime.stop_and_verify(&before))
+                })? {
                     receipt.stage = AgentArchiveStage::Uncertain;
                     receipt.error = Some(format!("stop_not_proven: {error:#}"));
                     self.save_agent_archive_receipt(&receipt)?;
@@ -148,51 +177,48 @@ impl AgentManagementProvider {
                     self.save_agent_archive_receipt(&receipt)?;
                 }
             }
-            if let Err(error) = runtime.verify_offline(&before) {
-                receipt.stage = if finishing_permanent {
-                    AgentArchiveStage::PermanentRetirementCommitted
-                } else {
-                    AgentArchiveStage::StoppedNotArchived
-                };
-                receipt.error = Some(format!("stopped_not_archived: {error:#}"));
-                self.save_agent_archive_receipt(&receipt)?;
-                return Ok(receipt);
-            }
-            if let Some(check) = authorize {
-                check(ArchiveAuthorizationBoundary::Commit,&self.store().snapshot()?,id,request.review.operation)?;
-            }
-            let mut commit_projection = || crate::session::store::with_locked_session_store(path, |sessions| {
-                let current = sessions
-                    .sessions
-                    .get(id.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("durable_agent_missing"))?;
-                anyhow::ensure!(
-                    current.app_server_thread_id() == before.app_server_thread_id()
-                        && current.runtime_backend == before.runtime_backend
-                        && current.runtime_generation == before.runtime_generation
-                        && current.archive_state == before.archive_state
-                        && current.app_server_launch_claim_id.is_none(),
-                    "archive_identity_or_state_changed"
-                );
+            let checked = archive_effect("archive verify", || -> anyhow::Result<_> {
+                if let Err(error) = crate::platform::lock_accounting::checked_operation!(RuntimeVerify, runtime.verify_offline(&before)) {
+                    return Ok(Err(error));
+                }
+                let observed = crate::session::store::with_cutex_session_store_at(path, |sessions| -> anyhow::Result<_> {
+                    let observed = sessions.sessions.get(id.as_str()).context("durable_agent_missing")?;
+                    check_archive_occurrence(observed, &before)?;
+                    if restoring {
+                        require_free_restore_name(sessions, observed)?;
+                    }
+                    Ok(observed.clone())
+                })??;
+                let mut projection = observed.clone();
+                crate::session::runtime_reconciliation::clear_runtime_fields(&mut projection, true);
+                Ok(Ok((observed, projection)))
+            })??;
+            recheck(ArchiveAuthorizationBoundary::Commit)?;
+            let (observed, projection) = match checked {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    receipt.stage = if finishing_permanent {
+                        AgentArchiveStage::PermanentRetirementCommitted
+                    } else {
+                        AgentArchiveStage::StoppedNotArchived
+                    };
+                    receipt.error = Some(format!("stopped_not_archived: {error:#}"));
+                    self.save_agent_archive_receipt(&receipt)?;
+                    return Ok(receipt);
+                }
+            };
+            let mut commit_projection = || crate::session::store::with_locked_session_rows(path, |rows| {
+                anyhow::ensure!(rows.session(id.as_str()) == Some(&observed), "archive_identity_or_state_changed");
                 if permanent {
                     anyhow::ensure!(
-                        current.formal_agent_name == before.formal_agent_name,
+                        observed.formal_agent_name == before.formal_agent_name,
                         "permanent_retirement_name_confirmation_required"
                     );
                 }
-                if restoring {
-                    require_free_restore_name(sessions, current)?;
-                }
-                let revision = current.durable_revision();
-                crate::session::runtime_reconciliation::clear_cutex_session_runtime_record(
-                    sessions,
-                    id.as_str(),
-                    true,
-                )?;
-                let record = sessions
-                    .sessions
-                    .get_mut(id.as_str())
-                    .expect("locked exact record");
+                // The restore row writer checks live name ownership in its
+                // transaction. Unrelated session writes need not abort it.
+                let revision = observed.durable_revision();
+                let mut record = projection.clone();
                 if permanent {
                     // Authority tombstone precedes the session projection. A
                     // crash can leave an active projection, never restoration.
@@ -219,13 +245,13 @@ impl AgentManagementProvider {
                 }
                 if restoring {
                     crate::session::archive::commit_restore(
-                        record,
+                        &mut record,
                         revision,
                         receipt.committed_at.as_str().to_string(),
                     )?;
                 } else if !record.is_retired() {
                     crate::session::archive::commit_retire(
-                        record,
+                        &mut record,
                         revision,
                         before.runtime_generation,
                         true,
@@ -233,7 +259,7 @@ impl AgentManagementProvider {
                     )?;
                 }
                 anyhow::ensure!(
-                    !record_has_runtime_claim(record),
+                    !record_has_runtime_claim(&record),
                     "archive_runtime_claim_remaining"
                 );
                 receipt.stage = AgentArchiveStage::Committed;
@@ -246,11 +272,20 @@ impl AgentManagementProvider {
                 });
                 receipt.restorable = Some(!permanent && !restoring);
                 receipt.result = Some(record.clone());
-                sessions
-                    .agent_archive_receipts
-                    .insert(request.action_id.to_string(), receipt.clone());
-                if let Err(error) = crate::session::store::save_locked_session_store(path, sessions)
-                {
+                if let Some(actor) = crate::agent_bus::operation_notices::Actor::current() {
+                    use crate::agent_bus::operation_notices::{Change, Fact};
+                    let change = match request.review.operation {
+                        AgentArchiveOperation::Archive => Change::Archived,
+                        AgentArchiveOperation::Restore => Change::Restored,
+                        AgentArchiveOperation::PermanentRetire => Change::PermanentlyRetired,
+                    };
+                    rows.operation_fact(Fact::member(format!("agent-archive:{}", request.action_id),
+                        chrono::Utc::now().timestamp(), Some(record.durable_revision()), actor, change,
+                        id.as_str().into(), project.as_ref().map(|project| project.as_str().into())));
+                }
+                rows.insert_session(id.as_str(), record);
+                rows.insert_receipt::<crate::session::store::AgentArchiveReceipts>(request.action_id.to_string(), receipt.clone());
+                if let Err(error) = rows.commit() {
                     // The name guard runs inside the SQLite transaction before
                     // commit. A collision is a known refusal, never uncertainty.
                     if error.downcast_ref::<crate::agent_names::NameError>().is_some() {
@@ -291,6 +326,32 @@ impl AgentManagementProvider {
                 .unwrap_or_else(|| AgentManagementError::OwnerActionRequired(error.to_string()))
         })
     }
+}
+
+pub(in crate::agent_management) fn archive_effect<T>(what: &str, effect: impl FnOnce() -> T) -> Result<T, AgentManagementError> {
+    // An archive can finish only after reacquiring authority, even when the
+    // generic lifecycle helper permits a durable CAS without that fence.
+    if !crate::agent_management::host_fence_registered() {
+        return Err(AgentManagementError::HostBusy(format!("{what}: archive authority is unavailable")));
+    }
+    let result = crate::agent_management::outside_host_fence(what, effect)?;
+    if !crate::agent_management::host_fence_registered() {
+        return Err(AgentManagementError::HostBusy(format!("{what}: retry the same archive action")));
+    }
+    Ok(result)
+}
+
+fn check_archive_occurrence(current: &CutexSessionRecord, before: &CutexSessionRecord) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        current.cutex_session_id == before.cutex_session_id
+            && current.app_server_thread_id() == before.app_server_thread_id()
+            && current.runtime_backend == before.runtime_backend
+            && current.runtime_generation == before.runtime_generation
+            && current.archive_state == before.archive_state
+            && current.app_server_launch_claim_id.is_none(),
+        "archive_identity_or_state_changed"
+    );
+    Ok(())
 }
 
 fn require_free_restore_name(

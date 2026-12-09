@@ -33,6 +33,15 @@ use super::native_requests::BeginRequest;
 use super::repository::EventRepository;
 use super::user_input::UserInputExecutionError;
 
+thread_local! {
+    static PERMISSION_FALLBACK: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn note_permission_fallback(note: &'static str) {
+    PERMISSION_FALLBACK.with(|slot| slot.set(Some(note)));
+}
+
 /// Idempotency namespace; requestIds are scoped to this route.
 pub const HUMAN_AGENT_IDEMPOTENCY_SCOPE: &str = "cutex/human/agents";
 pub const HUMAN_AGENT_NAME_MAX_CHARS: usize = 128;
@@ -264,6 +273,7 @@ pub(super) fn run_idempotent_create(
             )
         }
     };
+    PERMISSION_FALLBACK.with(|note| note.take());
     crate::launch::stock::clear_effort_fallback();
     super::profile_auto_pick::clear_thread_pick();
     let result = execute();
@@ -271,6 +281,7 @@ pub(super) fn run_idempotent_create(
     let profile_pick = super::profile_auto_pick::take_thread_pick();
     // Design 028 (b): the profile default effort was not offered by the model.
     let effort_fallback = crate::launch::stock::take_effort_fallback();
+    let permission_fallback = PERMISSION_FALLBACK.with(|note| note.take());
     match result {
         Ok(cutex_session_id) => {
             let registry = (context.load_registry)()?;
@@ -291,6 +302,9 @@ pub(super) fn run_idempotent_create(
             });
             if let Some(pick) = profile_pick {
                 response["profilePick"] = serde_json::to_value(pick)?;
+            }
+            if let Some(note) = permission_fallback {
+                response["permissionFallback"] = json!(note);
             }
             if let Some(fallback) = effort_fallback {
                 response["effortFallback"] = json!({

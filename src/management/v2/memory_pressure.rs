@@ -1,4 +1,5 @@
 //! Shrink rebuildable Management state during low host memory.
+use crate::platform::lock_accounting::checked_operation;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -51,7 +52,7 @@ pub fn start_monitor() -> std::io::Result<()> {
                     crate::platform::heap::release_free_memory();
                 }
             }
-            std::thread::sleep(INTERVAL);
+            checked_operation!(RetrySleep, std::thread::sleep(INTERVAL));
         })
         .map(|_| ())
 }

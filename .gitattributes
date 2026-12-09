@@ -2,3 +2,5 @@
 src/**/*.json text eol=lf
 src/personal_assistants/schema*.sql text eol=lf
 src/mention_grants/schema.sql text eol=lf
+src/chat_bubbles/schema.sql text eol=lf
+src/chat_bubbles/schema-colors.sql text eol=lf

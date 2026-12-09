@@ -44,14 +44,15 @@ fn kib(bytes: usize) -> String {
 /// The inline answer: the text when it fits, otherwise its first
 /// `max - marker` bytes plus an explicit marker naming the answer, its
 /// revision and how to read the rest.
-pub fn inline(text: &str, ask_id: &str, answer_id: &str, revision: u32, max: usize) -> (String, bool) {
+pub fn inline(text: &str, ask_id: &str, _answer_id: &str, revision: u32, max: usize) -> (String, bool) {
     if text.len() <= max {
         return (text.to_string(), false);
     }
     let shown_budget = max.saturating_sub(200);
     let shown = byte_prefix(text, shown_budget);
+    let delegation = crate::short_ids::agent_id(ask_id);
     let marker = format!(
-        "\n[truncated: {} of {} · answer {answer_id} rev {revision} · delegation_read(delegation=\"{ask_id}\", cursor={})]",
+        "\n[truncated: {} of {} · {delegation} rev {revision} · delegation_read(delegation=\"{delegation}\", cursor={})]",
         kib(shown.len()),
         kib(text.len()),
         shown.len()
@@ -106,7 +107,7 @@ mod tests {
         let (text, truncated) = inline(&long, "ask-1", "ans-1", 2, 8192);
         assert!(truncated);
         assert!(text.len() <= 8192, "{}", text.len());
-        assert!(text.contains(" of 31 KiB · answer ans-1 rev 2 · delegation_read(delegation=\"ask-1\", cursor="), "{}", &text[7900..]);
+        assert!(text.contains(" of 31 KiB · delegation-1 rev 2 · delegation_read(delegation=\"delegation-1\", cursor="), "{}", &text[7900..]);
     }
 
     #[test]

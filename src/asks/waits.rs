@@ -313,7 +313,7 @@ fn cancel_waits_in_store(store: &AskStore, session: &str) {
         .unwrap_or(false);
     if waiting {
         if let Err(error) = store.with_state(|state| cancel_waits(state, session)) {
-            eprintln!("asks: could not cancel waits of {session}: {error:#}");
+            eprintln!("delegation: could not cancel waits of {session}: {error:#}");
         }
     }
 }

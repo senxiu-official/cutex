@@ -1,5 +1,6 @@
 //! Runtime lifecycle planning for durable `cutex_session` records.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::io;
@@ -280,8 +281,8 @@ pub fn spawn_detached_session_launch(
             Ok(())
         });
     }
-    command
-        .spawn()
+    checked_operation!(ProcessStart, command
+        .spawn())
         .with_context(|| format!("Failed to start session runtime: {}", launch.program))
 }
 
@@ -339,12 +340,12 @@ fn spawn_in_windows_job(
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .creation_flags(CREATE_SUSPENDED);
-    let mut child = command
-        .spawn()
+    let mut child = checked_operation!(ProcessStart, command
+        .spawn())
         .with_context(|| format!("Failed to start session runtime: {}", launch.program))?;
     if let Err(error) = windows_job::adopt_suspended_child(&job, &child) {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = checked_operation!(ProcessStop, child.kill());
+        let _ = checked_operation!(ProcessWait, child.wait());
         return Err(error.context(format!("managed Agent job {job_name}")));
     }
     Ok(child)

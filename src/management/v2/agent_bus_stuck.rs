@@ -363,6 +363,7 @@ pub fn discard(
         request.allow_protected,
         now,
     )?;
+    let terminal_record = durable.is_ok();
     let (durable_view, changed_durable) = match durable {
         Ok(outcome) => (
             Some(json!({
@@ -422,12 +423,17 @@ pub fn discard(
         .map(|(agent_id, _)| json!({"agentId": agent_id}))
         .collect::<Vec<_>>();
     let changed = changed_durable || !withdrawn.is_empty();
+    // A live-only tombstone can suppress future enqueues of a stable ID.
+    // A failed withdrawal leaves the current queue placement unconfirmed.
+    let withdraw_unconfirmed = !terminal_record && live_error.is_some();
     audit(json!({
         "event": "owner_discarded",
         "timestamp": now.to_rfc3339(),
         "message_id": request.message_id,
         "reason": crate::agent_bus::audit::content_preview(&request.reason, 500),
         "durable": durable_view,
+        "discarded": !withdraw_unconfirmed,
+        "withdraw_unconfirmed": withdraw_unconfirmed,
         "changed": changed,
         "withdrawn_from": withdrawn.iter().map(|(agent_id, _)| agent_id).collect::<Vec<_>>(),
         "live_error": live_error,
@@ -435,14 +441,13 @@ pub fn discard(
     }));
     let mut result = json!({
         "messageId": request.message_id,
-        "discarded": true,
+        "discarded": !withdraw_unconfirmed,
+        "withdrawUnconfirmed": withdraw_unconfirmed,
         "changed": changed,
         "durable": durable_view,
         "liveWithdrawn": withdrawn_view,
     });
     if let Some(error) = live_error {
-        // The record is terminal: the bridge ACKs it on its next poll and
-        // no redrive brings it back; retrying the discard retries this.
         result["liveWithdrawError"] = json!(error);
     }
     Ok(Ok(result))
