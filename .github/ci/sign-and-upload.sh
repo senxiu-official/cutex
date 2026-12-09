@@ -327,6 +327,20 @@ print(labels.pop() if len(labels) == 1 else "")' "$dir/artifacts")"
   python3 "$here/upgrade-manifest.py" channel --manifest "$out/manifest.json" --out "$dir/channel"
   label="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cutex"]["release"])' "$out/manifest.json")"
   native_version="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m.get("native", {}).get("version", ""))' "$out/manifest.json")"
+  if [ "$label" = 0.2.8 ]; then
+    [ "$native_version" = 0.172.0-r74 ] || { echo 'Expected the already published Native r74 package' >&2; exit 1; }
+    native_tag="native-$native_version"
+    published_native="$dir/published/$native_tag"
+    mkdir -p "$published_native" "$dir/signatures"
+    for archive in "$dir/native/"*.tar.gz; do
+      name="$(basename "$archive")"
+      gh release download "$native_tag" -R "$repo" -p "$name" -p "$name.minisig" -D "$published_native" --clobber
+      cmp "$archive" "$published_native/$name"
+      minisign -V -q -p "$pubkey_file" -m "$archive" -x "$published_native/$name.minisig"
+      digest="$(sha256sum < "$archive" | cut -d' ' -f1)"
+      cp "$published_native/$name.minisig" "$dir/signatures/$digest-$name.minisig"
+    done
+  fi
   mkdir -p "$dir/capabilities"
   python3 - "$dir/artifacts" "$dir/capabilities/capabilities.json" <<'PY'
 import json, sys
