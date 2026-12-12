@@ -195,6 +195,28 @@ def external(contract, name, version):
     need(environment["installRoot"] in ("DSH_INSTALL_ROOT", "KIMI_INSTALL_ROOT"), "invalid runtime root variable")
 
 
+AGY = "antigravity-runtime"
+AGY_PLATFORMS = {"windows-x64", "linux-x64"}
+AGY_FILES = {
+    "component.json", "LICENSE", "NOTICE", "src/server.mjs", "src/probe.mjs",
+    "src/shared/server.mjs", "src/shared/runtime.mjs", "src/shared/rpc.mjs",
+    "src/shared/history-reader.mjs", "src/shared/redaction.mjs", "src/shared/store.mjs",
+    "src/shared/projection.mjs", "src/shared/toolItems.mjs", "src/shared/delivery.mjs",
+    "src/shared/wire.mjs", "src/shared/toolPermissions.mjs",
+}
+
+
+def antigravity_release(release):
+    need(release["version"] == "antigravity-r10" and release["payload"] == "bundled-v1"
+         and type(release["yanked"]) is bool, "invalid Antigravity release")
+    need(release["externalRuntime"] is None and release["externalRuntimeSha256"] is None,
+         "Antigravity cannot declare an external runtime contract")
+    need(isinstance(release["platforms"], dict) and set(release["platforms"]) == AGY_PLATFORMS,
+         "Antigravity requires both x64 platforms")
+    need(set(release["compatible"]["allCapabilities"]) ==
+         {"component-index-v1", "antigravity-runtime-profiles"}, "invalid Antigravity capabilities")
+
+
 def archive_contract(path, binding):
     required = {}
     total = 0
@@ -213,6 +235,14 @@ def archive_contract(path, binding):
             if name in ("component.json", "external-runtime.json"):
                 need(member.size <= MAX_JSON, "archive metadata is too large")
                 required[name] = archive.extractfile(member).read()
+    if binding["component"] == AGY:
+        need(seen == AGY_FILES, "unexpected Antigravity file inventory")
+        component = obj(decode(required["component.json"]), ["schema", "name", "version", "platforms"])
+        need(component["schema"] == "cutex/component/v1" and component["name"] == AGY and
+             component["version"] == binding["version"] and isinstance(component["platforms"], list)
+             and len(component["platforms"]) == 2 and set(component["platforms"]) == AGY_PLATFORMS,
+             "Antigravity archive identity differs")
+        return
     need(set(required) == {"component.json", "external-runtime.json"}, "archive contract is missing")
     component = obj(decode(required["component.json"]), ["schema", "name", "version", "platforms"])
     need(component["schema"] == "cutex/component/v1" and component["name"] == binding["component"] and
@@ -258,8 +288,9 @@ def validate_bundle(manifest, directory):
             version = label(release["version"])
             need(version not in versions, "duplicate version")
             versions[version] = release
-            need(release["payload"] == "adapter-v1" and type(release["yanked"]) is bool,
-                 "only adapter payloads may use this workflow")
+            if name != AGY:
+                need(release["payload"] == "adapter-v1" and type(release["yanked"]) is bool,
+                     "only adapter payloads may use this workflow")
             need(release["yankReason"] is None or isinstance(release["yankReason"], str), "invalid withdrawal reason")
             caps = obj(release["compatible"], ["allCapabilities"])["allCapabilities"]
             need(isinstance(caps, list) and all(isinstance(x, str) for x in caps) and
@@ -268,15 +299,20 @@ def validate_bundle(manifest, directory):
                 label(cap)
             tag = label(release["assetTag"])
             need(tag == f"component-{name}-{version}", "component tag differs")
-            external(release["externalRuntime"], name, version)
-            digest(release["externalRuntimeSha256"])
+            if name == AGY:
+                antigravity_release(release)
+            else:
+                external(release["externalRuntime"], name, version)
+                digest(release["externalRuntimeSha256"])
             platforms = release["platforms"]
             need(isinstance(platforms, dict) and platforms, "missing platforms")
             for platform, artifact in platforms.items():
                 need(platform in ("linux-x64", "windows-x64"), "unsupported adapter platform")
                 obj(artifact, ["name", "sha256", "size", "signatureName"])
                 filename = artifact["name"]
-                need(filename == f"component-{name}-{version}-{platform}.tar.gz" and
+                expected = (f"component-{version}-{platform}.tar.gz" if name == AGY else
+                            f"component-{name}-{version}-{platform}.tar.gz")
+                need(filename == expected and
                      len(filename) <= 56 and artifact["signatureName"] == filename + ".minisig" and
                      filename not in bindings, "unsafe or duplicate archive identity")
                 digest(artifact["sha256"])
