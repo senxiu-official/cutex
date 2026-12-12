@@ -15,6 +15,7 @@
 //! With the runtime connected, or without the flag, the request behaves
 //! exactly like a plain submit.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -97,7 +98,7 @@ fn retry_host_busy(
                 let pause = std::time::Duration::from_millis(after + jitter);
                 #[cfg(test)]
                 let pause = pause.min(std::time::Duration::from_millis(20));
-                std::thread::sleep(pause);
+                checked_operation!(RetrySleep, std::thread::sleep(pause));
             }
             other => return other,
         }

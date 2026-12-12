@@ -1,5 +1,6 @@
 //! Agent-bus polling and native inter-agent submission for one app-server runtime.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -740,7 +741,7 @@ impl AppServerAgentBusBridge {
         let heartbeat_panicked = self
             .heartbeat_worker
             .take()
-            .is_some_and(|worker| worker.join().is_err());
+            .is_some_and(|worker| checked_operation!(ThreadWait, worker.join()).is_err());
         if self.worker.is_some() {
             // Removing the volatile registration wakes an in-flight long poll,
             // allowing the worker to observe the stop signal immediately.
@@ -753,7 +754,7 @@ impl AppServerAgentBusBridge {
         let worker_panicked = if let Some(worker) = self.worker.take() {
             #[cfg(feature = "stock-launch-test-hook")]
             super::private_restart_phase("bridge.worker_join.begin");
-            let panicked = worker.join().is_err();
+            let panicked = checked_operation!(ThreadWait, worker.join()).is_err();
             #[cfg(feature = "stock-launch-test-hook")]
             super::private_restart_phase("bridge.worker_join.end");
             panicked
@@ -1060,6 +1061,10 @@ fn deliver_polled_messages_with(
             outcome.made_progress = true;
             continue;
         }
+        // The native path durably freezes passive service notes before sending.
+        if crate::artifacts::version_notices::is_notice(&message) {
+            continue;
+        }
         match durable_inter_agent_params(agent_bus_message_repository()?,thread_id, recipient_label, cutex_session_id, &message) {
             Ok(params) => {
                 let computed = inter_agent_semantic_sha256(&params);
@@ -1114,6 +1119,16 @@ fn deliver_polled_messages_with(
                     prepared.push((message, params, digest));
                 }
             }
+            Err(error) if crate::agent_bus::operation_notices::is_notice(&message) => {
+                if crate::agent_bus::operation_notices::is_ineligible(&error)
+                    && agent_bus_message_repository()?.cancel_unfrozen_operation_notice(&message.id, "authority_changed")? {
+                    let acked = bus.ack(runtime_agent_id, &[message.id])?;
+                    mark_acknowledged(status, acked, pending_acks.len());
+                    outcome.made_progress = true;
+                } else {
+                    outcome.retained_pending = true;
+                }
+            }
             Err(error) => {
                 let quarantined = quarantine_or_audit_live_message(
                     cutex_session_id,
@@ -1156,8 +1171,10 @@ fn deliver_polled_messages_with(
                     continue;
                 }
             }
-            let input_lock = crate::management::v2::user_input::session_input_lock(cutex_session_id)?;
-            let _input_guard = match input_lock.try_lock() {
+            let operation_notice = crate::agent_bus::operation_notices::is_notice(message);
+            let input_lock = (!operation_notice)
+                .then(|| crate::management::v2::user_input::session_input_lock(cutex_session_id)).transpose()?;
+            let _input_guard = match input_lock.as_ref().map(|lane| lane.try_lock()).transpose() {
                 Ok(reservation) => reservation,
                 Err(crate::management::v2::session_coordination::ReservationError::WouldBlock) => {
                     // Keep the durable inbox pending. The bridge's next poll
@@ -1209,6 +1226,20 @@ fn deliver_polled_messages_with(
                 }
                 Ok(())
             });
+            if operation_notice {
+                if let Err(error) = crate::agent_bus::operation_notices::model_text(message) {
+                    if crate::agent_bus::operation_notices::is_ineligible(&error)
+                        && repository.cancel_unfrozen_operation_notice(&message.id, "authority_changed")? {
+                        malformed.insert(message.id.clone());
+                        let acked = bus.ack(runtime_agent_id, &[message.id.clone()])?;
+                        mark_acknowledged(status, acked, pending_acks.len());
+                        outcome.made_progress = true;
+                    } else {
+                        outcome.retained_pending = true;
+                    }
+                    continue;
+                }
+            }
             if let Err(error) = authorization {
                 if quarantine_terminal_external_input(cutex_session_id, message, &error)? {
                     malformed.insert(message.id.clone());
@@ -1497,6 +1528,16 @@ pub fn inter_agent_params(
     if message.sender_kind.is_alarm_system() {
         return alarm_inter_agent_params(thread_id, recipient_cutex_session_id, message);
     }
+    if crate::agent_bus::quota_notice::is_notice(message) {
+        use crate::agent_bus::quota_notice::{model_text, SOURCE};
+        return Ok(ThreadInterAgentMessageParams {
+            thread_id: thread_id.into(), message_id: model_visible_message_id(&message.id),
+            author: agent_path_for_bus_label(SOURCE), author_metadata: Some(system_participant(SOURCE)),
+            recipient: "/root".into(), recipient_metadata, other_recipients: Vec::new(),
+            content: model_text(message, recipient_cutex_session_id)?.into(),
+            delivery_mode: message.delivery_mode.clone(),
+        });
+    }
     if crate::services::change_notice::is_notice(message) {
         use crate::services::change_notice::{model_text, SOURCE};
         return Ok(ThreadInterAgentMessageParams {
@@ -1505,6 +1546,13 @@ pub fn inter_agent_params(
             recipient: "/root".into(), recipient_metadata, other_recipients: Vec::new(),
             content: model_text(message)?, delivery_mode: message.delivery_mode.clone(),
         });
+    }
+    if crate::agent_bus::operation_notices::is_notice(message) {
+        let text = crate::agent_bus::operation_notices::model_text(message)?;
+        let mut params = operation_notice_params(&message.id, text);
+        params.thread_id = thread_id.into();
+        params.recipient_metadata = recipient_metadata;
+        return Ok(params);
     }
     if crate::agent_bus::rename_notice::is_notice(message) {
         let content=crate::agent_bus::rename_notice::model_text(message)?;
@@ -1814,6 +1862,36 @@ pub fn model_visible_message_id(agent_bus_message_id: &str) -> String {
     )
 }
 
+pub(crate) fn artifact_notice_digest(message: &crate::agent_bus::model::AgentBusMessage) -> String {
+    let source = crate::artifacts::version_notices::SOURCE;
+    inter_agent_semantic_sha256(&ThreadInterAgentMessageParams {
+        thread_id: String::new(),
+        message_id: model_visible_message_id(&message.id),
+        author: agent_path_for_bus_label(source),
+        author_metadata: Some(system_participant(source)),
+        recipient: "/root".into(),
+        recipient_metadata: None,
+        other_recipients: Vec::new(),
+        content: message.content.clone(),
+        delivery_mode: message.delivery_mode.clone(),
+    })
+}
+
+pub(crate) fn operation_notice_params(id: &str, rendered_text: String) -> ThreadInterAgentMessageParams {
+    use crate::agent_bus::operation_notices::SOURCE;
+    ThreadInterAgentMessageParams {
+        thread_id: String::new(),
+        message_id: model_visible_message_id(id),
+        author: agent_path_for_bus_label(SOURCE),
+        author_metadata: Some(system_participant(SOURCE)),
+        recipient: "/root".into(),
+        recipient_metadata: None,
+        other_recipients: Vec::new(),
+        content: rendered_text,
+        delivery_mode: crate::agent_bus::delivery::AgentDeliveryMode::Passive,
+    }
+}
+
 pub fn inter_agent_semantic_sha256(params: &ThreadInterAgentMessageParams) -> String {
     fn field(hasher: &mut Sha256, bytes: &[u8]) {
         hasher.update((bytes.len() as u64).to_be_bytes());
@@ -1861,7 +1939,7 @@ fn agent_path_for_bus_label(label: &str) -> String {
 }
 
 fn stop_requested(stop_rx: &mpsc::Receiver<()>, timeout: Duration) -> bool {
-    match stop_rx.recv_timeout(timeout) {
+    match checked_operation!(ThreadWait, stop_rx.recv_timeout(timeout)) {
         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
         Err(mpsc::RecvTimeoutError::Timeout) => false,
     }
@@ -1922,29 +2000,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Condvar;
 
-    // The bridge calls process-global repositories and admission hooks. Each
-    // test gets a separate process and home, including its worker threads.
-    pub(super) fn test_runs_in_private_home(name: &str) -> bool {
-        const CHILD: &str = "CUTEX_BUS_TEST_CHILD";
-        if std::env::var(CHILD).ok().as_deref() == Some(name) { return false; }
-        let parent = std::env::var_os("CUTEX_TEST_PRIVATE_HOME").map(std::path::PathBuf::from)
-            .expect("bridge tests require the private test home");
-        let root = parent.join(format!("bus-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join(".cutex-test-private-home"), b"bus isolated test\n").unwrap();
-        let listing = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--list"]).output().unwrap();
-        assert!(listing.status.success()
-            && String::from_utf8_lossy(&listing.stdout).lines().any(|line| line == format!("{name}: test")),
-            "isolated bridge test was not found: {name}");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("HOME", &root).env("CUTEX_TEST_PRIVATE_HOME", &root).env(CHILD, name)
-            .status().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-        assert!(status.success(), "isolated bridge test failed: {name}");
-        true
-    }
+    pub(super) use crate::test_support::test_runs_in_private_home;
 
     #[test]
     fn isolated_private_home_exercises_real_a4_repository_boundary() {
@@ -2870,6 +2926,16 @@ mod tests {
     #[test]
     fn conflict_is_durably_quarantined_while_unrelated_a4_progresses() {
         if test_runs_in_private_home("app_server::bus_bridge::tests::conflict_is_durably_quarantined_while_unrelated_a4_progresses") { return; }
+        undesired_message_is_isolated(false);
+    }
+
+    #[test]
+    fn operation_notice_ineligible_is_withdrawn_while_codex_a4_progresses() {
+        if test_runs_in_private_home("app_server::bus_bridge::tests::operation_notice_ineligible_is_withdrawn_while_codex_a4_progresses") { return; }
+        undesired_message_is_isolated(true);
+    }
+
+    fn undesired_message_is_isolated(stale_notice: bool) {
         let prefix = uuid::Uuid::new_v4();
         let conflict_id = format!("{prefix}-message-1");
         let valid_id = format!("{prefix}-message-2");
@@ -2881,22 +2947,36 @@ mod tests {
         valid.id = valid_id.clone();
         valid.from_cutex_session_id = Some("cutex.source".to_string());
         valid.to_cutex_session_id = Some("cutex.thread-1".to_string());
-        let params = inter_agent_params("thread-1", "agent", "cutex.thread-1", &conflict).unwrap();
+        let digest = if stale_notice {
+            use crate::agent_bus::operation_notices::{self, CONTROL, SOURCE};
+            operation_notices::drain(agent_bus_message_repository().unwrap()).unwrap();
+            conflict.from = SOURCE.into();
+            conflict.from_cutex_session_id = None;
+            conflict.control_type = Some(CONTROL.into());
+            conflict.control_payload = Some(serde_json::json!({"batchId":"withdrawn"}));
+            conflict.external_message_id = Some(conflict_id.clone());
+            conflict.delivery_mode = AgentDeliveryMode::Passive;
+            conflict.trigger_turn = false;
+            "0".repeat(64)
+        } else {
+            let params = inter_agent_params("thread-1", "agent", "cutex.thread-1", &conflict).unwrap();
+            inter_agent_semantic_sha256(&params)
+        };
         agent_bus_message_repository()
             .unwrap()
             .record_queued(
                 crate::management::v2::agent_bus_state::AgentBusQueuedMessage {
                     owner_cutex_session_id: "cutex.thread-1".to_string(),
                     message_id: conflict_id.clone(),
-                    from_cutex_session_id: Some("cutex.source".to_string()),
+                    from_cutex_session_id: conflict.from_cutex_session_id.clone(),
                     to_cutex_session_id: "cutex.thread-1".to_string(),
                     from_runtime_agent_id: Some("runtime-source".to_string()),
                     to_runtime_agent_id: Some("runtime-1".to_string()),
-                    delivery_mode: "after_turn".to_string(),
+                    delivery_mode: conflict.delivery_mode.event_label().into(),
                     content: conflict.content.clone(),
                     queued_at: Utc::now(),
                     canonical_envelope: conflict.clone(),
-                    semantic_sha256: inter_agent_semantic_sha256(&params),
+                    semantic_sha256: digest,
                 },
             )
             .unwrap();
@@ -2953,8 +3033,13 @@ mod tests {
             .iter()
             .find(|record| record["messageId"] == conflict_id)
             .expect("conflicting durable record remains observable");
-        assert_eq!(quarantined["state"], "quarantined");
-        assert_eq!(quarantined["error"]["code"], "native_semantic_conflict");
+        if stale_notice {
+            assert_eq!(quarantined["state"], "failed");
+            assert_eq!(quarantined["error"]["code"], "operation_notice_ineligible");
+        } else {
+            assert_eq!(quarantined["state"], "quarantined");
+            assert_eq!(quarantined["error"]["code"], "native_semantic_conflict");
+        }
         let delivered = snapshot
             .iter()
             .find(|record| record["messageId"] == valid_id)

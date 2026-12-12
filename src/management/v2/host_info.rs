@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 
 pub fn host_resource() -> Value {
     let (project_color_feature, project_color_key) = super::capabilities::PROJECT_COLOR_HEX;
+    let (workspace_root_feature, workspace_root_key) = super::capabilities::PROJECT_WORKSPACE_ROOT;
     json!({
         "schema": "cutex/host/v1",
         "hostId": crate::platform::host::current_host_name(),
@@ -34,8 +35,9 @@ pub fn host_resource() -> Value {
         "arch": std::env::consts::ARCH,
         "osVersion": crate::platform::host::os_version(),
         "cutexBuild": crate::build_info::build_json(),
-        "features": { (project_color_key): true },
-        "featureList": [project_color_feature],
+        "features": { (project_color_key): true, (workspace_root_key): true },
+        "featureList": [project_color_feature, workspace_root_feature],
+        "projectWorkspaceRoot": crate::config::project_workspace_root::get().ok().map(|setting| setting.root),
         "executable": std::env::current_exe()
             .ok()
             .map(|path| path.to_string_lossy().into_owned()),
@@ -61,7 +63,7 @@ fn owner_view() -> Value {
 pub const EXPORTED_SCHEMA: super::schema_export::ExportedSchema = super::schema_export::ExportedSchema {
     name: "host",
     title: "Host identity",
-    routes: &["GET /v2/host"],
+    routes: &["GET /v2/host", "GET|PUT /v2/settings/project-workspace-root"],
     text: include_str!("schema/export/host.json"),
 };
 
@@ -83,6 +85,9 @@ mod tests {
         let capabilities = crate::management::v2::capabilities::capabilities_resource();
         assert_eq!(value["features"]["projectColorHex"], capabilities["features"]["projectColorHex"]);
         assert!(value["featureList"].as_array().unwrap().contains(&json!("project-color-hex")));
+        assert_eq!(value["features"]["projectWorkspaceRoot"], true);
+        assert_eq!(capabilities["features"]["projectWorkspaceRoot"], true);
+        assert!(value["projectWorkspaceRoot"].as_str().unwrap().ends_with(".cutex-project-workspaces"));
         assert!(value["osVersion"].is_string() || value["osVersion"].is_null());
         assert!(value["hostId"].as_str().is_some_and(|id| !id.is_empty()));
         assert!(["systemd", "cutex-supervisor", "runtime-host", "none"]

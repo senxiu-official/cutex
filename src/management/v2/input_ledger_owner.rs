@@ -32,6 +32,7 @@
 //! Every entry point is a no-op while `management.inputLedger.enabled` is off.
 //! None of them may be called while holding the host authority fence.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -1177,6 +1178,8 @@ pub fn handle_test_hold_fence(
         match fence {
             Ok(fence) => {
                 let _ = acquired.send(Ok(()));
+                // This private test hook deliberately creates lock contention
+                // so clients can exercise their retry and timeout paths.
                 std::thread::sleep(std::time::Duration::from_secs(seconds));
                 drop(fence);
             }
@@ -1185,7 +1188,7 @@ pub fn handle_test_hold_fence(
             }
         }
     })?;
-    match wait.recv_timeout(std::time::Duration::from_secs(30)) {
+    match checked_operation!(ThreadWait, wait.recv_timeout(std::time::Duration::from_secs(30))) {
         Ok(Ok(())) => crate::http::server::write_json_response(stream, 200, "OK", &json!({
             "held": true,
             "seconds": seconds,

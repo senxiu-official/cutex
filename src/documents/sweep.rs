@@ -125,7 +125,7 @@ fn archive_asks(stores: &SweepStores<'_>, retention_days: i64, now: DateTime<Utc
     // r262's permanent rows must not pass through the timed gzip/month or
     // orphan-blob deletion path. Move only safe closed records, without loss.
     if stores.asks.archive_configured()? {
-        let moved=stores.asks.archive_before(None,now)?;
+        let moved = stores.asks.archive_before_incremental(now)?;
         report.archived_asks+=moved.asks;
         return Ok(());
     }

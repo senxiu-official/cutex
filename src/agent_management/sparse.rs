@@ -50,6 +50,8 @@ pub struct SparseAgentSpec {
     #[serde(default = "crate::session::model::default_memory_injection", rename = "memoryInjection", alias = "memory_injection", skip_serializing_if = "crate::session::model::is_memory_injection_default")]
     pub memory_injection: bool,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::member_scope::deserialize_update")]
+    pub scope: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,7 +85,7 @@ impl Default for SparseAgentSpec {
     fn default() -> Self {
         Self {
             memory_injection: true,
-            name: String::new(), profile: None, model: None, reasoning: None,
+            name: String::new(), scope: None, profile: None, model: None, reasoning: None,
             sandbox: None, approval_policy: None, cwd: None,
             expose_to_im: false, pin: false, variant: None, allow_unlisted: false,
         }
@@ -113,6 +115,8 @@ pub enum SparseOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         task_mode: Option<TaskMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bootstrap_intent: Option<AgentActionId>,
@@ -135,6 +139,13 @@ impl SparseOperation {
         match self {
             Self::Create { agent, .. } => agent,
             Self::Replace { successor, .. } => successor,
+        }
+    }
+
+    pub(crate) fn delegation_title(&self) -> Option<&str> {
+        match self {
+            Self::Create { title, .. } => title.as_deref(),
+            Self::Replace { .. } => None,
         }
     }
 
@@ -212,7 +223,7 @@ impl<'de> Deserialize<'de> for SparseAgentManagementRequest {
             .as_object()
             .ok_or_else(|| serde::de::Error::custom("sparse request must be an object"))?;
         let fields: &[&str] = match object.get("operation").and_then(serde_json::Value::as_str) {
-            Some("create") => &["agent", "task", "task_mode", "bootstrap_intent"],
+            Some("create") => &["agent", "task", "title", "task_mode", "bootstrap_intent"],
             Some("replace") => &[
                 "predecessor_cutex_session_id",
                 "policy",
@@ -667,6 +678,7 @@ fn reviewed_request(
 /// A sparse request bound to its full resolution.
 #[derive(Clone, Debug)]
 pub struct ResolvedSparse {
+    initial_scope: Option<Option<String>>,
     pub request: AgentManagementRequest,
     pub sparse_sha256: Sha256,
     /// False when an earlier call of the same action already stored it.
@@ -789,6 +801,7 @@ fn resolve_with(
         return if &stored.caller_cutex_session == caller && stored.sparse_sha256 == sparse_sha256 {
             Ok(ResolvedSparse {
                 request: stored.request.clone(),
+                initial_scope: None,
                 sparse_sha256,
                 new: false,
             })
@@ -798,6 +811,15 @@ fn resolve_with(
     }
     if snapshot.actions.contains_key(&sparse.action_id) {
         return Err(payload_conflict(&sparse.action_id));
+    }
+    let initial_scope = sparse.operation.agent().scope.as_ref().map(|scope| {
+        super::member_scope::clean(scope.as_deref()).map_err(|_| refuse("invalid_scope", "Scope must be a single line of at most 80 characters."))
+    }).transpose()?;
+    if sparse.operation.delegation_title().is_some()
+        && (sparse.operation.task().0.as_deref().is_none_or(|task| task.trim().is_empty())
+            || sparse.operation.task().1 != TaskMode::Delegation || sparse.operation.bootstrap_intent().is_some())
+    {
+        return Err(refuse("title_requires_delegation", "Title requires a non-empty delegated task."));
     }
     // A Human-reviewed intent fixes the exact request: what the call gives
     // must match it, omitted fields take the reviewed values (R1).
@@ -817,6 +839,7 @@ fn resolve_with(
         let request = reviewed_request(sparse, &intent.request, profile)?;
         return Ok(ResolvedSparse {
             request,
+            initial_scope,
             sparse_sha256,
             new: true,
         });
@@ -842,6 +865,7 @@ fn resolve_with(
     let request = resolve_request(sparse, &defaults, profile)?;
     Ok(ResolvedSparse {
         request,
+        initial_scope,
         sparse_sha256,
         new: true,
     })
@@ -879,6 +903,13 @@ fn record_with(
                 super::provider::authorize_sparse_binding(&state, caller, &resolved.request)
             {
                 return Ok((state, Err(authorization_refusal(&error)), false));
+            }
+            if let Some(scope) = &resolved.initial_scope {
+                let project = super::provider::managed_project_for(&state, caller, resolved.request.project_id.as_ref());
+                if !project.is_some_and(|project| super::member_scope::is_director(&state, &project, caller.as_str())) {
+                    return Ok((state, Err(refuse("director_required", "Only the current Director can set a member's scope.")), false));
+                }
+                super::member_scope::remember_initial(&mut state, &action_id, scope.as_deref());
             }
             state.sparse_requests.insert(
                 action_id.clone(),

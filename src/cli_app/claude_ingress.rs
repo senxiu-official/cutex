@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use cutex::app_server::client::{AppServerClientError, AppServerHandle};
 use cutex::app_server::external_input::{
-    Delivery, DeliveryState, Envelope, Message, Response, Source, Status,
+    Delivery, DeliveryState, Envelope, ImageCapability, Message, Response, Source, Status,
 };
 use cutex::launch::stock::ExternalInputBinding;
 
@@ -46,10 +46,10 @@ pub(crate) fn envelope(
     generation: u64,
     legacy: &Value,
 ) -> anyhow::Result<Envelope> {
-    envelope_for_runtime(owner,thread,generation,legacy,false)
+    envelope_for_runtime(owner, thread, generation, legacy, None)
 }
 
-pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:&Value,images:bool)->anyhow::Result<Envelope>{
+pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:&Value,initialize:Option<&Value>)->anyhow::Result<Envelope>{
     // An Agent Management start / notice: the Codex native envelope's v1
     // shape (service source, no view).
     let management = matches!(legacy["eventType"].as_str(), Some("management_start" | "management_notice"))
@@ -64,7 +64,19 @@ pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:
         && legacy["source"]["kind"] == "service" && legacy["source"]["id"] == cutex::services::change_notice::SOURCE
         && matches!(legacy["metadata"]["deliveryMode"].as_str(), Some("passive" | "after-turn" | "soon"))
         && legacy.get("view").is_none();
-    let service_without_view = management || rename_notice || service_change;
+    let operation_notice = legacy["eventType"] == cutex::agent_bus::operation_notices::EVENT_TYPE
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == cutex::agent_bus::operation_notices::SOURCE
+        && legacy["metadata"]["deliveryMode"] == "passive" && legacy.get("view").is_none();
+    let quota_notice = legacy["eventType"] == cutex::agent_bus::quota_notice::EVENT
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == cutex::agent_bus::quota_notice::SOURCE
+        && legacy["metadata"]["deliveryMode"] == "passive" && legacy.get("view").is_none();
+    let artifact_notice = legacy["eventType"] == cutex::artifacts::version_notices::EVENT
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == cutex::artifacts::version_notices::SOURCE
+        && legacy["metadata"]["deliveryMode"] == "passive" && legacy.get("view").is_none();
+    let service_without_view = management || rename_notice || operation_notice || service_change || quota_notice || artifact_notice;
     ensure!(
         legacy["threadId"] == thread
             && (legacy["eventType"] == "agent_message"
@@ -144,7 +156,9 @@ pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:
     };
     if let Some(raw)=legacy.pointer("/view/data/ownerImageRefs"){
         let refs:Vec<String>=serde_json::from_value(raw.clone())?;
-        cutex::management::v2::owner_images::project_to_envelope(&mut value,&refs,images)?;
+        cutex::management::v2::owner_images::project_to_envelope(
+            &mut value, &refs, ImageCapability::from_adapter_initialize(initialize),
+        )?;
     }
     value.semantic_sha256 = value.digest();
     value.validate()?;

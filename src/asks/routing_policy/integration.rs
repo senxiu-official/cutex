@@ -378,6 +378,37 @@ fn requested_notice(state:&mut AskState,ctx:&RoutingContext,approval:&RoutingApp
         "resourceId":approval.id,"revision":approval.revision}));
 }
 
+/// Persist requester scope with the delegation itself, even when its agenda switch is off.
+pub(crate) fn stamp_requester_project(
+    snapshot: &AgentManagementSnapshot,
+    ask: &mut AskRecord,
+    owner_project: Option<&ProjectId>,
+) -> Result<(), AskError> {
+    if let Some(project) = owner_project {
+        if !ask.requester.is_owner() {
+            return Err(AskError::new("invalid_arguments", "Only owner delegations accept an owner project"));
+        }
+        let active = crate::agent_management::project_entry(snapshot, project)
+            .is_some_and(|(_, state)| state.lifecycle == ProjectLifecycle::Active);
+        if !active {
+            return Err(AskError::new("project_unavailable", "The selected project must be active"));
+        }
+        ask.requester_project_id = Some(project.as_str().to_owned());
+        return Ok(());
+    }
+    let Some(requester)=ask.requester.session() else { return Ok(()); };
+    let member=crate::memory::project_for_session(snapshot,requester).map(|p|p.as_str().to_owned());
+    let selected=crate::project_agendas::selection::creation_scope(requester,&ask.action_id);
+    if let (Some(actual),Some(requested))=(&member,&selected) {
+        if actual!=requested {
+            eprintln!("agenda selection disagrees with recorded requester project for {}",ask.ask_id);
+            return Err(AskError::new("agenda_forbidden","The selection belongs to another requester project."));
+        }
+    }
+    ask.requester_project_id=member.or(selected);
+    Ok(())
+}
+
 /// Shared local/peer creation hook. Ask, pending approval, notice and binding
 /// are written atomically by the surrounding candidate-state transaction.
 pub fn register_created(
@@ -649,6 +680,11 @@ pub fn with_authority<T>(
             "persistence_unavailable",
             format!("routing authority: {e:#}"),
         )
+    })?;
+    // Recover/initialize a legacy directory before excluding admission.
+    // The snapshot used for mutation is always read again under the fence.
+    roster.directory_snapshot_shared().map_err(|e| {
+        AskError::new("persistence_unavailable", format!("prepare routing authority snapshot: {e}"))
     })?;
     let _fence = roster.lock_mutations().map_err(|e| {
         AskError::new(

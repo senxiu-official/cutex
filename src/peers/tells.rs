@@ -323,7 +323,7 @@ fn receive_checked(store:&Store,peer:&Peer,data:Value,deliver:&dyn Fn(&Delivery<
                 .map(super::wire::sanitize_name)
                 .filter(|n| !n.is_empty()),
             tell_id: request.tell_id.clone(),
-            wake_downgraded: downgraded.then(|| "rate_limited".to_string()),
+            wake_downgraded: downgraded.then(|| crate::agent_bus::model::WAKE_DOWNGRADE_RATE_LIMITED.to_string()),
         };
         let message_id = format!(
             "{}{}",
@@ -372,7 +372,8 @@ fn receive_checked(store:&Store,peer:&Peer,data:Value,deliver:&dyn Fn(&Delivery<
         if wake && recipient_state == "busy" { response["busyWake"] = crate::asks::tell_busy_detail::policy_hint(&target.cutex_session_id); }
         if downgraded {
             response["wakeDowngraded"] = json!(true);
-            response["reason"] = json!("rate_limited");
+            response["wakeDowngradedReason"] = json!(crate::agent_bus::model::WAKE_DOWNGRADE_RATE_LIMITED);
+            response["reason"] = response["wakeDowngradedReason"].clone();
         }
         mine.insert(
             request.tell_id.clone(),
@@ -418,10 +419,12 @@ pub fn check_options(args: &Value) -> std::result::Result<(), AskError> {
             }
             "wake" if object[key].is_boolean() => {}
             "wake" => return Err(crate::asks::tools::invalid("wake: true or false")),
+            "delegation" | "supersedes" if object[key].is_null() => {}
             "delegation" | "supersedes" => return Err(unsupported("delegation revisions are unavailable across hosts (remote brief revisions are unsupported)")),
             "attachments" if args["attachments"].as_array().is_some_and(|items|items.iter().any(|v|v.as_str().is_some_and(|s|s.starts_with("cutex:attachment/")))) =>
                 return Err(AskError::new("attachmentForwardDenied","不能把图片转给其他主机上的成员")),
             "attachments" => return Err(unsupported("cross-host tells carry inline text only (no attachments)")),
+            "arguments" => return Err(crate::asks::tools::tell_argument_error("unknown field `arguments`")),
             other => return Err(crate::asks::tools::invalid(format!("unknown field `{other}`"))),
         }
     }
@@ -441,10 +444,10 @@ pub fn send(
     let text = object
         .get("text")
         .and_then(Value::as_str)
-        .ok_or_else(|| crate::asks::tools::invalid("text: 1 byte to 16 KiB"))?
+        .ok_or_else(|| crate::asks::tools::tell_argument_error("text must be a string"))?
         .to_string();
     if text.trim().is_empty() || text.len() > TEXT_MAX {
-        return Err(crate::asks::tools::invalid("text: 1 byte to 16 KiB"));
+        return Err(crate::asks::tools::tell_argument_error("text must be 1 byte to 16 KiB and nonempty after trimming"));
     }
     let wake = object.get("wake").and_then(Value::as_bool).unwrap_or(false);
     let scope = object.get("targetScope").map(|v| serde_json::from_value::<crate::agent_names::NameScope>(v.clone()))
@@ -581,6 +584,7 @@ pub fn send(
                 });
                 if let Some(reason) = downgrade {
                     value["wakeDowngraded"] = json!(true);
+                    value["wakeDowngradedReason"] = json!(crate::agent_bus::model::WAKE_DOWNGRADE_RATE_LIMITED);
                     value["reason"] = json!(reason);
                 }
                 if let Some(epoch) = peer.owner_pair_epoch.as_deref() {

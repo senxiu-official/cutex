@@ -385,6 +385,7 @@ impl RequestHook for Hook {
 }
 
 pub fn install(handle: &AppServerHandle, session: &str, thread: &str, generation: u64) {
+    crate::project_agendas::transport::install(handle,session,thread,generation);
     best_effort(session, || {
         let record = crate::session::store::shared_session_row(session)?
             .context("memory session missing")?;

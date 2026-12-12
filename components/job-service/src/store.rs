@@ -10,7 +10,7 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StoredState {
     pub version: u8,
@@ -25,6 +25,20 @@ pub(crate) struct Store {
     root: PathBuf,
     state_path: PathBuf,
     _process_lock: fs::File,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchivedJob {
+    archived_at_epoch_secs: u64,
+    job: JobRecord,
+    completion: OutboxRecord,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveIndex {
+    job_id: String,
 }
 
 impl Store {
@@ -95,7 +109,7 @@ impl Store {
                 ..StoredState::default()
             }
         };
-        if !matches!(state.version, 1 | 2 | 3) {
+        if !matches!(state.version, 1..=4) {
             return Err(JobError::Invalid("unsupported state version".into()));
         }
         validate_loaded_state(&state)?;
@@ -190,23 +204,197 @@ impl Store {
         {
             state.version = 2;
         }
-        if !state.prepared_remote.is_empty()
-            || state.jobs.values().any(|job| job.external.is_some())
+        if state.version < 3
+            && (!state.prepared_remote.is_empty()
+                || state.jobs.values().any(|job| job.external.is_some()))
         {
             state.version = 3;
         }
-        let temp = self.root.join(format!(".state.{}.tmp", std::process::id()));
+        self.write_record(&self.state_path, state)
+    }
+
+    fn write_record(&self, path: &std::path::Path, value: &impl Serialize) -> Result<(), JobError> {
+        let parent = path.parent().expect("job record path has a parent");
+        let temp = if path == self.state_path {
+            parent.join(format!(".state.{}.tmp", std::process::id()))
+        } else {
+            parent.join(format!(".write-{}.tmp", uuid::Uuid::new_v4()))
+        };
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
-        serde_json::to_writer(&mut file, state)?;
-        file.flush()?;
-        file.sync_all()?;
-        fs::rename(&temp, &self.state_path)?;
+        let result = (|| -> Result<(), JobError> {
+            serde_json::to_writer(&mut file, value)?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, path)?;
+            OpenOptions::new().read(true).open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    fn archive_path(&self, id: &str) -> Option<PathBuf> {
+        let key = id.strip_prefix("job_")?;
+        (key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| self.root.join("archive").join(format!("{id}.json")))
+    }
+
+    pub(crate) fn archived_job(&self, id: &str) -> Result<Option<JobRecord>, JobError> {
+        self.archived_record(id).map(|record| record.map(|record| record.job))
+    }
+
+    fn archive_index_path(&self, kind: &str, key: &str) -> PathBuf {
+        let digest = hex::encode(sha2::Sha256::digest(key.as_bytes()));
+        self.root.join("archive").join(format!("{kind}-{digest}.json"))
+    }
+
+    fn indexed_archive(&self, kind: &str, key: &str) -> Result<Option<JobRecord>, JobError> {
+        let bytes = match fs::read(self.archive_index_path(kind, key)) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let index: ArchiveIndex = serde_json::from_slice(&bytes)?;
+        self.archived_job(&index.job_id)?.map(Some)
+            .ok_or_else(|| JobError::Invalid("indexed archive record is missing".into()))
+    }
+
+    pub(crate) fn archived_action(&self, action: &str) -> Result<Option<JobRecord>, JobError> {
+        let job = self.indexed_archive("action", action)?;
+        if job.as_ref().is_some_and(|job| job.external.is_some() || job.request.action_id != action) {
+            return Err(JobError::Invalid("archived action identity mismatch".into()));
+        }
+        Ok(job)
+    }
+
+    pub(crate) fn archived_remote(&self, token: &str) -> Result<Option<JobRecord>, JobError> {
+        let job = self.indexed_archive("remote", token)?;
+        if job.as_ref().is_some_and(|job| job.external.as_ref()
+            .is_none_or(|external| external.correlation_token != token)) {
+            return Err(JobError::Invalid("archived remote identity mismatch".into()));
+        }
+        Ok(job)
+    }
+
+    pub(crate) fn archived_completion(&self, event_id: &str) -> Result<Option<OutboxRecord>, JobError> {
+        let Some((id, _)) = event_id.strip_prefix("job-terminal:").and_then(|rest| rest.split_once(':')) else {
+            return Ok(None);
+        };
+        self.archived_record(id).map(|record| record.map(|record| record.completion)
+            .filter(|receipt| receipt.event_id == event_id))
+    }
+
+    fn archived_record(&self, id: &str) -> Result<Option<ArchivedJob>, JobError> {
+        let Some(path) = self.archive_path(id) else { return Ok(None) };
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let archive: ArchivedJob = serde_json::from_slice(&bytes)?;
+        if archive.job.job_id != id {
+            return Err(JobError::Invalid("archived job identity mismatch".into()));
+        }
+        Ok(Some(archive))
+    }
+
+    pub(crate) fn admission(&self) -> Result<fs::File, JobError> {
+        use std::os::fd::AsRawFd;
+        let file = OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+            .open(self.root.join("maintenance.lock"))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(JobError::Unauthorized("invalid maintenance lock".into()));
+        }
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(JobError::Conflict("job service is preparing for maintenance".into()));
+            }
+            return Err(error.into());
+        }
+        Ok(file)
+    }
+
+    /// Compact only at pressure. Keep the original job, output, completion
+    /// receipt and replay keys resolvable even if a reader or a retry is late.
+    pub(crate) fn prune_terminal(&self, state: &mut StoredState, now: u64) -> Result<usize, JobError> {
+        const PREFERRED_AGE: u64 = 30 * 24 * 60 * 60;
+        const REMOTE_MIN_AGE: u64 = 7 * 24 * 60 * 60;
+        const BATCH: usize = 16;
+        let mut receipts = BTreeMap::new();
+        for item in state.outbox.values() {
+            let final_receipt = (item.acknowledged && matches!(item.delivery_state,
+                CompletionDeliveryState::Delivered | CompletionDeliveryState::Orphaned)).then_some(item);
+            receipts.entry(item.job_id.as_str()).and_modify(|receipt| *receipt = None)
+                .or_insert(final_receipt);
+        }
+        let mut candidates: Vec<_> = state.jobs.values().filter(|job| {
+            job.state.terminal() && !job.launch_pending
+                && job.process_id.is_none() && job.process_start_ticks.is_none()
+                && job.follow_up_ended.is_none()
+                && job.external.as_ref().is_none_or(|external| {
+                    !external.correlation_token.is_empty()
+                        && external.human_audit.is_empty()
+                        && external.last_source_event_at == Some(job.updated_at_epoch_secs)
+                        && now.saturating_sub(job.updated_at_epoch_secs) >= REMOTE_MIN_AGE
+                })
+                && receipts.get(job.job_id.as_str()).is_some_and(Option::is_some)
+        }).collect();
+        candidates.sort_unstable_by_key(|job| (job.updated_at_epoch_secs, job.job_id.as_str()));
+        // Prefer a batch of old records. If none qualify by age, make room
+        // for admission from the oldest remaining eligible records.
+        let old_count = candidates.iter()
+            .take_while(|job| now.saturating_sub(job.updated_at_epoch_secs) >= PREFERRED_AGE)
+            .count();
+        candidates.truncate(if old_count == 0 { BATCH } else { BATCH.min(old_count) });
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let root = self.root.join("archive");
+        fs::create_dir_all(&root)?;
+        if fs::symlink_metadata(&root)?.file_type().is_symlink() {
+            return Err(JobError::Invalid("job archive must not be a symlink".into()));
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         OpenOptions::new().read(true).open(&self.root)?.sync_all()?;
-        Ok(())
+        let mut next = state.clone();
+        for job in &candidates {
+            let receipt = receipts[job.job_id.as_str()].expect("eligible job has one final receipt");
+            let path = self.archive_path(&job.job_id)
+                .ok_or_else(|| JobError::Invalid("invalid job ID for archive".into()))?;
+            self.write_record(&path, &ArchivedJob {
+                archived_at_epoch_secs: now,
+                job: (*job).clone(),
+                completion: receipt.clone(),
+            })?;
+            let index = ArchiveIndex { job_id: job.job_id.clone() };
+            if let Some(external) = &job.external {
+                self.write_record(&self.archive_index_path("remote", &external.correlation_token), &index)?;
+                next.prepared_remote.remove(&external.correlation_token);
+            } else {
+                self.write_record(&self.archive_index_path("action", &job.request.action_id), &index)?;
+                next.action_index.remove(&job.request.action_id);
+            }
+            next.jobs.remove(&job.job_id);
+            next.outbox.remove(&receipt.event_id);
+        }
+        let count = candidates.len();
+        next.version = 4;
+        self.save(&mut next)?;
+        *state = next;
+        eprintln!("job service: archived {count} terminal records at capacity (younger fallback: {})", old_count == 0);
+        Ok(count)
     }
 
     pub fn output_path(&self, job_id: &str, stream: &str) -> PathBuf {
@@ -561,6 +749,70 @@ mod tests {
             output_reference: "job-output:job_0123456789abcdef".into(),
             completion_delivery: CompletionDeliverySummary::default(),
         }
+    }
+
+    #[test]
+    fn capacity_pruning_is_bounded_and_preserves_exact_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let state_path = root.path().join("state");
+        let (store, mut state) = Store::open(state_path.clone(), CompletionWireVersion::V2, true).unwrap();
+        for i in 0..20 {
+            let mut job = terminal_job();
+            job.job_id = format!("job_{i:032x}");
+            job.request.action_id = format!("action-{i}");
+            state.action_index.insert(job.request.action_id.clone(), job.job_id.clone());
+            insert_outbox(&mut state.outbox, &job, CompletionWireVersion::V2).unwrap();
+            let receipt = state.outbox.values_mut().find(|item| item.job_id == job.job_id).unwrap();
+            if i > 0 {
+                receipt.acknowledged = true;
+                receipt.delivery_state = CompletionDeliveryState::Delivered;
+            }
+            project_outbox(&mut job, receipt);
+            state.jobs.insert(job.job_id.clone(), job);
+        }
+        assert_eq!(store.prune_terminal(&mut state, 60 * 86400).unwrap(), 16);
+        assert_eq!(state.jobs.len(), 4);
+        assert_eq!(state.version, 4);
+        assert!(state.jobs.contains_key(&format!("job_{:032x}", 0)));
+        let id = format!("job_{:032x}", 1);
+        assert!(!state.action_index.contains_key("action-1"));
+        let archived = store.archived_action("action-1").unwrap().unwrap();
+        assert_eq!(archived.job_id, id);
+        assert_eq!(archived.completion_delivery.state, CompletionDeliveryState::Delivered);
+        assert!(store.archived_completion(archived.completion_delivery.event_id.as_deref().unwrap()).unwrap().unwrap().acknowledged);
+        assert!(store.archived_job("job_../../arbitrary").unwrap().is_none());
+        drop(store);
+        let (store, mut reopened) = Store::open(state_path, CompletionWireVersion::V2, true).unwrap();
+        assert!(!reopened.action_index.contains_key("action-1"));
+        assert_eq!(store.archived_action("action-1").unwrap().unwrap().job_id, id);
+        assert_eq!(store.prune_terminal(&mut reopened, 13).unwrap(), 3);
+        assert_eq!(reopened.jobs.len(), 1);
+    }
+
+    #[test]
+    fn verified_remote_records_wait_seven_days_and_keep_their_registration() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, mut state) = Store::open(root.path().join("state"), CompletionWireVersion::V2, true).unwrap();
+        let mut job = terminal_job();
+        job.job_id = format!("job_{:032x}", 42);
+        job.execution = None;
+        let token = "a".repeat(32);
+        job.external = Some(serde_json::from_value(serde_json::json!({
+            "source":"nci","remoteId":"42.gadi-pbs","correlationToken":token,
+            "registeredAt":10,"lastSourceEventAt":12
+        })).unwrap());
+        insert_outbox(&mut state.outbox, &job, CompletionWireVersion::V2).unwrap();
+        let receipt = state.outbox.values_mut().next().unwrap();
+        receipt.acknowledged = true;
+        receipt.delivery_state = CompletionDeliveryState::Orphaned;
+        project_outbox(&mut job, receipt);
+        state.jobs.insert(job.job_id.clone(), job.clone());
+        let eligible_at = 12 + 7 * 86400;
+        assert_eq!(store.prune_terminal(&mut state, eligible_at - 1).unwrap(), 0);
+        assert_eq!(store.prune_terminal(&mut state, eligible_at).unwrap(), 1);
+        let archived = store.archived_remote(&token).unwrap().unwrap();
+        assert_eq!(archived.external, job.external);
+        assert_eq!(archived.job_id, job.job_id);
     }
 
     /// Synthetic complete-state cost, including flush/fsync/rename/directory fsync.

@@ -86,7 +86,10 @@ pub struct ProjectSetup {
     pub workspace: ProjectWorkspace,
     #[serde(default)]
     pub director: ProjectDirectorOptions,
-    pub first_task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_director: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_task: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -164,7 +167,17 @@ pub struct ProjectCreationPolicy {
     default_project_root: Option<workspace::DirectoryAnchor>,
 }
 
+pub(crate) struct PreparedCreationPolicy {
+    pub input: ProjectCreationPolicyInput,
+    pub policy: Result<ProjectCreationPolicy>,
+}
+
 impl ProjectCreationPolicyInput {
+    pub(crate) fn prepare(self) -> PreparedCreationPolicy {
+        let policy = self.canonicalized();
+        PreparedCreationPolicy { input: self, policy }
+    }
+
     pub(super) fn canonicalized(&self) -> Result<ProjectCreationPolicy> {
         use crate::agent_management::canonical_workspace_root;
         let capture = |root: &str| workspace::DirectoryAnchor::capture(canonical_workspace_root(root)?);
@@ -189,7 +202,13 @@ impl ProjectSetup {
     fn validate(&self) -> Result<()> {
         self.workspace.validate()?;
         self.director.validate()?;
-        bounded(&self.first_task, super::inbox::MAX_OUTCOME_BYTES)
+        if self.no_director == Some(true) {
+            require(self.director == ProjectDirectorOptions::default() && self.first_task.is_none(), "invalid_arguments")?;
+        }
+        if let Some(task) = &self.first_task {
+            bounded(task, super::inbox::MAX_OUTCOME_BYTES)?;
+        }
+        Ok(())
     }
 }
 
@@ -582,6 +601,10 @@ pub(crate) fn with_creation_grant<T>(
     effect: impl FnOnce(&Transaction<'_>, &Assistant) -> Result<T>,
 ) -> Result<T> {
     require(matches!(request.operation, Operation::CreateProject { .. }), "invalid_arguments")?;
+    require(
+        matches!(request.operation, Operation::CreateProject { setup: Some(_), .. }),
+        crate::agent_management::PROJECT_WORKSPACE_ROOT_REQUIRED,
+    )?;
     with_grant_inner(store, caller, directory, request, false, shared_session_row, |_, tx, row| {
         let result = effect(&tx, row)?;
         tx.commit()?;
@@ -1174,8 +1197,9 @@ mod tests {
         }).unwrap();
         let proposal = plan(&request);
         assert_eq!(proposal, plan(&request));
-        assert_eq!(proposal.director.profile.as_deref(), Some(fixture.row.config.profile.as_str()));
-        assert_eq!(proposal.director.name, "新项目 Director");
+        let director = proposal.director.as_ref().unwrap();
+        assert_eq!(director.profile.as_deref(), Some(fixture.row.config.profile.as_str()));
+        assert_eq!(director.name, "新项目 Director");
         assert!(proposal.first_task.is_none());
         let destination = proposal.workspace.path();
         assert!(destination.file_name().unwrap().to_string_lossy().starts_with("project-name-only-"));
@@ -1185,10 +1209,26 @@ mod tests {
         *setup = Some(ProjectSetup {
             workspace: ProjectWorkspace::New { directory_name: "research".into() },
             director: ProjectDirectorOptions { name: Some("研究主管".into()), ..Default::default() },
-            first_task: "Read the brief".into(),
+            no_director: None,
+            first_task: None,
         });
         request.validate().unwrap();
-        assert_eq!(plan(&request).director.name, "研究主管");
+        let default_plan = plan(&request);
+        assert_eq!(default_plan.director.unwrap().name, "研究主管");
+        assert!(default_plan.first_task.is_none());
+
+        let Operation::CreateProject { setup: Some(setup), .. } = &mut request.operation else { unreachable!() };
+        setup.no_director = Some(true);
+        assert!(request.validate().is_err());
+        let Operation::CreateProject { setup: Some(setup), .. } = &mut request.operation else { unreachable!() };
+        setup.director = ProjectDirectorOptions::default();
+        request.validate().unwrap();
+        let directory_only = creation::CreationPlan::propose(&fixture.row, &request, |_, _, _, _| {
+            panic!("no Director must not resolve a Profile")
+        }).unwrap();
+        assert!(directory_only.director.is_none());
+        assert!(directory_only.first_task.is_none());
+        assert!(directory_only.workspace.path().ends_with("research"));
 
         request.operation = create();
         let Operation::CreateProject { presentation, .. } = &mut request.operation else { unreachable!() };
@@ -1196,7 +1236,7 @@ mod tests {
         request.validate().unwrap();
         let fallback = plan(&request);
         assert_eq!(fallback.presentation.display_name, "name-only");
-        assert_eq!(fallback.director.name, "name-only Director");
+        assert_eq!(fallback.director.unwrap().name, "name-only Director");
     }
 
     #[test]
@@ -1291,6 +1331,56 @@ mod tests {
     }
 
     #[test]
+    fn pa_created_with_policy_prefers_explicit_then_pa_root_and_preserves_existing_path() {
+        use crate::config::{instance::{scoped_test_selection, Selection}, project_workspace_root};
+        let _home = crate::config::paths::test_home_env_lock();
+        let f = Fixture::new();
+        let _selection = scoped_test_selection(Selection::Custom(f.root.join("instance")));
+        let host_root = f.root.join("host-projects");
+        let pa_root = f.root.join("assistant-projects");
+        let existing = f.root.join("existing-project");
+        for path in [&pa_root, &existing] { std::fs::create_dir(path).unwrap(); }
+        let host_setting = project_workspace_root::set(Some(host_root.to_str().unwrap().into())).unwrap();
+        let policy_input = ProjectCreationPolicyInput {
+            allowed_workspace_roots: [existing.to_str().unwrap().into()].into(),
+            default_project_root: Some(pa_root.to_str().unwrap().into()),
+            ..Default::default()
+        };
+        let create = || f.store.begin_agent_with_creation_options(
+            "owner", "pa-policy-at-create", Config { name: "Policy at create".into(), ..f.row.config.clone() },
+            None, None, Some(policy_input.clone().prepare()), |_| Ok(()),
+        ).unwrap();
+        let assistant = create();
+        assert_eq!(create(), assistant);
+        let policy = assistant.project_creation.unwrap();
+        let resolve = |policy, choice| creation::WorkspacePlan::resolve(policy, choice).unwrap();
+        let new = ProjectWorkspace::New { directory_name: "next".into() };
+        let explicit = ProjectWorkspace::Existing { path: existing.to_str().unwrap().into() };
+        let existing_canonical = crate::agent_management::canonical_workspace_root(existing.to_str().unwrap()).unwrap();
+        let pa_canonical = crate::agent_management::canonical_workspace_root(pa_root.to_str().unwrap()).unwrap();
+        assert_eq!(resolve(&policy, &explicit).path(), PathBuf::from(existing_canonical.clone()));
+        assert_eq!(resolve(&policy, &new).path(), Path::new(&pa_canonical).join("next"));
+        let host_policy = ProjectCreationPolicy::default();
+        let plan = resolve(&host_policy, &new);
+        // A pending proposal must decode on r320 using its existing New
+        // variant and anchored parent. Only the host setting exists so far.
+        let parent = workspace::DirectoryAnchor::capture(host_setting.root.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&plan).unwrap(), serde_json::json!({
+            "kind": "new", "parent": parent, "directoryName": "next",
+        }));
+        assert!(!host_root.join("next").exists());
+        let published = plan.stage(&host_policy).unwrap().publish().unwrap();
+        assert_eq!(Path::new(published.path()), Path::new(&host_setting.root).join("next"));
+        let artifact = Path::new(published.path()).join("result.md");
+        std::fs::write(&artifact, b"project output").unwrap();
+        assert!(crate::artifacts::paths::forbidden_reason_with_workspace(&artifact, None).is_none());
+        project_workspace_root::set(Some(f.root.join("other-projects").to_str().unwrap().into())).unwrap();
+        assert!(plan.revalidate_choice(&host_policy).is_err());
+        assert_eq!(resolve(&policy, &explicit).path(), PathBuf::from(existing_canonical));
+        assert!(Path::new(published.path()).is_dir());
+    }
+
+    #[test]
     fn approval_preserves_frozen_groups_until_the_owner_moves_the_workspace() {
         let f = Fixture::new();
         let mut original = member(f.actor.session_id(), &work()).spec;
@@ -1330,7 +1420,7 @@ mod tests {
             workspace: creation::WorkspacePlan::Existing {
                 directory: workspace::DirectoryAnchor::capture(canonical).unwrap(),
             },
-            director: spec,
+            director: Some(spec),
             first_task: Some("Original brief".into()),
         };
         let mut db = f.store.connection().unwrap();
@@ -1365,6 +1455,7 @@ mod tests {
             project_name: Some("Owner changed name".into()),
             workspace: None,
             director: Some(ProjectDirectorOptions { reasoning: Some("high".into()), ..Default::default() }),
+            no_director: None,
             first_task: Some("Revised brief".into()),
         };
         let approved = proposal.apply_owner_selection(
@@ -1377,7 +1468,7 @@ mod tests {
             },
         ).unwrap();
         assert_eq!(approved.presentation.display_name, "Owner changed name");
-        assert_eq!(approved.director.reasoning, "high");
+        assert_eq!(approved.director.as_ref().unwrap().reasoning, "high");
         assert_eq!(approved.first_task.as_deref(), Some("Revised brief"));
         for (edit, expected) in [(None, Some("Original brief")), (Some(String::new()), None)] {
             let mut choice = choice.clone();
@@ -1387,6 +1478,12 @@ mod tests {
             ).unwrap();
             assert_eq!(plan.first_task.as_deref(), expected);
         }
+        let removed = proposal.apply_owner_selection(
+            &creation::OwnerSelection { no_director: Some(true), director: None, first_task: None, ..choice.clone() },
+            |_, workspace| Ok(workspace.clone()),
+            |_, _, _| panic!("owner removed the Director"),
+        ).unwrap();
+        assert!(removed.director.is_none() && removed.first_task.is_none());
         choice.expected_proposal_digest = "a".repeat(64);
         assert!(proposal.apply_owner_selection(&choice, |_, _| unreachable!(), |_, _, _| unreachable!()).is_err());
         let owner = ApprovalDecider { by: "owner".into(), connection: None, peer: None, client: BTreeMap::new() };

@@ -1,7 +1,7 @@
 //! Atomic owner-input result reservation. Native IO belongs to the caller.
 use super::model::*;
 use super::returns::{
-    event_submission, fit_returns, remove_event_lease, return_item, waiting, OWNER_NOTE_PREFIX,
+    event_submission, recipient_packet, remove_event_lease, return_item, waiting, OWNER_NOTE_PREFIX,
 };
 use super::scheduler::Submission;
 use super::store::{AskState, AskStore};
@@ -98,14 +98,14 @@ pub fn reserve_owner_results(
     settings: DocumentSettings,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<OwnerResultBundle>> {
-    reserve_owner_results_filtered(store, session, owner_input_id, generation, receiver_limit, settings, now, false)
+    reserve_owner_results_filtered(store, session, owner_input_id, generation, receiver_limit, settings, now, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn reserve_owner_results_filtered(
     store: &AskStore, session: &str, owner_input_id: &str, generation: u64,
     receiver_limit: ReceiverLimit, settings: DocumentSettings, now: DateTime<Utc>,
-    ordered_start: bool,
+    ordered_start: bool, delegation_source_v1: bool,
 ) -> anyhow::Result<Option<OwnerResultBundle>> {
     let eligible_for_owner = |state: &AskState, delivery: &DeliveryRecord| {
         eligible(state, delivery, session)
@@ -144,11 +144,13 @@ pub fn reserve_owner_results_filtered(
     }
     let message_id = new_id(OWNER_NOTE_PREFIX);
     let items: Vec<_> = pairs.iter().map(|(_, item)| item.clone()).collect();
-    let fitted = fit_returns(
-        &items,
+    let deliveries: Vec<_> = pairs.iter().map(|(id, _)| &state.deliveries[id]).collect();
+    let fitted = recipient_packet(
+        session, &state, &deliveries, &items,
         &receiver_limit.budget(settings.margin_percent),
         &message_id,
         settings.preview_bytes as usize,
+        delegation_source_v1,
     );
     // Reserve exactly what the fitter rendered. Deferred items keep FIFO;
     // individually unfit items also remain pending, never passive or lost.
@@ -213,6 +215,7 @@ pub fn reserve_owner_results_filtered(
                 .owner_input_id = Some(owner_input_id.into());
         }
         let event = state.events.get_mut(&event_id).expect("reserved event");
+        event.delegation_source_v1 = delegation_source_v1;
         event.event_artifact = Some(artifact);
         event.view = Some(view);
         let event = event.clone();
@@ -1060,11 +1063,12 @@ mod tests {
         let before = store.snapshot().unwrap();
         let item = return_item(&store, &before, &before.deliveries[&first]).unwrap();
         let settings = DocumentSettings::default();
-        let single = fit_returns(
+        let single = crate::asks::returns::fit_returns(
             &[item],
             &ReceiverLimit::Off.budget(settings.margin_percent),
             "sizing-only",
             settings.preview_bytes as usize,
+            false,
         );
         let limit = ReceiverLimit::RawText((single.text.len() + 256) as u64);
         let bundle = reserve_owner_results(

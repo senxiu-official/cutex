@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use uuid::Uuid;
 
 use crate::agent_management::{
     AgentManagementInvocation, AgentManagementSnapshot, AgentManagementStore, ProjectId,
-    ProjectLifecycle, current_project_id, project_entry,
+    ProjectLifecycle, current_project_id, member_scope, project_entry,
 };
 use crate::app_server::manager::AppServerManagedRuntimeStatus;
 use crate::management::server::{ManagementNativeForwardError, ManagementRequestContext};
@@ -34,18 +35,19 @@ pub const REVERT: &str = "cutex/session/memberSettings/revert";
 pub fn tool() -> Value {
     json!({
         "name": TOOL,
-        "description": "Change the model, reasoning effort or speed of a current member of a project you direct. Changes apply to subsequent turns or at next start. The member's Profile and runtime must offer the selection. Ultrafast requires the owner's project policy. Retry only the exact original call with the same action_id.",
+        "description": "Update the scope, model, reasoning effort or speed of a current member of a project you direct. After assigning work clearly outside a member’s scope, update it here. Scope is a routing hint and grants no permissions. Changes apply to subsequent turns or at next start. The member's Profile and runtime must offer the selection. Ultrafast requires the owner's project policy. Retry only the exact original call with the same action_id.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "required": ["target"],
-            "anyOf": [{"required":["model"]},{"required":["reasoning"]},{"required":["serviceTier"]}],
+            "anyOf": [{"required":["model"]},{"required":["reasoning"]},{"required":["serviceTier"]},{"required":["scope"]}],
             "properties": {
                 "target":{"type":"string","description":"Session ID or exact formal name in your own project."},
                 "project_id":{"type":"string","description":"Required if you direct more than one project."},
                 "model":{"type":"string"},
                 "reasoning":{"type":"string"},
                 "serviceTier":{"type":"string","enum":["default","standard","priority","fast","ultrafast"]},
+                "scope":{"type":["string","null"],"maxLength":80,"description":"Single-line project role. Omit to keep, null to clear. Scope-only writes do not touch the runtime."},
                 "action_id":{"type":"string"}
             }
         }
@@ -58,6 +60,8 @@ pub struct Args {
     pub action_id: crate::agent_management::AgentActionId,
     pub project_id: Option<ProjectId>,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "member_scope::deserialize_update")]
+    pub scope: Option<Option<String>>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     #[serde(rename = "serviceTier")]
@@ -367,11 +371,10 @@ fn catalog_row(
     view: &View,
     model: &str,
 ) -> Result<(Value, Value), &'static str> {
-    let accounts =
-        crate::profiles::settings_api::load_store().map_err(|_| "profile_unavailable")?;
-    let account = crate::profiles::settings_api::find(&accounts, &view.profile)
+    let account = crate::profiles::store::account_by_key(&view.profile)
+        .map_err(|_| "profile_unavailable")?
         .ok_or("profile_unavailable")?;
-    let profile = crate::profiles::catalog_api::models_resource(account)
+    let profile = crate::profiles::catalog_api::models_resource(&account)
         .map_err(|_| "catalog_unavailable")?;
     let models = profile["models"]
         .as_array()
@@ -571,6 +574,8 @@ struct Receipt {
     target_session_id: String,
     project_id: ProjectId,
     actor: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice_actor: Option<crate::agent_bus::operation_notices::Actor>,
     action_id: String,
     effective_when: String,
     before: Settings,
@@ -614,9 +619,36 @@ fn read_receipt(id: Uuid) -> anyhow::Result<Option<Receipt>> {
 }
 
 fn save_receipt(id: Uuid, receipt: &Receipt) -> anyhow::Result<()> {
+    use crate::agent_bus::operation_notices::{Actor, Change, Fact, Setting, SettingsSummary};
+    let mut value = serde_json::to_value(receipt)?;
+    let actor = receipt.notice_actor.clone().or_else(|| (receipt.actor["kind"] == "owner").then_some(Actor::Owner));
+    if let Some(actor) = actor.filter(|_| !receipt.terminal_unknown && receipt.refusal.is_none()) {
+        if let Some(changes) = receipt.observed_after.as_ref().map(|after| receipt.before.changes(after))
+            .filter(|changes| !changes.is_empty())
+        {
+            let mut summary = SettingsSummary::default();
+            for (key, field) in [("model", Setting::Model), ("reasoningEffort", Setting::Effort)] {
+                if let Some(diff) = changes.get(key) {
+                    summary.change(field, diff["before"].as_str(), diff["after"].as_str().or(Some("default")));
+                }
+            }
+            if let Some(diff) = changes.get("serviceTier") {
+                summary.tier(diff["before"].as_str(), diff["after"].as_str().or(Some("default")));
+            }
+            let change = if receipt.effective_when == "nextTurn" {
+                Change::LiveSettings
+            } else {
+                Change::NextLaunchSettings
+            };
+            let at = chrono::DateTime::parse_from_rfc3339(&receipt.changed_at)?.timestamp();
+            value["operationNotice"] = serde_json::to_value(Fact::member(id.to_string(), at, receipt.before_revision,
+                actor, change, receipt.target_session_id.clone(), Some(receipt.project_id.as_str().into()))
+                .with_settings(summary))?;
+        }
+    }
     crate::config::atomic::write_private_pretty_json_atomic(
         &receipt_path(id)?,
-        receipt,
+        &value,
         "member settings receipt",
     )
 }
@@ -806,7 +838,7 @@ fn settle_observed(
         if Instant::now() >= deadline {
             return publish_unknown(id, receipt, repository, same_call);
         }
-        std::thread::sleep(Duration::from_millis(15));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(15)));
     }
 }
 
@@ -868,6 +900,93 @@ fn apply(
     settle(id, receipt, context, repository, true)
 }
 
+fn scope_receipt_key(id: Uuid) -> String {
+    format!("member-settings-scope:{id}")
+}
+
+fn pa_notice_actor(request: &Forward) -> Option<crate::agent_bus::operation_notices::Actor> {
+    let caller = request.invocation.caller_cutex_session.as_str();
+    crate::personal_assistants::Store::open_default()
+        .and_then(|store| store.for_session(caller))
+        .ok()
+        .filter(|row| row.enabled && row.session_id.as_deref() == Some(caller))
+        .map(|_| crate::agent_bus::operation_notices::Actor::PersonalAssistant { session: caller.into() })
+}
+
+fn write_scope(
+    roster: &AgentManagementStore,
+    request: &Forward,
+    id: Uuid,
+    digest: &str,
+    scope: Option<String>,
+) -> anyhow::Result<Value> {
+    let actor = pa_notice_actor(request);
+    let _authority_fence = roster.lock_mutations()?;
+    if read_receipt(id)?.is_some_and(|receipt| receipt.request_sha != digest) {
+        return Ok(refused("action_id_payload_conflict"));
+    }
+    if !member_scope::local_active_session(&request.invocation.caller_cutex_session) {
+        return Ok(refused("director_required"));
+    }
+    let snapshot = roster.directory_snapshot_shared()?;
+    let authority = match authorize(&snapshot, request) {
+        Ok(authority) => authority,
+        Err(code) => return Ok(refused(code)),
+    };
+    let key = scope_receipt_key(id);
+    Ok(roster.with_operation_state(true, |mut state, facts| {
+        if let Some(previous) = state.tool_action_receipts.get(&key) {
+            let response = if previous["digest"] == digest
+                && previous["projectId"] == authority.project.as_str()
+                && previous["targetSessionId"] == authority.target.as_str()
+            {
+                previous["response"].clone()
+            } else {
+                refused("action_id_payload_conflict")
+            };
+            return Ok((state, response, false));
+        }
+        let changed = member_scope::set(&mut state, &authority.project, &authority.target, scope)?;
+        if let Some(actor) = actor.filter(|_| changed) {
+            use crate::agent_bus::operation_notices::{Change, Fact};
+            facts.push(Fact::member(key.clone(), chrono::Utc::now().timestamp(), Some(state.store_revision + 1),
+                actor, Change::PermissionsChanged, authority.target.as_str().into(),
+                Some(authority.project.as_str().into())));
+        }
+        let response = json!({
+            "ok":true, "state":if changed { "applied" } else { "unchanged" },
+            "actionId":request.args.action_id, "targetSessionId":authority.target, "effectiveWhen":"immediate"
+        });
+        state.tool_action_receipts.insert(key, json!({
+            "digest":digest, "projectId":authority.project, "targetSessionId":authority.target, "response":response
+        }));
+        Ok((state, response, true))
+    })?)
+}
+
+fn finish_scope(
+    mut runtime_result: Value,
+    roster: &AgentManagementStore,
+    request: &Forward,
+    id: Uuid,
+    digest: &str,
+    scope: Option<Option<String>>,
+    project: &ProjectId,
+) -> anyhow::Result<Value> {
+    if let Some(scope) = scope.filter(|_| matches!(runtime_result["state"].as_str(), Some("applied" | "unchanged"))) {
+        let mut scoped_request = request.clone();
+        scoped_request.args.project_id = Some(project.clone());
+        scoped_request.args.target = runtime_result["targetSessionId"].as_str()
+            .ok_or_else(|| anyhow::anyhow!("member settings receipt has no target"))?.to_owned();
+        let result = write_scope(roster, &scoped_request, id, digest, scope)?;
+        runtime_result["scopeState"] = json!(result["state"].as_str().unwrap_or("refused"));
+        if result["ok"] != true {
+            runtime_result["scopeCode"] = result["code"].clone();
+        }
+    }
+    Ok(runtime_result)
+}
+
 pub(super) fn invoke(
     request: Forward,
     context: ManagementRequestContext,
@@ -879,29 +998,39 @@ pub(super) fn invoke(
         args.action_id.as_str(),
     );
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(args)?));
+    let runtime_change = args.model.is_some() || args.reasoning.is_some() || args.service_tier.is_some();
+    let scope = match args.scope.as_ref().map(|value| member_scope::clean(value.as_deref())).transpose() {
+        Ok(scope) => scope,
+        Err(_) => return Ok(refused("invalid_scope")),
+    };
+    let roster = AgentManagementStore::open_default()?;
+    if roster.snapshot_shared()?.tool_action_receipt(&scope_receipt_key(id))
+        .is_some_and(|receipt| receipt["digest"] != digest)
+    {
+        return Ok(refused("action_id_payload_conflict"));
+    }
     if let Some(receipt) = read_receipt(id)? {
         if receipt.request_sha != digest {
             return Ok(refused("action_id_payload_conflict"));
         }
+        let project = receipt.project_id.clone();
         let lane = cutex_request_lock(&receipt.target_session_id)?;
         let _session = lane.reserve()?;
-        return settle(
-            id,
-            read_receipt(id)?.unwrap_or(receipt),
-            context,
-            repository,
-            false,
-        );
+        let result = settle(id, read_receipt(id)?.unwrap_or(receipt), context, repository, false)?;
+        drop(_session);
+        return finish_scope(result, &roster, &request, id, &digest, scope, &project);
     }
     if !args.model.as_deref().is_none_or(valid_argument)
         || !args.reasoning.as_deref().is_none_or(valid_argument)
         || !valid_argument(&args.target)
-        || (args.model.is_none() && args.reasoning.is_none() && args.service_tier.is_none())
+        || (!runtime_change && scope.is_none())
     {
         return Ok(refused("invalid_arguments"));
     }
 
-    let roster = AgentManagementStore::open_default()?;
+    if !runtime_change {
+        return write_scope(&roster, &request, id, &digest, scope.expect("validated scope-only input"));
+    }
     let snapshot = roster.directory_snapshot_shared()?;
     let authority = match authorize(&snapshot, &request) {
         Ok(authority) => authority,
@@ -920,6 +1049,11 @@ pub(super) fn invoke(
     // Host authority precedes the session lane (the same order used by
     // lifecycle). Catalog reads can wait on Native, so they run outside both.
     let _authority_fence = roster.lock_mutations()?;
+    if roster.snapshot_shared()?.tool_action_receipt(&scope_receipt_key(id))
+        .is_some_and(|receipt| receipt["digest"] != digest)
+    {
+        return Ok(refused("action_id_payload_conflict"));
+    }
     let lane = cutex_request_lock(target)?;
     let _session = match lane.try_lock() {
         Ok(reservation) => reservation,
@@ -932,7 +1066,11 @@ pub(super) fn invoke(
         if receipt.request_sha != digest {
             return Ok(refused("action_id_payload_conflict"));
         }
-        return settle(id, receipt, context, repository, false);
+        let project = receipt.project_id.clone();
+        let result = settle(id, receipt, context, repository, false)?;
+        drop(_session);
+        drop(_authority_fence);
+        return finish_scope(result, &roster, &request, id, &digest, scope, &project);
     }
     let snapshot = roster.directory_snapshot_shared()?;
     if authorize(&snapshot, &request).ok().as_ref() != Some(&authority) {
@@ -960,6 +1098,7 @@ pub(super) fn invoke(
         .and_then(|row| row.formal_agent_name.clone());
     let mut actor_json =
         json!({"kind":"director","sessionId":request.invocation.caller_cutex_session});
+    let notice_actor = pa_notice_actor(&request);
     if let Some(name) = actor {
         actor_json["displayName"] = json!(name);
     }
@@ -967,13 +1106,14 @@ pub(super) fn invoke(
         .runtime
         .as_ref()
         .map(|runtime| runtime.runtime_generation);
-    apply(
+    let result = apply(
         id,
         Receipt {
-            request_sha: digest,
+            request_sha: digest.clone(),
             target_session_id: target.to_owned(),
             project_id: authority.project.clone(),
             actor: actor_json,
+            notice_actor,
             action_id: args.action_id.as_str().to_owned(),
             effective_when: if generation.is_some() {
                 "nextTurn"
@@ -1007,7 +1147,10 @@ pub(super) fn invoke(
         fresh,
         context,
         repository,
-    )
+    )?;
+    drop(_session);
+    drop(_authority_fence);
+    finish_scope(result, &roster, &request, id, &digest, scope, &authority.project)
 }
 
 fn valid_argument(value: &str) -> bool {
@@ -1065,6 +1208,7 @@ pub(super) fn revert(
             .map_err(|_| operation_error("invalid_arguments"))?,
         project_id: None,
         target: target.into(),
+        scope: None,
         model: None,
         reasoning: None,
         service_tier: None,
@@ -1122,6 +1266,7 @@ pub(super) fn revert(
                 target_session_id: target.into(),
                 project_id: original.project_id,
                 actor: json!({"kind":"owner"}),
+                notice_actor: None,
                 action_id: request.request_id.clone(),
                 effective_when: if generation.is_some() {
                     "nextTurn"
@@ -1345,6 +1490,7 @@ mod tests {
             target_session_id: "cutex.member".into(),
             project_id: ProjectId::new("team").unwrap(),
             actor: json!({"kind":"director","sessionId":"cutex.director"}),
+            notice_actor: None,
             action_id: "test".into(),
             effective_when: if live { "nextTurn" } else { "nextStart" }.into(),
             before: Settings::default(),
@@ -1366,6 +1512,21 @@ mod tests {
             published: false,
             refusal: None,
         }
+    }
+
+    #[test]
+    fn confirmed_member_settings_receipt_reports_fast_from_an_unset_tier() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let id = Uuid::new_v4();
+        let mut receipt = uncertain_receipt(true);
+        receipt.actor = json!({"kind":"owner"});
+        receipt.observed_after = Some(receipt.expected.clone());
+        save_receipt(id, &receipt).unwrap();
+        let stored: Value = serde_json::from_slice(&std::fs::read(receipt_path(id).unwrap()).unwrap()).unwrap();
+        assert_eq!(stored["before"]["serviceTier"], Value::Null);
+        assert_eq!(stored["operationNotice"]["settings_summary"], json!([
+            {"field":"fast","before":"off","after":"on"}
+        ]));
     }
 
     fn assert_uncertain_write_is_audited(live: bool) {

@@ -299,6 +299,81 @@ fn agent_runs_wait_for_the_owners_approval_and_notify_the_author() {
 }
 
 #[test]
+fn workflow_proposal_reason_is_bounded_and_shown_on_the_card() {
+    let h = harness(Fake::new(|_, _| None));
+    let store = WorkflowStore::open(h.dir.join("workflows")).unwrap();
+    let approvals = ApprovalStore::at(&h.approvals_path);
+    let settings = WorkflowSettings::default();
+    let mut request = agent_request("return 'proposal'");
+    request.initiated = Some(WorkflowInitiator::AgentProposal);
+    for reason in [None, Some("  ".into()), Some("图".repeat(301))] {
+        request.reason = reason;
+        let error = submit_run(&store, Some(&approvals), &FakeFacts, &settings, request.clone()).unwrap_err();
+        assert_eq!(error.code, "invalid_reason");
+    }
+    let reason = "查".repeat(300);
+    request.reason = Some(reason.clone());
+    let run = submit_run(&store, Some(&approvals), &FakeFacts, &settings, request).unwrap().run;
+    assert_eq!(run.state, RunState::PendingApproval);
+    let stored = store.run(&run.run_id).unwrap().unwrap();
+    assert_eq!(run_summary(&stored)["reason"], reason);
+    assert_eq!(run_summary(&stored)["initiated"], "agent_proposal");
+    let card = approvals.get(run.approval_id.as_deref().unwrap(), chrono::Utc::now()).unwrap().unwrap();
+    assert_eq!(card.details["reason"], reason);
+    assert_eq!(card.details["initiated"], "agent_proposal");
+    assert_eq!(card.reason, "workflow_run");
+    let mut second = agent_request("return 'configured'");
+    second.initiated = Some(WorkflowInitiator::AgentProposal);
+    second.reason = Some("Compare independent sources".into());
+    let without_approval = WorkflowSettings { require_approval: false, ..settings };
+    assert_eq!(submit_run(&store, Some(&approvals), &FakeFacts, &without_approval, second.clone()).unwrap_err().code,
+               "workflow_approval_pending");
+    approvals.decide(run.approval_id.as_deref().unwrap(), false, None, chrono::Utc::now()).unwrap();
+    let direct = submit_run(&store, Some(&approvals), &FakeFacts, &without_approval, second).unwrap().run;
+    assert_eq!(direct.state, RunState::Running);
+    assert!(direct.approval_id.is_none());
+}
+
+#[test]
+fn workflow_approval_limit_holds_across_connections_and_releases_on_denial() {
+    let h = harness(Fake::new(|_, _| None));
+    let barrier = std::sync::Barrier::new(2);
+    let submit = |source, body| {
+        let store = WorkflowStore::open(h.dir.join("workflows")).unwrap();
+        let approvals = ApprovalStore::at(&h.approvals_path);
+        let mut request = agent_request(body);
+        request.initiated = Some(source);
+        request.reason = Some("Parallel review across independent modules".into());
+        barrier.wait();
+        submit_run(&store, Some(&approvals), &FakeFacts, &WorkflowSettings::default(), request)
+    };
+    let outcomes = std::thread::scope(|scope| {
+        let first = scope.spawn(|| submit(WorkflowInitiator::AgentProposal, "return 'first'"));
+        let second = scope.spawn(|| submit(WorkflowInitiator::OwnerRequest, "return 'second'"));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+    let pending = outcomes.iter().find_map(|outcome| outcome.as_ref().ok()).unwrap();
+    let refused = outcomes.iter().find_map(|outcome| outcome.as_ref().err()).unwrap();
+    assert_eq!(refused.code, "workflow_approval_pending");
+    let approvals = ApprovalStore::at(&h.approvals_path);
+    assert_eq!(approvals.list(false, chrono::Utc::now()).unwrap().len(), 1);
+    approvals.decide(pending.run.approval_id.as_deref().unwrap(), false, None, chrono::Utc::now()).unwrap();
+    let mut request = agent_request("return 'another'");
+    request.initiated = Some(WorkflowInitiator::OwnerRequest);
+    let second = h.service.submit(request).unwrap().run;
+    assert_eq!(second.state, RunState::PendingApproval);
+    approve(&h, &second);
+    let third = h.service.submit(agent_request("return 'third'")).unwrap().run;
+    assert_eq!(third.state, RunState::PendingApproval);
+    assert_eq!(finished(&h, &second.run_id).state, RunState::Completed);
+    h.service.stop(&third.run_id, StopReason::User).unwrap();
+    let card = approvals.get(third.approval_id.as_deref().unwrap(), chrono::Utc::now()).unwrap().unwrap();
+    assert_eq!(card.state, ApprovalState::Expired);
+    assert_eq!(h.service.submit(agent_request("return 'fourth'")).unwrap().run.state, RunState::PendingApproval);
+}
+
+#[test]
 fn denied_plans_are_rejected_and_bad_requests_refused() {
     let h = harness(Fake::new(|_, _| Some("x".into())));
     let run = h.service.submit(agent_request("return 1")).unwrap().run;

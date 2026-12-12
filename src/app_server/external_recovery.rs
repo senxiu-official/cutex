@@ -258,25 +258,13 @@ fn ask_event_delivery(
             asks.push(delivery.ask_id.clone());
         }
     }
-    let event_type = if text.contains("## Answer") {
-        crate::asks::render::ANSWER_EVENT
-    } else {
-        crate::asks::render::QUESTION_EVENT
-    };
+    let submission = crate::asks::returns::event_submission(state, event, text);
     AskEventDelivery {
         event_id: event.event_id.clone(),
         asks: asks.clone(),
         turn_id: event.turn_id.clone(),
         created_at: event.created_at.clone(),
-        submission: crate::asks::scheduler::Submission {
-            message_id: event.native_message_id.clone(),
-            source_agent: None,
-            event_type,
-            text,
-            asks,
-            attempt: None,
-            view: event.view.clone(),
-        },
+        submission,
     }
 }
 
@@ -575,7 +563,7 @@ mod tests {
         assert_eq!(delivery.asks, vec!["ask-ac46".to_string(), "ask-2d79".to_string()]);
         assert_eq!(delivery.submission.event_type, crate::asks::render::ANSWER_EVENT);
         let scheduler = crate::asks::scheduler::Submission {
-            message_id: "cutex-ask-event-1".into(), source_agent: None, event_type: "ANSWER",
+            delegation_source_v1: false, message_id: "cutex-ask-event-1".into(), source_agent: None, event_type: "ANSWER",
             text: "[delegation results]\n## Answer x".into(), asks: vec![], attempt: None,
             view: event_record(true).view,
         };
@@ -585,7 +573,17 @@ mod tests {
         // With a view the v1 form is a second candidate (runtime v2 support changed).
         assert_eq!(envelopes.len(), 2);
         assert_eq!(envelopes[1].version, 1);
-        let plain = ask_event_delivery(&state, &event_record(false), "[delegation results]\nquestion".into());
+        let mut event = event_record(true);
+        event.delegation_source_v1 = true;
+        let saved = serde_json::to_vec(&event).unwrap();
+        let restored = serde_json::from_slice(&saved).unwrap();
+        let renamed = ask_event_delivery(&state, &restored, "[delegation results]\n## Answer x".into());
+        for envelope in ask_event_envelopes(&renamed.submission, &binding(), true).unwrap() {
+            assert_eq!(envelope.message.source.id, crate::asks::scheduler::CUTEX_DELEGATIONS_SOURCE);
+            assert_eq!(envelope.semantic_sha256, envelope.digest());
+        }
+        let plain = ask_event_delivery(&state, &event_record(false),
+            "[delegation results]\nquestion quotes a heading: ## Result".into());
         assert_eq!(plain.submission.event_type, crate::asks::render::QUESTION_EVENT);
         assert_eq!(ask_event_envelopes(&plain.submission, &binding(), true).unwrap().len(), 1);
     }

@@ -444,6 +444,9 @@ pub struct AgentSenderFacts {
     pub sender_turn_id: Option<String>,
 }
 
+pub(crate) const WAKE_DOWNGRADE_LOOP_GUARD: &str = "loop_guard";
+pub(crate) const WAKE_DOWNGRADE_RATE_LIMITED: &str = "rate_limited";
+
 impl AgentBusSendRequest {
     pub fn resolved_delivery_mode(&self) -> AgentDeliveryMode {
         if let Some(mode) = self.delivery_mode.clone() {

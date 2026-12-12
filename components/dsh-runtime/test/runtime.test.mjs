@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { DshRuntime, permissionOutcome, cutexMcp } from '../src/runtime.mjs';
+import { ToolPermissions } from '../src/toolPermissions.mjs';
 
 const fixture = fileURLToPath(new URL('./fake-acp.mjs', import.meta.url));
 function setup(t, extra = {}) {
@@ -58,7 +59,7 @@ test('permission bridges to command approval; persistent decisions never grant',
     await runtime.initialize();
     await runtime.prompt('approval');
     assert.equal(request.method, 'item/commandExecution/requestApproval');
-    assert.deepEqual(request.params.availableDecisions, ['accept', 'decline', 'cancel']);
+    assert.deepEqual(request.params.availableDecisions, ['accept', 'acceptForSession', 'decline', 'cancel']);
   } finally { await runtime.close(); }
   const params = { options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }, { kind: 'allow_always', optionId: 'always' }] };
   assert.deepEqual(permissionOutcome(params, 'accept'), { outcome: { outcome: 'selected', optionId: 'yes' } });
@@ -167,14 +168,15 @@ test('cancel releases native permission while the scanner is still blocked', asy
   scanned.resolve();
 });
 
-test('owner answer cannot cross a turn fence while permission is pending', async () => {
+test('owner answer cannot cross a turn fence while permission is pending', { timeout: 5000 }, async () => {
   const asked = barrier(), answer = barrier();
   const runtime = Object.create(DshRuntime.prototype);
   Object.assign(runtime, { sessionId: 'private-session', turnId: 'old-turn', turnEpoch: Symbol(), turnController: new AbortController(),
+    permissions: new ToolPermissions(tmpdir(), 'on-request'),
     calls: new Map([['tool', { name: 'fake', arguments: {} }]]),
     approve: request => { asked.resolve(request); return answer.promise; } });
   const permission = runtime.permission({ sessionId: runtime.sessionId, toolCall: { toolCallId: 'tool' }, options: [{ kind: 'allow_once', optionId: 'allow' }] });
-  const request = await asked.promise;
+  const request = await Promise.race([asked.promise, permission.then(() => assert.fail('approval settled before it was shown'))]);
   assert.equal(request.params.turnId, 'old-turn');
   runtime.turnId = 'new-turn';
   answer.resolve({ decision: 'accept' });

@@ -167,31 +167,65 @@ fn project_admin_commits_true_actor_and_replays_after_revoke() {
             setup: None,
         },
     };
-    let created = provider
-        .execute_personal_assistant_project_action(&store, &caller, &request)
-        .unwrap();
-    assert_eq!(created["actor"]["cutexSessionId"], session.as_str());
-    assert_eq!(
-        created["result"]["audit_event"]["performed_by_human_management"],
-        false
-    );
-    assert_eq!(created["result"]["project_revision"], 1);
     let revision = provider.store().snapshot().unwrap().store_revision;
     assert_eq!(
         provider
             .execute_personal_assistant_project_action(&store, &caller, &request)
-            .unwrap(),
-        created
+            .unwrap_err().to_string(),
+        crate::agent_management::PROJECT_WORKSPACE_ROOT_REQUIRED,
     );
     assert_eq!(
         provider.store().snapshot().unwrap().store_revision,
         revision
     );
-    let mut changed = request.clone();
-    changed.expected_project_revision = 1;
-    assert!(provider
-        .execute_personal_assistant_project_action(&store, &caller, &changed)
-        .is_err());
+    let row = store.configure(
+        "owner", &row.id, "auto-confirm-workspace", row.revision,
+        &Update::ProjectCreation {
+            policy: pa::ProjectCreationPolicyInput { auto_confirm: true, ..Default::default() },
+        }, |_| Ok(()),
+    ).unwrap();
+    request.expected_assistant_revision = row.revision;
+    let mut workspace_only = request.clone();
+    workspace_only.action_id = "create-workspace-only".into();
+    workspace_only.project_ref.project_id = "workspace-only".into();
+    workspace_only.operation = pa::Operation::CreateProject {
+        presentation: presentation.clone(),
+        setup: Some(pa::ProjectSetup {
+            workspace: pa::ProjectWorkspace::New { directory_name: "workspace-only".into() },
+            director: Default::default(),
+            no_director: Some(true),
+            first_task: None,
+        }),
+    };
+    let proposed = provider.propose_personal_assistant_project(&store, &caller, &workspace_only,
+        |_, _, _, _| panic!("workspace-only creation must not resolve a Director")).unwrap();
+    assert_eq!(proposed["state"], "approved");
+    pa::creation::advance_approved_creation(&store,
+        |_, _| panic!("workspace-only creation must not prepare a Director")).unwrap();
+    let completed = provider.personal_assistant_project_action_status(&store, &caller, &workspace_only.action_id).unwrap();
+    assert_eq!(completed["state"], "completed", "{completed}");
+    assert_eq!(completed["result"]["directorSessionId"], Value::Null);
+    assert_eq!(completed["result"]["firstTaskDelivery"], "notRequested");
+    let snapshot = provider.store().snapshot().unwrap();
+    let project = ProjectId::new("workspace-only").unwrap();
+    assert!(std::path::Path::new(snapshot.project_states[&project].workspace_root.as_deref().unwrap()).is_dir());
+    assert!(!snapshot.projects.contains_key(&project));
+    provider.execute_project_mutation_for_management(
+        &crate::management::control_plane::HumanManagementPrincipal::authenticated(),
+        &HumanManagementProjectMutationRequest {
+            schema: HumanManagementProjectMutationSchema::V1,
+            action_id: AgentActionId::new("fixture-create-project").unwrap(),
+            project_id: ProjectId::new(&request.project_ref.project_id).unwrap(),
+            expected_authority_epoch: Some(0),
+            expected_project_revision: Some(0),
+            operation: HumanManagementProjectMutationKind::CreateProject {
+                presentation: presentation.clone(),
+                workspace_root: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+                director_cutex_session_id: None,
+                create_workspace_root: false,
+            },
+        },
+    ).unwrap();
     request.action_id = "rename-project".into();
     request.expected_project_revision = 1;
     let mut renamed = presentation;
@@ -203,16 +237,42 @@ fn project_admin_commits_true_actor_and_replays_after_revoke() {
     let renamed = provider
         .execute_personal_assistant_project_action(&store, &caller, &request)
         .unwrap();
+    assert_eq!(renamed["actor"]["cutexSessionId"], session.as_str());
     assert_eq!(
         renamed["result"]["presentation"]["updated_by_human_management"],
         false
     );
+    let revision = provider.store().snapshot().unwrap().store_revision;
+    assert_eq!(
+        provider.execute_personal_assistant_project_action(&store, &caller, &request).unwrap(),
+        renamed,
+    );
+    assert_eq!(provider.store().snapshot().unwrap().store_revision, revision);
+    let mut changed = request.clone();
+    changed.expected_project_revision = 2;
+    assert!(provider.execute_personal_assistant_project_action(&store, &caller, &changed).is_err());
     request.action_id = "archive-project".into();
     request.operation = pa::Operation::Archive;
     let archived = provider
         .execute_personal_assistant_project_action(&store, &caller, &request)
         .unwrap();
     assert_eq!(archived["result"]["project_state"]["lifecycle"], "archived");
+    // A previous owner cascade can leave cohort evidence behind. PA restore
+    // still uses its scoped structural operation and has no member executor.
+    let archive_action = AgentActionId::new(archived["result"]["action_id"].as_str().unwrap()).unwrap();
+    provider.store().with_state(true, |mut state| {
+        use crate::management::control_plane::{ProjectMemberLifecycleResult, ProjectMemberLifecycleStatus};
+        super::super::member_lifecycle::save_members(&mut state, &archive_action, &[ProjectMemberLifecycleResult {
+            cutex_session_id: session.clone(),
+            action_id: AgentActionId::new("fixture-archive-child").unwrap(),
+            archive_action_id: None,
+            status: ProjectMemberLifecycleStatus::Archived,
+            reason: None,
+            error_code: None,
+            error_message: None,
+        }])?;
+        Ok((state, (), true))
+    }).unwrap();
     request.action_id = "restore-project".into();
     request.operation = pa::Operation::Restore;
     request.expected_project_revision = 2;
@@ -220,6 +280,8 @@ fn project_admin_commits_true_actor_and_replays_after_revoke() {
         .execute_personal_assistant_project_action(&store, &caller, &request)
         .unwrap();
     assert_eq!(restored["result"]["project_state"]["lifecycle"], "active");
+    assert!(restored["result"].get("member_changes").is_none());
+    assert!(provider.pending_project_member_lifecycles(None).unwrap().is_empty());
     let row = store
         .configure(
             "owner",

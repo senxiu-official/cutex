@@ -1,8 +1,8 @@
 //! Which files may be published (contract: `artifact_path_forbidden`):
 //! the canonical path (symlinks and junctions followed) must be a regular
 //! file inside the session's cwd, the project workspace root or a writable
-//! root, and never under the cutex home, a `.git` directory or a credential
-//! location. Default names, kinds and media types.
+//! root. Under the Cutex home only verified workspaces qualify. Git internals
+//! and credential locations are still refused. Default names, kinds and media types.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -146,12 +146,19 @@ pub fn forbidden_reason(path: &Path) -> Option<String> {
     forbidden_reason_with_workspace(path, None)
 }
 
-/// A server-verified PA workspace, never constructed from tool arguments.
+/// A server-verified workspace, never constructed from a requested file path.
 #[derive(Clone, Debug)]
 pub struct PrivateWorkspace {
     session: String,
     root: PathBuf,
-    historical: bool,
+    kind: WorkspaceKind,
+}
+
+#[derive(Clone, Debug)]
+enum WorkspaceKind {
+    Assistant { historical: bool },
+    Project(String),
+    Scratch,
 }
 
 #[path = "workspace_file.rs"]
@@ -161,32 +168,129 @@ impl PrivateWorkspace {
     pub(crate) fn for_session(session: &str) -> Option<Self> {
         Self::registered(session, false)
     }
-    pub(crate) fn published(version: &super::ArtifactVersion) -> Option<Self> {
+    pub(crate) fn published(version: &super::ArtifactVersion, scope: &super::Scope) -> Option<Self> {
         (version.producer.kind == "agent").then_some(())?;
-        Self::registered(version.producer.session_id.as_deref()?, true)
+        let session = version.producer.session_id.as_deref()?;
+        if scope.kind == "project" {
+            if let Some(workspace) = super::host::project_root(&scope.id)
+                .map(|root| Self::for_project(session, &scope.id, &root))
+                .filter(|workspace| workspace.contains(Path::new(&version.source_path)))
+            {
+                return Some(workspace);
+            }
+        }
+        Self::registered(session, true).or_else(|| {
+            Path::new(&version.source_path).ancestors().skip(1)
+                .find_map(|root| Self::for_scratch(session, root))
+        })
     }
     fn registered(session: &str, historical: bool) -> Option<Self> {
-        Some(Self { session: session.into(), root: crate::personal_assistants::resource_access::workspace(session, historical)?, historical })
+        Some(Self { session: session.into(), root: crate::personal_assistants::resource_access::workspace(session, historical)?, kind: WorkspaceKind::Assistant { historical } })
+    }
+    pub(crate) fn for_project(session: &str, project: &str, registered: &Path) -> Self {
+        // Keep the registered spelling even when the directory is missing or
+        // replaced. Paths in it must fail the workspace check, not fall back
+        // to an unrestricted cwd/writable-root open.
+        Self { session: session.into(), root: strip_verbatim(registered.to_path_buf()), kind: WorkspaceKind::Project(project.into()) }
+    }
+    pub(crate) fn for_scratch(session: &str, registered: &Path) -> Option<Self> {
+        let home = crate::config::paths::config_dir().ok()?;
+        let name = registered.file_name()?.to_str()?;
+        let area = registered.parent()?.file_name()?.to_str()?;
+        if !crate::asks::caps::is_allocated_scratch_name(name) {
+            return None;
+        }
+        let root = if crate::management::v2::storage_directories::is_registered_workspace(&home, registered) {
+            canonical(registered)?
+        } else if [crate::management::v2::human_agents::AGENT_SCRATCH_DIR_NAME,
+            crate::management::v2::human_sessions::SCRATCH_DIR_NAME].contains(&area)
+        {
+            managed_workspace_root(registered, area)?
+        } else {
+            return None;
+        };
+        let owned = crate::session::store::with_cutex_session_store(|store| {
+            let record = store.sessions.get(session)?;
+            crate::asks::caps::private_scratch_root(record, store, &home)
+        }).ok()??;
+        if key(Path::new(&owned)) != key(&root)
+            || canonical(Path::new(&owned)).as_deref() != Some(root.as_path())
+        {
+            return None;
+        }
+        Some(Self { session: session.into(), root, kind: WorkspaceKind::Scratch })
     }
     fn covers(&self, path: &Path) -> bool {
-        within(path, &self.root) && crate::personal_assistants::resource_access::workspace(&self.session, self.historical)
-            .is_some_and(|root| key(&root) == key(&self.root))
+        if !within(path, &self.root) {
+            return false;
+        }
+        match self.kind {
+            WorkspaceKind::Assistant { historical } => {
+                crate::personal_assistants::resource_access::workspace(&self.session, historical)
+                    .is_some_and(|root| key(&root) == key(&self.root))
+            }
+            // The opened path is canonical. Don't fold the case here, as
+            // Windows also supports case-sensitive directories.
+            WorkspaceKind::Project(_) => path.starts_with(&self.root)
+                && project_root_available(&self.root),
+            WorkspaceKind::Scratch => path.starts_with(&self.root)
+                && Self::for_scratch(&self.session, &self.root).is_some(),
+        }
     }
-    pub(crate) fn permits_producer(&self, producer: &super::Producer) -> bool {
-        !self.historical && producer.kind == "agent" && producer.session_id.as_deref() == Some(self.session.as_str())
+    pub(crate) fn permits_producer(&self, producer: &super::Producer, scope: &super::Scope) -> bool {
+        producer.kind == "agent" && producer.session_id.as_deref() == Some(self.session.as_str())
+            && match &self.kind {
+                WorkspaceKind::Assistant { historical } => !historical,
+                WorkspaceKind::Project(project) => scope.kind == "project" && &scope.id == project,
+                WorkspaceKind::Scratch => true,
+            }
     }
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 }
 
+fn project_root_available(root: &Path) -> bool {
+    if !root.is_absolute() || validate_local_path(root).is_err() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_dir() && canonical(root).as_deref() == Some(root)
+}
+
+fn managed_workspace_root(registered: &Path, area: &str) -> Option<PathBuf> {
+    let home = canonical(&crate::config::paths::config_dir().ok()?)?;
+    let expected = home.join(area).join(registered.file_name()?);
+    let registered = strip_verbatim(registered.to_path_buf());
+    // A reparse point at the registered root or its managed parent must not
+    // turn a project registration into access to an arbitrary home directory.
+    if key(&registered) != key(&expected) || validate_local_path(&registered).is_err() {
+        return None;
+    }
+    let physical = canonical(&registered)?;
+    (physical == expected && physical.is_dir()).then_some(physical)
+}
+
 pub(crate) fn forbidden_reason_with_workspace(path: &Path, workspace: Option<&PrivateWorkspace>) -> Option<String> {
-    let allowed = workspace.is_some_and(|workspace| workspace.covers(path));
     let mut home_components = 0;
     if let Ok(cutex_home) = crate::config::paths::config_dir() {
         let cutex_home = canonical(&cutex_home).unwrap_or(cutex_home);
         if within(path, &cutex_home) {
-            if !allowed { return Some("files under the cutex home cannot be published".into()); }
+            let allowed = workspace.is_some_and(|workspace| {
+                workspace.covers(path) && (!matches!(workspace.kind, WorkspaceKind::Project(_))
+                    || managed_workspace_root(workspace.root(), "project-workspaces").is_some())
+            });
+            if !allowed { return Some("files under the cutex home can only be published from your own registered workspace".into()); }
             home_components = key(&cutex_home).len();
         }
     }
@@ -573,10 +677,10 @@ fn resolve_owner(raw: &str, base: Option<&Path>, check: &OwnerPublishCheck) -> R
 /// Resolve a publish path: relative paths are joined to `base`; the result
 /// must be a regular file inside one of `roots` and not forbidden.
 pub fn resolve(path: &str, base: Option<&Path>, roots: &[PathBuf]) -> Result<Resolved, PathError> {
-    resolve_with_workspace(path, base, roots, None)
+    resolve_with_workspaces(path, base, roots, &[])
 }
 
-pub(crate) fn resolve_with_workspace(path: &str, base: Option<&Path>, roots: &[PathBuf], workspace: Option<&PrivateWorkspace>) -> Result<Resolved, PathError> {
+pub(crate) fn resolve_with_workspaces(path: &str, base: Option<&Path>, roots: &[PathBuf], workspaces: &[PrivateWorkspace]) -> Result<Resolved, PathError> {
     let raw = path.trim();
     if raw.is_empty() || raw.contains('\0') || raw.chars().count() > 4096 {
         return Err(PathError::Invalid("path: a file path is required".into()));
@@ -606,13 +710,26 @@ pub(crate) fn resolve_with_workspace(path: &str, base: Option<&Path>, roots: &[P
         base.join(given)
     };
     validate_local_path(&joined)?;
+    let managed = workspaces.iter().find(|workspace| {
+        !matches!(workspace.kind, WorkspaceKind::Assistant { .. }) && workspace.contains(&joined)
+    });
+    if let Some(workspace) = managed {
+        if matches!(workspace.kind, WorkspaceKind::Project(_)) && !project_root_available(workspace.root()) {
+            return Err(PathError::Forbidden("the registered project workspace no longer resolves to its registered directory".into()));
+        }
+        validate_workspace_walk(&joined, workspace.root())?;
+    }
     let path = match std::fs::canonicalize(&joined) {
         Ok(path) => strip_verbatim(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(PathError::Invalid(format!("no such file: {}", joined.display())))
         }
-        Err(error) => return Err(workspace_io_error(error, &joined, workspace)),
+        Err(error) => return Err(workspace_io_error(error, &joined, workspaces.iter().find(|workspace| workspace.contains(&joined)))),
     };
+    if managed.is_some_and(|workspace| !path.starts_with(workspace.root())) {
+        return Err(workspace_escape());
+    }
+    let workspace = workspaces.iter().find(|workspace| workspace.contains(&path));
     let metadata = std::fs::metadata(&path).map_err(|error| workspace_io_error(error, &path, workspace))?;
     if !metadata.is_file() {
         return Err(PathError::Forbidden(format!("{} is not a regular file", path.display())));
@@ -631,6 +748,32 @@ pub(crate) fn resolve_with_workspace(path: &str, base: Option<&Path>, roots: &[P
         workspace.open_for_publish(&path)?;
     }
     Ok(Resolved { path, bytes: metadata.len(), mtime_ms: mtime_ms(&metadata) })
+}
+
+fn workspace_escape() -> PathError {
+    PathError::Forbidden("the path leaves your registered workspace".into())
+}
+
+fn validate_workspace_walk(path: &Path, root: &Path) -> Result<(), PathError> {
+    let mut prefix = root.to_path_buf();
+    let mut depth = 0;
+    for component in path.components().skip(root.components().count()) {
+        match component {
+            Component::ParentDir if depth == 0 => return Err(workspace_escape()),
+            Component::ParentDir => depth -= 1,
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => continue,
+            _ => return Err(workspace_escape()),
+        }
+        prefix.push(component);
+        if let Ok(target) = std::fs::read_link(&prefix) {
+            let target = prefix.parent().unwrap_or(root).join(target);
+            if canonical(&target).is_none_or(|real| !real.starts_with(root)) {
+                return Err(workspace_escape());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn workspace_io_error(error: std::io::Error, path: &Path, workspace: Option<&PrivateWorkspace>) -> PathError {

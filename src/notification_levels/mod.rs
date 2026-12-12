@@ -7,7 +7,8 @@
 //!    `ownerNotify.urgent` or `delegation.pendingReview`) has one of four
 //!    levels (`urgent`, `needsYou`, `inform`, `record`);
 //! 2. **level → methods**: every level has its methods (`needsYou`, `mark`,
-//!    `desktop`, `phone`, `sound`, `bigAlert`).
+//!    `desktop`, `phone`, `sound`, `bigAlert`). A method preset can supply
+//!    defaults for an individual event without changing its level.
 //!
 //! The registry (levels, methods, presets, events) is data
 //! (`registry.json`). Modules contribute events additively with
@@ -126,6 +127,9 @@ pub struct MethodPresetSpec {
     #[serde(default)]
     pub description: Text,
     pub matrix: Matrix,
+    /// Event ID → method defaults layered over the event's inherited level.
+    #[serde(default)]
+    pub event_methods: BTreeMap<String, Row>,
 }
 
 /// One notification event (registry data; modules add their own).
@@ -213,6 +217,10 @@ impl Registry {
 
     pub fn method_preset(&self, id: &str) -> Option<&MethodPresetSpec> {
         self.method_presets.iter().find(|preset| preset.id == id)
+    }
+
+    pub fn has_event_method_defaults(&self, event: &str) -> bool {
+        self.method_presets.iter().any(|preset| preset.event_methods.contains_key(event))
     }
 
     /// Check one contributed event against the registry.
@@ -399,6 +407,7 @@ pub struct Evaluator {
     event_preset: String,
     event_levels: BTreeMap<String, Level>,
     matrix: Matrix,
+    event_methods: BTreeMap<String, Row>,
     method_preset: String,
     owner: OwnerNotifySettings,
     project_overrides: BTreeMap<String, String>,
@@ -418,6 +427,7 @@ impl Evaluator {
             event_preset: resolved.event_preset,
             event_levels: resolved.event_levels,
             matrix: resolved.matrix,
+            event_methods: resolved.event_methods,
             method_preset: resolved.method_preset,
             owner: owner.clone(),
             project_overrides: resolved.project_overrides,
@@ -501,16 +511,17 @@ impl Evaluator {
                 chosen = Some((event, level));
             }
         }
-        let (event, mut level) = chosen.unwrap_or(("", Level::Record));
+        let (event, event_level) = chosen.unwrap_or(("", Level::Record));
         let muted = self.muted(scope);
-        if muted && level == Level::Inform {
-            level = Level::Record;
-        }
+        let level = if muted && event_level == Level::Inform { Level::Record } else { event_level };
+        let event_row = self.event_methods.get(event).filter(|_| level == event_level);
         let mut actions: Vec<String> = self
             .registry
             .methods
             .iter()
-            .filter(|method| self.method_on(level, &method.id))
+            .filter(|method| {
+                event_row.and_then(|row| row.get(&method.id)).copied().unwrap_or_else(|| self.method_on(level, &method.id))
+            })
             .map(|method| method.id.clone())
             .collect();
         let mut channels: Vec<String> = CHANNEL_METHODS
@@ -532,6 +543,7 @@ impl Evaluator {
             "methodPreset": self.method_preset,
             "eventLevels": self.event_levels.iter().map(|(id, level)| (id.clone(), json!(level))).collect::<serde_json::Map<_, _>>(),
             "methods": self.matrix,
+            "eventMethods": self.event_methods,
         })
     }
 }
@@ -591,6 +603,7 @@ pub fn view(registry: &Registry, settings: &NotificationLevelSettings, owner: &O
             "methodPreset": resolved.method_preset_effective,
             "eventLevels": evaluator.event_levels.iter().map(|(id, level)| (id.clone(), json!(level))).collect::<serde_json::Map<_, _>>(),
             "methods": evaluator.matrix,
+            "eventMethods": evaluator.event_methods,
             // Always false since the legacy preset was removed (kept for
             // clients that read it).
             "legacyNeedsYouRequiresChannel": false,
@@ -609,6 +622,8 @@ pub struct Resolved {
     pub method_preset: String,
     pub method_preset_effective: String,
     pub matrix: Matrix,
+    /// Complete rows for events whose preset methods differ from the resolved level row.
+    pub event_methods: BTreeMap<String, Row>,
     pub project_overrides: BTreeMap<String, String>,
 }
 

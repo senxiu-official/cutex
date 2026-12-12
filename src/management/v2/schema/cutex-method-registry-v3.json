@@ -6,6 +6,8 @@
     "cutex/session/retire",
     "cutex/session/restore",
     "cutex/session/defaults/update",
+    "cutex/session/acpApproval/update",
+    "cutex/session/autoOnlineOnBoot/update",
     "cutex/session/memberSettings/revert",
     "cutex/session/profile/set",
     "cutex/session/profile/clear",
@@ -64,7 +66,8 @@
     "cutex/userInput/queue/merge",
     "cutex/input/retry",
     "cutex/input/interruptSend",
-    "cutex/input/hold"
+    "cutex/input/hold",
+    "cutex/input/skipWait"
   ],
   "queries": [
     {

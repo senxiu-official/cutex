@@ -5,7 +5,9 @@
 //! Release the fence after claiming the head. The ordinary submit route
 //! revalidates authority at C-010 before dispatching outside the fence.
 //! Keep the session lane through dispatch and settlement for per-session FIFO.
+use cutex::platform::lock_accounting::checked_operation;
 use std::cell::Cell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 use cutex::management::v2::owner_held::{self, HeldOwnerInput};
@@ -55,11 +57,14 @@ pub(crate) fn wire_params(command: &UserInputSubmitCommand) -> Value {
     if let Some(join) = &params.join_delegation {
         wire["joinDelegation"] = json!(join);
     }
+    if let Some(interrupt) = &params.interrupt_send {
+        wire["interruptSend"] = json!(interrupt);
+    }
     wire
 }
 
 /// Record `command` as held (idempotent by identity) and wake the worker.
-/// Called under the session lane by the HTTP submit only.
+/// Only the worker admits the record to the runtime, under the session lane.
 pub(crate) fn hold(
     command: &UserInputSubmitCommand,
 ) -> Result<UserInputSubmitExecution, UserInputExecutionError> {
@@ -68,7 +73,7 @@ pub(crate) fn hold(
         // queue position. A transient fence miss needs no second hold write.
         return Ok(held_execution());
     }
-    owner_held::hold(HeldOwnerInput::new(
+    let mut held = HeldOwnerInput::new(
         &command.cutex_session_id,
         &command.params.client_user_message_id,
         &command.management_request_id,
@@ -76,7 +81,9 @@ pub(crate) fn hold(
         wire_params(command),
         owner_held::held_claude_backend(),
         chrono::Utc::now(),
-    ))
+    );
+    held.fresh_ingress = command.has_fresh_registration_proof();
+    owner_held::hold(held)
     .map_err(|error| UserInputExecutionError {
         stage: "route".into(),
         code: "event_persistence_unavailable".into(),
@@ -107,12 +114,12 @@ pub(crate) fn spawn() -> anyhow::Result<()> {
                         Ok(false) => {
                             // Stagger retries if another worker owned the fence
                             // when this submission tried to reserve delivery.
-                            std::thread::sleep(backoff + Duration::from_millis(23 * worker as u64));
+                            checked_operation!(RetrySleep, std::thread::sleep(backoff + Duration::from_millis(23 * worker as u64)));
                             backoff = (backoff * 2).min(Duration::from_millis(200));
                         }
                         Err(error) => {
                             eprintln!("owner admission: {error:#}");
-                            std::thread::sleep(Duration::from_secs(1));
+                            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
                         }
                     }
                 }
@@ -135,14 +142,14 @@ pub(crate) fn spawn() -> anyhow::Result<()> {
                 .is_ok_and(|pending| !pending.is_empty())
             {
                 let jitter = (uuid::Uuid::new_v4().as_u128() % 500) as u64;
-                std::thread::sleep(Duration::from_millis(1_000 + jitter));
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(1_000 + jitter)));
             }
         })?;
     // Its own thread: the worker may wait for the fence longer than the budget.
     std::thread::Builder::new()
         .name("cutex-owner-held-expiry".into())
         .spawn(|| loop {
-            std::thread::sleep(Duration::from_secs(1));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
             expire_held();
         })?;
     Ok(())
@@ -177,17 +184,20 @@ pub(crate) fn admit_one(submit: Submit<'_>) -> anyhow::Result<bool> {
         let Ok(reservation) = lane.try_lock() else { continue };
         let Some(held) = owner_held::claim_head(&session)? else { continue };
         drop(fence_release);
-        let _attempt = start_input_attempt(Some(&held.client_user_message_id));
-        record_input_phase(InputPhase::OwnerClaim, claim_started.elapsed());
-        let mut timing = Trace::new(Path::OwnerHeldDelivery);
-        let outcome = admit(&held, submit, &mut timing).or_else(|error| {
-            // A failed queue write must not strand a head in the claimed
-            // state. A later pass still consults the durable C-010 record.
+        // Catch inside the reservation. Letting the panic reach its drop
+        // would poison the session lane and prevent both retry and expiry.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _attempt = start_input_attempt(Some(&held.client_user_message_id));
+            record_input_phase(InputPhase::OwnerClaim, claim_started.elapsed());
+            let mut timing = Trace::new(Path::OwnerHeldDelivery);
+            admit(&held, submit, &mut timing)
+        })).unwrap_or_else(|_| Err(anyhow::anyhow!("held owner input admission panicked")));
+        if outcome.is_err() {
+            // Retain the original deadline. A later pass consults the
+            // durable C-010 record before repeating any native operation.
             owner_held::unclaim(&session, &held.client_user_message_id)?;
-            Err(error)
-        });
+        }
         drop(reservation);
-        drop(timing);
         let (landed, deferred) = outcome?;
         if let Some(disposition) = landed {
             // As for HTTP submit, lift the owner's holds after delivery and
@@ -255,7 +265,11 @@ fn admit(
                 .then(|| RestorePrincipal::set(cutex::management::users::Principal::Pending));
             let deadline = Instant::now() + owner_held::CLAIM_BUDGET;
             let execution = with_worker(|| owner_held::with_allow_held(true, held.claude_backend, || {
-                cutex::app_server::client::with_rpc_deadline(deadline, || submit(command))
+                cutex::app_server::client::with_rpc_deadline(deadline, || {
+                    cutex::management::v2::user_input::with_owner_submit_registration(
+                        held.fresh_ingress, command, submit,
+                    )
+                })
             }));
             drop(principal);
             if execution.as_ref().is_ok_and(|result| result.disposition == UserInputDisposition::Held) {
@@ -295,12 +309,13 @@ fn admit(
 }
 
 /// Lane-free follow-ups of work a lane holder could not do with the host
-/// fence busy (051 §2 decision A): clear a dead launch claim, or drop the
-/// roster row of a deleted session.
+/// fence busy (051 §2 decision A): clear a dead launch claim, drop the
+/// roster row of a deleted session, or finish permanent retirement cleanup.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Sweep {
     LaunchClaim(String),
     ForgetDeleted(String),
+    ForgetRetiredNotificationSettings(String),
 }
 
 fn sweep_queue() -> &'static (
@@ -325,6 +340,10 @@ fn queue_sweep(sweep: Sweep) {
 /// Session delete removed the record but met a busy fence for its roster row.
 pub(crate) fn sweep_forget_deleted_session(key: &str) {
     queue_sweep(Sweep::ForgetDeleted(key.to_string()));
+}
+
+pub(crate) fn sweep_retired_notification_settings(key: &str) {
+    queue_sweep(Sweep::ForgetRetiredNotificationSettings(key.to_string()));
 }
 
 /// A lane holder met a busy host fence while checking `key`'s launch claim.
@@ -394,6 +413,16 @@ pub(crate) fn sweep_launch_claims_once() {
                         false
                     }
                     Ok(_) => false,
+                }
+            }
+            Sweep::ForgetRetiredNotificationSettings(key) => {
+                match cutex::config::owner_notify::forget_deleted_agent(key) {
+                    Ok(()) => false,
+                    Err(error) if cutex::config::store::is_config_busy(&error) => true,
+                    Err(error) => {
+                        eprintln!("permanent retirement sweep: notification settings cleanup failed for {key}: {error:#}");
+                        false
+                    }
                 }
             }
         };

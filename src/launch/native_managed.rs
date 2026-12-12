@@ -143,13 +143,14 @@ pub fn status(deployment: &LocalDeployment) -> anyhow::Result<ManagedStatus> {
 pub fn copy(deployment: &LocalDeployment) -> anyhow::Result<LocalDeployment> {
     let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
     deployment.check_instance_paths()?;
-    let original: StockBundle = serde_json::from_slice(&fs::read(&deployment.bundle_manifest)?)?;
+    let original: StockBundle = serde_json::from_slice(&fs::read(&deployment.bundle_manifest)
+        .with_context(|| super::LaunchPath::new(&deployment.bundle_manifest, "selected_native_manifest"))?)?;
     ensure!(
         original.soon_ingress(),
         "managed copy requires a compatible native bundle"
     );
     for (_, file) in artifacts(&original) {
-        file.validate()?;
+        file.validate().with_context(|| super::LaunchPath::new(&file.path, "selected_native_manifest_artifact"))?;
     }
     let registry_path = super::version_registry::registry_path()?;
     let root = root()?;
@@ -210,7 +211,8 @@ pub fn copy(deployment: &LocalDeployment) -> anyhow::Result<LocalDeployment> {
         stage_builder.create(&staging)?;
         for (role, file) in artifacts(&original) {
             let destination = staging.join(filename(role, file));
-            let mut source = fs::File::open(&file.path)?;
+            let mut source = fs::File::open(&file.path)
+                .with_context(|| super::LaunchPath::new(&file.path, "selected_native_manifest_artifact"))?;
             let mut target = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -320,6 +322,42 @@ pub fn manage_selected() -> anyhow::Result<ManagedStatus> {
     let managed = copy(&selected)?;
     select_if_unchanged(&managed, &before)?;
     status(&managed)
+}
+
+/// Bootstrap runs the verified managed bundle. Compare the active selection
+/// to the original selection, since copying can rewrite every artifact path.
+pub fn verify_bootstrap_selection(
+    selected: &LocalDeployment,
+    managed: &LocalDeployment,
+    bundle: &StockBundle,
+) -> anyhow::Result<()> {
+    let current = LocalDeployment::require_selected()?;
+    if &current == selected || &current == managed {
+        return Ok(());
+    }
+    let same_context = current.native_home.canonicalize()? == selected.native_home.canonicalize()?
+        && current.job_mcp == selected.job_mcp;
+    if same_context {
+        let alternate: StockBundle = serde_json::from_slice(&fs::read(&current.bundle_manifest)
+            .with_context(|| super::LaunchPath::new(&current.bundle_manifest, "selected_native_manifest"))?)?;
+        if bundle.version == alternate.version
+            && bundle.upstream_commit == alternate.upstream_commit
+            && bundle.native_patch_commit == alternate.native_patch_commit
+            && (bundle.shared_config.path == alternate.shared_config.path
+                || bundle.shared_config.path.canonicalize().is_ok_and(|path| {
+                    alternate.shared_config.path.canonicalize().is_ok_and(|alternate| path == alternate)
+                }))
+            && bundle.launch_config_sha256 == alternate.launch_config_sha256
+            && artifacts(bundle).iter().map(|(role, file)| (*role, &file.sha256))
+                .eq(artifacts(&alternate).iter().map(|(role, file)| (*role, &file.sha256)))
+        {
+            for (_, file) in artifacts(&alternate) {
+                file.validate().with_context(|| super::LaunchPath::new(&file.path, "selected_native_manifest_artifact"))?;
+            }
+            return Ok(());
+        }
+    }
+    anyhow::bail!("local deployment changed while preparing native arguments")
 }
 
 fn selection_lock() -> anyhow::Result<fs::File> {

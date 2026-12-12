@@ -25,6 +25,7 @@
 //! counted only when the cumulative total moves). Sessions whose thread id is
 //! already in cutex's ledger, or whose originator is cutex, are skipped.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fs;
@@ -703,10 +704,28 @@ pub fn scan_source_at(
     host_id: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<ScanSummary> {
-    scan_source_mode(root,spec,host_id,now,true)
+    scan_source_mode(root, spec, host_id, now, true)
 }
 
-fn scan_source_mode(root:&Path,spec:&SourceSpec,host_id:&str,now:DateTime<Utc>,force_discovery:bool) -> anyhow::Result<ScanSummary> {
+fn scan_source_mode(
+    root: &Path,
+    spec: &SourceSpec,
+    host_id: &str,
+    now: DateTime<Utc>,
+    force_discovery: bool,
+) -> anyhow::Result<ScanSummary> {
+    let scan = store::SourceScan::begin(root, &spec.id)?;
+    scan_source_with_ticket(root, spec, host_id, now, force_discovery, &scan)
+}
+
+fn scan_source_with_ticket(
+    root: &Path,
+    spec: &SourceSpec,
+    host_id: &str,
+    now: DateTime<Utc>,
+    force_discovery: bool,
+    scan: &store::SourceScan<'_>,
+) -> anyhow::Result<ScanSummary> {
     let key = source_dir(root, &spec.id);
     {
         let mut set = running().lock().map_err(|_| anyhow::anyhow!("scan registry poisoned"))?;
@@ -714,12 +733,15 @@ fn scan_source_mode(root:&Path,spec:&SourceSpec,host_id:&str,now:DateTime<Utc>,f
             return Ok(ScanSummary { busy: true, ..ScanSummary::default() });
         }
     }
-    let result = scan_locked(root, spec, host_id, now,force_discovery);
+    let result = scan_locked(root, spec, host_id, now, force_discovery, scan);
     if result.is_err() {discovery::forget(root,&spec.id);}
     if let Ok(mut set) = running().lock() {
         set.remove(&key);
     }
-    result
+    match result {
+        Err(error) if error.is::<store::SourcePurged>() => Ok(ScanSummary::default()),
+        result => result,
+    }
 }
 
 fn scan_locked(
@@ -728,15 +750,15 @@ fn scan_locked(
     host_id: &str,
     now: DateTime<Utc>,
     force_discovery: bool,
+    scan: &store::SourceScan<'_>,
 ) -> anyhow::Result<ScanSummary> {
     if spec.kind == SourceKind::Zcode {
         // The source ID can be reused with another kind after removal.
-        checkpoints::forget(root, &spec.id)?;
-        return scan_legacy_locked(root, spec, host_id, now);
+        scan.publish(|| checkpoints::forget(root, &spec.id))?;
+        return scan_legacy_locked(root, spec, host_id, now, scan);
     }
     let started = std::time::Instant::now();
-    let checkpoints = checkpoints::Checkpoints::open(root, spec)?;
-    let (mut state, _) = checkpoints.header()?;
+    let (checkpoints, mut state) = checkpoints::Checkpoints::open(root, spec, scan)?;
     // Install the watcher before discovery so appends during the first walk
     // remain dirty for a later pass. Pending unsettled tails also stay active.
     let (hint_full, hints) = discovery::poll(root, spec);
@@ -826,7 +848,10 @@ fn scan_locked(
         };
         match scan_file(&path, &relative, &mut file_state, &context) {
             Ok(entries) => {
-                if let Err(error) = store::append_external_entries(root, &spec.id, &entries) {
+                if let Err(error) = scan.append(&entries) {
+                    if error.is::<store::SourcePurged>() {
+                        return Err(error);
+                    }
                     errors.push(format!("{relative}: ledger write failed: {error:#}"));
                     retry.push(path);
                     continue;
@@ -855,7 +880,7 @@ fn scan_locked(
         .rev()
         .cloned()
         .collect();
-    let files = checkpoints.commit(&state, &changes)?;
+    let files = scan.publish(|| checkpoints.commit(&state, &changes))?;
     discovery::retry(root, spec, retry);
     Ok(ScanSummary {
         files,
@@ -870,6 +895,7 @@ fn scan_legacy_locked(
     spec: &SourceSpec,
     host_id: &str,
     now: DateTime<Utc>,
+    scan: &store::SourceScan<'_>,
 ) -> anyhow::Result<ScanSummary> {
     let started = std::time::Instant::now();
     let mut state = load_state(root, &spec.id);
@@ -887,7 +913,7 @@ fn scan_legacy_locked(
     let mut rows = 0_u64;
     let mut seen = HashSet::new();
     if spec.kind == SourceKind::Zcode {
-        rows = zcode::scan(root, &mut state, &context, &mut errors, &mut seen);
+        rows = zcode::scan(scan, &mut state, &context, &mut errors, &mut seen)?;
     }
     for (relative, absolute) in &files {
         seen.insert(relative.clone());
@@ -910,7 +936,10 @@ fn scan_legacy_locked(
         };
         match scan_file(absolute, relative, &mut file_state, &context) {
             Ok(entries) => {
-                if let Err(error) = store::append_external_entries(root, &spec.id, &entries) {
+                if let Err(error) = scan.append(&entries) {
+                    if error.is::<store::SourcePurged>() {
+                        return Err(error);
+                    }
                     errors.push(format!("{relative}: ledger write failed: {error:#}"));
                     continue;
                 }
@@ -931,7 +960,7 @@ fn scan_legacy_locked(
     state.rows = state.rows.saturating_add(rows);
     state.last_errors = errors.len() as u64;
     state.errors = errors.iter().rev().take(MAX_ERRORS_KEPT).rev().cloned().collect();
-    save_state(root, &spec.id, &state)?;
+    scan.publish(|| save_state(root, &spec.id, &state))?;
     Ok(ScanSummary { files: state.files.len(), rows, errors: errors.len() as u64, busy: false })
 }
 
@@ -977,7 +1006,7 @@ fn walk(
     wanted: &dyn Fn(&str) -> bool,
 ) {
     let dir = base.join(relative);
-    let Ok(entries) = fs::read_dir(&dir) else {
+    let Ok(entries) = checked_operation!(DirectoryScan, fs::read_dir(&dir)) else {
         return;
     };
     for entry in entries.filter_map(Result::ok) {
@@ -1469,16 +1498,37 @@ pub fn ledger_root() -> anyhow::Result<PathBuf> {
     Ok(crate::config::paths::runtime_dir()?.join("management-v2"))
 }
 
+fn enabled_source(id: &str) -> Option<SourceSpec> {
+    configured_sources().iter().filter_map(SourceSpec::from_config)
+        .find(|spec| spec.id == id && spec.enabled)
+}
+
+fn scan_configured_source(
+    root: &Path,
+    id: &str,
+    host: &str,
+    force_discovery: bool,
+) -> anyhow::Result<ScanSummary> {
+    // Read the current descriptor after capturing the purge epoch. A queued
+    // request must not carry a deleted source descriptor into a later epoch.
+    let scan = store::SourceScan::begin(root, id)?;
+    let Some(spec) = enabled_source(id) else { return Ok(ScanSummary::default()) };
+    scan_source_with_ticket(root, &spec, host, Utc::now(), force_discovery, &scan)
+}
+
 /// Scan every enabled source once (management serve's background thread).
 pub fn scan_all_enabled() {
     let Ok(root) = ledger_root() else { return };
+    if let Err(error) = store::sweep_source_trash(&root) {
+        eprintln!("usage purge: trash sweep deferred: {error:#}");
+    }
     let host = crate::platform::host::current_host_name();
     for spec in configured_sources().iter().filter_map(SourceSpec::from_config) {
         if !spec.enabled {
             discovery::forget(&root,&spec.id);
             continue;
         }
-        match scan_source_mode(&root, &spec, &host, Utc::now(),false) {
+        match scan_configured_source(&root, &spec.id, &host, false) {
             Ok(summary) if summary.errors > 0 => {
                 eprintln!("usage source {}: {} files, {} rows, {} errors", spec.id, summary.files, summary.rows, summary.errors);
             }
@@ -1492,22 +1542,16 @@ pub fn scan_all_enabled() {
 /// unknown, disabled or already being scanned.
 pub fn request_scan(id: &str) -> anyhow::Result<bool> {
     let root = ledger_root()?;
-    let Some(spec) = configured_sources()
-        .iter()
-        .filter_map(SourceSpec::from_config)
-        .find(|spec| spec.id == id && spec.enabled)
-    else {
-        return Ok(false);
-    };
-    if is_scanning(&root, id) {
+    if enabled_source(id).is_none() || is_scanning(&root, id) {
         return Ok(false);
     }
+    let id = id.to_owned();
     std::thread::Builder::new()
         .name("cutex-usage-source-scan".into())
         .spawn(move || {
             let host = crate::platform::host::current_host_name();
-            if let Err(error) = scan_source_at(&root, &spec, &host, Utc::now()) {
-                eprintln!("usage source {} scan failed: {error:#}", spec.id);
+            if let Err(error) = scan_configured_source(&root, &id, &host, true) {
+                eprintln!("usage source {id} scan failed: {error:#}");
             }
         })
         .context("failed to start the usage source scan")?;
@@ -1524,10 +1568,10 @@ pub fn start_scanner() {
     let _ = std::thread::Builder::new()
         .name("cutex-usage-sources".into())
         .spawn(|| {
-            std::thread::sleep(FIRST_SCAN_DELAY);
+            checked_operation!(RetrySleep, std::thread::sleep(FIRST_SCAN_DELAY));
             loop {
                 scan_all_enabled();
-                std::thread::sleep(SCAN_INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(SCAN_INTERVAL));
             }
         });
 }

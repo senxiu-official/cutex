@@ -110,7 +110,9 @@ pub(super) fn connection(path: &Path) -> anyhow::Result<Connection> {
         "CREATE INDEX IF NOT EXISTS agent_bus_history_received ON hot_store_rows
          ({BUS_HISTORY_RECEIVER}) WHERE {BUS_MESSAGE_ROWS};
          CREATE INDEX IF NOT EXISTS agent_bus_history_sent ON hot_store_rows
-         ({BUS_HISTORY_SENDER}) WHERE {BUS_MESSAGE_ROWS};"
+         ({BUS_HISTORY_SENDER}) WHERE {BUS_MESSAGE_ROWS};
+         CREATE INDEX IF NOT EXISTS agent_bus_history_recent_received ON hot_store_rows
+         ({BUS_HISTORY_RECEIVER},{BUS_QUEUED_AT} DESC,row_key DESC) WHERE {BUS_MESSAGE_ROWS};"
     ))?;
     // Open presentation obligations by recipient and next attempt (058 C1).
     // Independent of the message state: an ACKed input keeps its display work.
@@ -922,6 +924,28 @@ fn existing_index(db: &Connection, name: &str) -> anyhow::Result<bool> {
 const BUS_MESSAGE_ROWS: &str = "store='agent_bus' AND collection='message'";
 const BUS_HISTORY_RECEIVER: &str = "json_extract(CAST(value_json AS TEXT),'$.ownerCutexSessionId')";
 const BUS_HISTORY_SENDER: &str = "json_extract(CAST(value_json AS TEXT),'$.snapshot.fromCutexSessionId')";
+
+/// The most recent messages are enough to decide whether an artifact note
+/// can merge. A gap outside this window starts a separate range.
+pub(super) fn bus_recent_artifact_rows(db: &Connection, recipient: &str, topic: &str) -> anyhow::Result<Rows> {
+    let index = if existing_index(db, "agent_bus_history_recent_received")? {
+        " INDEXED BY agent_bus_history_recent_received"
+    } else { "" };
+    let query = format!(
+        "SELECT row_key,value_json FROM (
+             SELECT row_key,value_json FROM hot_store_rows{index}
+             WHERE {BUS_MESSAGE_ROWS} AND {BUS_HISTORY_RECEIVER}=?1
+             ORDER BY {BUS_QUEUED_AT} DESC,row_key DESC LIMIT 256
+         ) WHERE instr(CAST(value_json AS TEXT), ?2)>0"
+    );
+    let mut stmt = db.prepare(&query)?;
+    let rows = stmt.query_map(params![recipient, topic], |row| {
+        Ok((("message".into(), row.get(0)?), row.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+const BUS_QUEUED_AT: &str = "json_extract(CAST(value_json AS TEXT),'$.queuedAt')";
 
 /// Read both directions, or just the requested direction, in the caller's WAL snapshot.
 pub(super) fn bus_history_rows(

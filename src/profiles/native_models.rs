@@ -20,6 +20,7 @@
 //! Claude: the selected adapter's shared reference catalog, filtered by its
 //! CLI version; older adapters retain the legacy alias fallback.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -342,6 +343,21 @@ pub fn shown_in_picker(row: &Value, selected: Option<&str>) -> bool {
         || row.get("slug").and_then(Value::as_str).is_some_and(|slug| Some(slug) == selected)
 }
 
+/// Match Native's model/list default: filter by auth, then prefer the first
+/// picker-visible model in priority order, with the first hidden model as fallback.
+pub(crate) fn default_model(rows: &[Value], chatgpt: bool) -> Option<String> {
+    rows.iter()
+        .filter(|row| chatgpt || row["supported_in_api"].as_bool() == Some(true))
+        .filter_map(|row| {
+            let slug = row["slug"].as_str()?;
+            let priority = row["priority"].as_i64()?;
+            let visible = row["visibility"].as_str()? == "list";
+            (!slug.trim().is_empty()).then_some((!visible, priority, slug))
+        })
+        .min_by_key(|(hidden, priority, _)| (*hidden, *priority))
+        .map(|(_, _, slug)| slug.to_owned())
+}
+
 fn select_rows(rows: Vec<Value>, which: Rows<'_>) -> Vec<Value> {
     let mut rows: Vec<Value> = rows
         .into_iter()
@@ -443,13 +459,13 @@ pub(crate) fn run_cli(cli: &VerifiedFile, args: &[&str], native_home: &Path, tim
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             anyhow::bail!("native CLI did not finish `{}` within {}s", args.join(" "), timeout.as_secs());
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    let out = reader.join().map_err(|_| anyhow::anyhow!("native CLI reader panicked"))??;
+    let out = checked_operation!(ThreadWait, reader.join()).map_err(|_| anyhow::anyhow!("native CLI reader panicked"))??;
     if !status.success() {
         return Err(NativeCliExit { status, args: args.join(" ") }.into());
     }
@@ -525,6 +541,20 @@ pub fn claude_models(selected: Option<&str>) -> NativeModels {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_default_matches_picker_order_and_auth() {
+        let rows = serde_json::json!([
+            {"slug":"hidden", "visibility":"hide", "priority":0, "supported_in_api":true},
+            {"slug":"api", "visibility":"list", "priority":3, "supported_in_api":true},
+            {"slug":"subscription", "visibility":"list", "priority":1, "supported_in_api":false}
+        ]);
+        let rows = rows.as_array().unwrap();
+        assert_eq!(super::default_model(rows, true).as_deref(), Some("subscription"));
+        assert_eq!(super::default_model(rows, false).as_deref(), Some("api"));
+        assert_eq!(super::default_model(&rows[..1], true).as_deref(), Some("hidden"));
+        assert_eq!(super::default_model(&rows[2..], false), None);
+    }
+
     use super::*;
 
     #[test]

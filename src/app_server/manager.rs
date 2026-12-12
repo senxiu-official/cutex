@@ -1,5 +1,6 @@
 //! Long-lived app-server client ownership for the host management process.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -139,7 +140,7 @@ impl Drop for AppServerControlConnection {
         let _ = self.handle.shutdown();
         let _ = self.stop_tx.try_send(());
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = checked_operation!(ThreadWait, worker.join());
         }
     }
 }
@@ -306,6 +307,19 @@ pub struct AppServerManagedRuntimeStatus {
 }
 
 impl AppServerManagedRuntimeStatus {
+    /// The model in a start or resume response is usable before the runtime
+    /// sends a complete thread settings notification.
+    pub fn image_model_for_occurrence(&self, thread_id: &str, generation: u64) -> Option<&str> {
+        if !self.connected || self.thread_id != thread_id || self.runtime_generation != generation {
+            return None;
+        }
+        self.thread_settings
+            .as_ref()?
+            .get("model")?
+            .as_str()
+            .filter(|model| !model.trim().is_empty())
+    }
+
     /// A lost observation connection cannot prove either running or idle.
     /// Reconnect replaces this with a fresh thread/resume (rollout) snapshot.
     pub fn mask_disconnected_turn(&mut self) {
@@ -1372,8 +1386,8 @@ fn stop_managed_runtime(mut runtime: ManagedRuntime) -> anyhow::Result<()> {
     #[cfg(feature = "stock-launch-test-hook")]
     super::private_restart_phase("manager.event_join.begin");
     let worker_result = if let Some(worker) = runtime.worker.take() {
-        worker
-            .join()
+        checked_operation!(ThreadWait, worker
+            .join())
             .map_err(|_| anyhow::anyhow!("app-server event worker panicked"))
     } else {
         Ok(())
@@ -3425,8 +3439,10 @@ mod tests {
             active_turn_observed_at: None,
             thread_status: Some(json!({ "type": "idle" })),
             thread_status_observed_at: None,
-            thread_settings: None,
-            thread_settings_source: None,
+            thread_settings: Some(thread_settings_from_resume_response(
+                &json!({ "model": "gpt-6.2-astra" }),
+            )),
+            thread_settings_source: Some("thread/resume".to_string()),
             thread_settings_complete: false,
             thread_settings_observed_at: None,
             runtime_workspace_roots: None,
@@ -3437,6 +3453,19 @@ mod tests {
             last_event_at: None,
             last_error: None,
         }));
+        {
+            let startup = status.lock().expect("status lock");
+            assert!(!startup.thread_settings_complete);
+            assert_eq!(
+                startup.image_model_for_occurrence("thread-1", 1),
+                Some("gpt-6.2-astra")
+            );
+            assert_eq!(startup.image_model_for_occurrence("thread-1", 2), None);
+            assert_eq!(startup.image_model_for_occurrence("other-thread", 1), None);
+            let mut disconnected = startup.clone();
+            disconnected.connected = false;
+            assert_eq!(disconnected.image_model_for_occurrence("thread-1", 1), None);
+        }
         let started = AppServerEvent::Notification(crate::app_server::protocol::RpcNotification {
             method: "turn/started".to_string(),
             params: Some(json!({ "threadId": "thread-1", "turn": { "id": "turn-1" } })),
@@ -3549,6 +3578,7 @@ mod tests {
             Some("gpt-test")
         );
         let status = status.lock().expect("status lock");
+        assert_eq!(status.image_model_for_occurrence("thread-1", 1), Some("gpt-test"));
         assert_eq!(
             status.thread_settings_source.as_deref(),
             Some("thread/settings/updated")

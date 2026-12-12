@@ -477,10 +477,12 @@ fn claimed_result(lease: &LeaseView, approval_id: &str) -> Value {
     }))
 }
 fn normalize_operation(plan: &mut Plan) -> Result<()> {
-    for path in ["/url", "/urlHint", "/action/condition/url"] {
-        let Some(url) = plan.operation.pointer(path).and_then(Value::as_str) else {
-            continue;
-        };
+    let operation = &plan.operation;
+    let single = ["/url", "/urlHint", "/action/condition/url"]
+        .into_iter().filter_map(|path| operation.pointer(path));
+    let batch = operation["actions"].as_array().into_iter().flatten()
+        .filter_map(|action| action.pointer("/condition/url"));
+    for url in single.chain(batch).filter_map(Value::as_str) {
         let Some(rest) = url.strip_prefix("cutex:service/") else {
             continue;
         };

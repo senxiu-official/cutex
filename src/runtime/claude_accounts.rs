@@ -29,6 +29,7 @@
 //! found again from that home. A session never changes account: a profile
 //! change that would resolve to another account is refused
 //! ([`check_profile_change`], error code `claude_account_mismatch`).
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -976,7 +977,7 @@ fn run_auth_status(cli: &Path, home: &Path) -> anyhow::Result<ClaudeAccountStatu
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn().with_context(|| format!("run {} auth status", cli.display()))?;
+    let mut child = checked_operation!(ProcessStart, command.spawn()).with_context(|| format!("run {} auth status", cli.display()))?;
     let mut stdout = child.stdout.take().context("auth status stdout")?;
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -989,13 +990,13 @@ fn run_auth_status(cli: &Path, home: &Path) -> anyhow::Result<ClaudeAccountStatu
             break;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             bail!("claude auth status did not finish in {}s", STATUS_TIMEOUT.as_secs());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let out = reader.join().unwrap_or_default();
+    let out = checked_operation!(ThreadWait, reader.join()).unwrap_or_default();
     // Logged out exits 1 with the same JSON shape.
     let payload: Value = serde_json::from_slice(&out)
         .map_err(|_| anyhow::anyhow!("unexpected claude auth status output (withheld); check the Claude CLI version"))?;
@@ -1135,7 +1136,7 @@ pub fn run_login(id: &str, email: Option<&str>) -> anyhow::Result<ClaudeAccountS
         );
         command.arg("--email").arg(email);
     }
-    let status = command.status().with_context(|| format!("run {} auth login", cli.display()))?;
+    let status = checked_operation!(ProcessStart, command.status()).with_context(|| format!("run {} auth login", cli.display()))?;
     ensure!(status.success(), "claude auth login exited {status}");
     check_status(id)
 }
@@ -1156,7 +1157,7 @@ pub fn run_logout(id: &str) -> anyhow::Result<ClaudeAccountStatus> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let status = command.status().with_context(|| format!("run {} auth logout", cli.display()))?;
+    let status = checked_operation!(ProcessStart, command.status()).with_context(|| format!("run {} auth logout", cli.display()))?;
     ensure!(status.success(), "claude auth logout exited {status}");
     check_status(id)
 }

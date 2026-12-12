@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:runtime-setup-v1",
+  "title": "Owner runtime setup",
+  "$ref": "#/$defs/Setup",
+  "$defs": {
+    "Label": { "type": "string", "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9._-]{1,64}$" },
+    "Name": { "enum": ["native", "claude-runtime", "dsh-runtime", "kimi-runtime", "antigravity-runtime"] },
+    "ProfileKind": { "enum": ["chatgpt", "apiKey", "claude", "dsh", "kimi", "antigravity"] },
+    "Runtime": { "enum": ["codex", "claude", "dsh", "kimi", "antigravity"] },
+    "InstallRequest": {
+      "type": "object", "additionalProperties": false, "required": ["name", "version"],
+      "properties": { "name": { "$ref": "#/$defs/Name" }, "version": { "$ref": "#/$defs/Label" } }
+    },
+    "RefreshRequest": { "type": "object", "additionalProperties": false },
+    "DetectRequest": {
+      "type": "object", "additionalProperties": false, "required": ["name"],
+      "properties": { "name": { "enum": ["antigravity-runtime", "kimi-runtime", "dsh-runtime"] } }
+    },
+    "Dependency": {
+      "type": "object", "required": ["id", "status", "reasonCode", "instructionsUrl"],
+      "properties": {
+        "id": { "type": "string" }, "status": { "enum": ["ready", "missing", "incompatible", "unchecked"] },
+        "reasonCode": { "type": ["string", "null"] }, "instructionsUrl": { "type": ["string", "null"], "format": "uri" }
+      }
+    },
+    "Version": {
+      "type": "object", "required": ["version", "sizeBytes", "installed", "signatureStatus", "installable"],
+      "properties": {
+        "version": { "$ref": "#/$defs/Label" }, "sizeBytes": { "type": "integer", "minimum": 0 },
+        "installed": { "type": "boolean" }, "signatureStatus": { "const": "indexVerified" }, "installable": { "type": "boolean" }
+      }
+    },
+    "Component": {
+      "type": "object", "required": ["name", "supported", "installed", "state", "selectedVersion", "recommendedVersion", "installable", "reasonCode", "profileKinds", "dependencies", "versions"],
+      "properties": {
+        "name": { "$ref": "#/$defs/Name" }, "supported": { "type": "boolean" }, "installed": { "type": "boolean" },
+        "state": { "type": "string" }, "selectedVersion": { "type": ["string", "null"] }, "recommendedVersion": { "type": ["string", "null"] },
+        "installable": { "type": "boolean" }, "reasonCode": { "type": ["string", "null"] },
+        "profileKinds": { "type": "array", "items": { "$ref": "#/$defs/ProfileKind" } },
+        "dependencies": { "type": "array", "items": { "$ref": "#/$defs/Dependency" } },
+        "versions": { "type": "array", "items": { "$ref": "#/$defs/Version" } }
+      }
+    },
+    "Requirement": {
+      "type": "object", "required": ["profileKind", "provider", "runtime", "component", "status", "issues"],
+      "properties": {
+        "profileKind": { "$ref": "#/$defs/ProfileKind" }, "provider": { "type": ["string", "null"] },
+        "runtime": { "$ref": "#/$defs/Runtime" }, "component": { "anyOf": [{ "$ref": "#/$defs/Name" }, { "type": "null" }] },
+        "status": { "enum": ["ready", "setupRequired", "unsupported"] },
+        "presetId": { "type": ["string", "null"] }, "recommendedRuntime": { "$ref": "#/$defs/Runtime" }, "canCreateProfile": { "type": "boolean" },
+        "issues": { "type": "array", "items": { "type": "object", "required": ["code"], "properties": {
+          "code": { "type": "string" }, "dependency": { "type": "string" }
+        } } }
+      }
+    },
+    "Operation": {
+      "type": "object", "required": ["id", "name", "action", "state", "step", "error", "startedAt"],
+      "properties": {
+        "id": { "type": "string" }, "name": { "type": ["string", "null"] }, "action": { "type": "string" },
+        "state": { "enum": ["running", "done", "failed"] }, "step": { "type": ["string", "null"] }, "error": { "type": ["string", "null"] },
+        "errorCode": { "type": "string" }, "startedAt": { "type": "string" }, "finishedAt": { "type": "string" }, "result": {},
+        "downloadedBytes": { "type": ["integer", "null"], "minimum": 0 }, "totalBytes": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "Accepted": {
+      "type": "object", "required": ["operation"], "properties": { "operation": { "$ref": "#/$defs/Operation" } }
+    },
+    "Setup": {
+      "type": "object", "required": ["contractVersion", "platform", "managed", "index", "indexOperation", "operation", "components", "requirement"],
+      "properties": {
+        "contractVersion": { "const": 1 }, "platform": { "type": "string" }, "managed": { "type": "boolean" },
+        "index": { "type": "object", "required": ["status", "channel", "sequence"], "properties": {
+          "status": { "enum": ["notChecked", "ready", "unavailable"] }, "channel": { "type": ["string", "null"] }, "sequence": { "type": ["integer", "null"] }
+        } },
+        "indexOperation": { "anyOf": [{ "$ref": "#/$defs/Operation" }, { "type": "null" }] },
+        "operation": { "anyOf": [{ "$ref": "#/$defs/Operation" }, { "type": "null" }] },
+        "components": { "type": "array", "items": { "$ref": "#/$defs/Component" } },
+        "requirement": { "anyOf": [{ "$ref": "#/$defs/Requirement" }, { "type": "null" }] },
+        "requirements": { "type": "array", "items": { "$ref": "#/$defs/Requirement" } }
+      }
+    }
+  }
+}

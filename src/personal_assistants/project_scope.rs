@@ -261,9 +261,12 @@ pub(super) fn legacy_contains_candidate(conn: &Connection, row: &Assistant, refe
         None => Ok(row.config.project_ids.contains(&reference.project_id)),
     }
 }
-fn materialize(conn: &rusqlite::Transaction<'_>, row: &mut Assistant) -> Result<bool> {
+fn changed_projection(
+    conn: &Connection,
+    row: &Assistant,
+) -> Result<Option<(Projection, Option<std::collections::BTreeMap<String, super::phase1::Role>>)>> {
     if row.project_scope.is_none() && row.project_rules.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     match super::lifecycle::ensure_configurable(conn, &row.id) {
         Ok(()) => {}
@@ -271,7 +274,7 @@ fn materialize(conn: &rusqlite::Transaction<'_>, row: &mut Assistant) -> Result<
             if e.downcast_ref::<Fault>()
                 .is_some_and(|f| f.0 == "assistant_lifecycle_locked") =>
         {
-            return Ok(false)
+            return Ok(None)
         }
         Err(e) => return Err(e),
     }
@@ -281,10 +284,12 @@ fn materialize(conn: &rusqlite::Transaction<'_>, row: &mut Assistant) -> Result<
     } else {
         (projection(conn, row)?, None)
     };
-    let key = format!("effective:{}", row.id);
-    let prior_projection: Projection = state(conn, &key)?;
-    let changed = result != prior_projection || roles_changed.is_some();
-    if changed {
+    let prior_projection: Projection = state(conn, &format!("effective:{}", row.id))?;
+    Ok((result != prior_projection || roles_changed.is_some()).then_some((result, roles_changed)))
+}
+
+fn materialize(conn: &rusqlite::Transaction<'_>, row: &mut Assistant) -> Result<bool> {
+    if let Some((result, roles_changed)) = changed_projection(conn, row)? {
         let prior = row.clone();
         if let Some(roles) = roles_changed {
             row.project_rules.as_mut().expect("unified projection").effective_roles = roles;
@@ -300,9 +305,10 @@ fn materialize(conn: &rusqlite::Transaction<'_>, row: &mut Assistant) -> Result<
             .ok_or_else(|| fault("revision_conflict"))?;
         row.track_scope_change(&prior);
         Store::save(conn, row)?;
-        save_state(conn, &key, &result)?;
+        save_state(conn, &format!("effective:{}", row.id), &result)?;
+        return Ok(true);
     }
-    Ok(changed)
+    Ok(false)
 }
 
 pub(super) fn validate_folders(folders: &[Folder]) -> Result<()> {
@@ -349,14 +355,110 @@ fn apply_folders_in(
     save_state(tx, "folders", &next)?;
     let mut changed = vec![];
     for mut row in rows(tx)? {
+        let prior = row.clone();
         if materialize(tx, &mut row)? {
+            let actor = crate::agent_bus::operation_notices::Actor::current()
+                .unwrap_or(crate::agent_bus::operation_notices::Actor::Owner);
+            super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &prior, &row, actor)?;
             changed.push(row.id);
         }
     }
     Ok((next, changed))
 }
 
+fn deletion_revision(revision: u64) -> Result<u64> {
+    revision.checked_add(1).ok_or_else(|| fault("revision_conflict"))
+}
+
 impl Store {
+    pub(crate) fn forget_deleted_project(&self, project: &ProjectId) -> Result<()> {
+        let reference = ProjectRef {
+            instance_id: crate::management::instance::instance_id(),
+            project_id: project.as_str().to_owned(),
+        };
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for key in ["projects", "knownProjects"] {
+            let mut entries: BTreeSet<ProjectRef> = state(&tx, key)?;
+            if entries.remove(&reference) {
+                save_state(&tx, key, &entries)?;
+            }
+        }
+        let mut folders: Folders = state(&tx, "folders")?;
+        let mut folders_changed = false;
+        for folder in &mut folders.folders {
+            folders_changed |= folder.members.remove(&reference);
+        }
+        if folders_changed {
+            folders.revision = deletion_revision(folders.revision)?;
+            save_state(&tx, "folders", &folders)?;
+        }
+        let mut changed = Vec::new();
+        for mut row in rows(&tx)? {
+            let prior = row.clone();
+            if row.config.home_instance_id == reference.instance_id {
+                row.config.project_ids.remove(&reference.project_id);
+                if let Some(selection) = &mut row.project_scope {
+                    let include = selection.include.remove(&reference);
+                    let exclude = selection.exclude.remove(&reference);
+                    if include || exclude {
+                        selection.revision = deletion_revision(selection.revision)?;
+                    }
+                }
+            }
+            if let Some(policy) = &mut row.project_rules {
+                let count = policy.rules.len();
+                policy.rules.retain(|rule| {
+                    !matches!(&rule.scope, super::project_rules::Scope::Project { r#ref } if r#ref == &reference)
+                });
+                if row.config.home_instance_id == reference.instance_id {
+                    policy.effective_roles.remove(&reference.project_id);
+                }
+                if count != policy.rules.len() {
+                    policy.revision = deletion_revision(policy.revision)?;
+                }
+            }
+            if let Some(policy) = &mut row.scope_rules {
+                let mut removed = false;
+                policy.rules.retain_mut(|rule| match &mut rule.scope {
+                    super::phase1::Scope::Project { r#ref } if r#ref == &reference => {
+                        removed = true;
+                        false
+                    }
+                    super::phase1::Scope::Group { members, .. } => {
+                        let count = members.len();
+                        members.retain(|member| member != &reference);
+                        removed |= members.len() != count;
+                        true
+                    }
+                    _ => true,
+                });
+                if removed {
+                    policy.revision = deletion_revision(policy.revision)?;
+                }
+            }
+            let effective_key = format!("effective:{}", row.id);
+            let mut effective: Projection = state(&tx, &effective_key)?;
+            let projection_changed = effective.projects.remove(&reference);
+            if row != prior || projection_changed {
+                row.revision = deletion_revision(row.revision)?;
+                row.track_scope_change(&prior);
+                Store::save(&tx, &row)?;
+                if projection_changed {
+                    save_state(&tx, &effective_key, &effective)?;
+                }
+                changed.push(row.id);
+            }
+        }
+        tx.commit()?;
+        if folders_changed {
+            self.publish_saved_folders(&folders, &changed);
+        } else {
+            self.publish_project_scope_changed(&changed);
+        }
+        Ok(())
+    }
+
     pub fn project_folders(&self) -> Result<Folders> {
         state(&self.connection()?, "folders")
     }
@@ -393,19 +495,49 @@ impl Store {
         Ok(next)
     }
     pub(crate) fn reconcile_project_catalog(&self, roster: &AgentManagementSnapshot) -> Result<()> {
-        self.reconcile_project_catalog_with(roster, true)
+        if let Some(changed) = self.reconcile_project_catalog_with(roster, true)? {
+            self.publish_project_scope_changed(&changed);
+        }
+        Ok(())
     }
     fn reconcile_project_catalog_with(
         &self,
         roster: &AgentManagementSnapshot,
         wait: bool,
-    ) -> Result<()> {
-        let mut conn = self.connection()?;
-        if !wait {
-            conn.busy_timeout(std::time::Duration::ZERO)?;
+    ) -> Result<Option<Vec<String>>> {
+        use rusqlite::TransactionBehavior::{Deferred, Immediate};
+        let run = || -> Result<Option<Vec<String>>> {
+            let mut conn = self.connection()?;
+            if !wait {
+                conn.busy_timeout(std::time::Duration::ZERO)?;
+            }
+            let probe = conn.transaction_with_behavior(Deferred)?;
+            let current = Self::reconcile_catalog_in(&probe, roster, false)?;
+            probe.commit()?;
+            if current.is_some() {
+                return Ok(current);
+            }
+            // A concurrent writer may have committed since the read. Recheck
+            // the catalog and the rows in the transaction that will write.
+            let tx = conn.transaction_with_behavior(Immediate)?;
+            let changed = Self::reconcile_catalog_in(&tx, roster, true)?;
+            tx.commit()?;
+            Ok(changed)
+        };
+        match run() {
+            Err(error) if !wait && error.downcast_ref::<rusqlite::Error>().is_some_and(|error| {
+                matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+            }) => Ok(None),
+            result => result,
         }
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let assistants = rows(&tx)?;
+    }
+
+    fn reconcile_catalog_in(
+        tx: &rusqlite::Transaction<'_>,
+        roster: &AgentManagementSnapshot,
+        write: bool,
+    ) -> Result<Option<Vec<String>>> {
+        let assistants = rows(tx)?;
         let internal: BTreeSet<_> = assistants
             .iter()
             .map(|a| a.coordination_project_id.as_str())
@@ -416,6 +548,7 @@ impl Store {
             .keys()
             .chain(roster.project_states.keys())
             .filter(|id| !internal.contains(id.as_str()))
+            .filter(|id| crate::agent_management::project_exists(roster, id))
             .filter(|id| {
                 crate::agent_management::project_entry(roster, id)
                     .is_some_and(|(_, s)| matches!(s.lifecycle, ProjectLifecycle::Active | ProjectLifecycle::Archived))
@@ -429,22 +562,32 @@ impl Store {
             ProjectId::new(&reference.project_id).ok().and_then(|id| crate::agent_management::project_entry(roster, &id))
                 .is_some_and(|(_, state)| state.lifecycle == ProjectLifecycle::Active)
         }).cloned().collect();
-        let old: BTreeSet<ProjectRef> = state(&tx, "projects")?;
-        if old != projects {
-            save_state(&tx, "projects", &projects)?;
+        let projects_changed = state::<BTreeSet<ProjectRef>>(tx, "projects")? != projects;
+        let known_changed = state::<BTreeSet<ProjectRef>>(tx, "knownProjects")? != known;
+        if !write {
+            if projects_changed || known_changed {
+                return Ok(None);
+            }
+            for row in assistants {
+                if changed_projection(tx, &row)?.is_some() {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(Vec::new()));
         }
-        if state::<BTreeSet<ProjectRef>>(&tx, "knownProjects")? != known {
-            save_state(&tx, "knownProjects", &known)?;
+        if projects_changed {
+            save_state(tx, "projects", &projects)?;
+        }
+        if known_changed {
+            save_state(tx, "knownProjects", &known)?;
         }
         let mut changed = vec![];
         for mut row in assistants {
-            if materialize(&tx, &mut row)? {
+            if materialize(tx, &mut row)? {
                 changed.push(row.id);
             }
         }
-        tx.commit()?;
-        self.publish_project_scope_changed(&changed);
-        Ok(())
+        Ok(Some(changed))
     }
     pub(super) fn publish_saved_folders(&self, folders: &Folders, changed: &[String]) {
         self.publish_project_scope_changed(changed);
@@ -524,8 +667,10 @@ impl Store {
             "projectScope",
             &(id, expected, rules, include, exclude),
             |tx| {
+                let before = Self::read(tx, id)?;
                 let reply =
                     super::self_local::scope_selection_in(tx, id, expected, rules, include, exclude)?;
+                super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &before, &Self::read(tx, id)?, crate::agent_bus::operation_notices::Actor::Owner)?;
                 let audit = json!({"ruleRevision":reply["revision"]});
                 Ok((id.into(), reply, audit))
             },
@@ -536,19 +681,33 @@ impl Store {
 /// Never call while holding a PA write transaction. Authority snapshot before
 /// the projection update preserves the existing directory -> PA lock order.
 pub fn refresh(store: &Store) -> Result<()> {
-    host::with_directory(|directory| store.reconcile_project_catalog(directory))
+    refresh_committed(store).map(|_| ())
+}
+
+pub(super) fn refresh_committed(store: &Store) -> Result<bool> {
+    let changed = host::with_directory(|directory| store.reconcile_project_catalog_with(directory, false))?;
+    if let Some(changed) = changed {
+        store.publish_project_scope_changed(&changed);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Owner reads may use their last committed projection when an admission or
 /// writer is busy. They never wait for the authority fence or a PA writer.
 pub fn refresh_read(store: &Store) -> Result<bool> {
     let directory = crate::agent_management::AgentManagementStore::open_default()?;
-    let Some(_guard) = directory.try_lock_delivery_mutations()? else {
+    let Some(guard) = directory.try_lock_delivery_mutations()? else {
         return Ok(false);
     };
     let snapshot=directory.directory_snapshot_shared()?;
-    store.reconcile_project_catalog_with(&snapshot, false)?;
-    Ok(true)
+    let changed = store.reconcile_project_catalog_with(&snapshot, false)?;
+    drop(guard);
+    if let Some(changed) = changed {
+        store.publish_project_scope_changed(&changed);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

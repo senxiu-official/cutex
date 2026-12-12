@@ -1,4 +1,5 @@
 //! Read-only PA projection. Project samples never carry request data or caller authority.
+use crate::platform::lock_accounting::checked_operation;
 #[cfg(test)]
 use super::project_scope;
 use super::{bounded, fault, inbox, require, Assistant, ProjectRef, Store};
@@ -309,7 +310,7 @@ pub(super) fn call(
             reads.push((entries, peer, task));
         }
         reads.into_iter().map(|(entries,peer,task)| {
-            let samples = task.ok().and_then(|job| job.join().ok())
+            let samples = task.ok().and_then(|job| checked_operation!(ThreadWait, job.join()).ok())
                 .unwrap_or_else(|| Err(crate::peers::Error::new("peer_unavailable",503)));
             (entries,peer,samples)
         }).collect::<Vec<_>>()

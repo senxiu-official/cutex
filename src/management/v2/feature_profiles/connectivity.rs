@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     io::{self, Read},
     time::{Duration, Instant},
@@ -156,7 +157,7 @@ fn probe(
             json!({"model":profile.model,"messages":[{"role":"user","content":PROMPT}],"stream":false,"max_tokens":1}),
         ),
     };
-    let mut reply = request.send_json(body).map_err(transport_failure)?;
+    let mut reply = checked_operation!(Http, request.send_json(body)).map_err(transport_failure)?;
     let status = reply.status().as_u16();
     let mut bytes = Vec::new();
     reply

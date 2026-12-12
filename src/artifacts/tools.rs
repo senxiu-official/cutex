@@ -20,7 +20,9 @@ use crate::asks::tools::ToolRuntime;
 pub const ARTIFACT_PUBLISH: &str = "artifact_publish";
 pub const ARTIFACT_LIST: &str = "artifact_list";
 pub const ARTIFACT_READ: &str = "artifact_read";
-pub const TOOLS: &[&str] = &[ARTIFACT_PUBLISH, ARTIFACT_LIST, ARTIFACT_READ];
+pub const ARTIFACT_NOTIFY_READERS: &str = "artifact_notify_readers";
+pub const ARTIFACT_READERS: &str = "artifact_readers";
+pub const TOOLS: &[&str] = &[ARTIFACT_PUBLISH, ARTIFACT_LIST, ARTIFACT_READ, ARTIFACT_NOTIFY_READERS, ARTIFACT_READERS];
 /// Page size of `artifact_read` (as `read_overlength_content`).
 pub const PAGE_BYTES: usize = crate::documents::PAGE_BYTES;
 const LIST_DEFAULT: usize = 20;
@@ -40,10 +42,11 @@ pub fn definitions(runtime: ToolRuntime) -> Vec<Value> {
     };
     vec![
         json!({"name": ARTIFACT_PUBLISH,
-            "description": format!("Publish a file the owner will open or keep: a report, figure, page, or file to download. An artifact is a durable, versioned deliverable. For status updates, short answers, test summaries and logs, reply in chat or give the existing file path; those do not need a separate artifact. Cite the returned markdown link in {reply}. After changing a deliverable, publish it under the same name to add a version (unchanged content adds nothing). The file must be inside your working directory, your project's workspace or a writable root. In a project the artifact belongs to the project; otherwise to you. show defaults to false. Use show: true only when the owner should view the deliverable now; a self-contained HTML, SVG, PNG or Markdown file opens beside the conversation, and republishing updates that view. Real servers, multi-file sites and pages needing a backend use service_register."),
+            "description": format!("Publish a file the owner will open or keep: a report, figure, page, or file to download. An artifact is a durable, versioned deliverable. For status updates, short answers, test summaries and logs, reply in chat or give the existing file path; those do not need a separate artifact. Cite the returned markdown link in {reply}. After changing a deliverable, publish it under the same name to add a version (unchanged content adds nothing). Relative paths start at your working directory, or your project's workspace if no working directory is set. Files must be in your working directory, your own registered project, personal assistant or private scratch workspace, or a writable root. Inside the Cutex home, only your verified workspace is available. Credential files and Git internals are refused. In a project the artifact belongs to the project; otherwise to you. show defaults to false. Use show: true only when the owner should view the deliverable now; a self-contained HTML, SVG, PNG or Markdown file opens beside the conversation, and republishing updates that view. Real servers, multi-file sites and pages needing a backend use service_register."),
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "The file: absolute, or relative to your working directory."},
                 "name": {"type": "string", "maxLength": super::MAX_NAME_CHARS, "description": "Artifact name (default: the path relative to the project workspace, else your working directory). The same name publishes a new version of the same artifact."},
+                "notifyReaders": {"type":"boolean","description":"True queues quiet notes for recent readers of this new version. False skips notes. Omit to get a hint if recent readers exist."},
                 "kind": {"type": "string", "enum": super::KINDS, "description": "Default: from the file type."},
                 "note": {"type": "string", "maxLength": super::MAX_NOTE_CHARS, "description": "What this version is or what changed."},
                 "audience": {"type":"string","enum":["owner","team"],"description":"Mark owner when the owner must read the result or decide something. Use team for reviews and evidence between members (default for new artifacts)."},
@@ -65,6 +68,19 @@ pub fn definitions(runtime: ToolRuntime) -> Vec<Value> {
                 "ref": {"type": "string", "minLength": 1, "maxLength": 200, "description": "af-<32 hex>@<version>, af-…@latest or cutex:artifact/<ref>."},
                 "cursor": {"type": "integer", "minimum": 0, "description": "Byte offset. Omit it for the first page; to continue, pass next_cursor from the previous result (null means you have reached the end)."}
             }, "required": ["ref"], "additionalProperties": false}}),
+        json!({"name": ARTIFACT_NOTIFY_READERS,
+            "description": "Queue quiet notes for recent readers and open delegation handlers for one version of an artifact you published or whose project you direct.",
+            "inputSchema": {"type":"object","properties":{
+                "ref":{"type":"string","description":"Pinned af-…@<version>"},
+                "note":{"type":"string","description":"Optional note. Requests above 2000 characters after trimming return noteLimit."},
+                "statusOnly":{"type":"boolean","description":"Read the saved request status and note without queueing a notification."}
+            },"required":["ref"],"additionalProperties":false}}),
+        json!({"name": ARTIFACT_READERS,
+            "description": "List recent readers of a project artifact as its current Director.",
+            "inputSchema":{"type":"object","properties":{
+                "artifactId":{"type":"string"},
+                "cursor":{"type":"integer","minimum":1}
+            },"required":["artifactId"],"additionalProperties":false}}),
     ]
 }
 
@@ -132,7 +148,9 @@ pub fn handle(host: &dyn ArtifactHost, caller: &Caller, tool: &str, args: Value,
     match tool {
         ARTIFACT_PUBLISH => publish(host, caller, args, action_id, now),
         ARTIFACT_LIST => list(host, caller, args),
-        ARTIFACT_READ => read(host, caller, args),
+        ARTIFACT_READ => read(host, caller, args, now),
+        ARTIFACT_NOTIFY_READERS => notify_readers(host, caller, args, now),
+        ARTIFACT_READERS => readers(host, caller, args, now),
         other => failure("unknown_tool", format!("{other} is not an artifact tool")),
     }
 }
@@ -188,6 +206,8 @@ fn publish(host: &dyn ArtifactHost, caller: &Caller, args: Value, action_id: &st
         note: Option<String>,
         #[serde(default)]
         show: bool,
+        #[serde(rename = "notifyReaders")]
+        notify_readers: Option<bool>,
     }
     let mut action_id = action_id.to_string();
     let result = (|| -> Result<Value, Value> {
@@ -196,22 +216,31 @@ fn publish(host: &dyn ArtifactHost, caller: &Caller, args: Value, action_id: &st
         let project_root = caller.project.as_deref().and_then(|project| host.project_root(project));
         let mut roots: Vec<std::path::PathBuf> = Vec::new();
         roots.extend(paths.cwd.clone());
-        roots.extend(project_root.clone());
         roots.extend(paths.writable_roots.iter().cloned());
         let mut name_bases = Vec::new();
         name_bases.extend(project_root.clone());
         name_bases.extend(paths.cwd.clone());
-        let pa_workspace = super::paths::PrivateWorkspace::for_session(&caller.session);
-        if let Some(workspace) = &pa_workspace {
+        let mut private_workspaces: Vec<_> = super::paths::PrivateWorkspace::for_session(&caller.session).into_iter().collect();
+        if let Some(cwd) = paths.cwd.as_deref() {
+            private_workspaces.extend(super::paths::PrivateWorkspace::for_scratch(&caller.session, cwd));
+        }
+        if let Some((project, root)) = caller.project.as_deref().zip(project_root.as_deref()) {
+            if host.session_project(&caller.session).as_deref() == Some(project) {
+                private_workspaces.push(super::paths::PrivateWorkspace::for_project(&caller.session, project, root));
+            }
+        }
+        for workspace in &private_workspaces {
             roots.push(workspace.root().to_path_buf());
             name_bases.push(workspace.root().to_path_buf());
         }
+        let base = paths.cwd.or(project_root);
         let request = PublishRequest {
+            notify_readers: args.notify_readers == Some(true),
             scope: caller.scope(),
             path: args.path.clone(),
-            base: paths.cwd.clone(),
-            roots: roots.clone(),
-            pa_workspace: pa_workspace.clone(),
+            base,
+            roots,
+            private_workspaces,
             name_bases,
             name: args.name.clone(),
             kind: args.kind.clone(),
@@ -220,7 +249,7 @@ fn publish(host: &dyn ArtifactHost, caller: &Caller, args: Value, action_id: &st
             note: args.note.clone(),
             producer: caller.producer(),
         };
-        let resolved = super::paths::resolve_with_workspace(&args.path, paths.cwd.as_deref(), &roots, pa_workspace.as_ref()).map_err(|error| match error {
+        let resolved = super::paths::resolve_with_workspaces(&request.path, request.base.as_deref(), &request.roots, &request.private_workspaces).map_err(|error| match error {
             super::paths::PathError::Invalid(detail) => refusal("invalid_arguments", detail),
             super::paths::PathError::Forbidden(detail) => refusal("artifact_path_forbidden", detail),
             super::paths::PathError::Busy(detail) => refusal("persistence_unavailable", detail),
@@ -300,6 +329,15 @@ fn publish(host: &dyn ArtifactHost, caller: &Caller, args: Value, action_id: &st
             "shown": shown,
             "detail": detail,
         });
+        if args.notify_readers.is_none() && outcome.new_version && outcome.version.version > 1 {
+            if let Ok(count) = super::version_notices::reader_count(&store, &outcome.artifact, &caller.session, outcome.version.version, now) {
+                if count > 0 {
+                    result["artifactPublishNotice"] = json!(format!(
+                        "{count} agents read an older version; you didn't set notifyReaders. If this change matters to them, call artifact_notify_readers({}); otherwise do nothing.",
+                        outcome.version.reference));
+                }
+            }
+        }
         if args.show && !shown {
             result["reason"] = json!("rate_limited");
         }
@@ -392,7 +430,7 @@ fn list(host: &dyn ArtifactHost, caller: &Caller, args: Value) -> Value {
     }
 }
 
-fn read(host: &dyn ArtifactHost, caller: &Caller, args: Value) -> Value {
+fn read(host: &dyn ArtifactHost, caller: &Caller, args: Value, now: DateTime<Utc>) -> Value {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {
@@ -463,22 +501,33 @@ fn read(host: &dyn ArtifactHost, caller: &Caller, args: Value) -> Value {
         json!({"ok":true,"artifact_id":artifact_id,"name":artifact.name,"version":version.version,
             "media_type":version.media_type,"bytes":version.bytes,"cursor":null,"next_cursor":null,"text":null})
     };
-    let located = super::read::locate(&store, &version);
+    if ordinary_access {
+        if let Some(notice) = super::version_notices::read_notice(&artifact.artifact_id, version.version, artifact.latest_version) {
+            value["versionNotice"] = json!(notice);
+        }
+    }
+    let finish = |value: Value| {
+        if value["ok"] == true {
+            super::version_notices::record_read(&store, &artifact.artifact_id, version.version, &caller.session, now);
+        }
+        value
+    };
+    let located = super::read::locate(&store, &version, &artifact.scope);
     let Some(path) = located.path else {
         value["detail"] = json!(if located.external_changed == Some(true) {
             "The content is not stored in cutex (a large file registered by path) and the file changed or is gone since this version."
         } else {
             "The content of this version is unavailable."
         });
-        return value;
+        return finish(value);
     };
     if !super::paths::is_text_media(&version.media_type) {
         value["binary"] = json!(true);
         value["detail"] = json!("Binary artifact: metadata only. The owner can open it in the desktop.");
-        return value;
+        return finish(value);
     }
     let cursor = args.cursor.unwrap_or(0);
-    let (bytes, total) = match super::read::window_for_version(&path, cursor, PAGE_BYTES, &version) {
+    let (bytes, total) = match super::read::window_for_version(&path, cursor, PAGE_BYTES, &version, &artifact.scope) {
         Ok(window) => window,
         Err(error) => return failure("persistence_unavailable", crate::asks::truncate_chars(&error.to_string(), 300)),
     };
@@ -486,13 +535,75 @@ fn read(host: &dyn ArtifactHost, caller: &Caller, args: Value) -> Value {
     let Some(text) = super::read::text_of(&bytes, more) else {
         value["binary"] = json!(true);
         value["detail"] = json!("Not UTF-8 text: metadata only.");
-        return value;
+        return finish(value);
     };
     let end = cursor + text.len() as u64;
     value["cursor"] = json!(cursor.min(total));
     value["next_cursor"] = if end < total { json!(end) } else { Value::Null };
     value["text"] = json!(text);
-    value
+    finish(value)
+}
+
+fn directs(caller: &Caller, scope: &Scope) -> bool {
+    scope.kind == "project" && crate::asks::directory::Directory::director_snapshot_shared().ok().is_some_and(|snapshot| {
+        crate::asks::directory::Directory::director_projects(&snapshot, &caller.session).contains(&scope.id)
+    })
+}
+
+fn notify_readers(host: &dyn ArtifactHost, caller: &Caller, args: Value, now: DateTime<Utc>) -> Value {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        #[serde(rename = "ref")]
+        reference: String,
+        note: Option<String>,
+        #[serde(default, rename = "statusOnly")]
+        status_only: bool,
+    }
+    let args: Args = match arguments(args) {
+        Ok(args) => args,
+        Err(error) => return failure("invalid_arguments", error),
+    };
+    let Some((id, super::Which::Version(version))) = super::parse_ref(&args.reference) else {
+        return failure("invalid_arguments", "ref: use a pinned artifact version");
+    };
+    let update = || -> anyhow::Result<Value> {
+        let store = host.store()?;
+        let hidden = || failure("artifact_not_found", "no such artifact you may manage");
+        let Some((artifact, published)) = store.version(&id, super::Which::Version(version))? else {
+            return Ok(hidden());
+        };
+        let producer = caller.may_read(&artifact.scope) && published.producer.kind == "agent"
+            && published.producer.session_id.as_deref() == Some(&caller.session);
+        if !producer && !directs(caller, &artifact.scope) {
+            return Ok(hidden());
+        }
+        if args.status_only {
+            Ok(if args.note.is_some() { failure("invalid_arguments", "omit note when requesting notification status") }
+                else { super::version_notices::notification_status(&store, &id, version)? })
+        } else {
+            super::version_notices::request_notification(&store, &id, version, args.note.as_deref(), now)
+        }
+    };
+    update().unwrap_or_else(|error| failure("persistence_unavailable", crate::asks::truncate_chars(&error.to_string(), 300)))
+}
+
+fn readers(host: &dyn ArtifactHost, caller: &Caller, args: Value, now: DateTime<Utc>) -> Value {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Args { artifact_id: String, cursor: Option<i64> }
+    let args: Args = match arguments(args) {
+        Ok(args) => args,
+        Err(error) => return failure("invalid_arguments", error),
+    };
+    let load = || -> anyhow::Result<Value> {
+        let store = host.store()?;
+        let Some(artifact) = store.get(&args.artifact_id)?.filter(|artifact| directs(caller, &artifact.scope)) else {
+            return Ok(failure("artifact_not_found", "no such artifact you direct"));
+        };
+        super::version_notices::reader_page(&store, &artifact, args.cursor, 50, now, true)
+    };
+    load().unwrap_or_else(|error| failure("persistence_unavailable", crate::asks::truncate_chars(&error.to_string(), 300)))
 }
 
 #[cfg(test)]
@@ -514,10 +625,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn historical_read_and_explicit_notice_keep_the_requested_version() {
+        let host = TestHost::new("version-notice");
+        let workspace = host.workspace("work");
+        let producer = caller("cutex.producer", Some("project-a"));
+        let reader = caller("cutex.reader", Some("project-a"));
+        let outsider = caller("cutex.outside", Some("project-b"));
+        host.set_session(&producer.session, &workspace);
+        let path = workspace.join("plan.md");
+        let now = Utc::now();
+        let publish = |body: &str, action: &str, notify: Option<bool>| {
+            std::fs::write(&path, body).unwrap();
+            let mut args = json!({"path":"plan.md","kind":"plan"});
+            if let Some(notify) = notify { args["notifyReaders"] = json!(notify); }
+            handle(&host, &producer, ARTIFACT_PUBLISH, args, action, now)
+        };
+        let first = publish("old", "pub1", None);
+        assert_eq!(first["ok"], true, "{first}");
+        let second = publish("new", "pub2", None);
+        assert_eq!(second["ok"], true, "{second}");
+        assert!(second.get("artifactPublishNotice").is_none());
+        let id = first["artifact_id"].as_str().unwrap();
+        let v1 = super::super::version_ref(id, 1);
+        let v2 = super::super::version_ref(id, 2);
+        let read = |caller: &Caller, reference: &str| handle(&host, caller, ARTIFACT_READ, json!({"ref":reference}), "read", now);
+        assert_eq!(read(&outsider, &v1)["ok"], false);
+        let older = read(&reader, &v1);
+        assert_eq!(older["text"], "old");
+        assert_eq!(older["versionNotice"], format!("Note: this is v1; latest is v2 ({id}@latest)."));
+        assert!(read(&reader, &v2).get("versionNotice").is_none());
+        let store = host.store().unwrap();
+        let entries = super::super::version_notices::readers(&store, id, None, 2, now).unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.version).collect::<Vec<_>>(), [2,1]);
+        assert!(entries.iter().all(|entry| entry.reader_session_id == reader.session));
+        let notify = |caller: &Caller, note: &str| handle(&host, caller, ARTIFACT_NOTIFY_READERS, json!({"ref":v2,"note":note}), "notify", now);
+        assert_eq!(notify(&outsider, "private")["ok"], false);
+        assert_eq!(notify(&reader, "not the producer")["ok"], false);
+        assert_eq!(notify(&producer, "change")["enqueued"], true);
+        let addendum = notify(&producer, "updated explanation");
+        assert_eq!(addendum["enqueued"], false);
+        assert_eq!(addendum["reason"], "noteMerged");
+        assert_eq!(notify(&producer, "updated explanation")["reason"], "alreadyQueued");
+        let third = publish("third", "pub3", Some(true));
+        let explicit = handle(&host, &producer, ARTIFACT_NOTIFY_READERS, json!({"ref":third["ref"]}), "notify3", now);
+        assert_eq!(explicit["enqueued"], false);
+        assert_eq!(explicit["pending"], true);
+        assert_eq!(explicit["reason"], "alreadyQueued");
+    }
+
+    #[test]
     fn definitions_are_closed_and_runtime_worded() {
         for runtime in [ToolRuntime::Codex, ToolRuntime::Claude] {
             let tools = definitions(runtime);
-            assert_eq!(tools.len(), 3);
+            assert_eq!(tools.len(), TOOLS.len());
             for tool in &tools {
                 assert_eq!(tool["inputSchema"]["additionalProperties"], false);
                 let properties = tool["inputSchema"]["properties"].as_object().unwrap();
@@ -531,6 +691,176 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn registered_managed_project_workspace_allows_only_its_own_deliverables() {
+        let home = crate::profiles::lifecycle::tests::TestHome::new();
+        std::fs::write(home.root().join(crate::config::paths::PRIVATE_HOME_MARKER), b"").unwrap();
+        let cutex = super::super::paths::canonical(&crate::config::paths::config_dir().unwrap())
+            .unwrap_or_else(|| crate::config::paths::config_dir().unwrap());
+        let managed = cutex.join("project-workspaces");
+        let workspace = managed.join("team-files");
+        let foreign = managed.join("other-team");
+        let reports = workspace.join("reports");
+        let sessions = cutex.join("runtime").join("sessions");
+        let tokens = cutex.join("runtime").join("management-clients");
+        for dir in [&reports, &foreign, &sessions, &tokens] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(cutex.join("config.json"), "{}").unwrap();
+        std::fs::write(sessions.join("conversation.jsonl"), "protected fixture").unwrap();
+        std::fs::write(tokens.join("tokens.json"), "protected fixture").unwrap();
+        std::fs::write(foreign.join("other.md"), "other project").unwrap();
+        std::fs::write(reports.join("result.md"), "# Result").unwrap();
+        std::fs::write(workspace.join(".env"), "credential fixture").unwrap();
+        std::fs::hard_link(cutex.join("config.json"), workspace.join("hardlink.md")).unwrap();
+
+        let host = TestHost::new("managed-project");
+        let outside = host.workspace("outside");
+        std::fs::write(outside.join("outside.md"), "external file").unwrap();
+        assert!(super::super::paths::tests::make_dir_link(&outside, &workspace.join("external-link")));
+        let canonical_sessions = super::super::paths::canonical(&sessions).unwrap();
+        assert!(super::super::paths::tests::make_dir_link(&canonical_sessions, &workspace.join("session-link")));
+        assert!(super::super::paths::tests::make_dir_link(&foreign, &managed.join("alias")));
+        host.set_project_root("mine", &workspace);
+        host.set_project_root("theirs", &foreign);
+        host.projects.borrow_mut().insert("cutex.a".into(), "mine".into());
+        host.set_session("cutex.a", &workspace);
+        host.paths.borrow_mut().get_mut("cutex.a").unwrap().writable_roots =
+            vec![cutex.clone(), foreign.clone(), outside.clone()];
+        let agent = caller("cutex.a", Some("mine"));
+        let publish = |path: &str, id: &str| handle(
+            &host, &agent, ARTIFACT_PUBLISH, json!({"path":path}), id, Utc::now(),
+        );
+        let published = publish("reports/result.md", "good");
+        assert_eq!(published["ok"], true, "{published}");
+        assert_eq!(published["scope"], json!({"kind":"project","id":"mine"}));
+        #[cfg(windows)]
+        assert_eq!(publish(r"REPORTS\result.md", "windows")["ok"], true);
+
+        for (path, id) in [
+            (cutex.join("config.json"), "config"),
+            (tokens.join("tokens.json"), "tokens"),
+            (sessions.join("conversation.jsonl"), "sessions"),
+            (foreign.join("other.md"), "foreign"),
+            (workspace.join(".env"), "credential"),
+            (workspace.join("hardlink.md"), "hardlink"),
+        ] {
+            let result = publish(path.to_str().unwrap(), id);
+            assert_eq!(result["code"], "artifact_path_forbidden", "{result}");
+        }
+        for path in [
+            "../other-team/other.md",
+            "../team-files/reports/result.md",
+            "external-link/outside.md",
+            "session-link/conversation.jsonl",
+        ] {
+            let result = publish(path, "escape");
+            assert_eq!(result["code"], "artifact_path_forbidden", "{path}: {result}");
+        }
+        host.set_project_root("mine", &managed.join("alias"));
+        let result = publish(foreign.join("other.md").to_str().unwrap(), "aliased-root");
+        assert_eq!(result["code"], "artifact_path_forbidden", "{result}");
+        host.set_project_root("mine", &workspace);
+        host.projects.borrow_mut().insert("cutex.a".into(), "theirs".into());
+        let result = publish("reports/result.md", "stale-membership");
+        assert_eq!(result["code"], "artifact_path_forbidden", "{result}");
+    }
+
+    #[test]
+    fn registered_managed_scratch_workspace_belongs_to_its_session() {
+        let home = crate::profiles::lifecycle::tests::TestHome::new();
+        std::fs::write(home.root().join(crate::config::paths::PRIVATE_HOME_MARKER), b"").unwrap();
+        let cutex = crate::config::paths::config_dir().unwrap();
+        let scratch = cutex.join("agents-scratch");
+        let mine = scratch.join("20261206-01234567");
+        let theirs = scratch.join("20261206-89abcdef");
+        let mut roster = crate::session::model::CutexSessionStore::default();
+        for (sid, cwd) in [("cutex.a", &mine), ("cutex.b", &theirs)] {
+            std::fs::create_dir_all(cwd).unwrap();
+            std::fs::write(cwd.join("result.md"), "ordinary deliverable").unwrap();
+            roster.sessions.insert(sid.into(), serde_json::from_value(json!({
+                "cutex_session_id":sid,"host_id":"fixture","cwd":cwd,
+                "created_at":Utc::now(),"updated_at":Utc::now(),
+                "sandbox_mode":"workspace-write","approval_policy":"on-request"
+            })).unwrap());
+        }
+        crate::session::store::save_cutex_session_store(&roster).unwrap();
+        let host = TestHost::new("managed-scratch");
+        host.set_session("cutex.a", &mine);
+        let agent = caller("cutex.a", None);
+        let publish = |path: &str, action: &str| handle(
+            &host, &agent, ARTIFACT_PUBLISH, json!({"path":path}), action, Utc::now(),
+        );
+        let result = publish("result.md", "mine");
+        assert_eq!(result["ok"], true, "{result}");
+        host.set_session("cutex.a", &theirs);
+        let result = publish("result.md", "theirs");
+        assert_eq!(result["code"], "artifact_path_forbidden", "{result}");
+    }
+
+    #[test]
+    fn registered_external_project_requires_the_same_publish_and_read_guards() {
+        let home = crate::profiles::lifecycle::tests::TestHome::new();
+        std::fs::write(home.root().join(crate::config::paths::PRIVATE_HOME_MARKER), b"").unwrap();
+        let cutex = crate::config::paths::config_dir().unwrap();
+        std::fs::create_dir_all(&cutex).unwrap();
+        let protected = cutex.join("fixture-token");
+        std::fs::write(&protected, "private fixture").unwrap();
+
+        let host = TestHost::new("external-project");
+        host.settings.borrow_mut().max_blob_bytes = 4;
+        let workspace = host.workspace("project");
+        let outside = host.workspace("outside");
+        let reports = workspace.join("reports");
+        std::fs::create_dir(&reports).unwrap();
+        std::fs::write(reports.join("result.md"), "project deliverable").unwrap();
+        std::fs::write(outside.join("result.md"), "outside file").unwrap();
+        std::fs::hard_link(protected, workspace.join("renamed.md")).unwrap();
+        assert!(super::super::paths::tests::make_dir_link(&outside, &workspace.join("link")));
+
+        let project = crate::agent_management::ProjectId::new("external").unwrap();
+        crate::agent_management::AgentManagementStore::open_default().unwrap()
+            .with_state(true, |mut snapshot| {
+                snapshot.project_states.insert(project.clone(), serde_json::from_value(json!({
+                    "project_id":project.as_str(),"lifecycle":"active","revision":1,
+                    "created_at":"2026-12-06T00:00:00Z","updated_at":"2026-12-06T00:00:00Z",
+                    "workspace_root":workspace,
+                })).unwrap());
+                Ok((snapshot, (), true))
+            }).unwrap();
+        host.set_project_root(project.as_str(), &workspace);
+        host.projects.borrow_mut().insert("cutex.a".into(), project.as_str().into());
+        host.set_session("cutex.a", &workspace);
+        host.paths.borrow_mut().get_mut("cutex.a").unwrap().writable_roots.push(outside.clone());
+        let agent = caller("cutex.a", Some(project.as_str()));
+        let publish = |path: &str, action: &str| handle(
+            &host, &agent, ARTIFACT_PUBLISH, json!({"path":path}), action, Utc::now(),
+        );
+        let published = publish("reports/result.md", "good");
+        assert_eq!(published["ok"], true, "{published}");
+        for path in ["renamed.md", "link/result.md", "../outside/result.md"] {
+            let result = publish(path, path);
+            assert_eq!(result["code"], "artifact_path_forbidden", "{path}: {result}");
+        }
+
+        use super::super::{read, Which};
+        let store = host.store().unwrap();
+        let (artifact, version) = store.version(published["artifact_id"].as_str().unwrap(), Which::Latest)
+            .unwrap().unwrap();
+        assert_eq!(version.storage, "external");
+        let located = read::locate(&store, &version, &artifact.scope).path.unwrap();
+        let read = || read::window_for_version(&located, 0, 100, &version, &artifact.scope);
+        assert_eq!(read().unwrap().0, b"project deliverable");
+        std::fs::rename(&reports, workspace.join("kept")).unwrap();
+        assert!(super::super::paths::tests::make_dir_link(&outside, &reports));
+        assert!(read().is_err());
+        assert!(read::locate(&store, &version, &artifact.scope).path.is_none());
+        std::fs::rename(&workspace, host.dir.join("original-project")).unwrap();
+        assert!(super::super::paths::tests::make_dir_link(&outside, &workspace));
+        let result = publish("result.md", "replaced-root");
+        assert_eq!(result["code"], "artifact_path_forbidden", "{result}");
+    }
+
+    #[test]
     fn publish_list_read_with_provenance_and_scopes() {
         let host = TestHost::new("tools");
         let workspace = host.workspace("ws");
@@ -541,6 +871,7 @@ pub(crate) mod tests {
         host.set_session("cutex.a", &workspace.join("reports"));
         host.set_session("cutex.b", &elsewhere);
         host.set_project_root("proj-a", &workspace);
+        host.projects.borrow_mut().insert("cutex.a".into(), "proj-a".into());
         let a = caller("cutex.a", Some("proj-a"));
         let now = Utc::now();
         let published = handle(&host, &a, ARTIFACT_PUBLISH, json!({"path": "r.md", "note": "first"}), "auto-1", now);

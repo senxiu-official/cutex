@@ -41,14 +41,17 @@ impl DshDeployment {
         Ok(())
     }
     pub fn install(&self) -> anyhow::Result<()> {
-        let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
+        let _runtime_reference = crate::runtime::reference_guard::reserve_acp_lifecycle()?;
         self.validate()?;
         crate::config::atomic::write_private_pretty_json_atomic(&deployment_path()?, self, "DSH deployment")
     }
     pub fn selected() -> anyhow::Result<Self> {
-        let value: Self = serde_json::from_slice(&std::fs::read(deployment_path()?).context("DSH runtime is not installed; install the dsh-runtime component")?)?;
+        let value = Self::read()?;
         value.validate()?;
         Ok(value)
+    }
+    pub(crate) fn read() -> anyhow::Result<Self> {
+        Ok(serde_json::from_slice(&std::fs::read(deployment_path()?).context("DSH runtime is not installed; install the dsh-runtime component")?)?)
     }
 }
 
@@ -107,10 +110,17 @@ pub struct DshCreateOverrides {
 }
 
 pub fn create_profile_variant_with(name: &str, cwd: &Path, profile: Option<String>, variant: Option<&str>, managed: bool, created_by: Option<crate::session::model::SessionCreatedBy>, overrides: DshCreateOverrides) -> anyhow::Result<CutexSessionRecord> {
-    let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
+    create_profile_variant_before_commit(name, cwd, profile, variant, managed, created_by, overrides, || Ok(()))
+}
+
+pub fn create_profile_variant_before_commit(name: &str, cwd: &Path, profile: Option<String>, variant: Option<&str>, managed: bool, created_by: Option<crate::session::model::SessionCreatedBy>, overrides: DshCreateOverrides, before_commit: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<CutexSessionRecord> {
+    let _runtime_reference = crate::runtime::reference_guard::reserve_acp_lifecycle()?;
     ensure!(!name.trim().is_empty() && name.trim() == name && name.chars().count() <= 128 && !name.chars().any(char::is_control), "valid DSH agent name required");
     ensure!(cwd.is_absolute() && cwd.is_dir(), "absolute DSH working directory required");
-    let deployment = DshDeployment::selected()?;
+    let deployment = crate::agent_management::verify_claim_outside_host_fence(
+        "probe selected DSH deployment", DshDeployment::read,
+        DshDeployment::selected,
+    )?;
     let (profile, options, plan) = match profile {
         Some(profile) => {
             let store = crate::profiles::settings_api::load_store()?;
@@ -123,7 +133,6 @@ pub fn create_profile_variant_with(name: &str, cwd: &Path, profile: Option<Strin
     };
     let mut options = options;
     if let Some(model) = overrides.model.as_deref().map(str::trim).filter(|model| !model.is_empty()) {
-        crate::profiles::dsh::validate_catalog_model(model)?;
         options.model = model.to_string();
     }
     if let Some(effort) = &overrides.reasoning_effort {
@@ -165,7 +174,9 @@ pub fn create_profile_variant_with(name: &str, cwd: &Path, profile: Option<Strin
         install_root: deployment.install_root, deployment_version: deployment.version,
         model: options.model, reasoning_effort: options.reasoning_effort, api_key_env: options.api_key_env, spike: false,
     });
-    crate::session::store::with_locked_session_rows(&crate::session::store::cutex_sessions_path()?, |rows| {
+    let path = crate::session::store::cutex_sessions_path()?;
+    before_commit()?;
+    crate::session::store::with_locked_session_rows(&path, |rows| {
         ensure!(!managed || !rows.sessions().any(|(_, other)| !other.is_retired() && other.formal_agent_name == record.formal_agent_name), "agent name already exists");
         rows.insert_session(id, record.clone()); rows.commit().map(drop)
     })?;
@@ -272,6 +283,9 @@ pub(super) fn write_patch(record: &CutexSessionRecord) -> anyhow::Result<Vec<Pat
     let live_model = record.model_defaults.as_deref().map(str::trim).filter(|model| !model.is_empty()).unwrap_or(&session.model);
     let model = serde_json::to_string(live_model)?;
     let (sandbox, approval) = permission_knobs(record);
+    // New adapters answer the ACP asks under the configured sandbox. Keep the
+    // native approval plugin as the authority for older pinned adapters.
+    let approval = if super::supports_tool_permissions(record) { "ask" } else { approval };
     let mut text = format!("- id: acp\n  config:\n    provider: deepseek-official\n    model: {model}\n- id: session-persistence-jsonl\n  config:\n    root: !!js process.env.DSH_SESSION_LOG_ROOT\n    compression: none\n- id: sandbox-policy\n  config:\n    mode: {sandbox}\n    workspaceRoot: {cwd}\n- id: approval\n  config:\n    policy: {approval}\n- id: session-log-deepseek\n  config:\n    enabled: false\n");
     text.push_str(&shell_patch);
     // Fresh sessions pin the agent's knobs through the presets service (a

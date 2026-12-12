@@ -175,7 +175,7 @@ pub fn handle_from_asks(ctx: &crate::asks::tools::ToolContext<'_>, tool: &str, a
         .flatten()
         .and_then(|state| state.presence.get(ctx.caller).and_then(|presence| presence.turn_id.clone()));
     let audience = crate::config::owner_notify::current().tool_audience;
-    let allowed = crate::agent_bus::tool_policy::owner_notify_allowed(ctx.caller, &audience);
+    let allowed = crate::agent_bus::tool_policy::owner_pins_allowed(ctx.caller, &audience);
     let caller = AgentCaller { agent_id: ctx.caller.to_string(), agent_name, turn_id };
     match OwnerPinsStore::open_default() {
         Ok(store) => handle_with(&store, &caller, allowed, tool, args, action_id, ctx.now),

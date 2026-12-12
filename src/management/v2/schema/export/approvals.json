@@ -29,6 +29,18 @@
         "matchedRuleId": { "type": "string" },
         "autoDecision": { "type": "boolean" },
         "ruleRevision": { "type": "integer", "minimum": 1 }
+      },
+      "if": { "properties": { "kind": { "const": "workflow_run" } } },
+      "then": {
+        "properties": {
+          "details": {
+            "type": "object",
+            "properties": {
+              "reason": { "type": "string", "minLength": 1, "maxLength": 300 },
+              "initiated": { "enum": ["owner_request", "agent_proposal"] }
+            }
+          }
+        }
       }
     },
     "approvalDecider": {

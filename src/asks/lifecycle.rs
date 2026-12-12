@@ -132,7 +132,7 @@ pub fn mark_reverted_default(session: &str, turn_ids: &[String]) {
     };
     if let Ok(Some(_)) = store.peek() {
         if let Err(error) = mark_reverted_in_store(&store,session,turn_ids,Utc::now()) {
-            eprintln!("asks: could not flag reverted asks of {session}: {error:#}");
+            eprintln!("delegation: could not flag reverted asks of {session}: {error:#}");
         }
     }
 }
@@ -222,7 +222,7 @@ pub fn settle_retired_target_default(session: &str) {
                 crate::management::v2::asks::publish_pending_notices(&store);
             }
         }
-        Err(error) => eprintln!("asks: could not settle the delegations of retired {session}: {error:#}"),
+        Err(error) => eprintln!("delegation: could not settle the delegations of retired {session}: {error:#}"),
     }
 }
 

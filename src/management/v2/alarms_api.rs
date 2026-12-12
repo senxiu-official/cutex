@@ -6,7 +6,7 @@
 //!   that agent set or that will wake it (each row then carries `relation`:
 //!   `outgoing` | `incoming` | `self`). `state=pending` (default) = only
 //!   `scheduled` alarms; `all` adds `queued` (handed to the Agent Bus) and
-//!   `cancelled` ones. Order: scheduled by `at` ascending, then the rest by
+//!   terminal ones. Order: scheduled by `at` ascending, then the rest by
 //!   `at` descending; `limit` 1..1000 (default 200) after ordering. `nextAt`
 //!   = the earliest scheduled `at` of the filtered set (before `limit`).
 //! - `GET /v2/alarms/{id}` → `{alarm}` with the full `message`.
@@ -14,6 +14,10 @@
 //!   alarm; cancelling a cancelled one returns it again); 404
 //!   `alarm_not_found`, 409 `alarm_already_queued` (the message was already
 //!   handed to the Agent Bus and cannot be retracted).
+//! - `POST /v2/alarms/retire-lost` with `{dryRun?, before?}` previews by
+//!   default. The owner or the current project Director can retire queued
+//!   alarms at least an hour overdue with no durable Bus record. An optional
+//!   RFC 3339 `before` further narrows the cutoff. Retired rows retain history.
 //!
 //! `{id}` is the alarm's unique message id (`alarm-<uuid>`); `alarmId` is the
 //! creator's own name for it and only unique per creator.
@@ -24,9 +28,10 @@
 //! the only source of `cutex/alarms/changed` `{reason, id, alarm,
 //! ownerCutexSessionId, targetCutexSessionId, hostId}` on the host event
 //! stream (`cutexSessionId` = [`super::services::HOST_EVENT_SESSION_ID`]).
-//! `reason`: `created` | `queued` | `cancelled` | `retrying` (a failed send
+//! `reason`: `created` | `queued` | `cancelled` | `retired_lost` | `retrying` (a failed send
 //! attempt, still scheduled) | `scheduled` | `removed` (`alarm` null).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::path::Path;
@@ -39,6 +44,7 @@ use crate::agent_bus::alarms::{self, Alarm, OwnerCancelError};
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 
 pub const PATH: &str = "/v2/alarms";
+pub const RETIRE_LOST_PATH: &str = "/v2/alarms/retire-lost";
 pub const ALARMS_CHANGED_EVENT: &str = "cutex/alarms/changed";
 const PREVIEW_CHARS: usize = 200;
 const DEFAULT_LIMIT: usize = 200;
@@ -50,7 +56,7 @@ const FULL_READ_INTERVAL: Duration = Duration::from_secs(60);
 pub const EXPORTED_SCHEMA: super::schema_export::ExportedSchema = super::schema_export::ExportedSchema {
     name: "alarms",
     title: "Agent alarms",
-    routes: &["GET /v2/alarms", "GET /v2/alarms/{id}", "DELETE /v2/alarms/{id}", "host event cutex/alarms/changed"],
+    routes: &["GET /v2/alarms", "GET /v2/alarms/{id}", "DELETE /v2/alarms/{id}", "POST /v2/alarms/retire-lost", "host event cutex/alarms/changed"],
     text: include_str!("schema/export/alarms.json"),
 };
 
@@ -118,6 +124,9 @@ pub fn alarm_view(alarm: &Alarm, names: &BTreeMap<String, String>, session: Opti
         "messageChars": chars,
         "messageTruncated": chars > PREVIEW_CHARS,
     });
+    if let Some(retirement) = &alarm.retirement {
+        view["retirement"] = json!(retirement);
+    }
     if let Some(role)=crate::agent_bus::alarms::director_alarm_route(alarm){
         view["targetRef"]=json!({"kind":"projectDirector","projectId":role.project_id});
         if let Some(target)=role.target.or_else(||crate::director_address::authority_for_project(&role.project_id).ok().map(|(_,target,_)|target)){
@@ -195,12 +204,46 @@ pub fn list_resource(mut rows: Vec<Alarm>, query: &ListQuery, names: &BTreeMap<S
 fn error(stream: &mut TcpStream, status: u16, code: &str, message: &str, retryable: bool) -> anyhow::Result<()> {
     let reason = match status {
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         _ => "Service Unavailable",
     };
     super::server::write_v2_error(stream, status, reason, code, message, retryable, json!({}))
+}
+
+pub fn handle_retire_lost(stream: &mut TcpStream, request: &SimpleHttpRequest, owner: bool) -> anyhow::Result<()> {
+    use alarms::retire::{self, Actor, Busy, Forbidden};
+    if request.method != "POST" {
+        return error(stream, 405, "method_not_allowed", "POST required", false);
+    }
+    let actor = if owner {
+        Actor::Owner
+    } else {
+        match retire::director_actor(&request.headers) {
+            Ok(actor) => actor,
+            Err(_) => return error(stream, 403, "alarm_retirement_forbidden", &Forbidden.to_string(), false),
+        }
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Request {
+        #[serde(default = "default_dry_run")]
+        dry_run: bool,
+        before: Option<chrono::DateTime<chrono::Utc>>,
+    }
+    fn default_dry_run() -> bool { true }
+    let args: Request = match serde_json::from_slice(&request.body) {
+        Ok(args) => args,
+        Err(e) => return error(stream, 400, "invalid_request", &e.to_string(), false),
+    };
+    match retire::run(actor, args.dry_run, args.before) {
+        Ok(result) => write_json_response(stream, 200, "OK", &result),
+        Err(e) if e.is::<Forbidden>() => error(stream, 403, "alarm_retirement_forbidden", &e.to_string(), false),
+        Err(e) if e.is::<Busy>() => error(stream, 409, "alarm_retirement_busy", &e.to_string(), true),
+        Err(e) => error(stream, 503, "alarm_store_unavailable", &format!("{e:#}"), true),
+    }
 }
 
 /// Socket entry point; the caller has already verified the root credential.
@@ -242,6 +285,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                 write_json_response(stream, 200, "OK", &json!({ "alarm": alarm_view(&alarm, &session_names(), None) }))
             }
             Err(OwnerCancelError::NotFound) => error(stream, 404, "alarm_not_found", "no alarm with this id", false),
+            Err(OwnerCancelError::Retired) => error(stream, 409, "alarm_already_retired", "the alarm has been retired", false),
             Err(OwnerCancelError::AlreadyQueued(_)) => error(
                 stream,
                 409,
@@ -286,6 +330,7 @@ pub struct Change {
 fn state_reason(state: &str) -> &'static str {
     match state {
         "queued" => "queued",
+        "retired_lost" => "retired_lost",
         "cancelled" => "cancelled",
         "pausedPersonalAssistant" => "paused",
         _ => "scheduled",
@@ -409,7 +454,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                     failing = true;
                 }
             }
-            std::thread::sleep(WATCH_INTERVAL);
+            checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
         }
     })?;
     Ok(())
@@ -438,6 +483,7 @@ mod tests {
             last_error: None,
             last_attempt: None,
             system_notice_data: None,
+            retirement: None,
         }
     }
 

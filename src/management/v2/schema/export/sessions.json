@@ -81,6 +81,18 @@
         "activeTurnObservedAt": { "type": ["string", "null"] },
         "threadStatus": {},
         "threadSettings": { "type": ["object", "null"] },
+        "effectiveModel": { "type": ["string", "null"], "description": "Model ID observed from the currently connected runtime and thread. Null until observed." },
+        "modelCatalog": {
+          "type": ["object", "null"],
+          "description": "Configured catalog file for the profile that launched the connected runtime. Null when launch evidence is unavailable.",
+          "required": ["profileId", "launchedSha256", "currentSha256", "restartRequired"],
+          "properties": {
+            "profileId": { "type": "string" },
+            "launchedSha256": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$", "description": "SHA-256 of the effective model's row in the verified launch catalog." },
+            "currentSha256": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$", "description": "SHA-256 of the effective model's row in the launching profile's current catalog." },
+            "restartRequired": { "type": ["boolean", "null"], "description": "Whether the effective model's row was added, removed or changed. Null when the effective model or either catalog is unknown, or the row is absent from both catalogs." }
+          }
+        },
         "requiresVisibleTerminal": { "type": "boolean" },
         "tuiAttached": { "type": "boolean" },
         "lastEventAt": { "type": ["string", "null"] },
@@ -220,12 +232,14 @@
         "hostId": { "type": "string" },
         "displayName": { "type": "string" },
         "formalAgentName": { "type": ["string", "null"] },
+        "nameIsProfile": { "type": "boolean", "description": "A stored formal name also belongs to a current profile." },
         "displayNameOverride": { "type": ["string", "null"] },
         "note": { "type": ["string", "null"] },
         "badge": {"anyOf": [{"$ref": "#/$defs/badge"}, {"type": "null"}]},
         "avatar": { "anyOf": [{ "$ref": "#/$defs/avatar" }, { "type": "null" }] },
         "avatarFallback": { "anyOf": [{ "$ref": "#/$defs/avatar" }, { "type": "null" }] },
         "memoryInjection": { "type": "boolean", "default": true },
+        "autoOnlineOnBoot": { "type": "boolean" },
         "avatarMode": { "enum": ["fixed", "inherit", null] },
         "createdBy": { "$ref": "#/$defs/sessionCreatedBy" },
         "claudeAccount": {
@@ -268,6 +282,7 @@
         },
         "runtime": { "$ref": "#/$defs/runtime" },
         "runtimeDefaults": { "type": ["object", "null"] },
+        "acpApproval": { "type": "object" },
         "activity": { "type": ["object", "null"] },
         "focus": {},
         "management": {},

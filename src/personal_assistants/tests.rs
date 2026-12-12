@@ -184,6 +184,14 @@ fn empty_registry_creation_replay_conflict_overlap_and_per_assistant_grants() {
         .unwrap();
     assert_eq!(changed.grants, grants);
     assert_eq!(store.get(&other.id).unwrap().grants, Grants::default());
+    let db = store.connection().unwrap();
+    let payload: String = db.query_row(
+        "SELECT fact FROM operation_notice_facts WHERE json_extract(fact,'$.subject')=?
+         AND json_extract(fact,'$.change')='assistantTierChanged'",
+        [&f.session], |row| row.get(0)).unwrap();
+    let fact: crate::agent_bus::operation_notices::Fact = serde_json::from_str(&payload).unwrap();
+    assert_eq!(fact.actor, crate::agent_bus::operation_notices::Actor::Owner);
+    drop(db);
     must_fail(
         store.configure(
             "owner",

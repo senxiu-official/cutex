@@ -31,12 +31,14 @@ pub const MAX_NAME_CHARS: usize = 128;
 /// Input of the app-layer fork handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionForkRequest {
+    pub request_id: String,
     /// Last turn the fork keeps (inclusive); `None`: newest completed turn.
     pub after_turn_id: Option<String>,
     /// Name of the new agent; `None`: `"<source name> (fork)"`.
     pub name: Option<String>,
     /// New profile of the same CLI kind and provider family; omitted keeps the source.
     pub profile: Option<String>,
+    pub worktree: Option<super::managed_worktrees::WorktreeOption>,
 }
 
 /// Default name of a fork; `taken` names get a numbered suffix.
@@ -66,7 +68,7 @@ pub(super) fn parse_params(params: &Value) -> Result<SessionForkRequest, UserInp
         .ok_or_else(|| invalid_user_input_error("params must be an object"))?;
     if let Some(key) = object
         .keys()
-        .find(|key| !matches!(key.as_str(), "afterTurnId" | "name" | "profile"))
+        .find(|key| !matches!(key.as_str(), "afterTurnId" | "name" | "profile" | "worktree"))
     {
         return Err(invalid_user_input_error(&format!("unknown parameter {key}")));
     }
@@ -109,10 +111,19 @@ pub(super) fn parse_params(params: &Value) -> Result<SessionForkRequest, UserInp
             ))
         }
     };
+    let worktree = serde_json::from_value::<Option<super::managed_worktrees::WorktreeOption>>(
+        object.get("worktree").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|err| invalid_user_input_error(&err.to_string()))?;
+    if let Some(options) = &worktree {
+        options.validate()?;
+    }
     Ok(SessionForkRequest {
+        request_id: String::new(),
         after_turn_id,
         name,
         profile,
+        worktree,
     })
 }
 
@@ -144,7 +155,8 @@ pub(super) fn dispatch(
             outcome_unknown: false,
         });
     }
-    let fork = parse_params(&request.params)?;
+    let mut fork = parse_params(&request.params)?;
+    fork.request_id.clone_from(&request.request_id);
     // Asks (委托) in the runtime are native obligations: refuse, naming them.
     check_source_obligations(cutex_session_id)?;
     let facts = (context.fork_session)(owner, cutex_session_id, &fork);
@@ -173,7 +185,10 @@ pub(super) fn dispatch(
             "forked session {new_id} is not readable after creation"
         ))
     })?;
-    let result = fork_result(cutex_session_id, &facts, new_session);
+    let mut result = fork_result(cutex_session_id, &facts, new_session);
+    if fork.worktree.is_some() {
+        result["worktreeWarning"] = json!(super::managed_worktrees::CHECKOUT_WARNING);
+    }
     append_cutex_event(
         event_repository,
         cutex_session_id,
@@ -286,6 +301,8 @@ mod tests {
         assert_eq!(
             parse_params(&json!({})).unwrap(),
             SessionForkRequest {
+                request_id: String::new(),
+                worktree: None,
                 after_turn_id: None,
                 name: None,
                 profile: None
@@ -294,6 +311,8 @@ mod tests {
         assert_eq!(
             parse_params(&json!({ "afterTurnId": " turn-2 ", "name": " Side quest " })).unwrap(),
             SessionForkRequest {
+                request_id: String::new(),
+                worktree: None,
                 after_turn_id: Some("turn-2".into()),
                 profile: None,
                 name: Some("Side quest".into())
@@ -302,6 +321,8 @@ mod tests {
         assert_eq!(
             parse_params(&json!({ "afterTurnId": null, "name": null })).unwrap(),
             SessionForkRequest {
+                request_id: String::new(),
+                worktree: None,
                 after_turn_id: None,
                 name: None,
                 profile: None

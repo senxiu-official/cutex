@@ -248,6 +248,9 @@ fn the_non_owner_surface_is_exactly_the_reviewed_table() {
         ("GET", "/v2/usage"),
         ("GET", "/v2/runtimes"),
         ("GET", "/v2/runtime-packages"),
+        ("GET", "/v2/file-attachments/usage"),
+        ("POST", "/v2/file-downloads"),
+        ("POST", "/v2/file-transfers"),
         ("POST", "/v2/human/agents"),
         ("POST", "/v2/host/sessions"),
         ("POST", "/v2/agent-management/project-mutations"),
@@ -295,6 +298,9 @@ fn cutex_and_native_method_tables_are_reviewed_snapshots() {
             "cutex/session/retire",
             "cutex/session/restore",
             "cutex/session/defaults/update",
+            "cutex/session/acpApproval/update",
+            "cutex/session/autoOnlineOnBoot/update",
+            "cutex/session/memberSettings/revert",
             "cutex/session/profile/set",
             "cutex/session/profile/clear",
             "cutex/session/metadata/update",
@@ -333,6 +339,7 @@ fn cutex_and_native_method_tables_are_reviewed_snapshots() {
             "cutex/input/retry",
             "cutex/input/interruptSend",
             "cutex/input/hold",
+            "cutex/input/skipWait",
         ]
     );
     assert_eq!(native_need("turn/start"), Need::Owner);
@@ -351,6 +358,7 @@ fn cutex_and_native_method_tables_are_reviewed_snapshots() {
     }
     assert_eq!(cutex_need(""), Need::Owner);
     assert_eq!(cutex_need("cutex/input/hold"), Need::Owner);
+    assert_eq!(cutex_need("cutex/input/skipWait"), Need::Owner);
     for method in CUTEX_ASK {
         assert_eq!(cutex_need(method), Need::Ask, "{method}");
         assert!(super::super::asks::is_command(method), "{method}");

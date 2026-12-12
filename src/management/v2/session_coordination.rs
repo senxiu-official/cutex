@@ -7,7 +7,9 @@
 //! permission to send. Durable delivery/receipt CAS remains the crash fence;
 //! these process-local tokens do not authorize replay after a restart.
 
+use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 thread_local! {
     /// Live reservations owned by this thread (any lane, nesting counted).
@@ -60,6 +62,7 @@ pub struct OperationLane {
 struct State {
     next: u64,
     serving: u64,
+    cancelled: BTreeSet<u64>,
     active: Option<u64>,
     owner: Option<std::thread::ThreadId>,
     depth: u32,
@@ -114,6 +117,14 @@ impl OperationLane {
     /// FIFO admission. Condvar::wait releases the metadata mutex while queued.
     /// The returned reservation contains no MutexGuard; callers may do IO.
     pub fn reserve(&self) -> Result<OperationReservation<'_>, ReservationError> {
+        self.reserve_until(None)
+    }
+
+    pub fn lock_with_timeout(&self, timeout: Duration) -> Result<OperationReservation<'_>, ReservationError> {
+        self.reserve_until(Instant::now().checked_add(timeout))
+    }
+
+    fn reserve_until(&self, deadline: Option<Instant>) -> Result<OperationReservation<'_>, ReservationError> {
         super::input_ledger::assert_ledger_lock_not_held("a session lane");
         let mut state = self.state()?;
         if state.poisoned {
@@ -144,10 +155,18 @@ impl OperationLane {
             .checked_add(1)
             .ok_or(ReservationError::Exhausted)?;
         while state.active.is_some() || state.serving != token {
-            state = self
-                .changed
-                .wait(state)
-                .map_err(|_| ReservationError::Poisoned)?;
+            state = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        state.cancelled.insert(token);
+                        return Err(ReservationError::WouldBlock);
+                    }
+                    self.changed.wait_timeout(state, remaining)
+                        .map_err(|_| ReservationError::Poisoned)?.0
+                }
+                None => self.changed.wait(state).map_err(|_| ReservationError::Poisoned)?,
+            };
             if state.poisoned {
                 return Err(ReservationError::Poisoned);
             }
@@ -203,7 +222,7 @@ impl OperationLane {
         let state = self.state()?;
         Ok(LaneSnapshot {
             active: state.active,
-            waiting: state.next - state.serving - u64::from(state.active.is_some()),
+            waiting: state.next - state.serving - state.cancelled.len() as u64 - u64::from(state.active.is_some()),
             poisoned: state.poisoned,
         })
     }
@@ -249,6 +268,13 @@ impl Drop for OperationReservation<'_> {
                 state.active = None;
                 state.owner = None;
                 state.serving = self.token + 1; // reserve checked the successor.
+                loop {
+                    let serving = state.serving;
+                    if !state.cancelled.remove(&serving) {
+                        break;
+                    }
+                    state.serving += 1;
+                }
             }
         }
         drop(state);

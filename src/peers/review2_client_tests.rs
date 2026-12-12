@@ -10,9 +10,13 @@ use std::{
 
 fn server(status: u16, value: Value) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let thread = std::thread::spawn(move || {
+    (url, serve(listener, status, value))
+}
+
+fn serve(listener: TcpListener, status: u16, value: Value) -> std::thread::JoinHandle<()> {
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
             match listener.accept() {
@@ -34,8 +38,8 @@ fn server(status: u16, value: Value) -> (String, std::thread::JoinHandle<()>) {
             stream.read_exact(&mut byte).unwrap();
             headers.push(byte[0]);
         }
-        let content_length = String::from_utf8(headers)
-            .unwrap()
+        let headers = String::from_utf8(headers).unwrap();
+        let content_length = headers
             .lines()
             .filter_map(|line| line.split_once(':'))
             .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
@@ -43,6 +47,10 @@ fn server(status: u16, value: Value) -> (String, std::thread::JoinHandle<()>) {
             .unwrap_or(0);
         let mut request_body = vec![0u8; content_length];
         stream.read_exact(&mut request_body).unwrap();
+        if headers.starts_with("POST /peer/v1/relay-auth/v1/challenge ") {
+            assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+            assert!(!String::from_utf8_lossy(&request_body).contains(token::PREFIX));
+        }
         let body = serde_json::to_vec(&value).unwrap();
         write!(
             stream,
@@ -51,14 +59,14 @@ fn server(status: u16, value: Value) -> (String, std::thread::JoinHandle<()>) {
         )
         .unwrap();
         stream.write_all(&body).unwrap();
-    });
-    (url, thread)
+    })
 }
 
 fn fixture(urls: Vec<String>) -> (PathBuf, Store, super::store::Peer) {
     let root = std::env::temp_dir().join(format!("peer-client-review2-{}", uuid::Uuid::new_v4()));
     let store = Store::at(root.join("runtime/peers"));
     let mut peer = tests::peer();
+    peer.inbound_token_sha256 = token::hash(&token::generate());
     peer.urls = urls;
     peer.last_successful_url = peer.urls.first().cloned();
     store.insert(peer.clone(), &token::generate()).unwrap();
@@ -87,6 +95,81 @@ fn rejected_url_falls_back_to_real_http_and_remembers_the_successful_url() {
         assert_eq!(updated.status, "online");
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn relay_failure_falls_back_in_order_and_unauthenticated_listener_gets_no_bearer() {
+    let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay_address = relay_listener.local_addr().unwrap();
+    let relay_url = format!("http://{relay_address}");
+    drop(relay_listener);
+    let (first, fallback) = server(200, json!({"route":"fallback"}));
+    let last = TcpListener::bind("127.0.0.1:0").unwrap();
+    last.set_nonblocking(true).unwrap();
+    let last_url = format!("http://{}", last.local_addr().unwrap());
+    let (root, store, mut peer) = fixture(vec![first, last_url.clone()]);
+    peer.relay_url = Some(relay_url);
+    peer.last_successful_url = Some(last_url);
+    assert_eq!(
+        client::call(&store, &peer, "GET", "/peer/v1/hello", None).unwrap()["route"],
+        "fallback"
+    );
+    fallback.join().unwrap();
+    assert_eq!(last.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+
+    let listener = TcpListener::bind(relay_address).unwrap();
+    let responder = serve(listener, 403, json!({"code":"peer_policy_denied"}));
+    let (direct, fallback) = server(200, json!({"route":"fallback after refusal"}));
+    peer.urls[0] = direct;
+    assert_eq!(
+        client::call(&store, &peer, "GET", "/peer/v1/hello", None).unwrap()["route"],
+        "fallback after refusal"
+    );
+    responder.join().unwrap();
+    fallback.join().unwrap();
+    assert_eq!(last.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    peer.allow_loopback = false;
+    assert_eq!(
+        client::call(&store, &peer, "GET", "/peer/v1/hello", None).unwrap_err().code,
+        "peer_callback_forbidden"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn relay_configuration_requires_a_literal_loopback_http_origin() {
+    for url in ["http://127.0.0.1:32470", "http://[::1]:32470"] {
+        assert!(client::validate_relay_url(url).is_ok(), "{url}");
+    }
+    for url in [
+        "http://localhost:32470", "http://100.64.0.1:32470", "http://127.0.0.1",
+        "http://127.0.0.1:0", "http://127.0.0.1:32470/path",
+        "https://127.0.0.1:32470", "http://u:p@127.0.0.1:32470",
+    ] {
+        assert_eq!(client::validate_relay_url(url).unwrap_err().code, "peer_url_insecure", "{url}");
+    }
+}
+
+#[test]
+fn an_oversized_request_skips_relay_without_opening_its_circuit() {
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    let relay_url = format!("http://{}", relay.local_addr().unwrap());
+    let (root, store, mut peer) = fixture(vec![relay_url.clone()]);
+    peer.relay_url = Some(relay_url.clone());
+    let body = json!({"text": "x".repeat(super::routes::MAX_REQUEST_BODY)});
+    for _ in 0..2 {
+        let (url, direct) = server(200, json!({"direct": true}));
+        peer.urls[0] = url;
+        assert_eq!(
+            client::call(&store, &peer, "POST", "/peer/v1/events", Some(&body)).unwrap(),
+            json!({"direct": true})
+        );
+        direct.join().unwrap();
+    }
+    assert_eq!(relay.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(super::relay_auth::RelayAttempt::start(&store, &peer, &relay_url).is_some());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

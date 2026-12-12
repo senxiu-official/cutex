@@ -469,6 +469,9 @@ impl StockBundle {
         Ok(())
     }
     pub fn load(contract: &ExplicitLaunchContract) -> anyhow::Result<Self> {
+        crate::platform::lock_accounting::check_slow_operation(
+            crate::platform::lock_accounting::SlowOperation::RuntimeVerify,
+        );
         Self::load_contract(contract)
     }
 
@@ -553,8 +556,8 @@ impl StockBundle {
         );
         let mut bundle: Self = serde_json::from_slice(&std::fs::read(manifest)?)
             .context("invalid stock bundle manifest")?;
-        let raw = std::fs::read_to_string(&bundle.shared_config.path)
-            .with_context(|| format!("read stock shared config {}", bundle.shared_config.path.display()))?;
+        let config_source = || super::LaunchPath::new(&bundle.shared_config.path, "native_manifest_shared_config");
+        let raw = std::fs::read_to_string(&bundle.shared_config.path).with_context(config_source)?;
         bundle.validate_shared_configuration(&raw)?;
         // Config is user-editable state, not an immutable build artifact.
         // Old manifest hashes remain historical evidence, never launch gates.
@@ -568,7 +571,7 @@ impl StockBundle {
             "wrong shared config/home"
         );
         bundle
-            .validate_shared_configuration(&std::fs::read_to_string(&bundle.shared_config.path)?)?;
+            .validate_shared_configuration(&std::fs::read_to_string(&bundle.shared_config.path).with_context(config_source)?)?;
         Ok(bundle)
     }
 
@@ -1342,6 +1345,45 @@ pub(crate) fn selected_and_default_effort<'a>(
     (chosen, new_session_default.or(profile_default))
 }
 
+#[derive(Debug)]
+pub struct UnsupportedStockProfile {
+    pub profile: String,
+    pub fields: Vec<serde_json::Value>,
+}
+
+impl std::fmt::Display for UnsupportedStockProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fields = self.fields.iter().filter_map(|field| field["field"].as_str()).collect::<Vec<_>>();
+        write!(formatter, "Profile {} cannot launch a managed Codex agent. Check these fields: {}", self.profile, fields.join(", "))
+    }
+}
+
+impl std::error::Error for UnsupportedStockProfile {}
+
+fn validate_stock_account(account: &crate::profiles::model::StoredAccount) -> anyhow::Result<()> {
+    use crate::profiles::model::{runtime_label, CliKind, RuntimeConfig};
+    use serde_json::json;
+
+    let mut fields = Vec::new();
+    if !matches!(account.runtime, RuntimeConfig::Host) {
+        fields.push(json!({"field":"runtime", "current":runtime_label(&account.runtime), "choices":["host"]}));
+    }
+    if account.cli_kind != CliKind::Codex {
+        fields.push(json!({"field":"cliKind", "current":account.cli_kind.to_string(), "choices":["codex"]}));
+    }
+    if let Some(session) = &account.session {
+        fields.push(json!({"field":"session", "current":session, "choices":[null]}));
+    }
+    if !account.default_cli_args.is_empty() {
+        // Custom argument values can contain credentials or other private inputs.
+        fields.push(json!({"field":"defaultCliArgs", "current":{"count":account.default_cli_args.len()}, "choices":[[]]}));
+    }
+    if fields.is_empty() {
+        return Ok(());
+    }
+    Err(UnsupportedStockProfile { profile: account.name.clone(), fields }.into())
+}
+
 fn configuration_for_selection(
     selected_profile: Option<&String>,
     permission: Option<&str>,
@@ -1357,7 +1399,7 @@ fn configuration_for_selection(
     resolve_effort: bool,
     catalog: StockCatalogRead<'_>,
 ) -> anyhow::Result<StockConfiguration> {
-    use crate::profiles::model::{AccountsStore, CliKind, RuntimeConfig};
+    use crate::profiles::model::AccountsStore;
     // A new-session / inherited default effort is a DEFAULT, not a choice:
     // when the model does not offer it, the review falls back (design 028 (b)).
     let default_reasoning = default_reasoning.filter(|r| !crate::profiles::reasoning::is_default(r));
@@ -1376,8 +1418,9 @@ fn configuration_for_selection(
     // review below digests exactly what the runtime reads). Best effort.
     crate::profiles::catalog_overlay::refresh_for_stock_launch(name, catalog)?;
     // Read current store without canonicalizing, selecting another account or writing it.
-    let accounts: AccountsStore =
-        serde_json::from_slice(&std::fs::read(crate::config::paths::accounts_path()?)?)?;
+    let accounts_path = crate::config::paths::accounts_path()?;
+    let accounts: AccountsStore = serde_json::from_slice(&std::fs::read(&accounts_path)
+        .with_context(|| super::LaunchPath::new(&accounts_path, "profile_registry"))?)?;
     ensure!(
         accounts.version == crate::profiles::model::STORE_VERSION,
         "unsupported stock account store version"
@@ -1408,16 +1451,11 @@ fn configuration_for_selection(
         uuid::Uuid::parse_str(&account.id)?.to_string() == account.id,
         "stock profile id must be an exact UUID"
     );
-    ensure!(
-        matches!(account.runtime, RuntimeConfig::Host)
-            && account.cli_kind == CliKind::Codex
-            && account.session.is_none()
-            && account.default_cli_args.is_empty(),
-        "unsupported stock account/runtime/options"
-    );
+    validate_stock_account(account)?;
     let files = crate::profiles::materialize::materialized_account_files(account)?;
-    canonical(&files.config_path)?;
-    let raw = std::fs::read_to_string(&files.config_path)?;
+    let config_source = || super::LaunchPath::new(&files.config_path, "materialized_profile_config");
+    canonical(&files.config_path).with_context(config_source)?;
+    let raw = std::fs::read_to_string(&files.config_path).with_context(config_source)?;
     let mode: toml::Value =
         toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid profile configuration"))?;
     let selected_v2 = mode.get("cutex_provider_mode").and_then(toml::Value::as_str)
@@ -1464,11 +1502,12 @@ fn configuration_for_selection(
             selected.inherit_model_defaults(&shared);
         }
         let profile_default = selected.model_reasoning_effort.clone();
-        let (mut projection, model, reviewed_effort) = selected.review(
+        let (mut projection, model, reviewed_effort) = selected.review_with_catalog(
             &account.id,
             files.auth_path.clone(),
             selected_model,
             selected_reasoning,
+            catalog,
         )?;
         if check_listed {
             super::selected_profile::validate_listed_model(
@@ -1816,7 +1855,7 @@ pub(crate) fn validate_native_with_catalog(
         );
     }
     current_configuration_with_catalog(record, catalog)?.validate_auth_home(&contract.native_home)?;
-    super::native_history::current(&contract.native_home, &contract.native_id)
+    super::native_history::current_for_start(&contract.native_home, &contract.native_id)
 }
 
 #[cfg(test)]
@@ -2582,4 +2621,27 @@ mod human_effort_tests {
         assert!(record.app_server_runtime.is_none());
         assert_eq!(conversation_family_for_record(&record, &profiles).as_deref(), Some("deepseek"));
         assert!(ensure_conversation_family("deepseek", &profiles.accounts[0]).is_err());
+    }
+
+    #[test]
+    fn stock_create_names_each_rejected_account_field_without_leaking_cli_values() {
+        use crate::profiles::model::{CliKind, RuntimeConfig, SessionConfig};
+        let mut account = crate::profiles::lifecycle::new_claude_account("gpt");
+        account.runtime = RuntimeConfig::Docker { image: "custom".into(), user_name: None };
+        account.session = Some(SessionConfig { enabled: true });
+        account.default_cli_args = vec!["do-not-expose-arg".into()];
+        let error = validate_stock_account(&account).unwrap_err();
+        let error = error.downcast_ref::<UnsupportedStockProfile>().unwrap();
+        assert_eq!(error.profile, "gpt");
+        assert_eq!(error.fields, vec![
+            serde_json::json!({"field":"runtime", "current":"docker", "choices":["host"]}),
+            serde_json::json!({"field":"cliKind", "current":"claude", "choices":["codex"]}),
+            serde_json::json!({"field":"session", "current":{"enabled":true}, "choices":[null]}),
+            serde_json::json!({"field":"defaultCliArgs", "current":{"count":1}, "choices":[[]]}),
+        ]);
+        account.runtime = RuntimeConfig::Host;
+        account.cli_kind = CliKind::Codex;
+        account.session = None;
+        account.default_cli_args.clear();
+        validate_stock_account(&account).unwrap();
     }

@@ -5,6 +5,97 @@ use serde_json::Value;
 use crate::agent_bus::busy_delivery::{self, Capability};
 use super::input_ledger::{self as il, InputKind, InputLedger, InputRecord, Expect};
 
+pub const CAPABILITY: &str = "input-skip-wait-v1";
+pub const METHOD: &str = "cutex/input/skipWait";
+
+pub(super) fn skip_wait(ledger: &InputLedger, session: &str, params: &Value)
+    -> Result<Value, super::user_input::UserInputExecutionError> {
+    let bus = super::agent_bus_state::agent_bus_message_repository().map_err(super::server::persistence_user_input_error)?;
+    skip_wait_with(ledger, bus, session, params, || busy_delivery::for_session(session))
+}
+
+pub(super) fn skip_wait_with(ledger: &InputLedger, bus: &super::agent_bus_state::AgentBusMessageRepository,
+    session: &str, params: &Value, capability: impl FnOnce() -> Capability)
+    -> Result<Value, super::user_input::UserInputExecutionError> {
+    use super::agent_bus_state::SkipWaitSource;
+    use super::server::{exact_params, required_safe_integer_param, required_string_param};
+    use serde_json::json;
+    let error = |code, message: &str| il::route_error(code, message.into(), false);
+    let not_waiting = || error("input_not_waiting", "This input is no longer an unfrozen wake waiting for the current turn.");
+    let params = exact_params(params, &["inputId", "expectedRev"])?;
+    let id = required_string_param(params, "inputId")?.to_owned();
+    let rev = required_safe_integer_param(params, "expectedRev")?;
+    if rev == 0 { return Err(error("invalid_request", "expectedRev must be positive.")); }
+    let lane = super::user_input::session_input_lock(session).map_err(super::server::persistence_user_input_error)?;
+    let _lane = lane.lock().map_err(|_| il::route_error("event_persistence_unavailable", "Session input lock unavailable.".into(), true))?;
+    let read = || -> Result<_, super::user_input::UserInputExecutionError> {
+        let result = ledger.get(session, std::slice::from_ref(&id)).map_err(il::ledger_error)?;
+        let record = result.records.into_iter().next().ok_or_else(|| error("input_not_found", "Input not found."))?;
+        Ok((result.ledger_epoch, result.state_revision, record))
+    };
+    let (epoch, state_revision, record) = read()?;
+    let response = |epoch, state_revision, outcome, record: InputRecord| {
+        json!({"ledgerEpoch":epoch,"stateRevision":state_revision,"outcome":outcome,"record":record})
+    };
+    if !matches!(record.kind, InputKind::AgentMessage | InputKind::PeerMessage | InputKind::Alarm) ||
+        record.intent.delivery_mode.is_none_or(|mode| mode == il::DeliveryMode::Passive) {
+        return Err(not_waiting());
+    }
+    let source = bus.owner_skip_wait_source(session, &id).map_err(super::server::persistence_user_input_error)?;
+    let (outcome, at) = if let SkipWaitSource::NextStep(Some(at)) = source {
+        ("alreadyNextStep", at)
+    } else {
+        if record.state != il::InputState::Waiting || source == SkipWaitSource::Unavailable ||
+            record.wake_schedule.as_ref().is_some_and(|schedule| schedule.held.is_some()) {
+            return Err(not_waiting());
+        }
+        if capability() != Capability::Soon ||
+            record.wake_schedule.as_ref().is_some_and(|schedule| schedule.capability != Capability::Soon) {
+            return Err(error("input_skip_wait_unsupported", "The runtime cannot receive this input at its next tool call."));
+        }
+        let schedule = record.wake_schedule.as_ref().ok_or_else(not_waiting)?;
+        if schedule.timing == "nextStep" || source == SkipWaitSource::NextStep(None) {
+            return Ok(response(epoch, state_revision, "alreadyNextStep", record));
+        }
+        if schedule.timing != "afterTurn" { return Err(not_waiting()); }
+        if record.rev != rev {
+            let mut conflict = error("input_revision_conflict", "The input changed before the request.");
+            conflict.details = json!({"inputId":id,"currentRev":record.rev});
+            return Err(conflict);
+        }
+        match bus.set_owner_skip_wait(session, &id).map_err(super::server::persistence_user_input_error)? {
+            SkipWaitSource::Applied(at) => ("nextStep", at),
+            SkipWaitSource::NextStep(Some(at)) => ("alreadyNextStep", at),
+            SkipWaitSource::NextStep(None) => return Ok(response(epoch, state_revision, "alreadyNextStep", record)),
+            _ => return Err(not_waiting()),
+        }
+    };
+    super::admission::changed(session);
+    // The Bus marker is authoritative. Reconcile a lost projection or a CAS
+    // against a concurrent observer without rolling back that durable choice.
+    for _ in 0..3 {
+        let (epoch, state_revision, record) = read()?;
+        let Some(mut schedule) = record.wake_schedule.clone().filter(|schedule|
+            record.state == il::InputState::Waiting && schedule.held.is_none() && schedule.timing == "afterTurn") else {
+            return Ok(response(epoch, state_revision, outcome, record));
+        };
+        schedule.timing = "nextStep".into();
+        schedule.next_step_at = Some(at.to_rfc3339());
+        match ledger.annotate_wake_schedule(session, &id, Expect::rev(record.rev), Some(schedule)) {
+            Ok(change) => {
+                il::publish(&change).map_err(super::server::persistence_user_input_error)?;
+                let (epoch, state_revision, record) = read()?;
+                return Ok(response(epoch, state_revision, outcome, record));
+            }
+            Err(il::LedgerError::Conflict { .. }) => continue,
+            Err(error) => return Err(il::ledger_error(error)),
+        }
+    }
+    super::input_ledger_settle::mark_dirty(session);
+    let (epoch, state_revision, record) = read()?;
+    Ok(response(epoch, state_revision, outcome, record))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeSchedule {

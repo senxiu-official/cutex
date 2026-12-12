@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
@@ -263,7 +264,7 @@ fn cmd_session_close_and_wait_with_output(
                 RUNTIME_CLOSE_WAIT_TIMEOUT.as_secs()
             );
         }
-        std::thread::sleep(RUNTIME_CLOSE_POLL_INTERVAL);
+        checked_operation!(RetrySleep, std::thread::sleep(RUNTIME_CLOSE_POLL_INTERVAL));
     }
 }
 

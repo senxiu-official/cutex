@@ -7,6 +7,7 @@
 //! Optional exchange-rate auto-fetch (Frankfurter, ECB reference rates)
 //! uses the same cache / fallback rules. See docs/usage-pricing.md.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -394,11 +395,13 @@ impl CatalogCache {
         self.lookup_candidates(&prefixes, &candidates).or_else(|| {
             // Antigravity's tiered Flash ID uses the public Gemini 3.8 Flash rate.
             // https://aistudio.google.com/docs/pricing#gemini-3.8-flash (2026-12-03)
-            if candidates.iter().any(|candidate| candidate == "gemini-3.8-flash-tiered") {
-                self.lookup_candidates(&prefixes, &["gemini-3.8-flash".into()])
-            } else {
-                None
-            }
+            let alias = candidates.iter().find_map(|candidate| match candidate.as_str() {
+                "gemini-3.8-flash-tiered" => Some("gemini-3.8-flash"),
+                // This historical relay ID is also an alias in profiles::gemini.
+                "gemini-3-flash" => Some("gemini-3-flash-preview"),
+                _ => None,
+            })?;
+            self.lookup_candidates(&prefixes, &[alias.into()])
         })
     }
 
@@ -551,7 +554,7 @@ impl Fetcher for HttpFetcher {
         if let Some(last_modified) = last_modified {
             request = request.header("If-Modified-Since", last_modified);
         }
-        let mut response = request.call().map_err(|error| {
+        let mut response = checked_operation!(Http, request.call()).map_err(|error| {
             if let Some(message) = crate::config::proxy_outbound::proxy_error_message(&error) {
                 return anyhow::anyhow!("connection failed: {message}");
             }
@@ -745,7 +748,7 @@ pub fn start_refresher() {
     let spawned = std::thread::Builder::new()
         .name("cutex-usage-prices".to_string())
         .spawn(|| {
-            std::thread::sleep(REFRESHER_FIRST_DELAY);
+            checked_operation!(RetrySleep, std::thread::sleep(REFRESHER_FIRST_DELAY));
             loop {
                 if let Ok(dir) = cache_dir() {
                     let settings = crate::config::usage_pricing::current();
@@ -753,7 +756,7 @@ pub fn start_refresher() {
                         eprintln!("usage prices: {error}");
                     }
                 }
-                std::thread::sleep(REFRESHER_TICK);
+                checked_operation!(RetrySleep, std::thread::sleep(REFRESHER_TICK));
             }
         });
     if let Err(error) = spawned {

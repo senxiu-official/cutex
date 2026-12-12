@@ -122,19 +122,29 @@ pub fn create_private_workspace_in(
     config_dir: &std::path::Path,
     area: &str,
 ) -> anyhow::Result<std::path::PathBuf> {
-    let parent = config_dir.join(area);
-    create_private_dir(&parent, true)?;
     let name = format!(
         "{}-{}",
         chrono::Utc::now().format("%Y%m%d"),
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
+    let kind = match area {
+        SCRATCH_DIR_NAME => Some(super::storage_directories::Kind::QuickChatRoot),
+        super::human_agents::AGENT_SCRATCH_DIR_NAME => Some(super::storage_directories::Kind::TemporaryProjectRoot),
+        _ => None,
+    };
+    if let Some(kind) = kind {
+        if let Some(path) = super::storage_directories::allocate_workspace(config_dir, kind, &name)? {
+            return Ok(path);
+        }
+    }
+    let parent = config_dir.join(area);
+    create_private_dir(&parent, true)?;
     let dir = parent.join(name);
     create_private_dir(&dir, false)?;
     Ok(dir)
 }
 
-fn create_private_dir(path: &std::path::Path, allow_existing: bool) -> anyhow::Result<()> {
+pub(super) fn create_private_dir(path: &std::path::Path, allow_existing: bool) -> anyhow::Result<()> {
     #[allow(unused_mut)]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -201,6 +211,7 @@ pub(super) fn handle_create(
             noun: "create-session",
             request_id: &payload.request_id,
             canonical: &canonical,
+            managed_worktree: false,
         },
         || (context.create_human_session)(&principal, &payload),
     )

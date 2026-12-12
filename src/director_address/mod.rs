@@ -11,6 +11,7 @@ mod read_view;
 pub(crate) use read_view::ReadView;
 pub(crate) use authority::invalidate as invalidate_authority_cache;
 pub(crate) use authority::with_snapshot as with_authority_snapshot;
+pub(crate) use authority::all as project_directors;
 mod handover;
 pub use handover::*;
 mod resolution;

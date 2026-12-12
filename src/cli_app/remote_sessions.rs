@@ -1,4 +1,5 @@
 //! Remote Human operations stay on the owning host and never import its store.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use cutex::management::{
     connections::{Connection, Hosts},
@@ -151,7 +152,7 @@ pub(super) fn foreground(c: &Connection, id: &str) -> anyhow::Result<std::proces
         id,
     )?;
     // SSH is the frontend transport only; Cutex on the peer owns lifecycle/cwd/profile.
-    let status = std::process::Command::new("ssh")
+    let status = checked_operation!(ProcessStart, std::process::Command::new("ssh")
         .args([
             "-tt",
             "-o",
@@ -162,7 +163,7 @@ pub(super) fn foreground(c: &Connection, id: &str) -> anyhow::Result<std::proces
             &c.ssh_target,
             &cmd,
         ])
-        .status()?;
+        .status())?;
     ensure!(
         status.success(),
         "Remote foreground returned {status}; running work remains on {}",

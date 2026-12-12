@@ -267,7 +267,7 @@ fn descriptor_eviction_is_bounded_and_never_removes_source_images() {
             .into_owned();
         f.store.register_saved(&source, "one").unwrap();
     }
-    evict_descriptors_to(&f.store.dir, 2);
+    f.store.evict_with(2, || {});
     let remaining = fs::read_dir(&f.store.dir)
         .unwrap()
         .filter_map(Result::ok)

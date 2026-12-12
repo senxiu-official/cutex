@@ -48,7 +48,7 @@ fn child(root: &Path, role: &str) -> Child {
 fn handlers() -> cutex::agent_bus::server::AgentBusRequestHandlers {
     cutex::agent_bus::server::AgentBusRequestHandlers {
         personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
-        pa_read_accepts_images: |_,_,_| false,
+        pa_read_image_capability: |_,_,_| cutex::app_server::external_input::ImageCapability::RuntimeUnsupported,
         personal_assistant_runtime_status: |_| Ok(None),
         personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
         plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
@@ -369,6 +369,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
                     Some("fixture-root"),
                     None,
                     handlers(),
+                    None,
                 ) {
                     cutex::http::server::write_http_response(
                         &mut stream,
@@ -565,6 +566,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
             None,
             None,
             handlers(),
+            None,
         )
         .unwrap();
     });

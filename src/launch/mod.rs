@@ -35,3 +35,22 @@ pub mod native_token_usage;
 pub mod status_animation;
 
 pub mod agent_status;
+
+/// Path resolution context that management can also present as structured data.
+#[derive(Debug)]
+pub struct LaunchPath {
+    pub path: std::path::PathBuf,
+    pub source: &'static str,
+}
+
+impl LaunchPath {
+    pub fn new(path: &std::path::Path, source: &'static str) -> Self {
+        Self { path: path.to_owned(), source }
+    }
+}
+
+impl std::fmt::Display for LaunchPath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.source, self.path.display())
+    }
+}

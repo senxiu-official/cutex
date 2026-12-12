@@ -417,6 +417,7 @@ fn component_and_legacy_provider_versions_are_discovered_and_selected_pins_win()
         ("claude", "claude-runtime"),
         ("dsh", "dsh-runtime"),
         ("kimi", "kimi-runtime"),
+        ("antigravity", "antigravity-runtime"),
     ] {
         let version = format!("{kind}-r1");
         let path = crate::components::version_dir(&f.layout, name, &version);
@@ -435,7 +436,7 @@ fn component_and_legacy_provider_versions_are_discovered_and_selected_pins_win()
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, b"adapter").unwrap();
     let list = f.versions(&CutexSessionStore::default(), vec![]);
-    for kind in ["native", "claude", "dsh", "kimi"] {
+    for kind in ["native", "claude", "dsh", "kimi", "antigravity"] {
         assert!(list.iter().any(|v| v.kind == kind && v.can_prune), "{kind}");
     }
     assert!(list
@@ -452,6 +453,77 @@ fn component_and_legacy_provider_versions_are_discovered_and_selected_pins_win()
         .unwrap()
         .blocked_reasons
         .contains(&"selected".into()));
+}
+
+#[test]
+fn antigravity_prune_keeps_defaults_and_repin_bindings() {
+    let f = Fixture::new();
+    let component = crate::runtime::antigravity::COMPONENT;
+    let adapter = |version: &str| {
+        let path = crate::components::version_dir(&f.layout, component, version);
+        write(&path.join("receipt.json"), json!({
+            "schema": "cutex/component-receipt/v1", "name": component, "version": version,
+            "origin": "signed", "files": {}, "unpackedAt": "2026-11-04T00:00:00Z"
+        }));
+        path.join("src/server.mjs")
+    };
+    let selected = adapter("antigravity-r1");
+    let archived = adapter("antigravity-r2");
+    let pending_target = adapter("antigravity-r3");
+    adapter("antigravity-r4");
+    let pending_old = adapter("antigravity-r5");
+    let rollback = adapter("antigravity-r6");
+    let pin = |version: &str, adapter: &Path| json!({
+        "version": version, "adapter": adapter, "node": "node", "cli": "agy",
+        "install_root": f.home.join("node-modules"), "rg": null,
+    });
+    // Also honor the recorded default before component state is published.
+    write(&f.home.join("antigravity/deployment.json"), json!({"adapter": selected}));
+    let mut session = f.pin(f.manifest("unrelated-native", &f.target));
+    session.explicit_launch = None;
+    session.archive_state = CutexSessionArchiveState::Retired;
+    session.dsh_session = Some(serde_json::from_value(json!({
+        "flavor": "antigravity", "thread_id": "fixture", "deployment_version": "antigravity-r2",
+        "state_dir": f.home.join("antigravity/state"), "node": "node", "adapter": archived,
+        "dsh_cli": "agy", "patch": "", "install_root": f.home.join("node-modules")
+    })).unwrap());
+    let mut store = CutexSessionStore::default();
+    store.sessions.insert(session.cutex_session_id.clone(), session);
+    let pending_path = f.home.join("acp-repins/pending.json");
+    let previous_path = f.home.join("acp-repin-previous/previous.json");
+    write(&pending_path, json!({
+        "sessionId": "cutex.pending", "requestId": "fixture", "previous": "antigravity-r5",
+        "target": "antigravity-r3", "requestedAt": "2026-11-04T00:00:00Z",
+        "oldPin": pin("antigravity-r5", &pending_old),
+        "targetPin": pin("antigravity-r3", &pending_target),
+    }));
+    write(&previous_path, json!({
+        "session_id": "cutex.finished", "flavor": "antigravity",
+        "old_pin": pin("antigravity-r6", &rollback),
+        "new_pin": pin("antigravity-r1", &selected),
+    }));
+    // Inventory from this fixture must still protect readable repin pins
+    // when an unrelated session has malformed state.
+    std::fs::write(f.home.join("acp-repins/unreadable.json"), b"{invalid").unwrap();
+    std::fs::write(f.home.join("acp-repin-previous/unreadable.json"), b"{invalid").unwrap();
+    let list = f.versions(&store, vec![]);
+    let version = |release| list.iter().find(|v| v.kind == "antigravity" && v.release == release).unwrap();
+    for (release, reason) in [
+        ("antigravity-r1", "selected"), ("antigravity-r2", "pinned_archived_only"),
+        ("antigravity-r3", "pinned"), ("antigravity-r5", "pinned"), ("antigravity-r6", "pinned"),
+    ] {
+        let item = version(release);
+        assert!(!item.can_prune, "{item:?}");
+        assert!(item.blocked_reasons.iter().any(|value| value == reason), "{item:?}");
+    }
+    assert!(version("antigravity-r4").can_prune);
+    // The old and rollback versions have no other references.
+    std::fs::remove_file(pending_path).unwrap();
+    std::fs::remove_file(previous_path).unwrap();
+    let list = f.versions(&store, vec![]);
+    for release in ["antigravity-r5", "antigravity-r6"] {
+        assert!(list.iter().any(|item| item.release == release && item.can_prune));
+    }
 }
 
 #[test]

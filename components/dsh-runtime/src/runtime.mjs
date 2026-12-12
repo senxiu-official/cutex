@@ -10,6 +10,7 @@ import { secretRedactor, streamRedactor } from './history-reader.mjs';
 import { DeliveryQueue } from './delivery.mjs';
 import { nativeTurnId } from './nativeProjection.mjs';
 import { acpResultBlocks, parseArguments, todoPlan, toolResultItem, toolStartItem } from './toolItems.mjs';
+import { ToolPermissions, policyDeniedItem } from './toolPermissions.mjs';
 
 const assistantKind = event => event.method === 'item/completed' && typeof event.params?.item?.id === 'string'
   ? event.params.item.id.startsWith('agent_message_chunk:') ? 'text' : event.params.item.id.startsWith('agent_thought_chunk:') ? 'reasoning' : null
@@ -76,7 +77,9 @@ function chooseOption(options, category, wanted) {
 
 /** ACP controller; the experimental daemon backend selects authoritative native-log mode. */
 export class DshRuntime {
-  constructor({ command, args, cwd, env, database, sessionsRoot, installRoot, model, reasoningEffort, imageSwitching = false, secrets = [], approve = async () => null, emit = () => {}, liveness = {} }) {
+  constructor({ command, args, cwd, env, database, sessionsRoot, installRoot, model, reasoningEffort, approvalPolicy, sandboxMode, imageSwitching = false, secrets = [], approve = async () => null, emit = () => {}, liveness = {} }) {
+    this.permissions = new ToolPermissions(cwd, approvalPolicy, sandboxMode);
+    this.policyDenials = new Map();
     if (!isAbsolute(cwd) || !isAbsolute(database)) throw new Error('absolute cwd and database required');
     this.cwd = resolve(cwd);
     this.emit = emit;
@@ -462,7 +465,7 @@ export class DshRuntime {
    * sha256}`), recorded for this turn (`dsh/turnInputs`) so the committed user
    * message shows the owner's upload as cute-codex does.
    */
-  async prompt(text, images = [], inputs = []) {
+  async prompt(text, images = [], inputs = [], clientId) {
     if (!this.sessionId) throw new Error('initialize first');
     if (this.uncertain) throw new Error('Previous prompt outcome unknown; restart before another prompt');
     if (this.turnId) throw new Error('DSH has no same-turn steer; queue this message');
@@ -476,13 +479,16 @@ export class DshRuntime {
     this.turnController = new AbortController();
     this.items.clear();
     this.calls.clear();
+    this.policyDenials.clear();
     this.acpFilters.clear();
     const turnId = this.turnId;
     // Before session/prompt: DSH commits the user message during the prompt.
-    if (this.sessionsRoot && inputs.length) this.store.append({ method: TURN_INPUTS, params: { threadId: this.sessionId, turnId, images: inputs } });
+    if (this.sessionsRoot && (inputs.length || clientId || this.store.turnInputs(turnId))) {
+      this.store.append({ method: TURN_INPUTS, params: { threadId: this.sessionId, turnId, images: inputs, ...(clientId ? { clientId } : {}) } });
+    }
     if (!this.sessionsRoot) {
       this.record('turn/started', { threadId: this.sessionId, turn: { id: turnId, status: 'inProgress', items: [] } });
-      this.record('item/completed', { threadId: this.sessionId, turnId, item: { id: randomUUID(), type: 'userMessage', content: [{ type: 'text', text }] } });
+      this.record('item/completed', { threadId: this.sessionId, turnId, item: { id: randomUUID(), type: 'userMessage', ...(clientId ? { clientId } : {}), content: [{ type: 'text', text }] } });
     }
     const rpc = this.rpc;
     const watchdog = this.watch(rpc, turnId);
@@ -510,6 +516,10 @@ export class DshRuntime {
       return result;
     } catch (error) {
       const message = this.livenessError?.message ?? error.message;
+      if (rpc.child.signalCode && !this.livenessError) {
+        try { this.store.append({ method: 'acp/daemonInterrupted', params: { threadId: this.sessionId, turnId } }); }
+        catch { console.error('acp_daemon_interruption_write_failed'); }
+      }
       // Index what native committed before deciding which messages it took.
       if (this.sessionsRoot) {
         await this.syncNative().catch(() => {});
@@ -632,7 +642,7 @@ export class DshRuntime {
       if (kind === 'tool_call' || !this.calls.has(id)) this.calls.set(id, { name: update.title ?? id, arguments: update.rawInput ?? {} });
       const call = this.calls.get(id);
       if (update.status === 'completed' || update.status === 'failed') {
-        const item = toolResultItem(call.name, call.arguments, id, { isError: update.status === 'failed', blocks: acpResultBlocks(update.content) });
+        const item = policyDeniedItem(toolResultItem(call.name, call.arguments, id, { isError: update.status === 'failed', blocks: acpResultBlocks(update.content) }), this.policyDenials.get(id));
         if (call.name === 'todo_write' && update.status === 'completed') {
           const plan = todoPlan(call.arguments?.todos);
           if (plan) this.record('turn/plan/updated', { ...base, explanation: null, plan });
@@ -687,9 +697,31 @@ export class DshRuntime {
       if (!active()) return permissionOutcome(params, null);
       const tool = this.toolCall(callId) ?? { id: callId, tool: params.toolCall?.title ?? 'tool', arguments: params.toolCall?.rawInput ?? {} };
       if (typeof tool.tool === 'string' && tool.tool.startsWith('mcp__cutex__')) return permissionOutcome(params, 'accept');
-      const request = { threadId: sessionId, turnId, itemId: tool.id ?? callId, approvalId: randomUUID(), ...approvalText(tool, this.cwd), availableDecisions: ['accept', 'decline', 'cancel'] };
+      const descriptor = { name: tool.tool, args: tool.arguments };
+      const decision = this.permissions.policy(descriptor);
+      if (decision === 'accept') return permissionOutcome(params, 'accept');
+      if (decision) {
+        if (typeof callId === 'string' && callId) {
+          this.policyDenials.set(callId, decision);
+          if (this.sessionsRoot) {
+            const input = this.store.turnInputs(turnId);
+            const denials = { ...input?.denials, [callId]: decision };
+            this.store.append({ method: TURN_INPUTS, params: { ...input, threadId: sessionId, turnId, denials } });
+          }
+        }
+        return permissionOutcome(params, 'decline');
+      }
+      const key = this.permissions.key(descriptor);
+      if (key && this.permissions.allowed.has(key)) return permissionOutcome(params, 'accept');
+      const availableDecisions = key ? ['accept', 'acceptForSession', 'decline', 'cancel'] : ['accept', 'decline', 'cancel'];
+      const request = { threadId: sessionId, turnId, itemId: tool.id ?? callId, approvalId: randomUUID(), ...approvalText(tool, this.cwd), availableDecisions };
       answer = await Promise.race([this.approve({ method: 'item/commandExecution/requestApproval', params: request, signal: controller.signal }), unavailable]);
       if (!active()) answer = null;
+      if (answer?.decision === 'acceptForSession') {
+        const selected = permissionOutcome(params, 'accept');
+        if (selected.outcome.outcome === 'selected') this.permissions.remember(key);
+        return selected;
+      }
     }
     catch { answer = null; }
     finally { controller.abort(); turnSignal?.removeEventListener('abort', abort); }

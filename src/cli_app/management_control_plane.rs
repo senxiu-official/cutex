@@ -4,6 +4,7 @@
 //! particular it never reads `CUTEX_AGENT_ID` and never submits an Agent
 //! occurrence as a Human TUI caller.
 
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::agent_management::{CutexProjectWorkspace, ProjectId, ProjectPresentationSettings};
 use cutex::management::control_plane::{
     HumanManagementOperatorActionRequest, HumanManagementOperatorReceipt,
@@ -52,6 +53,26 @@ pub(super) fn read_pa_project_activity(
 }
 
 impl ManagementControlClient {
+    pub(super) fn acp_connected(&self, id: &str, generation: u64) -> anyhow::Result<bool> {
+        let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+        let session: serde_json::Value = self.request("GET", &format!("/v2/sessions/{id}"), None)?;
+        Ok(session.pointer("/runtime/runtimeGeneration").and_then(serde_json::Value::as_u64) == Some(generation)
+            && session.pointer("/runtime/appServerConnected").and_then(serde_json::Value::as_bool) == Some(true))
+    }
+
+    pub(super) fn online_acp(&self, id: &str, generation: u64) -> anyhow::Result<()> {
+        let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+        self.request_with_timeout::<serde_json::Value>(
+            "POST",
+            &format!("/v2/sessions/{id}/cutex/requests"),
+            Some(&serde_json::to_vec(&serde_json::json!({
+                "requestId": uuid::Uuid::new_v4().to_string(), "method": "cutex/runtime/online",
+                "params": {"expectedRuntimeGeneration": generation},
+            }))?),
+            Duration::from_secs(120),
+        ).map(drop)
+    }
+
     pub(super) fn reapprove_paths(&self, id: &str) -> anyhow::Result<serde_json::Value> {
         let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
         self.request("POST", &format!("/v2/sessions/{id}/reapprove-paths"), Some(b"{}"))
@@ -243,7 +264,7 @@ impl ManagementControlClient {
                     if status.state != "in_progress" || std::time::Instant::now() >= deadline {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(500)));
                 }
                 Err(_) => break,
             }

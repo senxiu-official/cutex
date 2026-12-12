@@ -12,12 +12,78 @@
 use std::net::TcpStream;
 
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::json;
 
+use crate::config::usage_pricing::{Currency, ExchangeRates};
 use crate::http::server::write_json_response;
 use crate::http::server::SimpleHttpRequest;
 use crate::profiles::quota;
 
+use super::usage::catalog::{self, FxCache};
+use super::usage::estimate::FxQuote;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GaugeView<'a> {
+    #[serde(flatten)]
+    gauge: &'a quota::Gauge,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_currency: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_usd: Option<BalanceUsd>,
+}
+
+#[derive(Serialize)]
+struct BalanceUsd {
+    amount: f64,
+    #[serde(flatten)]
+    quote: FxQuote,
+}
+
+fn original_balance(gauge: &quota::Gauge) -> Option<(Currency, f64)> {
+    if gauge.kind != "balance" {
+        return None;
+    }
+    // HTTP quota readers already format only CNY with ¥, and other known
+    // currencies with their ISO code. Keep that string as the primary display.
+    let balance = gauge.balance.as_deref()?;
+    let (currency, amount) = match balance.strip_prefix('¥') {
+        Some(amount) => (Currency::Cny, amount),
+        None => {
+            let (code, amount) = balance.split_once(' ')?;
+            (Currency::parse(code)?, amount)
+        }
+    };
+    let amount: f64 = amount.parse().ok()?;
+    (amount.is_finite() && amount >= 0.0).then_some((currency, amount))
+}
+
+fn balance_view<'a>(gauge: &'a quota::Gauge, rates: &ExchangeRates, fx: Option<&FxCache>) -> GaugeView<'a> {
+    let balance = original_balance(gauge);
+    GaugeView {
+        gauge,
+        balance_currency: balance.map(|(currency, _)| currency.code()),
+        balance_usd: balance.filter(|(currency, _)| *currency != Currency::Usd).and_then(|(currency, amount)| {
+            let amount = (rates.convert(amount, currency, Currency::Usd) * 100.0).round() / 100.0;
+            amount.is_finite().then(|| BalanceUsd { amount, quote: FxQuote::new(currency, rates, fx) })
+        }),
+    }
+}
+
+fn gauge_views(gauges: &[quota::Gauge]) -> Vec<GaugeView<'_>> {
+    if !gauges.iter().any(|gauge| original_balance(gauge)
+        .is_some_and(|(currency, _)| currency != Currency::Usd))
+    {
+        return gauges.iter().map(|gauge| balance_view(gauge, &ExchangeRates::default(), None)).collect();
+    }
+    let settings = crate::config::usage_pricing::current();
+    let (rates, source, fx) = catalog::cache_dir().ok()
+        .map(|dir| catalog::effective_rates(&dir, &settings))
+        .unwrap_or((settings.exchange_rates, "config", None));
+    let automatic_fx = fx.as_ref().filter(|_| source == "auto");
+    gauges.iter().map(|gauge| balance_view(gauge, &rates, automatic_fx)).collect()
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileQuotaRoute {
     Gauges,
@@ -175,7 +241,7 @@ fn spawn_http_reset_read(account: crate::profiles::model::StoredAccount) {
                         super::services::HOST_EVENT_SESSION_ID, super::model::EventCorrelation::default(),
                         super::profile_quota_native::PROFILE_QUOTA_UPDATED_EVENT,
                         json!({"profile":{"id":account.id,"name":account.name},"source":"quotaConfig",
-                            "gauges":gauges,"nativeQuota":null,"hostId":crate::platform::host::current_host_name()}));
+                            "gauges":gauge_views(&gauges),"nativeQuota":null,"hostId":crate::platform::host::current_host_name()}));
                 }
             }
             Err(error) => eprintln!("profile quota: reset read failed: {error:#}"),
@@ -238,7 +304,7 @@ pub(super) fn handle(
                     &json!({
                         "contractVersion": 2,
                         "profile": { "id": account.id, "name": account.name },
-                        "gauges": gauges,
+                        "gauges": gauge_views(&gauges),
                         "source": source,
                         "nativeQuota": native_quota,
                     }),
@@ -298,6 +364,39 @@ pub(super) fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_view_keeps_the_original_string_and_only_converts_known_currencies() {
+        let mut gauge = quota::Gauge {
+            id: "primary".into(), label: "DS".into(), display_label: None, kind: "balance",
+            remaining_percent: None, balance: Some("¥45.22".into()), reset_at: None, window_label: None,
+            observed_at: Some(123), stale: true, error: None, used_percent: None, source: None,
+        };
+        let rates = ExchangeRates { aud: 1.5, cny: 7.2 };
+        let mut fx = FxCache {
+            date: Some("2026-12-10".into()),
+            rates: [("CNY".into(), 7.2)].into(),
+            ..Default::default()
+        };
+        let result = json!(balance_view(&gauge, &rates, Some(&fx)));
+        assert_eq!(result["balance"], "¥45.22");
+        assert_eq!(result["balanceCurrency"], "CNY");
+        assert_eq!(result["balanceUsd"], json!({"amount":6.28,"rate":7.2,"rateDate":"2026-12-10","rateSource":"auto"}));
+        assert_eq!(result["stale"], true);
+        fx.rates.clear();
+        assert_eq!(json!(balance_view(&gauge, &rates, Some(&fx)))["balanceUsd"],
+            json!({"amount":6.28,"rate":7.2,"rateSource":"config"}));
+        gauge.balance = Some("USD 4.20".into());
+        let usd = json!(balance_view(&gauge, &rates, None));
+        assert_eq!(usd["balanceCurrency"], "USD");
+        assert!(usd.get("balanceUsd").is_none());
+        for balance in ["45.22", "no limit", "JPY 45.22", "¥NaN"] {
+            gauge.balance = Some(balance.into());
+            let value = json!(balance_view(&gauge, &rates, None));
+            assert!(value.get("balanceCurrency").is_none());
+            assert!(value.get("balanceUsd").is_none());
+        }
+    }
 
     #[test]
     fn quota_paths_decode_profile_and_reject_traversal() {

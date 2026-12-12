@@ -20,6 +20,7 @@ fn certificate_routes_are_owner_configured_optional_and_preserved_on_renewal() {
     let initial = credentials::certificate_reply(&f.store, &record).unwrap();
     assert_eq!(initial["schema"], "cutex.relay-certificate.v1");
     assert_eq!(initial["origin"], "https://home.relay.test");
+    assert_eq!(initial["dataRoute"], "relay");
     assert!(initial.get("tailnet").is_none());
     assert_eq!(initial["certificatePem"], record.certificate_pem);
     assert_eq!(initial["deviceId"], f.device);
@@ -30,10 +31,12 @@ fn certificate_routes_are_owner_configured_optional_and_preserved_on_renewal() {
     assert_eq!(configured["origin"], initial["origin"]);
     assert_eq!(configured["serverCaSha256"], initial["serverCaSha256"]);
     assert_eq!(configured["tailnet"], json!({"dialHost":"100.64.0.2","dialPort":39482}));
+    assert_eq!(configured["dataRoute"], "relay");
     let id = round2_old_leaf(&f);
     let renewed = f.store.renew(&id, &round2_csr()).unwrap();
     assert_eq!(renewed["origin"], configured["origin"]);
     assert_eq!(renewed["tailnet"], configured["tailnet"]);
+    assert_eq!(renewed["dataRoute"], "relay");
     assert_eq!(renewed["serverCaSha256"], initial["serverCaSha256"]);
     assert_ne!(renewed["certificateId"], initial["certificateId"]);
 

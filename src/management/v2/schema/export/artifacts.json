@@ -26,6 +26,9 @@
     { "$ref": "#/$defs/publishResponse" },
     { "$ref": "#/$defs/patchRequest" },
     { "$ref": "#/$defs/patchResponse" },
+    { "$ref": "#/$defs/readersResponse" },
+    { "$ref": "#/$defs/notifyReadersRequest" },
+    { "$ref": "#/$defs/notifyReadersResponse" },
     { "$ref": "#/$defs/deleteResponse" },
     { "$ref": "#/$defs/usageResponse" }
   ],
@@ -114,7 +117,8 @@
         "note": { "type": ["string", "null"] },
         "producer": { "$ref": "#/$defs/producer" },
         "git": { "$ref": "#/$defs/git" },
-        "createdAt": { "$ref": "#/$defs/timestamp" }
+        "createdAt": { "$ref": "#/$defs/timestamp" },
+        "notifiedAt": { "anyOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] }
       }
     },
     "artifactSummary": {
@@ -163,6 +167,8 @@
       "required": ["version", "encoding", "content", "offset", "totalBytes", "truncated", "mediaType", "sha256", "externalChanged"],
       "properties": {
         "version": { "type": "integer", "minimum": 1 },
+        "latestVersion": { "type": "integer", "minimum": 1 },
+        "versionNotice": { "type": ["string", "null"] },
         "encoding": { "enum": ["utf8", "base64"] },
         "content": { "type": "string", "description": "Continue at offset + the bytes this window covered (UTF-8 bytes of a utf8 window)." },
         "offset": { "type": "integer", "minimum": 0 },
@@ -244,7 +250,8 @@
         "kind": { "$ref": "#/$defs/kind" },
         "audience": { "$ref": "#/$defs/audience" },
         "purpose": { "$ref": "#/$defs/purpose" },
-        "note": { "type": "string", "maxLength": 2000 }
+        "note": { "type": "string", "maxLength": 2000 },
+        "notifyReaders": { "type": "boolean" }
       }
     },
     "publishResponse": {
@@ -276,6 +283,55 @@
       "additionalProperties": false,
       "required": ["artifact"],
       "properties": { "artifact": { "$ref": "#/$defs/artifactSummary" } }
+    },
+    "readersResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifactId", "latestVersion", "readers", "nextCursor"],
+      "properties": {
+        "artifactId": { "$ref": "#/$defs/artifactId" },
+        "latestVersion": { "type": "integer", "minimum": 1 },
+        "readers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["sequence", "readerSessionId", "version", "readAt"],
+            "properties": {
+              "sequence": { "type": "integer", "minimum": 1 },
+              "readerSessionId": { "type": "string" },
+              "version": { "type": "integer", "minimum": 1 },
+              "readAt": { "$ref": "#/$defs/timestamp" }
+            }
+          }
+        },
+        "nextCursor": { "type": ["integer", "null"] }
+      }
+    },
+    "notifyReadersRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "note": { "type": ["string", "null"], "description": "Optional note. A request above 2000 characters after trimming returns noteLimit." },
+        "statusOnly": { "type": "boolean", "default": false, "description": "Read notification status without queueing a notification." }
+      },
+      "if": { "required": ["statusOnly"], "properties": { "statusOnly": { "const": true } } },
+      "then": { "properties": { "note": { "type": "null" } } }
+    },
+    "notifyReadersResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "ref", "enqueued", "pending", "notifiedAt"],
+      "properties": {
+        "ok": { "const": true },
+        "ref": { "type": "string" },
+        "enqueued": { "type": "boolean" },
+        "pending": { "type": "boolean" },
+        "notifiedAt": { "anyOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] },
+        "reason": { "enum": ["alreadyQueued", "alreadyProcessed", "noteMerged", "noteLimit", "dispatchStarted", "newerVersionDelivered", "superseded"] },
+        "noteAccepted": { "type": "boolean", "description": "Whether the supplied note was retained for this notification. A false value means this submission did not send the note." },
+        "status": { "enum": ["notRequested", "pending", "processed", "superseded", "partiallySuperseded", "noRecipients"] },
+        "note": { "type": ["string", "null"], "description": "Full queued note on a status-only request." }
+      }
     },
     "deleteResponse": {
       "type": "object",

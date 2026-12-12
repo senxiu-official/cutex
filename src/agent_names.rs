@@ -13,10 +13,11 @@ pub const RENAME_FEATURE: &str = "formal-agent-name-rename-v1";
 pub const MAX_FORMAL_NAME_CHARS: usize = 128;
 
 pub fn scope_schema() -> serde_json::Value {
-    serde_json::json!({"oneOf":[
-        {"type":"object","properties":{"kind":{"type":"string","enum":["project"]},"projectId":{"type":"string"}},"required":["kind","projectId"],"additionalProperties":false},
-        {"type":"object","properties":{"kind":{"type":"string","enum":["unassigned"]}},"required":["kind"],"additionalProperties":false}
-    ],"description":"Exact name scope, with no fallback. Local bare names search your project first, then directly linked projects. Scope never grants access."})
+    serde_json::json!({"type":"object","properties":{
+        "kind":{"type":"string","enum":["project","unassigned"]},
+        "projectId":{"type":"string","description":"Required for kind project. Omit for kind unassigned."}
+    },"required":["kind"],"additionalProperties":false,
+    "description":"Exact name scope, with no fallback. Local bare names search your project first, then directly linked projects. Scope never grants access."})
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,14 +116,33 @@ pub struct NameResolutionRequest {
     pub scope: Option<NameScope>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum NameScope {
     Project {
         #[serde(rename = "projectId")]
         project_id: String,
     },
     Unassigned,
+}
+
+impl<'de> Deserialize<'de> for NameScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+        enum Scope {
+            Project {
+                #[serde(rename = "projectId")]
+                project_id: String,
+            },
+            // A struct variant lets Serde reject unexpected routing fields.
+            Unassigned {},
+        }
+        Ok(match Scope::deserialize(deserializer)? {
+            Scope::Project { project_id } => Self::Project { project_id },
+            Scope::Unassigned {} => Self::Unassigned,
+        })
+    }
 }
 
 impl NameScope {
@@ -201,6 +221,60 @@ pub enum ResolutionFailure {
 
 pub fn normalized_name(name: &str) -> String {
     name.to_ascii_lowercase()
+}
+
+/// Comparisons with profile names also trim legacy stored spelling.
+pub(crate) fn profile_name_key(name: &str) -> String {
+    normalized_name(name.trim())
+}
+
+pub(crate) fn free_name(name: &str, max_chars: usize, occupied: impl IntoIterator<Item = String>) -> String {
+    let names: std::collections::HashSet<_> = occupied.into_iter()
+        .map(|name| profile_name_key(&name)).collect();
+    for number in 2.. {
+        let suffix = format!("-{number}");
+        let base: String = name.trim().chars().take(max_chars - suffix.len()).collect();
+        let suggestion = format!("{}{suffix}", base.trim_end());
+        if !names.contains(&profile_name_key(&suggestion)) {
+            return suggestion;
+        }
+    }
+    unreachable!()
+}
+
+/// Only for selecting a new formal name. Stored names keep their authority.
+pub(crate) fn check_profile_collision(
+    name: &str,
+    other_names: impl FnOnce() -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<()> {
+    check_profile_collision_with_limit(name, MAX_FORMAL_NAME_CHARS, other_names)
+}
+
+pub(crate) fn check_profile_collision_with_limit(
+    name: &str,
+    max_chars: usize,
+    other_names: impl FnOnce() -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<()> {
+    let profiles = match crate::profiles::store::read_profile_names() {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            // Do not log parser input, which may include credentials.
+            eprintln!("agent name availability: profile names unavailable: {error}");
+            return Ok(());
+        }
+    };
+    if !profiles.iter().any(|profile| profile_name_key(profile) == profile_name_key(name)) {
+        return Ok(());
+    }
+    let suggestion = free_name(name, max_chars, profiles.into_iter().chain(other_names()?));
+    let mut error = NameError::new("name_is_profile",
+        format!("'{name}' is already a profile name on this host. Choose another agent name, such as '{suggestion}'."));
+    error.details = serde_json::json!({"suggestion": suggestion});
+    Err(error.into())
+}
+
+pub fn require_new_formal_name(name: &str) -> anyhow::Result<()> {
+    check_profile_collision(name, crate::session::store::formal_names)
 }
 
 pub fn validate_new_name(name: &str) -> Result<(), &'static str> {

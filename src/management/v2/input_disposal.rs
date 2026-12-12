@@ -1,6 +1,7 @@
 //! Durable owner decisions are source authority, not a ledger projection.
 //! The sibling database survives a ledger rebuild. Its short file fence orders
 //! decisions and projection writes; it is never held over native/source IO.
+use crate::platform::lock_accounting::checked_operation;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -337,7 +338,7 @@ pub(super) fn ensure_started() {
                         }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(250)));
             })
         {
             eprintln!("cutex observation expiry: thread not started: {error}");
@@ -356,7 +357,7 @@ pub(super) fn ensure_started() {
                 }
                 #[cfg(test)]
                 drop(_test_worker_guard);
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(500)));
             })
         {
             eprintln!("cutex owner disposal: thread not started: {error}");

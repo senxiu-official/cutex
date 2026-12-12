@@ -12,6 +12,9 @@ use serde_json::Value;
 
 use super::{ArtifactSummary, ArtifactVersion, GitInfo, Producer, Scope, Which};
 
+#[path = "project_delete.rs"]
+pub(crate) mod project_delete;
+
 /// Open turn windows count as ending at most this long after their start.
 pub const OPEN_WINDOW_CAP_MS: i64 = 24 * 60 * 60 * 1000;
 /// Idempotency records are kept this long.
@@ -120,6 +123,7 @@ impl Content {
 
 #[derive(Clone, Debug)]
 pub struct NewVersion {
+    pub notify_readers: bool,
     pub scope: Scope,
     pub name: String,
     /// An explicit kind (also changes the artifact's kind).
@@ -241,7 +245,8 @@ pub fn decode_cursor(cursor: &str) -> Option<(String, String)> {
 const ARTIFACT_COLUMNS: &str = "a.artifact_id, a.scope_kind, a.scope_id, a.name, a.kind, a.latest_version, a.revision, a.starred, \
      a.archived_at, a.created_at, a.updated_at, a.audience, a.purpose, cutex_file_kind(v.media_type, v.source_path)";
 const VERSION_COLUMNS: &str =
-    "v.artifact_id, v.version, v.storage, v.sha256, v.bytes, v.media_type, v.source_path, v.source_mtime_ms, v.note, v.producer, v.git, v.created_at";
+    "v.artifact_id, v.version, v.storage, v.sha256, v.bytes, v.media_type, v.source_path, v.source_mtime_ms, v.note, v.producer, v.git, v.created_at,
+     (SELECT n.notified_at FROM artifact_notice_outbox n WHERE n.artifact_id=v.artifact_id AND n.version=v.version)";
 
 fn version_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<ArtifactVersion> {
     let artifact_id: String = row.get(at)?;
@@ -264,6 +269,7 @@ fn version_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<ArtifactVe
         producer: serde_json::from_str(&producer).unwrap_or_default(),
         git: git.and_then(|git| serde_json::from_str(&git).ok()),
         created_at: row.get(at + 11)?,
+        notified_at: row.get::<_, Option<i64>>(at + 12)?.and_then(chrono::DateTime::from_timestamp_millis),
     })
 }
 
@@ -366,7 +372,7 @@ impl ArtifactStore {
         &self.dir
     }
 
-    fn connection(&self) -> anyhow::Result<Connection> {
+    pub(super) fn connection(&self) -> anyhow::Result<Connection> {
         crate::management::client_tokens::ensure_private_dir(&self.dir)?;
         let path = self.dir.join("artifacts-v1.sqlite3");
         let mut connection = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
@@ -454,6 +460,7 @@ impl ArtifactStore {
             Ok(super::paths::file_kind(&args.get::<String>(0)?, &args.get::<String>(1)?))
         })?;
         migrate_audience(&mut connection)?;
+        super::version_notices::ensure_schema(&connection)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -490,6 +497,9 @@ impl ArtifactStore {
     pub fn publish(&self, new: NewVersion, quota_bytes: u64, now: DateTime<Utc>) -> Result<Outcome, StoreError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if new.scope.kind == "project" && project_delete::project_is_deleted(&transaction, &new.scope.id)? {
+            return Err(StoreError::Invalid("project_deleted".into()));
+        }
         let at = crate::asks::now_rfc3339(now);
         let existing = transaction
             .query_row(
@@ -576,7 +586,7 @@ impl ArtifactStore {
             Content::Blob { sha256, .. } => ("blob", Some(sha256.clone())),
             Content::External { sha256, .. } => ("external", sha256.clone()),
         };
-        let result = (|| -> Result<String, StoreError> {
+        let result = (|| -> Result<(String, u64), StoreError> {
             let (artifact_id, version) = match &existing {
                 Some(current) => {
                     let version = current.latest_version + 1;
@@ -640,9 +650,12 @@ impl ArtifactStore {
                 transaction.execute("INSERT INTO artifact_source_stamps (artifact_id, version, stamp) VALUES (?1, ?2, ?3)",
                     params![artifact_id, version as i64, serde_json::to_string(stamp).map_err(anyhow::Error::from)?])?;
             }
-            Ok(artifact_id)
+            if version > 1 && new.notify_readers {
+                super::version_notices::queue(&transaction, &artifact_id, version, None, now)?;
+            }
+            Ok((artifact_id, version))
         })();
-        let artifact_id = match result.and_then(|id| transaction.commit().map(|()| id).map_err(StoreError::from)) {
+        let (artifact_id, published_version) = match result.and_then(|id| transaction.commit().map(|()| id).map_err(StoreError::from)) {
             Ok(id) => id,
             Err(error) => {
                 if let Some(sha) = wrote_blob {
@@ -651,8 +664,7 @@ impl ArtifactStore {
                 return Err(error);
             }
         };
-        let artifact = self.get(&artifact_id)?.ok_or(StoreError::NotFound)?;
-        let version = artifact.latest.clone();
+        let (artifact, version) = self.version(&artifact_id, Which::Version(published_version))?.ok_or(StoreError::NotFound)?;
         Ok(Outcome { artifact, version, new_version: true, changes })
     }
 
@@ -1270,6 +1282,7 @@ pub(crate) mod tests {
 
     pub fn blob(scope: &Scope, name: &str, text: &str, producer: Producer) -> NewVersion {
         NewVersion {
+            notify_readers: false,
             scope: scope.clone(),
             name: name.into(),
             kind: None,

@@ -1,5 +1,6 @@
 //! Capture the bytes of local images before committing an owner message.
 //! Only the authenticated owner submit path may supply the input paths.
+use crate::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use serde_json::Value;
 use std::fs::File;
@@ -125,6 +126,40 @@ CREATE TABLE IF NOT EXISTS owner_image_project(
     PRIMARY KEY(session,message,project)
 ) WITHOUT ROWID;";
 
+const MERGED_IMAGE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS owner_image_merge (
+    session TEXT NOT NULL,
+    message TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    input_index INTEGER NOT NULL,
+    ref_id TEXT NOT NULL,
+    PRIMARY KEY(session,message,binding,input_index)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS owner_image_merge_ref ON owner_image_merge(session,ref_id);";
+
+#[derive(Debug)]
+struct AttachmentMessageConflict;
+
+impl std::fmt::Display for AttachmentMessageConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("attachmentMessageConflict")
+    }
+}
+
+impl std::error::Error for AttachmentMessageConflict {}
+
+pub fn input_error(stage: &str, error: &anyhow::Error) -> Option<super::user_input::UserInputExecutionError> {
+    error.is::<AttachmentMessageConflict>().then(|| super::user_input::UserInputExecutionError {
+        stage: stage.into(),
+        code: "attachment_message_conflict".into(),
+        message: "The attachment snapshot does not match this message input.".into(),
+        retryable: false,
+        details: serde_json::json!({}),
+        outcome_unknown: false,
+    })
+}
+
 fn existing(
     db: &rusqlite::Connection,
     session: &str,
@@ -138,10 +173,7 @@ fn existing(
     let mut rows = q.query(rusqlite::params![session, message])?;
     let mut refs = Vec::new();
     while let Some(row) = rows.next()? {
-        ensure!(
-            row.get::<_, String>(1)? == digest,
-            "attachmentMessageConflict"
-        );
+        ensure!(row.get::<_, String>(1)? == digest, AttachmentMessageConflict);
         let id: String = row.get(2)?;
         refs.push(serde_json::json!({
             "inputIndex":row.get::<_,i64>(0)?, "ref": format!("cutex:attachment/{id}"),
@@ -149,6 +181,115 @@ fn existing(
         }));
     }
     Ok(refs)
+}
+
+fn has_merge_table(db: &rusqlite::Connection) -> anyhow::Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='owner_image_merge' AND type='table')", [], |r| r.get(0))?)
+}
+
+fn input_refs(db: &rusqlite::Connection, session: &str, message: &str, digest: &str, binding: Option<&str>) -> anyhow::Result<Vec<Value>> {
+    let Some(binding) = binding else { return existing(db, session, message, digest); };
+    let mut query = db.prepare_cached(
+        "SELECT m.input_index,m.ref_id,s.mime,length(s.bytes) FROM owner_image_merge m
+         JOIN owner_image_snapshots s ON s.session=m.session AND s.ref_id=m.ref_id
+         WHERE m.session=?1 AND m.message=?2 AND m.input_digest=?3 AND m.binding=?4 ORDER BY m.input_index",
+    )?;
+    let rows = query.query_map(rusqlite::params![session,message,digest,binding], |row| {
+        let id: String = row.get(1)?;
+        Ok(serde_json::json!({"inputIndex":row.get::<_,i64>(0)?, "ref":format!("cutex:attachment/{id}"),
+            "mime":row.get::<_,String>(2)?, "size":row.get::<_,i64>(3)?}))
+    })?;
+    let refs = rows.collect::<Result<Vec<_>, _>>()?;
+    ensure!(!refs.is_empty(), AttachmentMessageConflict);
+    Ok(refs)
+}
+
+/// Write the exact revised input's image positions before publishing its queue
+/// identity. If the queue write fails, no identity points to the new rows.
+/// The originals remain immutable and supply both the bytes and access scope.
+/// The queue writer is acquired first. Never read or write it from an image
+/// write transaction except through the queue transaction already held.
+pub(super) fn stage_queue_input(
+    session: &str,
+    message: &str,
+    digest: &str,
+    input: &[Value],
+    sources: &[(&super::user_input::UserInputQueueItem, &str, Option<&str>)],
+) -> anyhow::Result<Option<String>> {
+    if sources.is_empty() || !input.iter().any(|part| part["type"] == "localImage") {
+        return Ok(None);
+    }
+    let parent = directory()?;
+    if !parent.join("images.sqlite3").try_exists()? {
+        return Ok(None);
+    }
+    let mut db = open_database(&parent)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if has_merge_table(&tx)? {
+        let active = sources.iter().find(|(item, _, _)| item.client_user_message_id == message)
+            .and_then(|(_, _, binding)| *binding);
+        tx.execute("DELETE FROM owner_image_merge WHERE session=?1 AND message=?2 AND binding IS NOT ?3",
+            rusqlite::params![session,message,active])?;
+    }
+    let mut originals = Vec::new();
+    for &(item, original_digest, binding) in sources {
+        for reference in input_refs(&tx, session, &item.client_user_message_id, original_digest, binding)? {
+            let index = reference["inputIndex"].as_u64().context("invalid owner image index")? as usize;
+            let part = item.input.get(index).filter(|part| part["type"] == "localImage").context("invalid owner image index")?;
+            originals.push(Some((&part["path"], reference)));
+        }
+    }
+    let mut refs = Vec::new();
+    for (index, part) in input.iter().enumerate().filter(|(_, part)| part["type"] == "localImage") {
+        if let Some(original) = originals.iter_mut().find(|entry| entry.as_ref().is_some_and(|(path, _)| *path == &part["path"])) {
+            let (_, mut reference) = original.take().expect("matched snapshot");
+            reference["inputIndex"] = serde_json::json!(index);
+            refs.push(reference);
+        }
+    }
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let binding = uuid::Uuid::new_v4().to_string();
+    tx.execute_batch(MERGED_IMAGE_SCHEMA)?;
+    for reference in &refs {
+        let id = reference["ref"].as_str().and_then(|value| value.strip_prefix("cutex:attachment/")).context("invalid owner image reference")?;
+        tx.execute("INSERT INTO owner_image_merge VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![session,message,digest,binding,reference["inputIndex"].as_i64(),id])?;
+    }
+    tx.commit()?;
+    Ok(Some(binding))
+}
+
+type BindingKey = (String, String, String);
+
+/// Run under the queue writer so a provisional binding cannot become live
+/// between checking its identity and deleting it. Original snapshots stay.
+pub(super) fn prune_unbound_batch(
+    after: &BindingKey,
+    mut active: impl FnMut(&str, &str, &str) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<BindingKey>> {
+    let parent = directory()?;
+    if !parent.join("images.sqlite3").try_exists()? { return Ok(None); }
+    let mut db = open_database(&parent)?;
+    if !has_merge_table(&db)? { return Ok(None); }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let keys = {
+        let mut query = tx.prepare("SELECT DISTINCT session,message,binding FROM owner_image_merge
+            WHERE (session,message,binding) > (?1,?2,?3) ORDER BY session,message,binding LIMIT 64")?;
+        let rows = query.query_map(rusqlite::params![after.0,after.1,after.2], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect::<Result<Vec<BindingKey>, _>>()?
+    };
+    for (session, message, binding) in &keys {
+        if !active(session, message, binding)? {
+            tx.execute("DELETE FROM owner_image_merge WHERE session=?1 AND message=?2 AND binding=?3",
+                rusqlite::params![session,message,binding])?;
+        }
+    }
+    tx.commit()?;
+    Ok(keys.into_iter().last())
 }
 
 /// Persist a message's snapshots as a unit. Existing uploads and file paths
@@ -399,9 +540,11 @@ pub(super) fn message_refs(
     }
     let identity = super::user_input::user_input_repository()?
         .owner_instruction_delivery(session, &params.client_user_message_id)?;
-    if !identity.is_some_and(|f| f.owner_image_source) {
+    let Some(identity) = identity.filter(|f| f.owner_image_source) else {
         return Ok(Vec::new());
-    }
+    };
+    let digest = super::user_input::input_identity_sha256(params)?;
+    ensure!(identity.canonical_sha256 == digest, AttachmentMessageConflict);
     let path = directory()?.join("images.sqlite3");
     if !path.try_exists()? {
         return Ok(vec![]);
@@ -409,12 +552,7 @@ pub(super) fn message_refs(
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(10))?;
-    existing(
-        &db,
-        session,
-        &params.client_user_message_id,
-        &super::user_input::input_identity_sha256(params)?,
-    )
+    input_refs(&db, session, &params.client_user_message_id, &digest, identity.owner_image_merge.as_deref())
 }
 
 pub(super) fn received_image_path(path: &str) -> Option<(&str, &str)> {
@@ -545,34 +683,67 @@ pub(super) fn annotate_history(session: &str, native: &mut Value) -> anyhow::Res
     let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let present: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='owner_image_snapshots' AND type='table')", [], |r|r.get(0))?;
     if !present { return Ok(()); }
-    let mut snapshots = db.prepare_cached("SELECT input_digest FROM owner_image_snapshots WHERE session=?1 AND message=?2 LIMIT 1")?;
+    let mut has_snapshots = db.prepare_cached(if has_merge_table(&db)? {
+        "SELECT EXISTS(SELECT 1 FROM owner_image_snapshots WHERE session=?1 AND message=?2
+         UNION ALL SELECT 1 FROM owner_image_merge WHERE session=?1 AND message=?2)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM owner_image_snapshots WHERE session=?1 AND message=?2)"
+    })?;
     for turn in turns {
         let turn_id = turn.get("id").and_then(Value::as_str).map(str::to_owned);
         let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) else { continue };
         for item in items {
             if item["type"] != "userMessage" { continue; }
             let Some(client_id) = item["clientId"].as_str() else { continue };
-            use rusqlite::OptionalExtension;
-            let digest: Option<String> = snapshots.query_row(rusqlite::params![session,client_id],|row|row.get(0)).optional()?;
-            let Some(digest) = digest else { continue };
+            let has_images: bool = has_snapshots.query_row(rusqlite::params![session,client_id], |row| row.get(0))?;
+            if !has_images { continue; }
             let Some(fact) = super::user_input::user_input_repository()?
                 .owner_instruction_delivery(session, client_id)? else { continue };
-            if !fact.owner_image_source || fact.canonical_sha256 != digest || !matches!(fact.delivery,
+            if !fact.owner_image_source || !matches!(fact.delivery,
                 Some(super::user_input::InputDelivery::Accepted { thread_id: ref thread, turn_id: ref bound, .. })
                 if thread_id.as_ref() == Some(thread) && bound.as_ref().is_none_or(|id| turn_id.as_ref()==Some(id))) {
                 continue;
             }
-            let refs = existing(&db, session, client_id, &fact.canonical_sha256)?;
+            let refs = match input_refs(&db, session, client_id, &fact.canonical_sha256, fact.owner_image_merge.as_deref()) {
+                Err(error) if error.is::<AttachmentMessageConflict>() => continue,
+                result => result?,
+            };
             if !refs.is_empty() { item["attachmentRefs"] = serde_json::json!(refs); }
         }
     }
     Ok(())
 }
 
+fn accepted_image_binding(
+    db: &rusqlite::Connection, session: &str, ref_id: &str, message: &str, digest: &str,
+) -> anyhow::Result<bool> {
+    use super::user_input::{user_input_repository, InputDelivery};
+    let repo = user_input_repository()?;
+    let accepted = |message: &str, digest: &str, binding: Option<&str>| -> anyhow::Result<bool> {
+        Ok(repo.owner_instruction_delivery(session, message)?.is_some_and(|fact| {
+            fact.owner_image_source && fact.canonical_sha256 == digest && fact.owner_image_merge.as_deref() == binding
+                && matches!(fact.delivery, Some(InputDelivery::Accepted { .. }))
+        }))
+    };
+    if accepted(message, digest, None)? {
+        return Ok(true);
+    }
+    if !has_merge_table(db)? {
+        return Ok(false);
+    }
+    let mut query = db.prepare_cached("SELECT DISTINCT message,input_digest,binding FROM owner_image_merge WHERE session=?1 AND ref_id=?2")?;
+    let mut rows = query.query(rusqlite::params![session,ref_id])?;
+    while let Some(row) = rows.next()? {
+        if accepted(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?, Some(row.get_ref(2)?.as_str()?))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Verify original ingress, native acceptance, the current Director seat
 /// and recipient membership, both at tool admission and at delivery.
 pub fn authorized_images(sender: &str, recipient: &str, refs: &[String]) -> anyhow::Result<()> {
-    use super::user_input::{user_input_repository, InputDelivery};
     use rusqlite::OptionalExtension;
     let denied = || anyhow::anyhow!("attachmentForwardDenied");
     if refs.is_empty() {
@@ -646,13 +817,8 @@ pub fn authorized_images(sender: &str, recipient: &str, refs: &[String]) -> anyh
                 WHERE s.ref_id=?1 AND s.session=?2 AND p.project=?3",
             rusqlite::params![id,sender,project.as_str()],|r|Ok((r.get(0)?,r.get(1)?))
         ).optional()?.ok_or_else(denied)?;
-        let fact = user_input_repository()?
-            .owner_instruction_delivery(sender, &message)?
-            .ok_or_else(denied)?;
         ensure!(
-            fact.owner_image_source
-                && fact.canonical_sha256 == digest
-                && matches!(fact.delivery, Some(InputDelivery::Accepted { .. })),
+            accepted_image_binding(&db, sender, id, &message, &digest)?,
             "attachmentForwardDenied"
         );
     }
@@ -676,7 +842,6 @@ pub(crate) fn assistant_snapshot(
     assistant: &crate::personal_assistants::Assistant,
     reference: &str,
 ) -> anyhow::Result<AssistantSnapshot> {
-    use super::user_input::{user_input_repository, InputDelivery};
     use rusqlite::OptionalExtension;
     let denied = || anyhow::anyhow!("attachmentForwardDenied");
     ensure!(
@@ -712,13 +877,8 @@ pub(crate) fn assistant_snapshot(
         )
         .optional()?
         .ok_or_else(denied)?;
-    let fact = user_input_repository()?
-        .owner_instruction_delivery(sender, &message_id)?
-        .ok_or_else(denied)?;
     ensure!(
-        fact.owner_image_source
-            && fact.canonical_sha256 == digest
-            && matches!(fact.delivery, Some(InputDelivery::Accepted { .. })),
+        accepted_image_binding(&db, sender, id, &message_id, &digest)?,
         "attachmentForwardDenied"
     );
     let scope: String = db
@@ -795,7 +955,7 @@ fn materialize(sender: &str, recipient: &str, refs: &[String]) -> anyhow::Result
 pub fn project_to_envelope(
     e: &mut crate::app_server::external_input::Envelope,
     refs: &[String],
-    supports_images: bool,
+    capability: crate::app_server::external_input::ImageCapability,
 ) -> anyhow::Result<()> {
     use crate::app_server::external_input::{Delivery, SourceKind};
     if refs.is_empty() {
@@ -806,30 +966,7 @@ pub fn project_to_envelope(
         "attachmentForwardDenied"
     );
     authorized_images(&e.message.source.id, &e.owner_id, refs)?;
-    let mut db = open_database(&directory()?)?;
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS image_message_modes(recipient TEXT NOT NULL,
-        sender TEXT NOT NULL, message TEXT NOT NULL, refs TEXT NOT NULL, images INTEGER NOT NULL,
-        PRIMARY KEY(recipient,sender,message)) WITHOUT ROWID",
-    )?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let key = rusqlite::params![e.owner_id, e.message.source.id, e.message.id];
-    let list = serde_json::to_string(refs)?;
-    tx.execute(
-        "INSERT INTO image_message_modes VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
-        rusqlite::params![
-            e.owner_id,
-            e.message.source.id,
-            e.message.id,
-            list,
-            supports_images
-        ],
-    )?;
-    let (previous,images):(String,bool)=tx.query_row(
-        "SELECT refs,images FROM image_message_modes WHERE recipient=?1 AND sender=?2 AND message=?3",
-        key,|r|Ok((r.get(0)?,r.get(1)?)))?;
-    ensure!(previous == list, "attachmentMessageConflict");
-    tx.commit()?;
+    let (images, reason) = pin_image_mode(&mut open_database(&directory()?)?, e, refs, capability)?;
     if e.message.delivery == Delivery::Soon {
         e.message.delivery = Delivery::AfterTurn;
     }
@@ -840,14 +977,60 @@ pub fn project_to_envelope(
             .map(serde_json::from_value)
             .collect::<Result<_, _>>()?;
         e.version = 3;
+    } else if let Some(reason) = reason {
+        append_image_fallback(&mut e.message.text, refs, &reason);
     } else {
+        // Existing fallback receipts used this exact text in their digest.
         append_unavailable_images(&mut e.message.text, refs);
     }
     Ok(())
 }
+
+fn pin_image_mode(
+    db: &mut rusqlite::Connection,
+    e: &crate::app_server::external_input::Envelope,
+    refs: &[String],
+    capability: crate::app_server::external_input::ImageCapability,
+) -> anyhow::Result<(bool, Option<String>)> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS image_message_modes(recipient TEXT NOT NULL,
+        sender TEXT NOT NULL, message TEXT NOT NULL, refs TEXT NOT NULL, images INTEGER NOT NULL,
+        PRIMARY KEY(recipient,sender,message)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS image_message_reasons(recipient TEXT NOT NULL,
+        sender TEXT NOT NULL, message TEXT NOT NULL, reason TEXT NOT NULL,
+        PRIMARY KEY(recipient,sender,message)) WITHOUT ROWID;",
+    )?;
+    let list = serde_json::to_string(refs)?;
+    let reason = capability.reason_code();
+    let inserted = tx.execute(
+        "INSERT INTO image_message_modes VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+        rusqlite::params![e.owner_id, e.message.source.id, e.message.id, list, reason.is_none()],
+    )?;
+    if let Some(reason) = reason.filter(|_| inserted == 1) {
+        tx.execute(
+            "INSERT INTO image_message_reasons VALUES(?1,?2,?3,?4)",
+            rusqlite::params![e.owner_id, e.message.source.id, e.message.id, reason],
+        )?;
+    }
+    let (previous, images, reason): (String, bool, Option<String>) = tx.query_row(
+        "SELECT m.refs,m.images,r.reason FROM image_message_modes m LEFT JOIN image_message_reasons r
+         USING(recipient,sender,message) WHERE m.recipient=?1 AND m.sender=?2 AND m.message=?3",
+        rusqlite::params![e.owner_id, e.message.source.id, e.message.id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    ensure!(previous == list, "attachmentMessageConflict");
+    tx.commit()?;
+    Ok((images, reason))
+}
+
 pub fn append_unavailable_images(text: &mut String, refs: &[String]) {
+    append_image_fallback(text, refs, "此模型无法看图");
+}
+
+fn append_image_fallback(text: &mut String, refs: &[String], reason: &str) {
     for reference in refs {
-        text.push_str(&format!("\n附件：{reference}（此模型无法看图）"));
+        text.push_str(&format!("\n附件：{reference}（{reason}）"));
     }
 }
 /// Only project a registered owner image when the transport item still
@@ -909,6 +1092,7 @@ fn remove_session_in(parent: &Path, session: &str) -> anyhow::Result<()> {
         let mut db = open_database(&parent)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (table, stmt) in [
+            ("owner_image_merge", "DELETE FROM owner_image_merge WHERE session=?1"),
             ("owner_image_remote_scope","DELETE FROM owner_image_remote_scope WHERE session=?1"),
             (
                 "owner_image_pa_project",
@@ -942,6 +1126,10 @@ fn remove_session_in(parent: &Path, session: &str) -> anyhow::Result<()> {
                 "image_message_modes",
                 "DELETE FROM image_message_modes WHERE recipient=?1",
             ),
+            (
+                "image_message_reasons",
+                "DELETE FROM image_message_reasons WHERE recipient=?1",
+            ),
         ] {
             let present: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -957,7 +1145,7 @@ fn remove_session_in(parent: &Path, session: &str) -> anyhow::Result<()> {
     let root = parent
         .join("recipients")
         .join(format!("{:x}", Sha256::digest(session.as_bytes())));
-    match std::fs::remove_dir_all(root) {
+    match checked_operation!(BulkDelete, std::fs::remove_dir_all(root)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -968,6 +1156,49 @@ fn remove_session_in(parent: &Path, session: &str) -> anyhow::Result<()> {
 mod lifetime_tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn image_fallback_pins_reason_and_preserves_legacy_mode() {
+        use crate::app_server::external_input::{Delivery, Envelope, ImageCapability, Message, Source, SourceKind};
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut envelope = Envelope {
+            version: 2,
+            owner_id: "recipient".into(),
+            thread_id: "thread".into(),
+            runtime_generation: 1,
+            message: Message {
+                id: "new".into(),
+                source: Source { kind: SourceKind::Agent, id: "sender".into() },
+                event_type: "message".into(),
+                text: "brief".into(),
+                delivery: Delivery::AfterTurn,
+                images: Vec::new(),
+            },
+            view: None,
+            semantic_sha256: String::new(),
+        };
+        let refs = ["cutex:attachment/example".into()];
+        let unknown = pin_image_mode(&mut db, &envelope, &refs, ImageCapability::Unknown).unwrap();
+        assert_eq!(unknown, (false, Some("image-capability-unknown".into())));
+        assert_eq!(
+            pin_image_mode(&mut db, &envelope, &refs, ImageCapability::Supported).unwrap(),
+            unknown
+        );
+        let mut text = envelope.message.text.clone();
+        append_image_fallback(&mut text, &refs, unknown.1.as_deref().unwrap());
+        assert_eq!(text, "brief\n附件：cutex:attachment/example（image-capability-unknown）");
+
+        envelope.message.id = "old".into();
+        db.execute(
+            "INSERT INTO image_message_modes VALUES('recipient','sender','old',?1,0)",
+            [serde_json::to_string(&refs).unwrap()],
+        ).unwrap();
+        assert_eq!(
+            pin_image_mode(&mut db, &envelope, &refs, ImageCapability::Unknown).unwrap(),
+            (false, None)
+        );
+    }
+
     #[test]
     fn deleting_source_preserves_the_recipient_copy_until_its_own_deletion() {
         let parent = std::env::temp_dir().join(format!("cutex-images-{}", uuid::Uuid::new_v4()));

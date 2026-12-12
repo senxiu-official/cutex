@@ -50,6 +50,18 @@ pub(super) fn run(command: StorageCommand) -> anyhow::Result<()> {
             println!("{}",serde_json::to_string_pretty(&serde_json::json!({"target":target,"restored":report,"daemonStopped":true}))?);
             Ok(())
         },
+        StorageCommand::ArtifactNoticeRollback { daemon_stopped } => {
+            anyhow::ensure!(daemon_stopped, "stop every cutex writer and runtime observer, then repeat with --daemon-stopped");
+            // app's offline command guard already owns Management's instance lock.
+            let _bus_guard = super::agent_bus_server::acquire_agent_bus_host_lock(
+                &cutex::agent_bus::service_identity::service_root()?,
+            ).context("stop the independent Agent Bus before cleaning up artifact notices")?;
+            let root = cutex::config::paths::runtime_dir()?.join("management-v2");
+            let bus = cutex::management::v2::agent_bus_state::AgentBusMessageRepository::open(root)?;
+            let removed = bus.cleanup_artifact_notices_for_rollback()?;
+            println!("{}", serde_json::json!({"removedUndelivered": removed}));
+            Ok(())
+        }
         StorageCommand::RollbackExport {
             target,
             daemon_stopped,

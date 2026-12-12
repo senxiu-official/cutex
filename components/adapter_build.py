@@ -54,7 +54,10 @@ def inputs(root: Path, name: str, platform: str, version: str) -> tuple[str, dic
     match = re.fullmatch(r"(dsh|kimi)-r([0-9]+)", version)
     if not match or match[1] != name.split("-")[0] or int(match[2]) < 3:
         raise BuildError("source-only adapters require a new r3-or-later identity")
+    shared_permissions = "components/kimi-runtime/src/toolPermissions.mjs"
     watched = [prefix, "components/adapter_build.py"]
+    if name == "dsh-runtime":
+        watched.append(shared_permissions)
     if git(root, "status", "--porcelain", "--untracked-files=no", "--", *watched).strip():
         raise BuildError("tracked adapter/build inputs have local changes; commit before building")
     commit = git(root, "rev-parse", "HEAD").decode().strip()
@@ -80,6 +83,10 @@ def inputs(root: Path, name: str, platform: str, version: str) -> tuple[str, dic
         if b"\r" in data:
             raise BuildError(f"adapter source must use LF: {path}")
         files[path] = data
+    if name == "dsh-runtime" and "src/toolPermissions.mjs" in files:
+        files["src/toolPermissions.mjs"] = git(root, "show", f"HEAD:{shared_permissions}")
+        if b"\r" in files["src/toolPermissions.mjs"]:
+            raise BuildError("shared tool permissions must use LF")
     missing = set(ROOT_FILES) - files.keys()
     if missing or "src/server.mjs" not in files:
         raise BuildError(f"missing adapter files: {sorted(missing)}; server.mjs required")

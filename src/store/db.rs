@@ -20,6 +20,7 @@ use super::{notify, Epoch, Revision, Seq};
 /// Longest row key the layer accepts (keys are not bodies).
 pub const MAX_KEY_BYTES: usize = 1024;
 const READER_POOL: usize = 4;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS store_instance (
@@ -108,7 +109,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn open_connection(path: &Path) -> anyhow::Result<Connection> {
     let db = Connection::open(path)
         .with_context(|| format!("open store database: {}", path.display()))?;
-    db.busy_timeout(Duration::from_secs(5))?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
     db.pragma_update(None, "foreign_keys", true)?;
     Ok(db)
 }
@@ -240,7 +241,34 @@ impl StoreDb {
     /// `BEGIN IMMEDIATE` on the single writer. Never wait on runtimes or the
     /// network inside `f`. Subscribers are woken after the commit.
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>) -> anyhow::Result<T> {
-        let mut connection = lock(&self.writer);
+        self.write_with_connection(lock(&self.writer), BUSY_TIMEOUT, f)
+    }
+
+    /// Admission paths that already hold another store must defer if either
+    /// the local writer or a peer process holds the SQLite write slot.
+    pub(crate) fn try_write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+        let connection = match self.writer.try_lock() {
+            Ok(connection) => connection,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        match self.write_with_connection(connection, Duration::ZERO, f) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.downcast_ref::<rusqlite::Error>().is_some_and(|error| {
+                matches!(error, rusqlite::Error::SqliteFailure(code, _)
+                    if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write_with_connection<T>(
+        &self,
+        mut connection: MutexGuard<'_, Connection>,
+        timeout: Duration,
+        f: impl FnOnce(&mut WriteTx<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        connection.busy_timeout(timeout)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut write = WriteTx {
             sql: &tx,
@@ -671,6 +699,30 @@ pub(crate) mod tests {
     }
 
     static SPEC: StoreSpec = crate::store::kv::tests::spec_for_tests("db-fixture", 3, 1_000_000);
+
+    #[test]
+    fn try_write_defers_for_local_and_external_writers() {
+        let (root, db) = temp_db("try-writer");
+        {
+            let _local = lock(&db.writer);
+            assert_eq!(db.try_write(|_| -> anyhow::Result<()> {
+                panic!("an occupied local writer must defer")
+            }).unwrap(), None);
+        }
+        let mut external = Connection::open(&db.path).unwrap();
+        let tx = external.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(db.try_write(|_| -> anyhow::Result<()> {
+            panic!("an occupied SQLite writer must defer")
+        }).unwrap(), None);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        tx.rollback().unwrap();
+        assert_eq!(db.try_write(|_| Ok(42)).unwrap(), Some(42));
+        db.write(|_| Ok(())).unwrap();
+        drop(external);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn init_child(root: &Path, slot: usize) -> std::process::Child {
         std::process::Command::new(std::env::current_exe().unwrap())

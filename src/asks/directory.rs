@@ -22,7 +22,6 @@ pub struct AgentInfo {
     pub claude: bool,
     pub runtime_generation: u64,
     pub thread_id: Option<String>,
-    pub note: Option<String>,
     pub avatar: Option<crate::session::model::CutexSessionAvatar>,
     pub avatar_picture: Option<serde_json::Value>,
 }
@@ -178,7 +177,6 @@ impl Directory {
                             claude: record.runtime_backend == CutexSessionRuntimeBackend::ClaudeSubscription,
                             runtime_generation: record.runtime_generation,
                             thread_id: record.app_server_thread_id().map(str::to_string),
-                            note: record.note.clone(),
                             avatar: record.avatar.clone(),
                             avatar_picture: crate::session::model::session_avatar_picture(record),
                         },

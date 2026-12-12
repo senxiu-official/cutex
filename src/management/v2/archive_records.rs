@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -155,6 +156,31 @@ pub(super) fn record(home: &Path, id: &str) -> anyhow::Result<Option<Record>> {
     read(&record_path(home, id))
 }
 
+pub(super) fn archived_bytes(home: &Path) -> anyhow::Result<u64> {
+    let entries = match fs::read_dir(home.join(STATE).join("locations")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+            match read::<Record>(&path) {
+                Ok(Some(record)) if record.side == Side::Archive => {
+                    bytes = bytes.saturating_add(record.manifest.bytes);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!(
+                    "archive storage totals skipped an invalid location record: {error:#}"
+                ),
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 pub(super) fn save(home: &Path, value: &Record) -> anyhow::Result<()> {
     write(&record_path(home, &value.session_id), value)
 }
@@ -225,10 +251,11 @@ impl ArchiveReaderHome {
 
 impl Drop for ArchiveReaderHome {
     fn drop(&mut self) {
-        // Release the lease immediately before cleanup. A concurrent sweep
-        // can win the removal race after this point; both own the same path.
         drop(self.lease.take());
-        if let Err(error) = remove_reader_home(&self.path) {
+        let Some(root) = self.path.parent() else {
+            return;
+        };
+        if let Err(error) = retire_reader_home(root, &self.path) {
             eprintln!(
                 "archive reader cleanup for {}: {error:#}",
                 self.path.display()
@@ -244,7 +271,7 @@ fn remove_reader_home(path: &Path) -> anyhow::Result<()> {
                 meta.is_dir() && !super::archive_location::linked(&meta),
                 "archive reader home is not a private directory"
             );
-            match fs::remove_dir_all(path) {
+            match checked_operation!(BulkDelete, fs::remove_dir_all(path)) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
@@ -275,11 +302,16 @@ fn validate_reader_root(root: &Path) -> anyhow::Result<bool> {
 
 fn create_reader_home(root: &Path) -> anyhow::Result<ArchiveReaderHome> {
     validate_reader_root(root)?;
-    let _admission = lock_wait(&root.join(".admission.lock"))?;
     let path = root.join(uuid::Uuid::new_v4().to_string());
-    fs::create_dir(&path)?;
+    let admission_path = root.join(".admission.lock");
+    let lease_path = path.join(".lease");
+    let lease = {
+        let _admission = lock_wait(&admission_path)?;
+        fs::create_dir(&path)?;
+        lock(&lease_path)
+    };
     let mut scratch = ArchiveReaderHome { path, lease: None };
-    scratch.lease = Some(lock(&scratch.path.join(".lease"))?);
+    scratch.lease = Some(lease?);
     Ok(scratch)
 }
 
@@ -291,72 +323,82 @@ fn sweep_reader_homes_at(root: &Path) -> anyhow::Result<()> {
     if !validate_reader_root(root)? {
         return Ok(());
     }
-    let _admission = lock_wait(&root.join(".admission.lock"))?;
-    for entry in fs::read_dir(root)? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(root))? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(id) = name
-            .to_str()
-            .and_then(|name| uuid::Uuid::parse_str(name).ok())
-        else {
-            continue;
-        };
+        let Some(name) = name.to_str() else { continue };
         let path = entry.path();
-        if name.to_str() != Some(&id.to_string()) {
+        let result = if name.strip_prefix(RETIRED_READER).is_some_and(reader_id) {
+            remove_reader_home(&path)
+        } else if reader_id(name) {
+            retire_reader_home(root, &path)
+        } else {
             continue;
-        }
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                eprintln!(
-                    "archive reader startup inspection for {}: {error}",
-                    path.display()
-                );
-                continue;
-            }
         };
-        if !metadata.is_dir() || super::archive_location::linked(&metadata) {
-            continue;
-        }
-        let lease = path.join(".lease");
-        let removable = match fs::symlink_metadata(&lease) {
-            Ok(meta) if meta.is_file() && !super::archive_location::linked(&meta) => {
-                match OpenOptions::new().read(true).write(true).open(&lease) {
-                    Ok(file) => match fs2::FileExt::try_lock_exclusive(&file) {
-                        Ok(()) => true,
-                        Err(error) if error.kind() == fs2::lock_contended_error().kind() => false,
-                        Err(error) => {
-                            eprintln!("archive reader lease for {}: {error}", path.display());
-                            false
-                        }
-                    },
-                    // A reader can drop its home while this sweep is inspecting it.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(error) => {
-                        eprintln!("archive reader lease for {}: {error}", path.display());
-                        false
-                    }
-                }
-            }
-            // Legacy scratch and a crash before lease creation are both stale.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Ok(_) => false,
-            Err(error) => {
-                eprintln!("archive reader lease for {}: {error}", path.display());
-                false
-            }
-        };
-        if removable {
-            if let Err(error) = remove_reader_home(&path) {
-                eprintln!(
-                    "archive reader startup cleanup for {}: {error:#}",
-                    path.display()
-                );
-            }
+        if let Err(error) = result {
+            eprintln!(
+                "archive reader startup cleanup for {}: {error:#}",
+                path.display()
+            );
         }
     }
     Ok(())
+}
+
+const RETIRED_READER: &str = ".retired-";
+
+fn reader_id(name: &str) -> bool {
+    uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name)
+}
+
+fn reader_lease(path: &Path) -> anyhow::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !super::archive_location::linked(&meta) => {
+            match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => Ok(Some(file)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+        Ok(_) => anyhow::bail!("invalid archive reader lease"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn retire_reader_home(root: &Path, path: &Path) -> anyhow::Result<()> {
+    if !validate_reader_root(path)? {
+        return Ok(());
+    }
+    let lease_path = path.join(".lease");
+    let lease = reader_lease(&lease_path)?;
+    let retired = root.join(format!("{RETIRED_READER}{}", uuid::Uuid::new_v4()));
+    let admission_path = root.join(".admission.lock");
+    {
+        let _admission = lock_wait(&admission_path)?;
+        if let Some(lease) = lease {
+            match fs2::FileExt::try_lock_exclusive(&lease) {
+                Ok(()) => {}
+                Err(error) if crate::platform::file_lock::lock_contended(&error) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            drop(lease);
+        } else {
+            // A creator can be between mkdir and lease creation at scan time.
+            // Leave a newly published lease to the next sweep.
+            match fs::symlink_metadata(&lease_path) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match fs::rename(path, &retired) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    remove_reader_home(&retired)
 }
 
 pub fn open_reader(session: &CutexSessionRecord) -> anyhow::Result<Option<ArchiveReaderHome>> {
@@ -410,16 +452,86 @@ impl ArchiveDeleteRecovery {
     pub fn saved(&self) -> bool {
         self.saved
     }
+
+    /// The same archive session lock from preparation still excludes a mover
+    /// or restore. Remove only the archive file recorded by that migration.
+    pub fn finish_project_delete(
+        &self,
+        session: &CutexSessionRecord,
+        retained: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        let home = crate::config::paths::config_dir()?;
+        let id = &session.cutex_session_id;
+        if let Some(value) = record(&home, id)? {
+            value.verify_session(session)?;
+            if value.side != Side::Native {
+                ensure!(self.saved, "archived recovery copy was not verified");
+                let _pin = value.location.pin()?;
+                let path = value.destination();
+                super::project_delete::ensure_record_storage_separate(
+                    &value.location.path.join(&path),
+                    retained,
+                )?;
+                transfer::remove_verified(
+                    &value.location.path,
+                    &path,
+                    &value.manifest,
+                    &value.archive_entry,
+                )?;
+            }
+        }
+        for path in [record_path(&home, id), auto_revision_path(&home, id)] {
+            super::project_delete::ensure_record_storage_separate(&path, retained)?;
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn check_project_delete_source(
+    session: &CutexSessionRecord,
+    retained: &[PathBuf],
+) -> anyhow::Result<()> {
+    super::archive_keeper::require_hot_for_delete(&crate::config::paths::config_dir()?, session)?;
+    if let Some(value) = record(
+        &crate::config::paths::config_dir()?,
+        &session.cutex_session_id,
+    )?
+    .filter(|value| value.side != Side::Native)
+    {
+        super::project_delete::ensure_record_storage_separate(
+            &value.location.path.join(value.destination()),
+            retained,
+        )?;
+        value.verify(session)?;
+    }
+    Ok(())
+}
+
+pub(super) fn project_delete_inventory(
+    session: &CutexSessionRecord,
+) -> anyhow::Result<Option<(String, u64)>> {
+    Ok(record(
+        &crate::config::paths::config_dir()?,
+        &session.cutex_session_id,
+    )?
+    .filter(|value| value.side != Side::Native)
+    .map(|value| (value.manifest_hash, value.manifest.bytes)))
 }
 
 pub fn prepare_delete_recovery(
     session: &CutexSessionRecord,
     directory: &Path,
 ) -> anyhow::Result<Option<ArchiveDeleteRecovery>> {
+    let home = crate::config::paths::config_dir()?;
+    super::archive_keeper::require_hot_for_delete(&home, session)?;
     if !session.is_retired() || session.explicit_launch.is_none() {
         return Ok(None);
     }
-    let home = crate::config::paths::config_dir()?;
     prepare_delete_recovery_at(&home, session, directory).map(Some)
 }
 
@@ -441,6 +553,13 @@ pub(super) fn prepare_delete_recovery_at(
     let destination = directory.join("archive-history");
     crate::management::client_tokens::ensure_private_dir(&destination)?;
     let relative = &value.manifest.relative_path;
+    // A project delete can be interrupted after the original copy is removed.
+    // The session row stays until the callback completes all its effects.
+    if let Some((digest, _)) = transfer::digest(&destination, relative)? {
+        ensure!(digest == value.manifest, "existing recovery copy changed");
+        recovery.saved = true;
+        return Ok(recovery);
+    }
     let stage = relative.with_file_name(".archive-recovery-staging");
     let (_location, from, from_path) = match value.side {
         Side::Archive => (
@@ -464,6 +583,13 @@ pub fn restore(session: &CutexSessionRecord) -> anyhow::Result<()> {
 }
 
 pub(super) fn restore_at(home: &Path, session: &CutexSessionRecord) -> anyhow::Result<()> {
+    restore_managed_at(home, session)?;
+    // A managed rollout removed from an otherwise intact keeper home is
+    // expected to be absent until its authoritative copy is restored.
+    super::archive_keeper::restore_at(home, session)
+}
+
+fn restore_managed_at(home: &Path, session: &CutexSessionRecord) -> anyhow::Result<()> {
     let id = &session.cutex_session_id;
     if record(home, id)?.is_none_or(|record| record.side == Side::Native) {
         return Ok(());
@@ -535,6 +661,9 @@ mod tests {
         drop(lock(&stale_path.join(".lease")).unwrap());
         let legacy = root.join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&legacy).unwrap();
+        let interrupted = root.join(format!("{RETIRED_READER}{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&interrupted).unwrap();
+        fs::write(interrupted.join("copied-history"), b"private fixture").unwrap();
         let foreign = root.join("foreign");
         fs::create_dir(&foreign).unwrap();
 
@@ -542,6 +671,7 @@ mod tests {
         assert!(active.path().is_dir());
         assert!(!stale_path.exists());
         assert!(!legacy.exists());
+        assert!(!interrupted.exists());
         assert!(foreign.is_dir());
         let active_path = active.path.clone();
         drop(active);

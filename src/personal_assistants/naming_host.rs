@@ -105,13 +105,23 @@ fn write_sync(tx: &Transaction<'_>, id: &str, sync: Option<&NameSync>) -> Result
     Ok(changed != 0)
 }
 
-fn publish_sync(store: &Store, id: &str) {
+pub(super) fn publish_sync(store: &Store, id: &str) {
     if store.publish_events() {
         crate::management::v2::documents::publish_host_event(
             super::CHANGED_EVENT,
             json!({"assistantId": id, "areas": ["assistant", "nameSync"]}),
         );
     }
+}
+
+pub(super) fn finish_self_name_conflict(
+    tx: &Transaction<'_>,
+    intent: &RenameIntent,
+    error: &NameError,
+) -> Result<()> {
+    super::require(naming::finish_pending(tx, intent)?, "assistant_rename_stale")?;
+    write_sync(tx, &intent.assistant_id, Some(&NameSync::conflict(error)))?;
+    Ok(())
 }
 
 /// A PA view can project a reason after an interrupted request or restart.
@@ -381,14 +391,14 @@ pub fn reconcile_locked(
     }
     if let Some(reason) = error
         .downcast_ref::<NameError>()
-        .filter(|reason| matches!(reason.code, "assistant_name_collision" | "binding_conflict"))
+        .filter(|reason| matches!(reason.code, "assistant_name_collision" | "binding_conflict" | "name_is_profile"))
     {
         let upgrade_collision =
-            intent.is_legacy_migration() && reason.code == "assistant_name_collision";
+            intent.is_legacy_migration() && matches!(reason.code, "assistant_name_collision" | "name_is_profile");
         settle(
             store,
             &intent,
-            upgrade_collision,
+            upgrade_collision || reason.code == "name_is_profile",
             Some(&NameSync::conflict(reason)),
         )?;
         if upgrade_collision {

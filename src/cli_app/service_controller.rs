@@ -1,4 +1,5 @@
 //! One Windows lifecycle authority: delegate to TethysUNE's service controller.
+use cutex::platform::lock_accounting::checked_operation;
 use super::{Action, Service};
 use anyhow::{ensure, Context};
 use std::{path::Path, process::{Command, Stdio}, time::{Duration, Instant}};
@@ -43,17 +44,17 @@ fn invoke(executable: &str, logs: &Path, service: Service, action: Action, timeo
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command.spawn().with_context(|| format!(
+    let mut child = checked_operation!(ProcessStart, command.spawn()).with_context(|| format!(
         "Cannot run Windows service controller {executable}. Configure windows_service_controller in Cutex config.json and start the runtime host"))?;
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? { break status; }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             anyhow::bail!("{} controller timed out; host action may still be running. Refresh status before retrying. Log: {}", service.name(), stderr_path.display());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(100)));
     };
     let errors = read_bounded(&stderr_path)?;
     ensure!(status.success(), "{} controller failed: {}. Start/check the runtime host. Log: {}", service.name(), errors.trim(), stderr_path.display());

@@ -275,6 +275,57 @@ fn pins_count_saved_deployments_and_exclude_outside_runtime() {
 }
 
 #[test]
+fn acp_component_versions_split_active_and_archived_agent_pins() {
+    use crate::session::model::{CutexSessionArchiveState, CutexSessionRecord, CutexSessionStore};
+    let f = Fixture::new();
+    let layout = crate::upgrade::stage::fixtures::installed_layout("0.0.0-dev", 0);
+    let mut store = CutexSessionStore::default();
+    let variants = [
+        ("dsh", NAME, "dsh-r7"),
+        ("kimi", super::super::kimi_runtime::NAME, "kimi-r9"),
+        ("antigravity", crate::runtime::antigravity::COMPONENT, "antigravity-r7"),
+    ];
+    for (flavor, name, version) in variants {
+        let dir = super::super::version_dir(&layout, name, version);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("receipt.json"), "{}").unwrap();
+        let adapter = dir.join("src/server.mjs");
+        for index in 0..3 {
+            let id = format!("cutex.{flavor}-{index}");
+            let mut record = CutexSessionRecord::new(
+                id.clone(), Some(id.clone()), "test".into(), f.root.display().to_string(), None,
+            ).unwrap();
+            if index > 0 {
+                record.archive_state = CutexSessionArchiveState::Retired;
+            }
+            record.dsh_session = Some(serde_json::from_value(json!({
+                "flavor": flavor, "thread_id": id, "state_dir": f.root.join("agent-state"),
+                "node": "node", "adapter": adapter, "dsh_cli": "cli", "patch": "",
+                "install_root": f.root.join("external"), "deployment_version": version,
+            })).unwrap());
+            store.sessions.insert(id, record);
+        }
+        let repin_dir = crate::config::paths::runtime_dir().unwrap().join("acp-repins");
+        std::fs::create_dir_all(&repin_dir).unwrap();
+        std::fs::write(repin_dir.join(format!("{flavor}.json")), json!({
+            "sessionId": format!("cutex.{flavor}-0"), "requestId": "fixture",
+            "previous": version, "target": version, "requestedAt": "2026-11-04T00:00:00Z",
+            "targetPin": {"version": version, "node": "node", "adapter": adapter, "cli": "cli",
+                "install_root": f.root.join("external"), "rg": null}
+        }).to_string()).unwrap();
+    }
+    crate::session::store::save_cutex_session_store(&store).unwrap();
+    for (_, name, version) in variants {
+        let handler = super::super::handler(name).unwrap();
+        let status = super::super::status_of(Some(&layout), &[], handler.as_ref(), None);
+        assert_eq!(status["versions"][0], json!({
+            "version": version, "pinnedBy": 4, "sizeBytes": 2,
+            "activeAgentCount": 1, "archivedAgentCount": 2,
+        }), "{status}");
+    }
+}
+
+#[test]
 fn external_prefix_sessions_pin_adapter_component_without_double_counting() {
     let f = Fixture::new();
     let root = f.root.join("components/dsh-runtime");
@@ -292,8 +343,11 @@ fn external_prefix_sessions_pin_adapter_component_without_double_counting() {
 
 fn adapter_fixture(f: &Fixture, name: &str, version: &str) -> PathBuf {
     let dir = f.root.join("base/components").join(name).join(version);
-    let files = if name == NAME { ADAPTER_FILES } else { crate::components::kimi_runtime::ADAPTER_FILES };
-    for file in files {
+    let mut files = if name == NAME { ADAPTER_FILES } else { crate::components::kimi_runtime::ADAPTER_FILES }.to_vec();
+    let needs_policy = if name == NAME { super::super::adapter_round(version, "dsh-r").is_some_and(|round| round >= 7) }
+        else { super::super::adapter_round(version, "kimi-r").is_some_and(|round| round >= 9) };
+    if needs_policy { files.push("src/toolPermissions.mjs"); }
+    for file in &files {
         let path = dir.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "// adapter fixture\n").unwrap();
@@ -321,7 +375,7 @@ fn adapter_fixture(f: &Fixture, name: &str, version: &str) -> PathBuf {
 #[test]
 fn future_adapter_layouts_accept_without_bundled_dependencies_or_readme() {
     let f = Fixture::new();
-    for (name, version) in [(NAME, "dsh-r7"), (crate::components::kimi_runtime::NAME, "kimi-r8")] {
+    for (name, version) in [(NAME, "dsh-r99"), (crate::components::kimi_runtime::NAME, "kimi-r99")] {
         let dir = adapter_fixture(&f, name, version);
         if name == NAME { check_layout(&dir).unwrap(); verify_payload(&dir).unwrap(); }
         else { crate::components::kimi_runtime::check_layout(&dir).unwrap(); crate::components::kimi_runtime::verify_payload(&dir).unwrap(); }

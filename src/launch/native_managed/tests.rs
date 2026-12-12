@@ -137,12 +137,52 @@ fn copying_is_idempotent_and_concurrent_publishers_share_verified_bytes() {
 }
 
 #[test]
+fn bootstrap_rechecks_selected_deployment_across_managed_aliases() {
+    let f = fixture();
+    select_default(&f.deployment).unwrap();
+    let managed = copy(&f.deployment).unwrap();
+    let bundle: StockBundle = serde_json::from_slice(&fs::read(&managed.bundle_manifest).unwrap()).unwrap();
+    assert_ne!(managed.bundle_manifest, f.deployment.bundle_manifest);
+    verify_bootstrap_selection(&f.deployment, &managed, &bundle).unwrap();
+
+    let alias_dir = f._home.root().join("unknown-native-r74");
+    fs::create_dir(&alias_dir).unwrap();
+    for (role, file) in artifacts(&f.bundle) {
+        fs::copy(&file.path, alias_dir.join(filename(role, file))).unwrap();
+    }
+    let mut alternate = f.bundle.clone();
+    replace_paths(&mut alternate, &alias_dir).unwrap();
+    let mut selection = f.deployment.clone();
+    selection.bundle_manifest = alias_dir.join("bundle.json");
+    fs::write(&selection.bundle_manifest, serde_json::to_vec(&alternate).unwrap()).unwrap();
+    select_default(&selection).unwrap();
+    verify_bootstrap_selection(&f.deployment, &managed, &bundle).unwrap();
+    assert!(is_inside(&bundle.executable.path, &root().unwrap().canonicalize().unwrap()));
+
+    alternate.upstream_commit = "different-build".into();
+    fs::write(&selection.bundle_manifest, serde_json::to_vec(&alternate).unwrap()).unwrap();
+    let error = verify_bootstrap_selection(&f.deployment, &managed, &bundle).unwrap_err();
+    assert!(error.to_string().contains("local deployment changed"), "{error:#}");
+}
+
+#[test]
 fn corrupt_source_never_publishes_a_copy() {
     let f = fixture();
     fs::write(&f.bundle.executable.path, b"changed").unwrap();
     assert!(copy(&f.deployment).is_err());
     assert!(!root().unwrap().exists());
     assert_eq!(fs::read(&f.deployment.bundle_manifest).unwrap(), f.original);
+}
+
+#[test]
+fn missing_selected_artifact_keeps_its_manifest_path_and_source() {
+    let f = fixture();
+    fs::remove_file(&f.bundle.executable.path).unwrap();
+    let error = copy(&f.deployment).unwrap_err();
+    let path = error.downcast_ref::<crate::launch::LaunchPath>().unwrap();
+    assert_eq!(path.path, f.bundle.executable.path);
+    assert_eq!(path.source, "selected_native_manifest_artifact");
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]

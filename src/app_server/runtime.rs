@@ -1,5 +1,6 @@
 //! Per-`cutex_session` app-server endpoint layout and persisted runtime binding.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -26,6 +27,82 @@ use super::journal::APP_SERVER_EXPERIMENTAL_SCHEMA_SHA256;
 use super::journal::APP_SERVER_SCHEMA_VERSION;
 
 pub const CUTEX_APP_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CUTEX_APP_SERVER_AUTH_TOKEN";
+pub const ACP_ROLLBACK_MARKER: &str = "acp-daemon-rollback-token";
+
+/// r329 needs a readable token path to clean a dead binding. The marker
+/// satisfies its layout reader without disclosing a valid credential.
+pub fn is_acp_daemon_binding(binding: &CutexAppServerRuntimeBinding) -> bool {
+    binding.transport == CutexAppServerTransport::LoopbackWebSocket
+        && binding.auth_token_path.as_deref().is_none_or(|path| {
+            Path::new(path).file_name().is_some_and(|name| name == ACP_ROLLBACK_MARKER)
+        })
+}
+
+struct AcpDaemonTransport {
+    session_id: String,
+    pid: u32,
+    token: String,
+    _lease: AcpDaemonLease,
+}
+
+#[cfg(windows)]
+pub(crate) type AcpDaemonLease = fs::File;
+#[cfg(not(windows))]
+pub(crate) type AcpDaemonLease = io::PipeWriter;
+
+static ACP_DAEMON_TRANSPORTS: std::sync::Mutex<
+    std::collections::BTreeMap<String, AcpDaemonTransport>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ACP_DAEMON_STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn begin_acp_daemon_shutdown() {
+    ACP_DAEMON_STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn acp_daemon_stopping() -> bool {
+    ACP_DAEMON_STOPPING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn register_acp_daemon_transport(
+    session_id: &str,
+    binding: &CutexAppServerRuntimeBinding,
+    token: String,
+    lease: AcpDaemonLease,
+    commit_binding: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut transports = ACP_DAEMON_TRANSPORTS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("ACP daemon transport lock poisoned"))?;
+    anyhow::ensure!(!acp_daemon_stopping(), "acp_daemon_stopping");
+    // Shutdown takes its snapshot under this lock. Publish the durable binding
+    // and ownership together so keyed cleanup cannot miss a concurrent start.
+    commit_binding()?;
+    transports.insert(binding.endpoint.clone(), AcpDaemonTransport {
+        session_id: session_id.to_owned(), pid: binding.pid, token, _lease: lease,
+    });
+    Ok(())
+}
+
+pub fn owned_acp_daemon_sessions() -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let transports = ACP_DAEMON_TRANSPORTS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("ACP daemon transport lock poisoned"))?;
+    Ok(transports.values().map(|entry| entry.session_id.clone()).collect())
+}
+
+pub fn forget_acp_daemon_transport(endpoint: &str, pid: u32) {
+    if let Ok(mut transports) = ACP_DAEMON_TRANSPORTS.lock() {
+        if transports.get(endpoint).is_some_and(|current| current.pid == pid) {
+            transports.remove(endpoint);
+        }
+    }
+}
+
+pub fn owns_acp_daemon_transport(binding: &CutexAppServerRuntimeBinding) -> bool {
+    is_acp_daemon_binding(binding)
+        && ACP_DAEMON_TRANSPORTS.lock().ok().is_some_and(|transports|
+            transports.get(&binding.endpoint).is_some_and(|entry| entry.pid == binding.pid))
+}
 
 const APP_SERVER_RUNTIME_DIR_NAME: &str = "app-server";
 const APP_SERVER_JOURNAL_DIR_NAME: &str = "app-server-journal";
@@ -172,14 +249,7 @@ impl AppServerRuntimeLayout {
                     metadata.file_type().is_socket()
                 })
                 .unwrap_or(false),
-            AppServerEndpoint::LoopbackWebSocket { url, .. } => loopback_websocket_addr(url)
-                .is_some_and(|address| {
-                    std::net::TcpStream::connect_timeout(
-                        &address,
-                        std::time::Duration::from_millis(100),
-                    )
-                    .is_ok()
-                }),
+            AppServerEndpoint::LoopbackWebSocket { url, .. } => loopback_listener_is_reachable(url),
         }
     }
 
@@ -406,6 +476,16 @@ fn loopback_websocket_addr(url: &str) -> Option<std::net::SocketAddr> {
         .find(|address| address.ip().is_loopback())
 }
 
+/// A liveness probe uses TCP only. It never reconstructs or sends credentials
+/// for a prior daemon's ACP occurrence.
+pub fn loopback_listener_is_reachable(url: &str) -> bool {
+    loopback_websocket_addr(url).is_some_and(|address| {
+        checked_operation!(Http, std::net::TcpStream::connect_timeout(
+            &address, std::time::Duration::from_millis(100),
+        )).is_ok()
+    })
+}
+
 #[cfg(any(windows, test))]
 fn loopback_websocket_listen_url(port: u16) -> String {
     format!("ws://127.0.0.1:{port}")
@@ -438,6 +518,15 @@ fn endpoint_from_runtime_binding_under(
             anyhow::bail!("Unix app-server binding cannot be used on this platform");
         }
         CutexAppServerTransport::LoopbackWebSocket => {
+            if is_acp_daemon_binding(binding) {
+                let transports = ACP_DAEMON_TRANSPORTS.lock()
+                    .map_err(|_| anyhow::anyhow!("ACP daemon transport lock poisoned"))?;
+                let owned = transports.get(&binding.endpoint).filter(|current| current.pid == binding.pid)
+                    .context("this daemon does not own the current ACP transport")?;
+                return Ok(AppServerEndpoint::LoopbackWebSocket {
+                    url: binding.endpoint.clone(), bearer_token: Some(owned.token.clone()),
+                });
+            }
             let token_path = binding
                 .auth_token_path
                 .as_deref()

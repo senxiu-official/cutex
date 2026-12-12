@@ -30,9 +30,12 @@
 //! 5. when adoption gave the fork a home of its own, delete the copy native
 //!    left in the source's home: it is no session's history, but it kept the
 //!    source's rollouts referenced, so deleting the source was refused.
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::catalog::{CatalogEndpoint, CatalogError};
 use cutex::management::control_plane::HumanManagementPrincipal;
+use cutex::management::v2::managed_worktrees::{self, WorktreeReservation};
 use cutex::management::v2::session_fork::{default_fork_name, SessionForkRequest};
+use cutex::management::v2::session_coordination::{OperationLane, OperationReservation};
 use cutex::management::v2::user_input::UserInputExecutionError;
 use cutex::session::model::CutexSessionRecord;
 use serde_json::{json, Value};
@@ -266,7 +269,12 @@ struct Forked {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn fork_native(record: &CutexSessionRecord, source_thread: &str, after_turn_id: Option<&str>) -> Result<Forked, UserInputExecutionError> {
+fn fork_native(
+    record: &CutexSessionRecord,
+    source_thread: &str,
+    after_turn_id: Option<&str>,
+    mut worktree: Option<&mut WorktreeReservation>,
+) -> Result<Forked, UserInputExecutionError> {
     let home = super::session_history::native_home_for(Some(record))
         .map_err(|e| failed("resolving the native home", e, json!({})))?;
     let mut endpoint = super::session_history::isolated_endpoint(Some(record), &home)
@@ -277,9 +285,15 @@ fn fork_native(record: &CutexSessionRecord, source_thread: &str, after_turn_id: 
     // to the runtime; one that finished in between is complete in storage.
     mark_live_turn(&mut turns, live_turn_id(record, source_thread).as_deref());
     let mut boundary = fork_boundary(&turns, after_turn_id)?;
+    if let Some(worktree) = &mut worktree {
+        managed_worktrees::mark_native_started(worktree)?;
+    }
     let mut retries = 0;
     let response = loop {
         let mut params = json!({ "threadId": source_thread, "excludeTurns": true });
+        if let Some(worktree) = &worktree {
+            params["cwd"] = json!(worktree.cwd());
+        }
         if let Some(turn) = &boundary.last_turn_id {
             params["lastTurnId"] = json!(turn);
         }
@@ -342,13 +356,24 @@ fn fork_native(record: &CutexSessionRecord, source_thread: &str, after_turn_id: 
         .map(cutex::agent_management::strip_verbatim_prefix)
         .map(|cwd| cwd.to_string())
         .unwrap_or_else(|| record.cwd.clone());
+    if let Some(worktree) = &worktree {
+        let stored_cwd = read.pointer("/thread/cwd").and_then(Value::as_str);
+        let matches = worktree.cwd().canonicalize().is_ok_and(|expected| {
+            stored_cwd.and_then(|path| std::path::Path::new(path).canonicalize().ok()).as_ref() == Some(&expected)
+                && std::path::Path::new(&cwd).canonicalize().ok().as_ref() == Some(&expected)
+        });
+        if !matches {
+            return Err(failed("verifying the forked thread", "native did not persist the requested worktree cwd",
+                json!({ "threadId": thread })));
+        }
+    }
     // Graceful shutdown: closing stdin lets the native flush the new rollout.
     drop(endpoint);
     Ok(Forked { home, thread, cwd, through_turn_id: boundary.through_turn_id })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn fork_native(_: &CutexSessionRecord, _: &str, _: Option<&str>) -> Result<Forked, UserInputExecutionError> {
+fn fork_native(_: &CutexSessionRecord, _: &str, _: Option<&str>, _: Option<&mut WorktreeReservation>) -> Result<Forked, UserInputExecutionError> {
     Err(unsupported("session fork requires a local Linux or Windows runtime"))
 }
 
@@ -381,7 +406,7 @@ fn follow_up(id: &str, method: &str, extra: Value) -> Result<(), String> {
                         || error.message.contains("store revision conflict")) =>
             {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50 * attempt)));
             }
             Err(error) => return Err(error.message),
         }
@@ -409,6 +434,14 @@ pub(crate) fn fork_for_management(
         )
     })?;
     let source = store.sessions[&key].clone();
+    if cutex::management::v2::workspace_migrations::ensure_lifecycle_unheld(&source).is_err() {
+        return Err(super::management_context::workspace_migration_pending());
+    }
+    if request.worktree.is_some() && !cutex::runtime::lifecycle::cutex_session_host_is_local(
+        &source.host_id, &cutex::platform::host::current_host_name(),
+    ) {
+        return Err(unsupported("a session can only be forked on its own host"));
+    }
     if let Some(profile) = request.profile.as_deref().or(source.profile.as_deref()) {
         use cutex::management::v2::feature_profiles::{require_agent_id, AgentRefusal};
         require_agent_id(profile).map_err(|_| AgentRefusal.user_input_error())?;
@@ -419,18 +452,22 @@ pub(crate) fn fork_for_management(
     let _name_scope = cutex::agent_names::mutation_scope::enter(
         cutex::agent_names::NameScope::for_project(name_project.as_ref().map(|project|project.as_str())),
     );
+    cutex::management::v2::session_fork::check_source_obligations(&source.cutex_session_id)?;
     if source.dsh_session.is_some() {
-        cutex::management::v2::session_fork::check_source_obligations(&source.cutex_session_id)?;
+        if request.worktree.is_some() {
+            return Err(managed_worktrees::error(
+                "worktree_runtime_unsupported", "this runtime does not support forking into a managed worktree", false,
+            ));
+        }
         return super::dsh_structure::fork(principal, &source, request, operation);
     }
-    let _operation = operation;
     let target = request
         .profile
         .as_deref()
         .map(|profile| cutex::management::v2::profile_switch::fork_target(&source, profile))
         .transpose()?;
     if source.claude_session.is_some() {
-        return super::claude_structure::fork(principal, &source, request, target.as_ref());
+        return super::claude_structure::fork(principal, cutex_session_id, &source, request, target.as_ref(), (&lane, operation));
     }
     if source.is_retired() {
         return Err(unsupported("restore the archived session before forking it"));
@@ -497,7 +534,19 @@ pub(crate) fn fork_for_management(
         .as_ref()
         .map(|p| p.name.as_str())
         .or(source.profile.as_deref());
-    let forked = fork_native(&source, &source_thread, request.after_turn_id.as_deref())?;
+    let (mut worktree, operation) = prepare_fork_worktree(
+        cutex_session_id, &source, request, &name, (&lane, operation),
+    )?;
+    let forked = fork_native(&source, &source_thread, request.after_turn_id.as_deref(), worktree.as_mut())
+        .map_err(|mut failure| {
+            if worktree.as_ref().is_some_and(|tree| tree.native_started())
+                && failure.code == "session_fork_failed"
+            {
+                failure.outcome_unknown = true;
+            }
+            failure
+        })?;
+    drop(operation);
     let thread = forked.thread.clone();
     let partial = |step: &str, message: String, id: Option<&str>| {
         error(
@@ -603,6 +652,39 @@ pub(crate) fn fork_for_management(
         "profile":target_profile,"sourceProfile":source.profile,"historyBytes":history_bytes,"coldCache":origin.cold_cache,"forkBoundaryNote":origin.boundary_note(),
         "warnings":size_warning.into_iter().collect::<Vec<_>>(),
     }))
+}
+
+pub(super) fn prepare_fork_worktree<'lane>(
+    scope: &str,
+    source: &CutexSessionRecord,
+    request: &SessionForkRequest,
+    name: &str,
+    (lane, operation): (&'lane OperationLane, OperationReservation<'lane>),
+) -> Result<(Option<WorktreeReservation>, OperationReservation<'lane>), UserInputExecutionError> {
+    let Some(options) = &request.worktree else { return Ok((None, operation)) };
+    // The worktree request guard keeps this request unique. Git does not
+    // require the source session lane, so a slow checkout must not block input.
+    drop(operation);
+    let worktree = managed_worktrees::prepare(
+        scope, &request.request_id, name, std::path::Path::new(&source.cwd), options,
+    )?;
+    let operation = lane.reserve()
+        .map_err(|err| failed("reserving fork source after checkout", err, json!({})))?;
+    let current = cutex::session::store::shared_session_row(&source.cutex_session_id)
+        .map_err(|err| failed("reading fork source after checkout", err, json!({})))?;
+    if current.as_ref().is_some_and(|row| {
+        cutex::management::v2::workspace_migrations::ensure_lifecycle_unheld(row).is_err()
+    }) {
+        return Err(super::management_context::workspace_migration_pending());
+    }
+    if !current.is_some_and(|current| current.durable_revision() == source.durable_revision()
+        && current.app_server_thread_id() == source.app_server_thread_id())
+    {
+        return Err(error("worktree_conflict", "the source session changed during checkout", false,
+            json!({ "cwd": worktree.cwd() })));
+    }
+    cutex::management::v2::session_fork::check_source_obligations(&source.cutex_session_id)?;
+    Ok((Some(worktree), operation))
 }
 
 #[cfg(test)]

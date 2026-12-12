@@ -40,7 +40,7 @@ pub fn project_mutation(
     use crate::management::control_plane::HumanManagementProjectMutationKind as Kind;
     if matches!(
         request.operation,
-        Kind::Archive
+        Kind::Archive { .. }
             | Kind::Restore
             | Kind::Remove
             | Kind::AssignDirector { .. }

@@ -1,9 +1,12 @@
 //! Bounded bridge to the OS resolver. A timed-out libc lookup cannot be
 //! cancelled, so abandoned callers must not create an unlimited thread fleet.
+use crate::platform::lock_accounting::checked_operation;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::time::Instant;
 
 type Lookup = dyn Fn(String, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
@@ -18,18 +21,17 @@ type Outcome = Result<Vec<IpAddr>, (io::ErrorKind, String)>;
 struct Flight { result: Mutex<Option<Outcome>>, ready: Condvar }
 type Flights = Arc<Mutex<HashMap<String, Arc<Flight>>>>;
 pub(super) struct Resolver {
-    jobs: mpsc::SyncSender<Job>,
+    jobs: crossbeam_channel::Sender<Job>,
     flights: Flights,
 }
 impl Resolver {
     fn new(workers: usize, capacity: usize, lookup: Arc<Lookup>) -> io::Result<Self> {
-        let (jobs, receiver) = mpsc::sync_channel::<Job>(capacity);
-        let receiver = Arc::new(Mutex::new(receiver));
+        let (jobs, receiver) = crossbeam_channel::bounded::<Job>(capacity);
         let flights: Flights = Arc::default();
         for _ in 0..workers {
             let (receiver, lookup, flights) = (receiver.clone(), lookup.clone(), flights.clone());
             std::thread::Builder::new().name("cutex-peer-dns".into()).spawn(move || loop {
-                let job = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let job = checked_operation!(ThreadWait, receiver.recv());
                 let Ok(job) = job else { break; };
                 let result = if Instant::now() >= job.deadline {
                     Err(io::Error::new(io::ErrorKind::TimedOut, "peer DNS deadline expired before lookup"))

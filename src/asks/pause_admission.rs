@@ -73,7 +73,16 @@ pub fn try_with_authority<T>(run:impl FnOnce(&AgentManagementSnapshot)->anyhow::
 }
 
 pub fn try_with_state<T>(store:&AskStore,run:impl FnOnce(&mut AskState,&AgentManagementSnapshot)->T)->anyhow::Result<Admission<T>> {
-    try_with_authority(|snapshot|with_state_in(store,snapshot,run))
+    match try_with_authority(|snapshot| {
+        let deleted = crate::agent_management::pending_forget::pending();
+        store.try_with_state(|state| {
+            reconcile_with_deleted(state, snapshot, &deleted);
+            run(state, snapshot)
+        })
+    })? {
+        Admission::Ready(Some(result)) => Ok(Admission::Ready(result)),
+        Admission::Ready(None) | Admission::Deferred => Ok(Admission::Deferred),
+    }
 }
 
 /// Production boundary. Never infer that a fence is unnecessary from a prior
@@ -98,8 +107,9 @@ pub fn with_state_in<T>(
     snapshot: &AgentManagementSnapshot,
     run: impl FnOnce(&mut AskState, &AgentManagementSnapshot) -> T,
 ) -> anyhow::Result<T> {
+    let deleted = crate::agent_management::pending_forget::pending();
     store.with_state(|state| {
-        reconcile_in(state, snapshot);
+        reconcile_with_deleted(state, snapshot, &deleted);
         run(state, snapshot)
     })
 }
@@ -107,10 +117,18 @@ pub fn with_state_in<T>(
 /// Pure reconciliation over the same protected snapshot as routing checks.
 /// Preserve each pause's scope, exclusions and sticky history independently.
 pub fn reconcile_in(state: &mut AskState, snapshot: &AgentManagementSnapshot) {
+    reconcile_with_deleted(state, snapshot, &crate::agent_management::pending_forget::pending());
+}
+
+pub(super) fn reconcile_with_deleted(
+    state: &mut AskState,
+    snapshot: &AgentManagementSnapshot,
+    deleted: &std::collections::BTreeSet<String>,
+) {
     let projects: Vec<_> = state.project_control.projects.values()
         .filter(|p| p.pause_id.is_some()).map(|p| p.project_id.clone()).collect();
     for project in projects {
-        let membership = crate::management::v2::delegations::membership(snapshot, &project);
+        let membership = crate::management::v2::delegations::membership_with_deleted(snapshot, &project, deleted);
         super::project_control::reconcile(state, &project, &membership);
     }
 }
@@ -118,8 +136,13 @@ pub fn reconcile_in(state: &mut AskState, snapshot: &AgentManagementSnapshot) {
 /// Explicit IO boundary for callers that only need a fresh gate. Final writes
 /// should use with_state so this check and their durable claim cannot diverge.
 pub fn gate(store:&AskStore,session:&str)->anyhow::Result<Gate> {
-    Ok(match try_with_authority(|roster|store.inspect(|state|is_paused_in(state,roster,session)))? {
-        Admission::Ready(true)=>Gate::Paused, Admission::Ready(false)=>Gate::Open, Admission::Deferred=>Gate::Deferred,
+    if crate::management::v2::workspace_migrations::blocks_admission(session)? {
+        return Ok(Gate::Deferred);
+    }
+    Ok(match try_with_authority(|roster|store.try_inspect(|state|is_paused_in(state,roster,session)))? {
+        Admission::Ready(Some(true))=>Gate::Paused,
+        Admission::Ready(Some(false))=>Gate::Open,
+        Admission::Ready(None) | Admission::Deferred=>Gate::Deferred,
     })
 }
 
@@ -157,12 +180,15 @@ pub fn delivery_gate(store: &AskStore, session: &str, passive_tell_in_turn: bool
     if !passive_tell_in_turn {
         return gate(store, session);
     }
+    if crate::management::v2::workspace_migrations::blocks_admission(session)? {
+        return Ok(Gate::Deferred);
+    }
     Ok(match try_with_authority(|roster| {
-        store.inspect(|state| passive_tell_held_in(state, roster, session))
+        store.try_inspect(|state| passive_tell_held_in(state, roster, session))
     })? {
-        Admission::Ready(true) => Gate::Paused,
-        Admission::Ready(false) => Gate::Open,
-        Admission::Deferred => Gate::Deferred,
+        Admission::Ready(Some(true)) => Gate::Paused,
+        Admission::Ready(Some(false)) => Gate::Open,
+        Admission::Ready(None) | Admission::Deferred => Gate::Deferred,
     })
 }
 

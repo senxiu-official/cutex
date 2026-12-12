@@ -1,6 +1,7 @@
-# Owner-carry runtime contract
+# 057 owner-carry runtime contract (claude-rNEXT)
 
-The selected runtime and host negotiate this capability. Existing pinned runtimes keep their own supported contract.
+Implementation only; Director assigns the immutable component number later.
+No release identity, manifest, or package version is changed here.
 
 Bound subscription runtimes advertise top-level numeric `ownerInputCarries: 1`
 in `initialize` and `claude/capabilities`, using ExternalInputService.capabilities.
@@ -62,5 +63,39 @@ owner autonomous-notification window holds the entire group; autonomous text,
 tools and Result cannot be attributed to or acknowledge it.
 
 Validation: tests/test_owner_carries.py plus existing ExternalInput, busy/steer,
-autonomous isolation and native context receipt suites. Tests use a marked private HOME,
+autonomous-isolation and r34/r35 receipt suites. Tests use a marked private HOME,
 fake SDK/native transcript fixtures, and no live credentials or services.
+
+
+## Verification receipt (2026-11-04)
+
+Combined focused regression: 225 passed (23.54 s): owner carries,
+busy delivery, permissions/steer, r8 services, autonomous turns,
+context receipts, r35 context timing/soon items, r34 insert stages,
+notification turns, r36 notification holds, agent messages.
+After the final held-status/rollback-test adjustment: all 20 owner-carry
+cases passed again (1.72 s). `git diff --check -- .` passed in this subtree.
+Tests used an isolated home.
+Serial fake SDK/transcript tests only; no live account/services, Rust compile,
+release/version edits, or commit. Official CLI/provider and daemon/desktop
+end-to-end acceptance belong to parent integration.
+
+Changed implementation: src/cute_claude/external_input.py, protocol.py,
+store.py, busy_delivery.py, subscription.py. Tests: tests/test_owner_carries.py.
+
+
+Client ID compatibility follow-up (2026-11-04): 79 passed (11.57 s) across
+owner-carry, existing steer, and r34 insert-stage suites. Coverage includes
+201/256-byte ASCII IDs, 255/256-byte Unicode IDs, stable start/steer retry,
+full visible clientId echo, distinct IDs sharing a 200-byte prefix, preserved
+short keys, and rejection above the 256-byte bound. All tests used the same
+marked private HOME and fake SDK; no live services or Rust build.
+
+
+Image-only carrier follow-up (2026-11-04): 42 passed (7.03 s) across owner
+carries, agent-message/passive-note framing and image-path steering suites.
+Two new fake-SDK fixtures verify empty owner text + image attachments with
+carried @path-bearing notes, direct start and steer FIFO fallback, full
+256-byte Unicode clientId, exact external text/image blocks, explicit
+client_composed protection, unchanged image-only display and actual-turn native
+terminal receipts. No live CLI/provider or Rust execution is claimed.

@@ -14,6 +14,7 @@ use crate::management::v2::usage::estimate::PriceOrigin;
 use crate::management::v2::usage::model::TokenUsageBreakdown;
 use crate::management::v2::usage::model::UsageAttribution;
 use crate::management::v2::usage::model::UsageSample;
+use crate::management::v2::usage::model::UsageSampleSource;
 use crate::management::v2::usage::model::UsageTokenSource;
 use crate::management::v2::usage::prices::UsagePriceTable;
 
@@ -328,6 +329,7 @@ fn public_catalog_prices_gemini_aliases_and_claude_opus_fast() {
     let models = parse_litellm(&json!({
         "gemini/gemini-3.8-flash": {"input_cost_per_token":0.00000075,"cache_read_input_token_cost":0.000000075,"output_cost_per_token":0.00000375},
         "gemini/gemini-4-argon": {"input_cost_per_token":0.000004,"cache_read_input_token_cost":0.0000002,"output_cost_per_token":0.000020},
+        "gemini/gemini-3-flash-preview": {"input_cost_per_token":0.0000005,"cache_read_input_token_cost":0.00000005,"output_cost_per_token":0.000003},
         "claude-opus-5-5": {"input_cost_per_token":0.000004,"cache_read_input_token_cost":0.0000002,"cache_creation_input_token_cost":0.000005,"output_cost_per_token":0.000020},
         "unrelated/gemini-4-argon": {"input_cost_per_token":0.000011,"output_cost_per_token":0.000012},
     })).unwrap();
@@ -336,7 +338,11 @@ fn public_catalog_prices_gemini_aliases_and_claude_opus_fast() {
         "unrelated/gemini-4-argon");
     assert!(library.lookup(Some("custom"), None, "gemini-4-argon-tiered").is_none());
     let context = PriceContext::new(&settings, None, Some(library), ExchangeRates::default());
-    for (model, expected) in [("gemini-3.8-flash-tiered", 4.4325), ("gemini-4-argon", 23.62)] {
+    for (model, expected) in [
+        ("gemini-3.8-flash-tiered", 4.4325),
+        ("gemini-4-argon", 23.62),
+        ("gemini-3-flash", 3.455),
+    ] {
         let usage = sample("custom", model, "p", 1_000_000, 100_000, 1_000_000);
         let (cost, origin) = context.price(&usage).unwrap();
         assert_eq!(origin, PriceOrigin::Litellm);
@@ -351,6 +357,107 @@ fn public_catalog_prices_gemini_aliases_and_claude_opus_fast() {
     assert!((cost - 47.44).abs() < 1e-9, "{cost}");
     opus.attribution.service_tier = Some("unknown".into());
     assert_eq!(context.price(&opus), None);
+}
+
+#[test]
+fn new_rate_cards_cover_models_missing_from_the_library() {
+    let settings = UsageSettings::default().effective();
+    let context = PriceContext::new(&settings, None, None, ExchangeRates::default());
+    for (provider, model, input, expected) in [
+        ("GLM", "glm-5.4", 200_000, 0.663),
+        ("custom", "gemini-3-flash", 200_000, 0.3775),
+        ("gemini", "gemini-3-flash-preview", 200_000, 0.3775),
+        ("moonshot-kimi", "k3-256k", 200_000, 1.965),
+        ("moonshot", "k3.1-pro", 200_000, 1.31),
+        ("kimi", "kimi-k3.1-pro", 200_000, 1.31),
+        ("DSH", "deepseek-v4.1-flash", 200_000, 0.1653),
+        ("openai", "gpt-6.2-astra", 272_000, 5.796),
+        ("openai", "gpt-6.2-astra", 272_001, 9.592016),
+        ("openai", "gpt-6.2-sol", 272_000, 1.449),
+        ("openai", "gpt-6.2-sol", 272_001, 2.398004),
+    ] {
+        let usage = sample(provider, model, "p", input, 50_000, 100_000);
+        let (cost, origin) = context.price(&usage).unwrap();
+        assert_eq!(origin, PriceOrigin::Builtin);
+        assert!((cost - expected).abs() < 1e-9, "{provider}/{model}: {cost}");
+    }
+    let unknown = sample("custom", "gpt-6.2-sol", "p", 200_000, 0, 100_000);
+    assert!(context.price(&unknown).is_none());
+}
+
+#[test]
+fn historical_sonnet_uses_verified_model_and_default_cache_write_price() {
+    let settings = UsageSettings::default().effective();
+    let context = PriceContext::new(&settings, None, None, ExchangeRates::default());
+    let mut usage = sample("cute-claude", "sonnet", "p", 1_000_000, 100_000, 1_000_000);
+    usage.tokens.cache_write_input_tokens = 100_000;
+    usage.observed_at = "2026-10-25T00:30:00+01:00".into();
+    let (cost, model) = context.price_mapped(&usage);
+    let (cost, origin) = cost.unwrap();
+    assert_eq!(model, Some("claude-sonnet-5-5"));
+    assert_eq!(origin, PriceOrigin::Builtin);
+    assert!((cost - 11.86).abs() < 1e-9);
+
+    usage.observed_at = "2026-10-25T00:00:00Z".into();
+    assert_eq!(context.price_mapped(&usage), (None, None));
+    usage.observed_at = "2026-10-09T23:59:59Z".into();
+    assert_eq!(context.price_mapped(&usage), (None, None));
+    usage.observed_at = "2026-10-22T00:00:00Z".into();
+    usage.attribution.provider = Some("custom".into());
+    assert_eq!(context.price_mapped(&usage), (None, None));
+}
+
+#[test]
+fn codex_proxy_models_are_scoped_and_yield_to_direct_prices() {
+    let mut settings = UsageSettings::default().effective();
+    let context = PriceContext::new(&settings, None, None, ExchangeRates::default());
+    let mut spark = sample("openai", "gpt-5.3-codex-spark", "p", 200_000, 50_000, 100_000);
+    let (cost, model) = context.price_mapped(&spark);
+    assert_eq!(model, Some("gpt-5.3-codex"));
+    let (cost, origin) = cost.unwrap();
+    assert_eq!(origin, PriceOrigin::Builtin);
+    assert!((cost - 1.67125).abs() < 1e-9);
+
+    let direct_library = Arc::new(CatalogCache {
+        models: parse_litellm(&json!({
+            "gpt-5.3-codex-spark": {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+        })).unwrap(),
+        ..Default::default()
+    });
+    let direct = PriceContext::new(&settings, None, Some(direct_library), ExchangeRates::default());
+    assert_eq!(direct.price_mapped(&spark).0.unwrap().1, PriceOrigin::Litellm);
+    assert_eq!(direct.price_mapped(&spark).1, None);
+
+    spark.attribution.request_model = Some("precise-but-unknown-model".into());
+    assert_eq!(context.price_mapped(&spark), (None, None));
+    spark.attribution.request_model = None;
+    settings.price_source = PriceSource::Manual;
+    let manual_only = PriceContext::new(&settings, None, None, ExchangeRates::default());
+    assert_eq!(manual_only.price_mapped(&spark), (None, None));
+
+    let mut review = sample("openai", "codex-auto-review", "p", 200_000, 50_000, 100_000);
+    review.observed_at = "2026-10-06T00:00:00Z".into();
+    assert_eq!(context.price_mapped(&review), (None, None));
+    review.source = Some(UsageSampleSource {
+        id: "codex".into(),
+        kind: "codex".into(),
+        label: None,
+        billing: Some("subscription".into()),
+        agent_name: None,
+        project: None,
+    });
+    let (cost, model) = context.price_mapped(&review);
+    assert_eq!(model, Some("gpt-5.4"));
+    let (cost, origin) = cost.unwrap();
+    assert_eq!(origin, PriceOrigin::Builtin);
+    assert!((cost - 1.8875).abs() < 1e-9);
+    review.source.as_mut().unwrap().billing = Some("api".into());
+    assert_eq!(context.price_mapped(&review), (None, None));
+    review.source.as_mut().unwrap().billing = Some("subscription".into());
+    review.observed_at = "2026-10-12T00:00:00Z".into();
+    assert_eq!(context.price_mapped(&review), (None, None));
+    review.attribution.model = None;
+    assert_eq!(context.price_mapped(&review), (None, None));
 }
 
 #[test]
@@ -522,4 +629,167 @@ fn live_library_fetch() {
     let fx = refresh_fx_at(&dir, FX_URL, &HttpFetcher, now).unwrap();
     println!("fx: {:?} {:?}", fx.date, fx.rates);
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn usd_report_distinguishes_missing_free_and_partial_costs_and_exposes_billing() {
+    use crate::management::v2::usage::model::{UsageLedger, UsageLedgerEntry};
+    use crate::management::v2::usage::query::{
+        UsageBillingMode, UsageGroupKey, UsageLabels, UsageQuery, aggregate_usage,
+    };
+
+    let table: UsagePriceTable = serde_json::from_value(json!({
+        "currency": "USD",
+        "modelMap": { "relay-model": "standard-rates" },
+        "models": {
+            "standard-rates": { "input": 99.0, "output": 99.0 },
+            "profile/relay-id/relay-model": { "input": 7.0, "output": 14.0, "currency": "CNY" },
+            "free-model": { "input": 0.0, "output": 0.0 }
+        }
+    })).unwrap();
+    let settings = UsageSettings::default().effective();
+    let context = PriceContext::new(&settings, Some(table), None, ExchangeRates { aud: 1.5, cny: 7.0 });
+    let mut relay = sample("custom", "relay-model", "relay", 1_000_000, 0, 1_000_000);
+    relay.profile_id = Some("relay-id".into());
+    relay.cutex_session_id = "cutex.relay".into();
+    let mut missing = sample("custom", "unknown", "relay", 9, 0, 1);
+    missing.profile_id.clone_from(&relay.profile_id);
+    missing.cutex_session_id = "cutex.missing".into();
+    let mut partial = missing.clone();
+    partial.cutex_session_id.clone_from(&relay.cutex_session_id);
+    let mut free = sample("custom", "free-model", "plan", 9, 0, 1);
+    free.cutex_session_id = "cutex.free".into();
+    let ledger = UsageLedger {
+        entries: [relay, missing, partial, free].into_iter()
+            .map(|sample| UsageLedgerEntry::Usage(Box::new(sample))).collect(),
+        warnings: Vec::new(),
+    };
+    let labels = UsageLabels {
+        profile_billing: HashMap::from([
+            ("relay-id".into(), UsageBillingMode::Api),
+            ("plan".into(), UsageBillingMode::Subscription),
+        ]),
+        ..Default::default()
+    };
+    let query = UsageQuery {
+        from: chrono::NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(),
+        to: chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap(),
+        group_by: vec![UsageGroupKey::Agent, UsageGroupKey::Day],
+    };
+    let result = serde_json::to_value(
+        aggregate_usage(&ledger, &query, &labels, Some(&context), &|at| at.date_naive())
+    ).unwrap();
+    let row = |id: &str| result["rows"].as_array().unwrap().iter().find(|row| row["key"]["agent"] == id).unwrap();
+    assert_eq!(result["currency"], "USD");
+    assert!(row("cutex.missing").get("estimatedCost").is_none());
+    assert_eq!(row("cutex.missing")["priceSources"], json!(["unpriced"]));
+    assert_eq!(row("cutex.missing")["unpricedTokens"], 10);
+    assert_eq!(row("cutex.relay")["estimatedCost"], 3.0);
+    assert_eq!(row("cutex.relay")["originalCost"], json!({"currency":"CNY","amount":21.0,"rate":7.0,"rateSource":"config"}));
+    assert_eq!(row("cutex.relay")["priceSources"], json!(["manual", "unpriced"]));
+    assert_eq!(row("cutex.relay")["billingMode"], "api");
+    assert_eq!(row("cutex.free")["estimatedCost"], 0.0);
+    assert_eq!(row("cutex.free")["billingMode"], "subscription");
+    assert_eq!(result["totals"]["billingMode"], "mixed");
+    assert!(row("cutex.missing").get("originalCost").is_none());
+    assert!(row("cutex.free").get("originalCost").is_none());
+    assert!(result["totals"].get("originalCost").is_none(), "USD and CNY prices are mixed");
+}
+
+#[test]
+fn original_cost_uses_one_dated_rate_for_a_range_and_omits_mixed_foreign_currencies() {
+    use crate::management::v2::usage::model::{UsageLedger, UsageLedgerEntry};
+    use crate::management::v2::usage::query::{UsageGroupKey, UsageLabels, UsageQuery, aggregate_usage};
+
+    let dir = temp_dir("original-currency");
+    let table: UsagePriceTable = serde_json::from_value(json!({
+        "currency":"USD",
+        "models": {
+            "ds-local": {"input":7.2,"output":0.0,"currency":"CNY"},
+            "other-local": {"input":1.52,"output":0.0,"currency":"AUD"}
+        }
+    })).unwrap();
+    let mut settings = UsageSettings::default().effective();
+    settings.price_source = PriceSource::Manual;
+    settings.exchange_rate_auto_fetch = true;
+    let fetcher = FakeFetcher::new(vec![ok(
+        &json!({"amount":1.0,"base":"USD","date":"2026-10-08","rates":{"CNY":7.2,"AUD":1.52}}), "fx")]);
+    refresh_fx_at(&dir, FX_URL, &fetcher, Utc::now()).unwrap();
+    let (context, _) = PriceContext::load_at(&dir, &settings, Some(table));
+    let first = sample("deepseek", "ds-local", "p", 1_000_000, 0, 0);
+    let mut next = first.clone();
+    next.observed_at = "2026-10-10T00:00:00Z".into();
+    let mut ledger = UsageLedger {
+        entries: [first, next].into_iter().map(|sample| UsageLedgerEntry::Usage(Box::new(sample))).collect(),
+        warnings: Vec::new(),
+    };
+    let query = UsageQuery {
+        from: chrono::NaiveDate::from_ymd_opt(2026, 10, 9).unwrap(),
+        to: chrono::NaiveDate::from_ymd_opt(2026, 10, 10).unwrap(),
+        group_by: vec![UsageGroupKey::Day],
+    };
+    let report = |ledger: &UsageLedger| serde_json::to_value(
+        aggregate_usage(ledger, &query, &UsageLabels::default(), Some(&context), &|at| at.date_naive())
+    ).unwrap();
+    let result = report(&ledger);
+    let original = |amount| json!({"currency":"CNY","amount":amount,"rate":7.2,"rateDate":"2026-10-08","rateSource":"auto"});
+    assert_eq!(result["currency"], "USD");
+    assert_eq!(result["totals"]["estimatedCost"], 2.0);
+    assert_eq!(result["totals"]["originalCost"], original(14.4));
+    assert_eq!(result["rows"][0]["originalCost"], original(7.2));
+    assert_eq!(result["rows"][1]["originalCost"], original(7.2));
+    ledger.entries.push(UsageLedgerEntry::Usage(Box::new(sample("custom", "other-local", "p", 1_000_000, 0, 0))));
+    let mixed = report(&ledger);
+    assert!(mixed["totals"].get("originalCost").is_none());
+    assert!(mixed["rows"][0].get("originalCost").is_none());
+    assert_eq!(mixed["rows"][1]["originalCost"], original(7.2));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn official_deepseek_agent_day_prices_historical_samples_in_cny_before_summing() {
+    use crate::management::v2::usage::model::{UsageLedger, UsageLedgerEntry};
+    use crate::management::v2::usage::query::{UsageGroupKey, UsageLabels, UsageQuery, aggregate_usage};
+
+    let table: UsagePriceTable = serde_json::from_value(json!({
+        "currency":"CNY",
+        "models":{
+            "profile/official-id/deepseek-v4-flash":{"input":2.0,"cachedInput":0.04,"output":8.0},
+            "deepseek-v4-flash":{"input":2.0,"cachedInput":0.04,"output":8.0}
+        }
+    })).unwrap();
+    let mut context = PriceContext::new(&UsageSettings::default().effective(), Some(table), None,
+        ExchangeRates { aud: 1.5, cny: 7.2 });
+    context.scheduled_profiles.insert("official-id".into(), "deepseek");
+    let make = |at: &str| {
+        let mut sample = sample("deepseek", "deepseek-v4-flash", "work", 1_000_000, 0, 0);
+        sample.profile_id = Some("official-id".into());
+        sample.cutex_session_id = "cutex.fixture".into();
+        sample.observed_at = at.into();
+        sample
+    };
+    let ledger = UsageLedger {
+        entries: ["2026-12-07T01:01:00Z", "2026-12-11T01:00:00Z", "2026-12-11T06:00:00+08:00"]
+            .into_iter().map(|at| UsageLedgerEntry::Usage(Box::new(make(at)))).collect(),
+        warnings: Vec::new(),
+    };
+    let query = UsageQuery {
+        from: chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
+        to: chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+        group_by: vec![UsageGroupKey::Agent, UsageGroupKey::Day],
+    };
+    // Sydney AEDT, so the last sample is after midnight on the daemon's day.
+    let report = |ledger: &UsageLedger| serde_json::to_value(
+        aggregate_usage(ledger, &query, &UsageLabels::default(), Some(&context),
+            &|at| (at + chrono::Duration::hours(11)).date_naive())
+    ).unwrap();
+    let result = report(&ledger);
+    assert_eq!(result["rows"][0]["originalCost"]["amount"], 2.0);
+    assert_eq!(result["rows"][1]["originalCost"]["amount"], 3.0);
+    assert_eq!(result["totals"]["originalCost"]["amount"], 5.0);
+    // A relay with a similar provider/model label keeps its own flat rate.
+    let mut relay = make("2026-12-11T04:00:00Z");
+    relay.profile_id = Some("relay-id".into());
+    relay.cutex_session_id = "cutex.relay".into();
+    assert_eq!(context.price(&relay), Some((2.0 / 7.2, PriceOrigin::Manual)));
 }

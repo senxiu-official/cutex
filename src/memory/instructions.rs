@@ -8,6 +8,9 @@ use super::ProjectMemoryScope;
 pub const MEMORY_INDEX_MAX_LINES: usize = 200;
 pub const MEMORY_INDEX_MAX_BYTES: usize = 25 * 1024;
 
+pub(super) const MEMORY_FILE_EDITING_INSTRUCTION: &str =
+    "Use your built-in file editor (`apply_patch` for Codex/Native, `Write` or `Edit` for Claude, or the equivalent) to create and edit one Markdown file per fact in that directory, without shell redirection or scripted writes.";
+
 /// Launch-time memory context for one project Agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchMemoryContext {
@@ -397,7 +400,8 @@ Use it to remember what will matter in future conversations: who the user is and
 
 ## How to save a memory
 
-Write one fact per markdown file in that directory with your normal file tools. File names use only lowercase letters, digits, `.`, `_` and `-`, and end in `.md` (for example `feedback-integration-tests.md`). Every file starts with YAML frontmatter:
+{MEMORY_FILE_EDITING_INSTRUCTION}
+File names use only lowercase letters, digits, `.`, `_` and `-`, and end in `.md` (for example `feedback-integration-tests.md`). Every file starts with YAML frontmatter:
 
 ```markdown
 ---
@@ -474,6 +478,7 @@ mod tests {
         assert!(text.starts_with("# Memory\n"));
         assert!(text.contains("`/home/u/.cutex/projects/proj-1-abc/memory`"));
         assert!(text.contains("project `proj-1`"));
+        assert!(text.lines().any(|line| line == "Use your built-in file editor (`apply_patch` for Codex/Native, `Write` or `Edit` for Claude, or the equivalent) to create and edit one Markdown file per fact in that directory, without shell redirection or scripted writes."));
         assert!(text.contains("metadata:\n  type: user | feedback | project | reference"));
         assert!(text.contains("Write only your topic files. Cutex generates the index"));
         assert!(text.contains("areas: [browser, testing]"));
@@ -607,6 +612,7 @@ mod tests {
         assert!(child.contains("native subagent working for Cutex agent Parent"));
         assert!(child.contains("Project memory reference"));
         assert!(!child.contains("PARENT_IDENTITY") && !child.contains("How to save a memory"));
+        assert!(!child.contains(MEMORY_FILE_EDITING_INSTRUCTION));
         assert!(resolved.developer_instructions.unwrap().contains("PARENT_IDENTITY"));
     }
 

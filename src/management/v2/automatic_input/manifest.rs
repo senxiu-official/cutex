@@ -268,9 +268,13 @@ impl AutomaticInputQueue {
             super::hot_store::automatic_input_order::clear_window(&self.database, session)?;
             return Ok(None);
         }
-        let window = self.window(session, candidates, wait)?;
+        let selected_wakes = active && !pausing_tells && candidates.iter().any(|item| item.skip_wait);
+        // An explicit selection bypasses the collecting window. It must not
+        // consume the existing deadline for unrelated inputs.
+        let window = (!selected_wakes).then(|| self.window(session, candidates, wait)).transpose()?;
         if active
-            && (!takes_soon || (!pausing_tells && window.readiness(true, now, false) == super::Readiness::Wait))
+            && (!takes_soon || (!pausing_tells && window.as_ref()
+                .is_some_and(|window| window.readiness(true, now, false) == super::Readiness::Wait)))
         {
             return Ok(None);
         }
@@ -283,6 +287,7 @@ impl AutomaticInputQueue {
         }
         let mut blocked = None;
         for (index, candidate) in candidates.iter().enumerate() {
+            if selected_wakes && !candidate.skip_wait { continue; }
             if passive.notes == 0 && !candidate.may_wake {
                 blocked = Some(index);
                 break;
@@ -358,7 +363,7 @@ impl AutomaticInputQueue {
         Ok(Some(Publication {
             id: format!("{BATCH_ID_PREFIX}{}", uuid::Uuid::new_v4()),
             session: session.into(),
-            window_id: window.id,
+            window_id: window.map_or(0, |window| window.id),
             notes_at_start: trigger.is_none() && !active,
             rides_start: startup.is_some(),
             members,
@@ -432,6 +437,7 @@ impl AutomaticInputQueue {
             params![plan.session, plan.id, phase],
         )? == 1
             && phase == SENDING
+            && plan.window_id != 0
         {
             tx.execute(
                 "DELETE FROM automatic_input_windows WHERE session=?1 AND id=?2",
@@ -449,7 +455,7 @@ impl AutomaticInputQueue {
             "UPDATE automatic_input_publications SET phase=?1 WHERE batch=?2 AND phase=?3",
             params![RECONCILING, plan.id, SENDING],
         )? == 1;
-        if changed {
+        if changed && plan.window_id != 0 {
             tx.execute(
                 "DELETE FROM automatic_input_windows WHERE session=?1 AND id=?2",
                 params![plan.session, plan.window_id],
@@ -1116,7 +1122,7 @@ mod tests {
         let queue=AutomaticInputQueue::at_management_root(&root);
         let now=Utc::now();
         let candidates:Vec<_>=["image","text"].into_iter().map(|id|super::super::Candidate {
-            id:id.into(),source:super::super::Source::Bus,may_wake:true,received_at:now,
+            id:id.into(),source:super::super::Source::Bus,may_wake:true,received_at:now,skip_wait:false,
         }).collect();
         let build=|c:&super::super::Candidate| {
             let mut e=envelope(&c.id,Delivery::AfterTurn);
@@ -1139,6 +1145,31 @@ mod tests {
     }
 
     #[test]
+    fn owner_skip_wait_publishes_only_the_selected_wake_as_soon() {
+        let root = std::env::temp_dir().join(format!("cutex-batch-skip-wait-{}", uuid::Uuid::new_v4()));
+        let queue = AutomaticInputQueue::at_management_root(&root);
+        let now = Utc::now();
+        let mut candidates: Vec<_> = ["ordinary", "selected"].into_iter().map(|id| super::super::Candidate {
+            id: id.into(), source: super::super::Source::Bus, may_wake: true, received_at: now, skip_wait: false,
+        }).collect();
+        let build = |candidate: &super::super::Candidate| Ok(Some(Member {
+            envelope: envelope(&candidate.id, Delivery::AfterTurn),
+            origin: Origin::Bus { canonical_digest: "a".repeat(64) },
+        }));
+        assert!(queue.plan(REQUESTER, &candidates, None, true, true, now, build).unwrap().is_none());
+        let window = queue.current_window(REQUESTER).unwrap().unwrap();
+        candidates[1].skip_wait = true;
+        assert!(queue.plan(REQUESTER, &candidates, None, true, false, now, build).unwrap().is_none());
+        let plan = queue.plan(REQUESTER, &candidates, None, true, true, now, build).unwrap().unwrap();
+        assert_eq!(plan.members.len(), 1);
+        assert_eq!(plan.members[0].envelope.message.id, "selected");
+        assert_eq!(plan.members[0].envelope.message.delivery, Delivery::Soon);
+        assert_eq!(plan.window_id, 0);
+        assert_eq!(queue.current_window(REQUESTER).unwrap(), Some(window));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_later_note_cannot_move_the_deadline_or_overtake_two_results() {
         let root =
             std::env::temp_dir().join(format!("cutex-auto-deadline-{}", uuid::Uuid::new_v4()));
@@ -1155,6 +1186,7 @@ mod tests {
                     super::super::Source::Bus
                 },
                 may_wake: index < 2,
+                skip_wait: false,
                 received_at: now + chrono::Duration::seconds(index as i64),
             })
             .collect();
@@ -1367,7 +1399,7 @@ mod tests {
                 Member {
                     envelope: envelope("result", Delivery::Soon),
                     origin: Origin::Result(PreparedResult {
-                        source: store.shared().unwrap().deliveries[&result_id].clone(),
+                        delegation_source_v1: false, source: store.shared().unwrap().deliveries[&result_id].clone(),
                         native_message_id: "result".into(),
                         artifact_id: store
                             .put_artifact(b"text of result", "text/plain", &[], None, now)
@@ -1557,7 +1589,7 @@ mod tests {
             Ok(Some(Member {
                 envelope: envelope(&id, Delivery::Passive),
                 origin: Origin::Result(PreparedResult {
-                    source: pending.deliveries[&id].clone(),
+                    delegation_source_v1: false, source: pending.deliveries[&id].clone(),
                     native_message_id: id.clone(),
                     artifact_id,
                     view: json!({"id": id}),

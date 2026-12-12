@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import pytest
 
+from cute_claude.config import Settings
 from cute_claude.store import identifier
 from cute_claude.tool_gate import ENDED, EXPIRED, HOOK_TIMEOUT
 from test_persistent import ph, until  # noqa: F401  (fixture)
+from test_subscription import ScriptedDriver, SubHarness
 from test_questions_plan import begin
 from test_background_subagents import replay
 
@@ -52,6 +54,91 @@ async def test_open_gate_does_not_wait_or_emit(ph):
     _, task = call(bridge)
     assert denied(await asyncio.wait_for(task, 2)) is None
     assert gate_events(ph, tid) == []
+
+
+async def test_closed_tool_gate_keeps_preaccepted_inputs_queued_after_turn(ph):
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def slow(args, context):
+        entered.set()
+        await finish.wait()
+        return 'done'
+
+    ph.tools.register('slow', 'slow', {'type': 'object', 'properties': {}}, slow)
+    tid = await ph.thread()
+    first = await ph.turn(tid, 'TOOL:slow')
+    await asyncio.wait_for(entered.wait(), 5)
+    for mid in ('older-wake', 'newer-wake'):
+        ph.store.enqueue(tid, mid, {
+            'text': mid, 'eventType': 'agent_message', 'source': {'kind': 'agent', 'id': 'peer'},
+        }, 10)
+    await ph.call('claude/toolGate/set', {'threadId': tid, 'held': True})
+    finish.set()
+    await ph.drain()
+    client = ph.sdk.clients[0]
+    assert ph.store.turn(first)['status'] == 'completed'
+    assert client.query_count == 1
+    assert [m[0] for m in ph.store.db.execute(
+        "SELECT message_id FROM inputs WHERE thread_id=? AND state='queued' ORDER BY seq", (tid,)
+    )] == ['older-wake', 'newer-wake']
+    await ph.call('claude/toolGate/set', {'threadId': tid, 'held': False})
+    await ph.drain()
+    assert client.query_count == 3
+    assert [m[0] for m in ph.store.db.execute(
+        "SELECT message_id FROM inputs WHERE thread_id=? AND state='completed' ORDER BY seq", (tid,)
+    )][-2:] == ['older-wake', 'newer-wake']
+
+
+async def test_adapter_restart_while_gate_held_keeps_wakes_until_reopened(tmp_path):
+    work = tmp_path / 'work'
+    work.mkdir()
+    settings = Settings(work, tmp_path / 'state', model='sonnet', mock=False, backend='subscription')
+    message_ids = ['older-wake', 'newer-wake']
+    initial = SubHarness(settings)
+    try:
+        await initial.init()
+        tid = await initial.thread()
+        await initial.call('claude/toolGate/set', {'threadId': tid, 'held': True})
+        for mid in message_ids:
+            initial.store.enqueue(tid, mid, {
+                'text': mid, 'eventType': 'agent_message', 'source': {'kind': 'agent', 'id': 'peer'},
+            }, 10)
+        initial.engine.wake(tid)
+        await initial.drain()
+        assert not initial.provider.requests
+    finally:
+        await initial.close()
+
+    provider = ScriptedDriver()
+    restarted = SubHarness(settings, provider)
+    try:
+        await restarted.init()
+        # Cutex closes the new adapter's gate before publishing the connection
+        # and letting its queued work run.
+        await restarted.call('claude/toolGate/set', {'threadId': tid, 'held': True})
+        await restarted.call('thread/resume', {'threadId': tid})
+        assert restarted.store.thread(tid)['halted']
+        # The original restart hold also applies. Explicit queue resume
+        # removes it independently of the still-closed tool gate.
+        await restarted.call('claude/queue/resume', {'threadId': tid, 'acknowledgeUncertainEffects': True})
+        await restarted.drain()
+        assert not provider.requests
+        assert [row[0] for row in restarted.store.db.execute(
+            "SELECT message_id FROM inputs WHERE thread_id=? AND state='queued' ORDER BY seq", (tid,)
+        )] == message_ids
+
+        await restarted.call('claude/toolGate/set', {'threadId': tid, 'held': False})
+        await restarted.drain()
+        assert len(provider.requests) == 2
+        assert [row[0] for row in restarted.store.db.execute(
+            "SELECT message_id FROM inputs WHERE thread_id=? AND state='completed' ORDER BY seq", (tid,)
+        )] == message_ids
+
+        await restarted.call('claude/toolGate/set', {'threadId': tid, 'held': False})
+        await restarted.drain()
+        assert len(provider.requests) == 2
+    finally:
+        await restarted.close()
 
 
 async def test_paused_call_waits_before_it_starts_and_resumes_in_the_same_turn(ph):

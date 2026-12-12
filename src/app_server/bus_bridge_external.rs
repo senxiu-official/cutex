@@ -3,7 +3,7 @@
 use super::*;
 use crate::agent_bus::model::AgentMessageKind;
 use crate::app_server::external_input::{
-    Delivery, DeliveryState, Envelope, ExternalInputClient, Message, Source, SourceKind,
+    Delivery, DeliveryState, Envelope, ExternalInputClient, ImageCapability, Message, Source, SourceKind,
 };
 use anyhow::ensure;
 
@@ -13,6 +13,19 @@ struct TerminalExternalInputError {
     message: String,
     /// Persisted with the quarantine (`event_too_large`: sizes and limit).
     details: serde_json::Value,
+}
+
+const OPERATION_NOTICE_INELIGIBLE: &str = "operation_notice_ineligible";
+
+fn operation_notice_text(message: &AgentBusMessage) -> anyhow::Result<String> {
+    use crate::agent_bus::operation_notices::{model_text, Ineligible};
+    model_text(message).map_err(|error| {
+        if error.is::<Ineligible>() {
+            terminal_external_input_error(OPERATION_NOTICE_INELIGIBLE, error.to_string())
+        } else {
+            error
+        }
+    })
 }
 
 impl std::fmt::Display for TerminalExternalInputError {
@@ -283,6 +296,16 @@ fn retry_known_unsent<T>(store:&crate::asks::store::AskStore,session:&str,submit
 /// A quarantined message waits on the owner (需要你 `ownerMessage` on the
 /// sending agent's card, or the recipient's for service messages).
 fn notify_quarantine(message: &AgentBusMessage, recipient: &str, terminal: &TerminalExternalInputError) {
+    if let Some((agent, text)) = quarantine_owner_notice(message, recipient, terminal) {
+        crate::documents::notify_owner("quarantine", agent, None, text, None);
+    }
+}
+
+fn quarantine_owner_notice<'a>(message: &'a AgentBusMessage, recipient: &'a str, terminal: &TerminalExternalInputError)
+    -> Option<(&'a str, String)> {
+    if crate::agent_bus::quota_notice::model_text(message, recipient).is_ok() {
+        return None;
+    }
     let agent = message.from_cutex_session_id.as_deref().unwrap_or(recipient);
     let to = if agent == recipient { String::new() } else { format!(" → {recipient}") };
     let text = match terminal.code {
@@ -291,7 +314,7 @@ fn notify_quarantine(message: &AgentBusMessage, recipient: &str, terminal: &Term
         }
         _ => format!("消息没能送达（{}{to}）：{}", message.id, terminal.message),
     };
-    crate::documents::notify_owner("quarantine", agent, None, text, None);
+    Some((agent, text))
 }
 
 #[cfg(all(unix, feature = "stock-launch-test-hook"))]
@@ -594,7 +617,7 @@ pub(super) fn quarantine_terminal(
         }),
         Utc::now(),
     )?;
-    if quarantined && terminal.code != DIRECTOR_NOTICE_SUPERSEDED {
+    if quarantined && !matches!(terminal.code, DIRECTOR_NOTICE_SUPERSEDED | OPERATION_NOTICE_INELIGIBLE) {
         notify_quarantine(message, owner, terminal);
     }
     if quarantined {
@@ -781,6 +804,12 @@ pub(super) fn envelope(
                 "alarm service sender mismatch",
             ));
         }
+        AgentMessageKind::Agent if crate::agent_bus::quota_notice::is_notice(message) => {
+            use crate::agent_bus::quota_notice::{model_text, EVENT, SOURCE};
+            let text = model_text(message, &binding.owner_id).map_err(|error|
+                terminal_external_input_error("profile_quota_notice_provenance_invalid", error.to_string()))?;
+            (Source { kind: SourceKind::Service, id: SOURCE.into() }, EVENT, text.into())
+        }
         AgentMessageKind::Agent if crate::services::change_notice::is_notice(message) => {
             use crate::services::change_notice::{model_text, EVENT, SOURCE};
             let text = model_text(message).map_err(|error|
@@ -792,6 +821,17 @@ pub(super) fn envelope(
                 terminal_external_input_error("rename_notice_provenance_invalid",format!("{error:#}")))?;
             (Source {kind:SourceKind::Service,id:crate::agent_bus::rename_notice::SOURCE_ID.into()},
                 crate::agent_bus::rename_notice::EVENT_TYPE,text)
+        }
+        AgentMessageKind::Agent if crate::artifacts::version_notices::is_notice(message) => {
+            use crate::artifacts::version_notices::{model_text, EVENT, SOURCE};
+            let text = model_text(message, &binding.owner_id).map_err(|error|
+                terminal_external_input_error("artifact_notice_provenance_invalid", error.to_string()))?;
+            (Source { kind: SourceKind::Service, id: SOURCE.into() }, EVENT, text)
+        }
+        AgentMessageKind::Agent if crate::agent_bus::operation_notices::is_notice(message) => {
+            use crate::agent_bus::operation_notices::{EVENT_TYPE, SOURCE};
+            let text = operation_notice_text(message)?;
+            (Source { kind: SourceKind::Service, id: SOURCE.into() }, EVENT_TYPE, text)
         }
         AgentMessageKind::Agent if crate::agent_bus::peer_tell::is_peer_tell(message) => {
             // Cross-host tell: the remote agent is never a local Agent
@@ -915,11 +955,11 @@ pub fn owner_carry_envelope(
     meta: Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,
     fallback_name: Option<&str>,
 ) -> anyhow::Result<Envelope> {
-    owner_carry_envelope_for_runtime(message,binding,meta,fallback_name,false)
+    owner_carry_envelope_for_runtime(message,binding,meta,fallback_name,ImageCapability::Unknown)
 }
 
 pub fn owner_carry_envelope_for_runtime(message:&AgentBusMessage,binding:&crate::launch::stock::ExternalInputBinding,
-    meta:Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,fallback_name:Option<&str>,images:bool)->anyhow::Result<Envelope>{
+    meta:Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,fallback_name:Option<&str>,images:ImageCapability)->anyhow::Result<Envelope>{
     if super::is_agent_management_message(message) {
         validate_management_delivery(message, &binding.owner_id)?;
     }
@@ -958,10 +998,10 @@ fn agent_message_view(
     meta: Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,
     fallback_name: Option<&str>,
 ) -> anyhow::Result<()> {
-    agent_message_view_negotiated(e,message,meta,fallback_name,false)
+    agent_message_view_negotiated(e,message,meta,fallback_name,ImageCapability::Unknown)
 }
 fn agent_message_view_negotiated(e: &mut Envelope, message:&AgentBusMessage,meta:Option<&crate::management::v2::agent_bus_state::AgentBusMessageMeta>,
-    fallback_name:Option<&str>,images:bool)->anyhow::Result<()> {
+    fallback_name:Option<&str>,images:ImageCapability)->anyhow::Result<()> {
     if e.message.source.kind != SourceKind::Agent || e.message.event_type != "message" {
         return Ok(());
     }
@@ -1048,7 +1088,7 @@ pub(super) fn deliver_presentations(
         let result = (|| -> anyhow::Result<()> {
             let message = repository.canonical_message(&id)?;
             let management = crate::agent_management::AgentManagementStore::open_default()?;
-            let roster = management.snapshot()?;
+            let roster = management.directory_snapshot_shared()?;
             let target =
                 crate::role_revision::CutexSessionId::new(options.cutex_session_id.clone())
                     .map_err(|_| anyhow::anyhow!("invalid presentation recipient"))?;
@@ -1083,6 +1123,7 @@ pub(super) fn deliver_presentations(
             };
             #[cfg(all(unix, feature = "stock-launch-test-hook"))]
             before_commit_test_gate(&message, "after_presentation_append")?;
+            let commit_fence = c.prepare_commit_fence()?;
             let _mutation = management
                 .try_lock_delivery_mutations()?
                 .context("lifecycle transition in progress")?;
@@ -1096,7 +1137,7 @@ pub(super) fn deliver_presentations(
             );
             validate_target(&message, &options.cutex_session_id, &roster)?;
             crate::session::store::with_session_store_lock(&path, || {
-                c.fence()?;
+                commit_fence(&roster)?;
                 repository.commit_presentation(
                     &options.cutex_session_id,
                     &id,
@@ -1252,6 +1293,33 @@ pub(super) fn wake_at_next_step(e: &mut Envelope, next_step: bool) -> anyhow::Re
     Ok(())
 }
 
+fn acknowledge_committed_delivery(
+    reservation: Option<crate::management::v2::session_coordination::OperationReservation<'_>>,
+    ack: impl FnOnce() -> anyhow::Result<usize>,
+) -> anyhow::Result<usize> {
+    drop(reservation);
+    crate::platform::lock_accounting::checked_operation!(Http, ack())
+}
+
+struct DeliveryRpcBudget {
+    bounded: bool,
+    deadline: std::cell::Cell<Option<Instant>>,
+}
+
+impl DeliveryRpcBudget {
+    fn run<T>(&self, rpc: impl FnOnce() -> T) -> T {
+        if !self.bounded {
+            return rpc();
+        }
+        let deadline = self.deadline.get().unwrap_or_else(|| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            self.deadline.set(Some(deadline));
+            deadline
+        });
+        crate::app_server::client::with_rpc_deadline(deadline, rpc)
+    }
+}
+
 pub(super) fn deliver(
     bus: &dyn RuntimeAgentBus,
     options: &AppServerAgentBusBridgeOptions,
@@ -1357,17 +1425,26 @@ pub(super) fn deliver(
             // (a frozen delivery never changes). A busy recipient keeps an
             // unfrozen wake until its turn ends (then a clean new turn) or
             // `agent_bus.wake_busy_wait_secs` passed (then read at its next step).
-            let input_lock = crate::management::v2::user_input::session_input_lock(&options.cutex_session_id)?;
-            let _input_guard = match input_lock.try_lock() {
+            let operation_notice = crate::agent_bus::operation_notices::is_notice(&message);
+            // Operation notices only wait in the native passive inbox. Their
+            // receipt fences and stable identity are independent of the
+            // owner's turn admission and configuration writes.
+            let input_lock = (!operation_notice)
+                .then(|| crate::management::v2::user_input::session_input_lock(&options.cutex_session_id))
+                .transpose()?;
+            let input_reservation = match input_lock.as_ref().map(|lane| lane.try_lock()).transpose() {
                 Ok(reservation) => reservation,
-                // No native forward or ack: the existing delivery sweep
-                // retains this durable message and retries after admission.
                 Err(crate::management::v2::session_coordination::ReservationError::WouldBlock) => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
+            let rpc = DeliveryRpcBudget { bounded: input_reservation.is_some(), deadline: Default::default() };
             if crate::management::v2::input_disposal::requested(&options.cutex_session_id,&message.id)? {return Ok(false);}
             let unfrozen = repository.snapshot_by_message_id(&message.id)?.is_some_and(|snapshot| snapshot.external_input.is_none());
-            let wake_wait = crate::agent_bus::delivery::busy_wait_for(&message);
+            let wake_wait = if unfrozen && repository.owner_skipped_wait(&options.cutex_session_id, &message.id)? {
+                Some(std::time::Duration::ZERO)
+            } else {
+                crate::agent_bus::delivery::busy_wait_for(&message)
+            };
             let wake_age = std::time::Duration::from_secs(
                 (Utc::now().timestamp().max(0) as u64).saturating_sub(message.created_at_epoch_secs),
             );
@@ -1376,7 +1453,7 @@ pub(super) fn deliver(
                     .snapshot_by_message_id(&message.id)?
                     .is_some_and(|snapshot| snapshot.external_input.is_none());
             let wake_timing = if unfrozen_wake && client.supports_soon() {
-                crate::agent_bus::delivery::wake_timing(wake_age, wake_wait, || client.thread_busy().ok())
+                crate::agent_bus::delivery::wake_timing(wake_age, wake_wait, || rpc.run(|| client.thread_busy()).ok())
             } else {
                 crate::agent_bus::delivery::WakeTiming::AfterTurn
             };
@@ -1392,7 +1469,7 @@ pub(super) fn deliver(
                     held_wakes += 1;
                     return Ok(false);
                 }
-                let busy = client.thread_busy()?;
+                let busy = rpc.run(|| client.thread_busy())?;
                 let joins_running = busy && (next_step
                     || message.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::Soon);
                 if !joins_running && (busy || !crate::management::v2::admission::delivery_may_start(
@@ -1405,14 +1482,21 @@ pub(super) fn deliver(
             if unfrozen {
                 crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;
             }
+            let passive_envelope = (unfrozen && operation_notice)
+                .then(|| envelope(&message, client.binding())).transpose()?;
             let frozen =
                 {
-                let model=if unfrozen && meta.as_ref().is_some_and(|m|!m.facts.owner_image_refs.is_empty()) {
-                    options.image_model.and_then(|lookup|lookup(&options.cutex_session_id,&options.thread_id,generation))
-                } else {None};
-                let images=client.model_accepts_images(model.as_deref());
+                let images = if unfrozen && meta.as_ref().is_some_and(|m| !m.facts.owner_image_refs.is_empty()) {
+                    let model = options.image_model.and_then(|lookup| lookup(&options.cutex_session_id, &options.thread_id, generation));
+                    client.image_capability(model.as_deref())
+                } else {
+                    ImageCapability::Unknown
+                };
                 repository.freeze_external_input(&options.cutex_session_id, &message.id, |m| {
-                    let mut e = envelope(m, client.binding())?;
+                    let mut e = match passive_envelope {
+                        Some(envelope) => envelope,
+                        None => envelope(m, client.binding())?,
+                    };
                     let sender_name = m.from_cutex_session_id.as_ref().and_then(|id| {
                         crate::session::store::with_cutex_session_store_at(&path, |store| {
                             store
@@ -1438,7 +1522,7 @@ pub(super) fn deliver(
             let mut frozen = frozen;
             let mut current = frozen.clone();
             current.runtime_generation = generation; // occurrence is not semantic identity
-            let mut observed = client.status(&[current.key()])?.statuses.remove(0);
+            let mut observed = rpc.run(|| client.status(&[current.key()]))?.statuses.remove(0);
             // Spill at delivery: a message frozen over the budget (before
             // Phase 2, or by a path that skipped the spill) that the native
             // never took becomes an overlength notice now.
@@ -1449,10 +1533,16 @@ pub(super) fn deliver(
                     frozen = spilled;
                     current = frozen.clone();
                     current.runtime_generation = generation;
-                    observed = client.status(&[current.key()])?.statuses.remove(0);
+                    observed = rpc.run(|| client.status(&[current.key()]))?.statuses.remove(0);
                 }
             }
             if observed.delivery_state == DeliveryState::Unknown {
+                if input_reservation.is_some()
+                    && crate::management::v2::owner_held::blocks_delivery(&options.cutex_session_id)?
+                {
+                    held_wakes += 1;
+                    return Ok(false);
+                }
                 // A carried identity remains queryable for genuine receipts,
                 // but Unknown is never permission to submit it independently.
                 if repository.owner_delivery_blocked(&options.cutex_session_id, &message.id)? {
@@ -1464,13 +1554,13 @@ pub(super) fn deliver(
                 // status/receipt recovery above remains available while paused.
                 if external_delivery_held(
                     &crate::asks::store::AskStore::open_default()?, &options.cutex_session_id,
-                    &message, &current.message.delivery, || client.thread_busy(),
+                    &message, &current.message.delivery, || rpc.run(|| client.thread_busy()),
                 )? {
                     held_wakes += 1;
                     return Ok(false);
                 }
                 if current.message.delivery != Delivery::Passive {
-                    let busy = client.thread_busy()?;
+                    let busy = rpc.run(|| client.thread_busy())?;
                     let joins_running = busy && current.message.delivery == Delivery::Soon;
                     if !joins_running && (busy || !crate::management::v2::admission::delivery_may_start(
                         &options.cutex_session_id, &message.id,
@@ -1480,16 +1570,28 @@ pub(super) fn deliver(
                     }
                 }
                 let refused = |error: &anyhow::Error| crate::app_server::external_input::size::is_size_rejection(&format!("{error:#}"));
-                let starts_turn = current.message.delivery != Delivery::Passive && !client.thread_busy()?;
-                if starts_turn { crate::app_server::pre_turn_notes::with_client(&client).attach_to_input(&options.cutex_session_id,&message.id); }
+                let starts_turn = current.message.delivery != Delivery::Passive && !rpc.run(|| client.thread_busy())?;
+                if starts_turn {
+                    rpc.run(|| crate::app_server::pre_turn_notes::with_client(client))
+                        .attach_to_input(&options.cutex_session_id, &message.id);
+                }
                 if !unfrozen {
                     crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;
+                }
+                if operation_notice {
+                    operation_notice_text(&message)?;
+                }
+                if input_reservation.is_some()
+                    && crate::management::v2::owner_held::blocks_delivery(&options.cutex_session_id)?
+                {
+                    held_wakes += 1;
+                    return Ok(false);
                 }
                 let prepared_turn = starts_turn.then(|| crate::management::v2::admission::prepare_turn(&options.cutex_session_id, "delivery", None));
                 // 054 §2.9: frozen, native IO starts now.
                 repository.input_ledger_sending(&options.cutex_session_id, &message.id);
                 crate::management::v2::input_disposal::check_envelope(&options.cutex_session_id,&current)?;
-                observed = match client.submit(&current) {
+                observed = match rpc.run(|| client.submit(&current)) {
                     Ok(mut submitted) => submitted.statuses.remove(0),
                     Err(error) if refused(&error) => {
                         // Refused by size although within the budget: spill
@@ -1503,7 +1605,13 @@ pub(super) fn deliver(
                         current.runtime_generation = generation;
                         // The first RPC was definitely refused. This second
                         // submit is a fresh opportunity, not receipt recovery.
-                        match retry_known_unsent(&crate::asks::store::AskStore::open_default()?,&options.cutex_session_id,||{crate::management::v2::input_disposal::check_envelope(&options.cutex_session_id,&current)?;crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;client.submit(&current)}) {
+                        if input_reservation.is_some()
+                            && crate::management::v2::owner_held::blocks_delivery(&options.cutex_session_id)?
+                        {
+                            held_wakes += 1;
+                            return Ok(false);
+                        }
+                        match retry_known_unsent(&crate::asks::store::AskStore::open_default()?,&options.cutex_session_id,||{crate::management::v2::input_disposal::check_envelope(&options.cutex_session_id,&current)?;crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;rpc.run(|| client.submit(&current))}) {
                             Ok(Some(mut submitted)) => submitted.statuses.remove(0),
                             Ok(None)=>{held_wakes+=1;return Ok(false);},
                             Err(error) if refused(&error) => {
@@ -1541,13 +1649,14 @@ pub(super) fn deliver(
             );
             #[cfg(all(unix, feature = "stock-launch-test-hook"))]
             before_commit_test_gate(&message, "before_business_commit")?;
+            let commit_fence = client.prepare_commit_fence()?;
             // Durable occurrence -> Bus CAS. Lifecycle mutations cannot slip
             // between the last fence and CAS.
             let management = crate::agent_management::AgentManagementStore::open_default()?;
             let _mutation = management
                 .try_lock_delivery_mutations()?
                 .context("lifecycle transition in progress; reconcile current occurrence")?;
-            let roster = management.snapshot()?;
+            let roster = management.directory_snapshot_shared()?;
             let id = crate::role_revision::CutexSessionId::new(options.cutex_session_id.clone())
                 .map_err(|_| anyhow::anyhow!("invalid durable recipient"))?;
             ensure!(
@@ -1558,9 +1667,9 @@ pub(super) fn deliver(
                 "recipient permanently retired"
             );
             validate_target(&message, &options.cutex_session_id, &roster)?;
-            let (committed, ledger) = crate::management::v2::agent_bus_state::input_ledger_deferred(|| crate::session::store::with_session_store_lock(&path, || {
-                client.fence()?;
-                repository.record_external_input_delivered(
+            let (committed, ledger) = crate::management::v2::agent_bus_state::input_ledger_deferred(|| crate::session::store::try_with_session_store_lock(&path, || {
+                commit_fence(&roster)?;
+                repository.commit_external_input_delivered(
                     &options.cutex_session_id,
                     &message.id,
                     &frozen,
@@ -1570,36 +1679,45 @@ pub(super) fn deliver(
             }));
             // 054: no ledger IO under the authority fence (`_mutation`): applied below.
             fenced_ledger = ledger;
-            committed?;
-            // r217h1 wake wait log (no content). `soon` = read early; an
-            // `after_turn` wake read within 15 s of queueing got a turn at
-            // once (idle), a later one waited for a turn end.
-            if message.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::AfterTurn
-                && frozen.message.delivery != Delivery::Passive
-            {
-                let path = if frozen.message.delivery == Delivery::Soon {
-                    "early_next_step"
-                } else if (Utc::now().timestamp().max(0) as u64)
-                    .saturating_sub(message.created_at_epoch_secs)
-                    < 15
+            let event = committed?.context("session store busy; reconcile the native receipt on the next sweep")?;
+            drop(_mutation);
+            // The occurrence and receipt are durable. Stream/ledger
+            // publication and the transport acknowledgement need no lane.
+            let count = acknowledge_committed_delivery(input_reservation, || {
+                crate::management::v2::agent_bus_state::emit_both(event)?;
+                // r217h1 wake wait log (no content). `soon` = read early; an
+                // `after_turn` wake read within 15 s of queueing got a turn at
+                // once (idle), a later one waited for a turn end.
+                if message.delivery_mode == crate::agent_bus::delivery::AgentDeliveryMode::AfterTurn
+                    && frozen.message.delivery != Delivery::Passive
                 {
-                    "idle_turn"
-                } else {
-                    "turn_end"
-                };
-                crate::agent_bus::wake_log::record_read(
-                    &message.id,
-                    &options.cutex_session_id,
-                    crate::agent_bus::wake_log::producer_kind(&message),
-                    wake_wait,
-                    message.created_at_epoch_secs,
-                    path,
-                    &receipt.turn_id,
-                );
-            }
-            // No in-memory ACK retry shortcut: lost ACK reconciles durable A4
-            // with current occurrence and target again in the next sweep.
-            let count = bus.ack(&options.registration.id, &[message.id.clone()])?;
+                    let path = if frozen.message.delivery == Delivery::Soon {
+                        "early_next_step"
+                    } else if (Utc::now().timestamp().max(0) as u64)
+                        .saturating_sub(message.created_at_epoch_secs)
+                        < 15
+                    {
+                        "idle_turn"
+                    } else {
+                        "turn_end"
+                    };
+                    crate::agent_bus::wake_log::record_read(
+                        &message.id,
+                        &options.cutex_session_id,
+                        crate::agent_bus::wake_log::producer_kind(&message),
+                        wake_wait,
+                        message.created_at_epoch_secs,
+                        path,
+                        &receipt.turn_id,
+                    );
+                }
+                // No in-memory ACK retry shortcut: lost ACK reconciles durable A4
+                // with current occurrence and target again in the next sweep.
+                // The durable delivery now precedes any later input. ACK only
+                // removes the original queued item from this registration.
+                crate::management::v2::agent_bus_state::input_ledger_apply(std::mem::take(&mut fenced_ledger));
+                bus.ack(&options.registration.id, std::slice::from_ref(&message.id))
+            })?;
             mark_acknowledged(status, count, 0);
             Ok(true)
         })();
@@ -1756,7 +1874,9 @@ pub(super) fn deliver_test_fake(
                     if busy_wake_candidate(&message, false) {
                         let age = std::time::Duration::from_secs((Utc::now().timestamp().max(0) as u64)
                             .saturating_sub(message.created_at_epoch_secs));
-                        let timing = wake_timing(age, busy_wait_for(&message), || Some(busy));
+                        let wait = if repository.owner_skipped_wait(owner, &message.id)? { Some(std::time::Duration::ZERO) }
+                            else { busy_wait_for(&message) };
+                        let timing = wake_timing(age, wait, || Some(busy));
                         if timing == WakeTiming::Hold { return Ok(false); }
                         next_step = timing == WakeTiming::NextStep;
                     }
@@ -1795,6 +1915,9 @@ pub(super) fn deliver_test_fake(
                 }
                 if !unfrozen {
                     crate::agent_bus::contact_delivery::admit(&message, meta.as_ref())?;
+                }
+                if crate::management::v2::owner_held::blocks_delivery(owner)? {
+                    return Ok(false);
                 }
                 repository.input_ledger_sending(owner, &message.id);
                 client.handle().request("thread/externalInput/submit", serde_json::to_value(&frozen)?)?;
@@ -1996,7 +2119,8 @@ mod tests {
         repository.record_external_input_delivered(&bind.owner_id, &m.id, &frozen, &receipt, 8).unwrap();
         assert_eq!(repository.message_state(&m.id).unwrap().unwrap().0, "delivered");
         // Exercise the real PA commit -> durable alarm -> Native projection.
-        let pa = crate::personal_assistants::Store::open(&std::env::temp_dir().join("native-pa-copy")).unwrap();
+        let pa_root = crate::personal_assistants::Store::default_root().unwrap();
+        let pa = crate::personal_assistants::Store::open(&pa_root).unwrap();
         let row = pa.begin("owner", "create", crate::personal_assistants::Config {
             name: "Actual PA".into(), profile: "fixture".into(),
             home_instance_id: crate::management::instance::instance_id(), project_ids: ["work".into()].into(),
@@ -2006,11 +2130,29 @@ mod tests {
         let draft = serde_json::from_value(json!({"projectId":"work","outcome":"Actual request body","sourceRef":"owner-input"})).unwrap();
         let request = pa.prepare(row.session_id.as_deref().unwrap(), "draft", &draft, &seat).unwrap();
         let request = pa.confirm("owner", &row.id, &request.id, "confirm", request.revision, row.revision, &seat, &seat).unwrap();
-        crate::personal_assistants::host::deliver_pending_notices(&mut Some(pa.clone()));
-        let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let key = format!("{}-{}", request.id, request.revision);
+        let db = rusqlite::Connection::open(pa_root.join("assistants-v1.sqlite3")).unwrap();
+        let pending = || db.query_row("SELECT attempts FROM pa_notices WHERE id=?1", [&key], |r| r.get::<_, u32>(0));
+        assert_eq!(pending().unwrap(), 0);
+        let original_alarms = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"unreadable alarm store").unwrap();
+        crate::personal_assistants::host::deliver_pending_notices(&mut Some(pa.clone()));
+        assert_eq!(pending().unwrap(), 1, "an alarm write failure keeps the request notice");
+        std::fs::write(&path, original_alarms).unwrap();
+        db.execute("UPDATE pa_notices SET retry_at=0 WHERE id=?1", [&key]).unwrap();
+        db.execute_batch("CREATE TRIGGER fixture_reject_ack BEFORE DELETE ON pa_notices
+            BEGIN SELECT RAISE(ABORT, 'outbox ack interrupted'); END;").unwrap();
+        crate::personal_assistants::host::deliver_pending_notices(&mut Some(pa.clone()));
+        assert_eq!(pending().unwrap(), 1, "alarm committed before its outbox acknowledgement");
+        let persisted = alarms::read_all_at(&path).unwrap().into_iter()
+            .find(|alarm| alarm.alarm_id == key).unwrap();
+        db.execute_batch("DROP TRIGGER fixture_reject_ack").unwrap();
+        crate::personal_assistants::host::deliver_pending_notices(&mut Some(pa.clone()));
+        assert!(matches!(pending(), Err(rusqlite::Error::QueryReturnedNoRows)));
+        let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let stored = data.as_object().unwrap().values().find(|alarm| alarm["alarm_id"] == key).unwrap();
         let saved: alarms::Alarm = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(saved.message_id, persisted.message_id, "retry must reuse the committed alarm");
         for a in data.as_object_mut().unwrap().values_mut() { a["state"] = json!("queued"); }
         std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
         let mut copy = m.clone(); copy.id = saved.message_id.clone(); copy.external_message_id = Some(saved.message_id); copy.content = saved.message;
@@ -2048,6 +2190,16 @@ mod tests {
         assert_eq!(update.message.event_type, crate::personal_assistants::request_notice::UPDATE_EVENT_TYPE);
         assert_eq!(update.view.as_ref().unwrap().data["state"], "accepted");
         assert!(update.message.text.contains("I will verify the result."));
+
+        let creation = serde_json::from_value(json!({"projectId":"work","outcome":"First project task","sourceRef":"project-creation:fixture"})).unwrap();
+        let creation = pa.prepare(&recipient.owner_id, "creation-draft", &creation, &seat).unwrap();
+        let creation = pa.confirm("owner", &row.id, &creation.id, "creation-confirm", creation.revision, row.revision, &seat, &seat).unwrap();
+        let key = format!("{}-{}", creation.id, creation.revision);
+        crate::personal_assistants::host::deliver_pending_notices(&mut Some(pa.clone()));
+        let attempts: u32 = db.query_row("SELECT attempts FROM pa_notices WHERE id=?1", [&key], |r| r.get(0)).unwrap();
+        assert_eq!(attempts, 1, "an unresolved project seat must keep the notice for retry");
+        assert!(alarms::read_all_at(&path).unwrap().into_iter().all(|alarm| alarm.alarm_id != key));
+
         if let Some(path) = std::env::var_os("CUTEX_ALARM_EVIDENCE_DIR") {
             let path = std::path::Path::new(&path);
             std::fs::create_dir_all(path).unwrap();
@@ -2123,6 +2275,57 @@ mod tests {
             canonical_byte_limit: Default::default(),
         }
     }
+    #[test]
+    fn profile_quota_notices_are_passive_service_inputs_including_pending_r325_records() {
+        use crate::agent_bus::quota_notice::{CONTROL, EVENT, LEGACY_SOURCE, SOURCE};
+        let mut note = message();
+        note.id = format!("quota-note-{}", "1".repeat(64));
+        note.external_message_id = Some(note.id.clone());
+        note.from_cutex_session_id = None;
+        note.delivery_mode = crate::agent_bus::delivery::AgentDeliveryMode::Passive;
+        note.trigger_turn = false;
+        note.content = "[额度提醒] 当前额度已用完。".into();
+        for (sender, control) in [(LEGACY_SOURCE, None), (SOURCE, Some(CONTROL.into()))] {
+            note.from = sender.into();
+            note.control_type = control;
+            let result = envelope(&note, &binding()).unwrap();
+            assert_eq!(result.message.id, note.id);
+            assert_eq!(result.message.source, Source { kind: SourceKind::Service, id: SOURCE.into() });
+            assert_eq!(result.message.event_type, EVENT);
+            assert_eq!(result.message.delivery, Delivery::Passive);
+            assert_eq!(result.message.text, note.content);
+        }
+        note.from_cutex_session_id = Some(binding().owner_id);
+        assert_eq!(envelope(&note, &binding()).unwrap_err()
+            .downcast_ref::<TerminalExternalInputError>().unwrap().code,
+            "profile_quota_notice_provenance_invalid");
+    }
+
+    #[test]
+    fn terminal_profile_quota_quarantine_has_no_owner_notice() {
+        use crate::agent_bus::delivery::AgentDeliveryMode;
+        use crate::agent_bus::quota_notice::{CONTROL, LEGACY_SOURCE, SOURCE};
+        let mut note = message();
+        note.id = format!("quota-note-{}", "4".repeat(64));
+        note.external_message_id = Some(note.id.clone());
+        note.from_cutex_session_id = None;
+        note.delivery_mode = AgentDeliveryMode::Passive;
+        note.trigger_turn = false;
+        note.content = "[额度提醒] 当前额度已用完。".into();
+        let recipient = note.to_cutex_session_id.clone().unwrap();
+        let error = terminal_external_input_error("event_too_large", "fixture terminal failure");
+        let terminal = error.downcast_ref::<TerminalExternalInputError>().unwrap();
+        for (sender, control) in [(LEGACY_SOURCE, None), (SOURCE, Some(CONTROL.into()))] {
+            note.from = sender.into();
+            note.control_type = control;
+            assert!(quarantine_owner_notice(&note, &recipient, terminal).is_none());
+        }
+        let ordinary = message();
+        let (agent, text) = quarantine_owner_notice(&ordinary, &recipient, terminal).unwrap();
+        assert_eq!(Some(agent), ordinary.from_cutex_session_id.as_deref());
+        assert!(text.contains(&ordinary.id));
+    }
+
     #[test]
     fn peer_tell_is_a_passive_service_note_naming_the_remote_sender() {
         let mut m = message();
@@ -2564,6 +2767,9 @@ mod tests {
                 "result": {"content": [{"type": "text", "text": format!("{{\"job\":{{\"jobId\":\"{job}\"}}}}")}]}}}), now).unwrap();
         };
 
+        // This fixture bypasses daemon initialization. Resolve the host before
+        // opening the AskStore writer transaction, as the daemon does.
+        let _ = crate::platform::host::current_host_name();
         let ask_id = store.with_state(|state| state.create_ask(new_ask("e2e", "build and test"), now).unwrap().0.ask_id).unwrap();
         assert_eq!(tick(&world, &runtime, &store, now).unwrap().admitted, vec![ask_id.clone()]);
         let turn = turn_of();
@@ -2633,6 +2839,23 @@ mod tests {
         // The requester got one answer delivery (and passive state items).
         assert!(state.deliveries.values().any(|delivery| delivery.ask_id == ask_id && delivery.requester_cutex_session_id == REQUESTER));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn committed_external_input_ack_releases_reservation_even_when_ack_fails() {
+        use crate::management::v2::session_coordination::OperationLane;
+        let lane = OperationLane::new();
+        let reservation = lane.try_lock().unwrap();
+        let result = acknowledge_committed_delivery(Some(reservation), || {
+            // A blocked ACK can overlap the next input on the same lane.
+            // Acquire from a different thread to exercise the successor.
+            std::thread::scope(|threads| {
+                threads.spawn(|| lane.try_lock().is_ok()).join().unwrap()
+            }).then_some(()).expect("next input can acquire during ACK");
+            anyhow::bail!("ACK response was lost")
+        });
+        assert!(result.is_err());
+        assert!(lane.try_lock().is_ok());
     }
 
     /// r219: the external bridge ACKs a polled Task Service message without

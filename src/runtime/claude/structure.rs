@@ -92,7 +92,16 @@ pub(crate) fn managed_skill_roots_with(record: &CutexSessionRecord, user: Option
     Ok(roots)
 }
 
-pub fn request(id: &str, method: &str, mut params: Value) -> anyhow::Result<Value> {
+pub fn request(id: &str, method: &str, params: Value) -> anyhow::Result<Value> {
+    request_before_mutation(id, method, params, || Ok(()))
+}
+
+pub fn request_before_mutation(
+    id: &str,
+    method: &str,
+    mut params: Value,
+    before_mutation: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<Value> {
     let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
     let lane = crate::management::v2::user_input::session_input_lock(id)?;
     let _operation = lane.reserve()?;
@@ -166,6 +175,7 @@ pub fn request(id: &str, method: &str, mut params: Value) -> anyhow::Result<Valu
             owner["state"] = json!("request_pending");
             save_temporary_owner(session, owner)?;
         }
+        before_mutation()?;
         mutation_sent = true;
         Ok(client.handle().request_with_timeout(method, params, Duration::from_secs(120))?)
     })();

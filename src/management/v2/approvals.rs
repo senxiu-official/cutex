@@ -32,6 +32,7 @@
 //! short cutex message through the alarm scheduler (`after_turn`, busy-aware;
 //! capability `approval-decision-notice`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::path::Path;
@@ -235,7 +236,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
         .spawn(|| {
             let mut failing = false;
             loop {
-                std::thread::sleep(WATCH_INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
                 match poll(false) {
                     Ok(()) => failing = false,
                     Err(error) => {
@@ -558,6 +559,7 @@ pub fn handle(
             );
             match store.decide_as(&id, decision == Decision::Approve, body.note, Some(decided_by), now) {
                 Ok(record) => {
+                    record_owner_decision(&record, now);
                     publish_changed(
                         &record,
                         if decision == Decision::Approve { "approved" } else { "denied" },
@@ -675,6 +677,7 @@ fn decide_pa_project_creation(
     match record {
         Ok(record) => {
             if card.state == ApprovalState::Pending {
+                record_owner_decision(&record, now);
                 publish_changed(&record, if decision == Decision::Approve { "approved" } else { "denied" });
             }
             write_json_response(stream, 200, "OK", &json!({"approval": record}))
@@ -685,6 +688,15 @@ fn decide_pa_project_creation(
                 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", _ => "Service Unavailable",
             }, code, &error.to_string(), status == 503, json!({"approvalId":card.approval_id}))
         }
+    }
+}
+
+fn record_owner_decision(record: &ApprovalRecord, now: chrono::DateTime<chrono::Utc>) {
+    if record.decided_by.as_ref().is_some_and(|decider| decider.by == "owner")
+        && crate::agent_bus::routing::is_full_durable_cutex_session_id(&record.requester_cutex_session_id)
+        && record.decided_at.as_deref().and_then(crate::asks::parse_time) == Some(now)
+    {
+        crate::asks::wake::note_owner_activity_at(&record.requester_cutex_session_id, now);
     }
 }
 

@@ -22,6 +22,7 @@
 //! `GET /v2/profile-auto-pick?provider=&model=&effort=` previews the ranking
 //! without creating anything.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::TcpStream;
@@ -633,7 +634,7 @@ pub fn load(action_id: &str) -> Option<ProfilePick> {
 
 fn prune_pick_files() {
     let Ok(dir) = pick_dir() else { return };
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(dir)) else { return };
     for entry in entries.flatten() {
         let old = entry
             .metadata()

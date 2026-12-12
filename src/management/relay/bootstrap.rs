@@ -1,4 +1,5 @@
 //! Narrow server-authenticated TLS transport. No Management dispatcher or slots.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::Value;
@@ -214,7 +215,7 @@ fn activate(store: &Store) -> anyhow::Result<()> {
                             }
                         });
                 } else {
-                    std::thread::sleep(Duration::from_millis(5));
+                    checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(5)));
                 }
             })
             .is_err()

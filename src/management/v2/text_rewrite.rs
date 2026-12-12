@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     borrow::Cow,
     io,
@@ -94,7 +95,7 @@ fn signed_legacy_lineage(
     if target.cutex.release != release {
         return false;
     }
-    let Ok(entries) = std::fs::read_dir(layout.releases_dir()) else {
+    let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(layout.releases_dir())) else {
         return false;
     };
     let mut lineage = std::collections::BTreeMap::new();

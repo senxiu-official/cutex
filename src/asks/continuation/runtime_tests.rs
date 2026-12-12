@@ -373,6 +373,119 @@ impl Fixture {
 }
 
 #[test]
+fn reconciled_completion_keeps_a_continuation_committed_during_history_read() {
+    let f = Fixture::new("bounded-reconcile-completion");
+    let at = f.now + Duration::minutes(2);
+    let lease = f.store.snapshot().unwrap().leases[TARGET].clone();
+    let turn_id = lease.turn_id.as_deref().unwrap();
+    let turn = json!({"id": turn_id, "status": "completed", "items": [
+        {"type": "agentMessage", "phase": "final_answer", "text": "Still integrating"}
+    ]});
+    f.runtime.turns.borrow_mut().insert(turn_id.into(), turn.clone());
+    f.runtime.set(TARGET, |status| status.active_turn_id = None);
+    let store = f.store.clone();
+    let ask_id = f.ask.clone();
+    let mut request = f.request(1);
+    request.wake = Some(WakeCondition::After { delay_seconds: 60 });
+    *f.runtime.read_turn_hook.borrow_mut() = Some(Box::new(move || {
+        let result = store.with_state(|state| declare_current(
+            state, TARGET, &ask_id, &request,
+            Guards { online: true, permission_valid: true, occurrence_valid: true, ..Default::default() },
+            at, None,
+        )).unwrap().unwrap();
+        assert_eq!(result["accepted"], true);
+        assert_eq!(result["continuation"]["state"], "declared");
+    }));
+    scheduler::reconcile_bound(&f.runtime, &f.store, &lease, &mut Default::default(), at).unwrap();
+    // The actual observer races behind history reconciliation and must not
+    // add an answer or a duplicate stage after the original lease is gone.
+    observe::observe(&f.store, TARGET, "turn/completed", &json!({"turn": turn}), at).unwrap();
+    f.store.inspect(|state| {
+        let ask = &state.asks[&f.ask];
+        assert_eq!(ask.execution, ExecutionState::Running);
+        assert!(ask.closed.is_none() && state.answers.is_empty() && state.deliveries.is_empty());
+        assert_eq!(ask.attempts[0].state, AttemptState::Yielded);
+        assert_eq!(ask.attempts[0].stage_note.as_deref(), Some("Still integrating"));
+        assert_eq!(ask.bounded_continuation.stages.len(), 1);
+        assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().state, Phase::Waiting);
+    }).unwrap();
+    f.tick(180);
+    assert_eq!(f.runtime.submitted.borrow().len(), 2);
+    f.finish(2, at + Duration::seconds(61), "completed");
+    f.store.inspect(|state| {
+        assert_eq!(state.asks[&f.ask].execution, ExecutionState::Answered);
+        assert_eq!(state.answers.len(), 1);
+    }).unwrap();
+}
+
+#[test]
+fn history_that_cannot_prove_normal_completion_does_not_yield() {
+    use crate::session::model::CutexSessionRuntimeBackend::{Antigravity, ClaudeSubscription, Dsh, Host, Kimi};
+    for (backend, status) in [
+        (Some(Host), "interrupted"),
+        (Some(ClaudeSubscription), "interrupted"),
+        (Some(Dsh), "completed"),
+        (Some(Kimi), "completed"),
+        (Some(Antigravity), "completed"),
+        (None, "completed"),
+    ] {
+        let f = Fixture::new("bounded-history-unproven");
+        f.declare(1);
+        f.runtime.history_backend.set(backend);
+        let lease = f.store.snapshot().unwrap().leases[TARGET].clone();
+        let turn_id = lease.turn_id.as_deref().unwrap();
+        f.runtime.turns.borrow_mut().insert(turn_id.into(), json!({"id": turn_id, "status": status}));
+        f.runtime.set(TARGET, |target| target.active_turn_id = None);
+        let at = f.now + Duration::minutes(2);
+        scheduler::reconcile_bound(&f.runtime, &f.store, &lease, &mut Default::default(), at).unwrap();
+
+        f.store.inspect(|state| {
+            let ask = &state.asks[&f.ask];
+            assert!(ask.bounded_continuation.stages.is_empty(), "{backend:?}, {status}");
+            assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().state, Phase::Cancelled);
+            assert!(!state.leases.contains_key(TARGET));
+        }).unwrap();
+    }
+}
+
+#[test]
+fn recovered_claude_completion_preserves_a_declared_continuation() {
+    let f = Fixture::new("bounded-claude-history");
+    f.declare(1);
+    f.runtime.history_backend.set(Some(crate::session::model::CutexSessionRuntimeBackend::ClaudeSubscription));
+    let lease = f.store.snapshot().unwrap().leases[TARGET].clone();
+    let turn_id = lease.turn_id.as_deref().unwrap();
+    f.runtime.turns.borrow_mut().insert(turn_id.into(), json!({"id": turn_id, "status": "completed"}));
+    f.runtime.set(TARGET, |status| status.active_turn_id = None);
+    scheduler::reconcile_bound(&f.runtime, &f.store, &lease, &mut Default::default(), f.now + Duration::minutes(2)).unwrap();
+    f.store.inspect(|state| {
+        let ask = &state.asks[&f.ask];
+        assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().state, Phase::Waiting);
+        assert_eq!(ask.attempts[0].state, AttemptState::Yielded);
+        assert!(ask.is_open() && state.answers.is_empty());
+    }).unwrap();
+}
+
+#[test]
+fn explicitly_reopened_delegation_can_declare_after_a_cancelled_continuation() {
+    let f = Fixture::new("bounded-reopen-cancelled");
+    f.declare(1);
+    let at = f.now + Duration::minutes(2);
+    let lease = f.store.snapshot().unwrap().leases[TARGET].clone();
+    // Simulate an already affected record from the prior version.
+    observe::finalize_fenced(&f.store, TARGET, &f.ask, 1,
+        &json!({"id":lease.turn_id,"status":"completed"}),
+        Some(model::InterruptReason::RuntimeRestart), at, &lease).unwrap();
+    f.runtime.set(TARGET, |status| status.active_turn_id = None);
+    f.store.with_state(|state| {
+        assert_eq!(state.asks[&f.ask].bounded_continuation.current.as_ref().unwrap().state, Phase::Cancelled);
+        awaits::reopen(state, &f.ask, None, Some("Keep integrating"), at)
+    }).unwrap().unwrap();
+    f.tick(121);
+    assert_eq!(f.declare(2)["continuation"]["state"], "declared");
+}
+
+#[test]
 fn actual_observer_stages_then_existing_scheduler_admits_once_and_next_turn_can_answer() {
     let f = Fixture::new("bounded-runtime-normal");
     assert_eq!(f.declare(1)["continuation"]["roundNumber"], 1);
@@ -1184,6 +1297,31 @@ fn legacy_limited_continuation_resumes_without_an_approval_and_notifies_once() {
     assert!(ask.bounded_continuation.approval.is_none());
     assert_eq!(ask.bounded_continuation.current.as_ref().unwrap().limit_reason, None);
     assert_eq!(state.deliveries.values().filter(|d| d.ref_id.starts_with("continuationMigrated@")).count(), 1);
+}
+
+#[test]
+fn continuation_committed_during_quota_callback_takes_precedence_over_requeue() {
+    let f = Fixture::new("bounded-quota-requeue-race");
+    let called = std::cell::Cell::new(false);
+    observe::observe_with(&f.store, TARGET, "turn/completed", &json!({"turn": {
+        "id": "turn-1", "status": "failed",
+        "error": {"message": "usage limit", "codexErrorInfo": "usageLimitExceeded"}
+    }}), f.now, &|| {
+        assert!(!called.replace(true));
+        assert_eq!(f.declare(1)["continuation"]["state"], "declared");
+        true
+    }).unwrap();
+    assert!(called.get());
+    f.store.inspect(|state| {
+        let ask = &state.asks[&f.ask];
+        assert_eq!(ask.execution, ExecutionState::Running);
+        assert_eq!(ask.quota_requeues, 0);
+        assert_eq!(ask.attempts[0].state, AttemptState::Yielded);
+        let plan = ask.bounded_continuation.current.as_ref().unwrap();
+        assert_eq!(plan.state, Phase::Paused);
+        assert_eq!(plan.limit_reason, Some(LimitReason::Quota));
+        assert!(state.answers.is_empty() && !state.leases.contains_key(TARGET));
+    }).unwrap();
 }
 
 #[test]

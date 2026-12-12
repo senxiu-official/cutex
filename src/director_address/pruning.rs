@@ -13,11 +13,15 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
+use std::time::{Duration, Instant};
 
 const RESOLVED_ROLE_KEEP: usize = 512;
 const RESOLVED_ROLE_PRUNE_BATCH: usize = 128;
 const ACTIONS_PER_PASS: usize = 128;
 static REQUESTED: AtomicBool = AtomicBool::new(true);
+const QUIET_RESCAN: Duration = Duration::from_secs(300);
+const PASS_INTERVAL: Duration = Duration::from_secs(60);
+static LAST_PASS: Mutex<Option<Instant>> = Mutex::new(None);
 #[derive(Default)]
 struct Scan {
     root: std::path::PathBuf,
@@ -29,24 +33,22 @@ pub(super) fn request_maintenance() {
     REQUESTED.store(true, Ordering::Relaxed);
 }
 pub(super) fn maintenance() {
-    if !REQUESTED.swap(false, Ordering::Relaxed) {
+    let now = Instant::now();
+    let Ok(mut last) = LAST_PASS.try_lock() else { return };
+    if !pass_due(*last, now, REQUESTED.load(Ordering::Relaxed)) {
         return;
     }
-    let result = (|| -> Result<(), AskError> {
-        let roster = crate::agent_management::AgentManagementStore::open_default()
-            .map_err(store::unavailable)?;
-        let Some(_fence) = roster
-            .try_lock_delivery_mutations()
-            .map_err(store::unavailable)?
-        else {
-            request_maintenance();
-            return Ok(());
-        };
-        Store::open_default()?.prune_redundant_role_bookkeeping()
-    })();
+    *last = Some(now);
+    REQUESTED.swap(false, Ordering::Relaxed);
+    drop(last);
+    let result = Store::open_default().and_then(|store| store.prune_redundant_role_bookkeeping());
     if result.is_err() {
         request_maintenance();
     }
+}
+
+fn pass_due(last: Option<Instant>, now: Instant, requested: bool) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= if requested { PASS_INTERVAL } else { QUIET_RESCAN })
 }
 
 fn queue_id(record: &RoleResolutionReceipt) -> Option<&str> {
@@ -164,24 +166,21 @@ fn redundant_keys_in<'a>(
 }
 
 impl Store {
-    /// Caller holds the lifecycle mutation fence. Collect bus proof before any
-    /// ask/Director write lock; a failed/absent bus read is never terminal proof.
+    /// This is receipt maintenance. The ask read fence and Director write
+    /// lock protect the canonical witnesses; no roster authority is read or
+    /// modified. A failed/absent bus read is never terminal proof.
     pub(super) fn prune_redundant_role_bookkeeping(&self) -> Result<(), AskError> {
         let asks = crate::asks::store::AskStore::open_default().map_err(store::unavailable)?;
-        let repository = std::cell::OnceCell::new();
-        self.prune_redundant_in(&asks, |id| {
-            repository
-                .get_or_init(crate::management::v2::agent_bus_state::agent_bus_message_repository)
-                .as_ref()
-                .ok()
-                .and_then(|repository| repository.message_state(id).ok().flatten())
-                .is_some_and(|(state, _)| state == "delivered")
+        self.prune_redundant_in(&asks, |ids| {
+            crate::management::v2::agent_bus_state::agent_bus_message_repository()
+                .and_then(|repository| repository.delivered_message_ids(ids))
+                .unwrap_or_default()
         })
     }
     fn prune_redundant_in(
         &self,
         asks: &AskStore,
-        delivered_proof: impl Fn(&str) -> bool,
+        delivered_proof: impl FnOnce(&[String]) -> BTreeSet<String>,
     ) -> Result<(), AskError> {
         let snapshot = self.snapshot()?;
         if snapshot.role_resolutions.len() <= RESOLVED_ROLE_KEEP {
@@ -201,6 +200,7 @@ impl Store {
                     ..Default::default()
                 })
         };
+        let previous = scan.last.clone();
         let fresh: Vec<String> = match &scan.last {
             Some(last) => shared
                 .actions
@@ -249,65 +249,68 @@ impl Store {
                 }
             }
         }
-        let mut delivered = BTreeSet::new();
-        for id in role_keys
+        let proof_ids: Vec<_> = role_keys
             .iter()
             .filter_map(|key| snapshot.role_resolutions.get(key))
             .filter_map(queue_id)
             .take(RESOLVED_ROLE_KEEP + ACTIONS_PER_PASS)
-        {
-            if delivered_proof(id) {
-                delivered.insert(id.to_owned());
-            }
-        }
-        // Recheck terminal ask/action proof under its canonical lock. Store::update
-        // acquires no other store locks: existing order is ask -> Director.
-        let remaining = asks
-            .inspect(|asks| {
+            .map(str::to_owned)
+            .collect();
+        let delivered = if proof_ids.is_empty() { BTreeSet::new() } else { delivered_proof(&proof_ids) };
+        let eligible = redundant_keys_in(&snapshot, &shared, &delivered,
+            candidates.iter().filter_map(|key| shared.actions.get_key_value(key)));
+        let count = eligible.len().saturating_sub(RESOLVED_ROLE_KEEP).min(RESOLVED_ROLE_PRUNE_BATCH);
+        // Only enter the two receipt locks for a real deletion. Revalidate
+        // there, since both witnesses may have changed since discovery.
+        let removed = if count == 0 {
+            BTreeSet::new()
+        } else {
+            match asks.inspect(|asks| {
+                if !std::ptr::eq(asks, shared.as_ref()) {
+                    return Ok(None);
+                }
                 self.update_if(|state| {
-                    let eligible = redundant_keys_in(
-                        state,
-                        asks,
-                        &delivered,
-                        candidates
-                            .iter()
-                            .filter_map(|key| asks.actions.get_key_value(key)),
-                    );
-                    let count = eligible
-                        .len()
-                        .saturating_sub(RESOLVED_ROLE_KEEP)
-                        .min(RESOLVED_ROLE_PRUNE_BATCH);
-                    for key in eligible.iter().take(count) {
+                    if state.revision != snapshot.revision {
+                        return Ok((None, false));
+                    }
+                    let removed: BTreeSet<_> = eligible.iter().take(count).cloned().collect();
+                    for key in &removed {
                         state.role_resolutions.remove(key);
                     }
-                    let remaining: Vec<String> = candidates
+                    Ok((Some(removed), true))
+                })
+            }).map_err(store::unavailable)?? {
+                Some(removed) => removed,
+                None => {
+                    scan.last = previous;
+                    *SCAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(scan);
+                    request_maintenance();
+                    return Ok(());
+                }
+            }
+        };
+        scan.retained = candidates
                         .iter()
                         .filter(|key| {
                             let Some((caller, action_id)) = key.split_once('\u{1f}') else {
                                 return false;
                             };
-                            let Some(action) = asks.actions.get(*key) else {
+                            let Some(action) = shared.actions.get(*key) else {
                                 return false;
                             };
                             [action.tool.as_str(), "agent_delegate:origin"]
                                 .iter()
                                 .any(|tool| {
                                     let k = super::resolution::key(caller, action_id, tool);
-                                    eligible.contains(&k) && state.role_resolutions.contains_key(&k)
+                                    eligible.contains(&k) && !removed.contains(&k)
                                 })
                         })
                         .take(RESOLVED_ROLE_KEEP)
                         .cloned()
                         .collect();
-                    Ok((remaining, count > 0))
-                })
-            })
-            .map_err(store::unavailable)??;
-        scan.retained = remaining;
+        let more = scan.last.is_some();
         *SCAN.lock().unwrap_or_else(|e| e.into_inner()) = Some(scan);
-        // Continue a bounded sweep even without new role traffic. There is no
-        // age/expiry deletion; uncertain proofs keep the original rows.
-        request_maintenance();
+        if more { request_maintenance(); }
         Ok(())
     }
 
@@ -341,6 +344,65 @@ mod tests {
     use super::*;
     use crate::asks::store::{ActionLookup, ActionRecord};
     use serde_json::json;
+
+    #[test]
+    #[ignore = "populates a marked, empty private home with a synthetic cleanup load"]
+    fn production_size_prune_authority_hold_sample() {
+        use crate::management::v2::agent_bus_state::{agent_bus_message_repository, AgentBusQueuedMessage};
+        let home = std::path::PathBuf::from(std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("private fixture home"));
+        assert!(home.join(".cutex-test-private-home").is_file());
+        assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+        let asks = AskStore::open_default().unwrap();
+        let director = Store::open_default().unwrap();
+        let bus = agent_bus_message_repository().unwrap();
+        let mut ask_rows = AskState::default();
+        let mut ownership = OwnershipState::default();
+        assert!(director.snapshot().unwrap().role_resolutions.is_empty());
+        for n in 0..600 {
+            let call = format!("bench-{n:04}");
+            let caller = format!("cutex.{:08}-0000-0000-0000-000000000001", n % 30);
+            let project_id = format!("bench-{}", n % 6);
+            let to = format!("cutex.{:08}-0000-0000-0000-000000000001", n % 6);
+            let result = json!({"ok":true,"to":to});
+            let digest = format!("digest-{call}");
+            ownership.role_resolutions.insert(super::super::resolution::key(&caller, &call, "agent_tell"), RoleResolutionReceipt {
+                raw_digest: digest.clone(), resolution: RoleResolution { project_id, target: to.clone(), epoch: 1 },
+                business: Some(json!({"state":"committed","receipt":result,"queueReceipt":{"id":call}})),
+            });
+            ask_rows.actions.insert(format!("{caller}\u{1f}{call}"), ActionRecord {
+                tool: "agent_tell".into(), request_sha256: digest, result: Some(result), at: "2026-12-05T00:00:00Z".into(),
+            });
+            let canonical_envelope = serde_json::from_value(json!({
+                "id":call,"from":"fixture-sender","to":"fixture-recipient","fromCutexSessionId":caller,
+                "toCutexSessionId":to,"content":"queued fixture","triggerTurn":false,"createdAtEpochSecs":0,
+            })).unwrap();
+            bus.record_queued(AgentBusQueuedMessage {
+                owner_cutex_session_id: to.clone(), message_id: call, from_cutex_session_id: Some(caller),
+                to_cutex_session_id: to, from_runtime_agent_id: None, to_runtime_agent_id: None,
+                delivery_mode: "after_turn".into(), content: "queued fixture".into(),
+                queued_at: chrono::Utc::now(), canonical_envelope, semantic_sha256: "a".repeat(64),
+            }).unwrap();
+        }
+        asks.with_state(|s| *s = ask_rows).unwrap();
+        director.update(|s| { *s = ownership; Ok(()) }).unwrap();
+        for tick in 0..8 {
+            let start = Instant::now();
+            maintenance();
+            println!("prune_fixture tick={tick} elapsed_us={} accounting={}", start.elapsed().as_micros(),
+                crate::platform::lock_accounting::snapshot());
+        }
+        assert_eq!(director.snapshot().unwrap().role_resolutions.len(), 600);
+    }
+
+    #[test]
+    fn pruning_batches_role_traffic_and_revisits_quiet_terminal_receipts() {
+        let start = Instant::now();
+        assert!(pass_due(None, start, false));
+        assert!(!pass_due(Some(start), start + Duration::from_secs(15), true));
+        assert!(pass_due(Some(start), start + PASS_INTERVAL, true));
+        assert!(!pass_due(Some(start), start + PASS_INTERVAL, false));
+        assert!(pass_due(Some(start), start + QUIET_RESCAN, false));
+    }
 
     #[test]
     fn waste_guard_role_action_never_runs_optional_ask_store_maintenance() {
@@ -393,7 +455,8 @@ mod tests {
         let mut ownership = OwnershipState::default();
         let mut canonical = crate::test_support::waste_scale::asks();
         for n in 0..600 {
-            tell(&mut ownership, &mut canonical, &format!("proof-{n:04}"));
+            tell_from(&mut ownership, &mut canonical, &format!("proof-{n:04}"),
+                &format!("agent-{:02}", n % 30), &format!("project-{}", n % 6));
         }
         asks.with_state(|state| *state = canonical).unwrap();
         store
@@ -406,9 +469,9 @@ mod tests {
         for _ in 0..8 {
             let calls = std::cell::Cell::new(0usize);
             store
-                .prune_redundant_in(&asks, |_| {
-                    calls.set(calls.get() + 1);
-                    true
+                .prune_redundant_in(&asks, |ids| {
+                    calls.set(calls.get() + ids.len());
+                    ids.iter().cloned().collect()
                 })
                 .unwrap();
             assert!(
@@ -481,14 +544,18 @@ mod tests {
     }
 
     fn tell(state: &mut OwnershipState, asks: &mut AskState, id: &str) -> String {
+        tell_from(state, asks, id, "caller", "p")
+    }
+
+    fn tell_from(state: &mut OwnershipState, asks: &mut AskState, id: &str, caller: &str, project: &str) -> String {
         let result = json!({"ok":true,"to":"director","detail":id});
-        let key = super::super::resolution::key("caller", id, "agent_tell");
+        let key = super::super::resolution::key(caller, id, "agent_tell");
         state.role_resolutions.insert(
             key.clone(),
             RoleResolutionReceipt {
                 raw_digest: format!("digest-{id}"),
                 resolution: RoleResolution {
-                    project_id: "p".into(),
+                    project_id: project.into(),
                     target: "director".into(),
                     epoch: 1,
                 },
@@ -498,7 +565,7 @@ mod tests {
             },
         );
         asks.actions.insert(
-            format!("caller\u{1f}{id}"),
+            format!("{caller}\u{1f}{id}"),
             ActionRecord {
                 tool: "agent_tell".into(),
                 request_sha256: format!("digest-{id}"),

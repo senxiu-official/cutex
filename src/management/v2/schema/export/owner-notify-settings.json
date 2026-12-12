@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:owner-notify-settings",
+  "title": "Owner notification agent settings",
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9._:/@-]{1,200}$" },
+    "revision": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "deliveryOverride": { "enum": ["mute", "force", null] },
+    "allowedAgents": { "type": "array", "uniqueItems": true, "maxItems": 500, "items": { "$ref": "#/$defs/id" } },
+    "settingsPatch": {
+      "type": "object",
+      "properties": {
+        "ownerNotify": {
+          "type": "object",
+          "properties": {
+            "allowedAgents": false,
+            "agentSettingsRevision": false,
+            "agentOverrides": {
+              "type": "object",
+              "description": "Merge by session ID. Omitted keys are kept and null removes a key. The saved map holds at most 500 entries.",
+              "additionalProperties": { "$ref": "#/$defs/deliveryOverride" }
+            }
+          }
+        }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "required": ["ownerNotify"],
+      "properties": {
+        "ownerNotify": {
+          "type": "object", "required": ["allowedAgents", "agentSettingsRevision"],
+          "properties": { "allowedAgents": { "$ref": "#/$defs/allowedAgents" }, "agentSettingsRevision": { "$ref": "#/$defs/revision" } }
+        }
+      }
+    },
+    "agentPatch": {
+      "type": "object", "additionalProperties": false, "required": ["expectedRevision"],
+      "description": "HTTP 409 agent_busy is retryable. The session can be busy starting or stopping, or running another lifecycle operation.",
+      "anyOf": [{ "required": ["allowed"] }, { "required": ["deliveryOverride"] }],
+      "properties": {
+        "expectedRevision": { "$ref": "#/$defs/revision" },
+        "allowed": { "type": "boolean" },
+        "deliveryOverride": { "$ref": "#/$defs/deliveryOverride" }
+      }
+    },
+    "agentBusy": {
+      "description": "HTTP 409 response when the target session is reserved by another operation.",
+      "type": "object", "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object", "required": ["code", "retryable"],
+          "properties": { "code": { "const": "agent_busy" }, "retryable": { "const": true } }
+        }
+      }
+    },
+    "agent": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cutexSessionId", "revision", "active", "allowed", "deliveryOverride", "toolAudience", "includedByAudience", "toolAllowed", "toolListRequiresRestart"],
+      "properties": {
+        "cutexSessionId": { "$ref": "#/$defs/id" },
+        "revision": { "$ref": "#/$defs/revision" },
+        "active": { "type": "boolean" },
+        "allowed": { "type": "boolean" },
+        "deliveryOverride": { "$ref": "#/$defs/deliveryOverride" },
+        "toolAudience": { "enum": ["ownerFacing", "everyone", "directors", "none"] },
+        "includedByAudience": { "type": "boolean" },
+        "toolAllowed": { "type": "boolean" },
+        "toolListRequiresRestart": { "type": "boolean" }
+      }
+    }
+  }
+}

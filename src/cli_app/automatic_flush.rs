@@ -199,7 +199,7 @@ fn run(session: &str) {
                         thread: status.thread_id,
                     }))
             },
-            || super::flush_queued_in_reservation(session, false),
+            || super::flush_automatic_in_reservation(session),
         );
         report_trace();
         if let Err(error) = result {

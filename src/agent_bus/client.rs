@@ -30,7 +30,6 @@ use crate::agent_bus::service::agent_bus_port;
 use crate::config::env::CUTEX_AGENT_ID_ENV_VAR;
 use crate::config::env::CUTEX_AGENT_NAME_ENV_VAR;
 use crate::http::client::http_json_request;
-use crate::http::client::http_local_root_status_ok;
 use crate::http::client::HttpJsonRequest;
 use crate::profiles::model::CodezConfig;
 use crate::role_revision::RuntimeAgentId;
@@ -234,6 +233,7 @@ impl AgentBusHttpClient {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> anyhow::Result<Value> {
+        crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::Http);
         agent_bus_http_json(&self.base_url, method, path, self.token.as_deref(), body)
     }
 }
@@ -259,7 +259,10 @@ pub fn agent_bus_fetch_agents(config: &CodezConfig) -> anyhow::Result<Vec<AgentB
 }
 
 pub fn agent_bus_healthy(port: u16, token: Option<&str>) -> bool {
-    http_local_root_status_ok(port, token, Duration::from_millis(250))
+    use super::service_identity::{probe, service_root, Probe};
+    token.filter(|value| !value.is_empty()).is_some_and(|token| {
+        service_root().and_then(|root| probe(port, token, &root)).ok() == Some(Probe::Verified)
+    })
 }
 
 pub fn agent_bus_fetch_agents_if_healthy(config: &CodezConfig) -> Vec<AgentBusAgent> {

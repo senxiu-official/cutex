@@ -143,6 +143,7 @@ fn commit_receipt(
         project_state: Some(commit.project_state),
         membership: commit.membership,
         tombstone: None,
+        member_changes: None,
         audit_event,
         committed_at: commit.committed_at,
     };
@@ -239,10 +240,10 @@ impl AgentManagementProvider {
                 ));
             }
             presentation.validate()?;
-            if let Some(root) = workspace_root {
+            if let Some(root) = workspace_root.as_deref().filter(|root| !root.trim().is_empty()) {
                 if *create_workspace_root {
                     workspace_root_creatable(root)?;
-                } else {
+                } else if !assistant.is_some_and(|context| context.prepared_workspace(root)) {
                     canonical_workspace_root(root)?;
                 }
             }
@@ -272,6 +273,9 @@ impl AgentManagementProvider {
             if let Some(replay) = existing_receipt(&state, request, &digest) {
                 return replay.map(|receipt| (state, receipt, false));
             }
+            crate::management::v2::project_delete::journal::require_no_running(
+                &state, &request.project_id,
+            )?;
             reject_project_action_id_domain_collision(&state, &request.action_id)?;
             let before = state.projects.get(&request.project_id).cloned();
             if let Some(assistant) = assistant {
@@ -291,6 +295,9 @@ impl AgentManagementProvider {
                     workspace_root.as_deref(),
                     director_cutex_session_id.as_ref(),
                     *create_workspace_root,
+                    workspace_root.as_deref().is_some_and(|root| {
+                        assistant.is_some_and(|context| context.prepared_workspace(root))
+                    }),
                 )?,
                 HumanManagementProjectMutationKind::AssignDirector { cutex_session_id } => {
                     assign_director(&mut state, request, &digest, cutex_session_id)?
@@ -353,6 +360,7 @@ fn create_project(
     workspace_root: Option<&str>,
     director: Option<&CutexSessionId>,
     create_workspace_root: bool,
+    prepared_workspace: bool,
 ) -> Result<HumanManagementProjectMutationReceipt, AgentManagementError> {
     if project_id_used(state, &request.project_id) {
         return Err(AgentManagementError::Conflict("project_id_already_used"));
@@ -362,10 +370,13 @@ fn create_project(
     if let Some(director) = director {
         director_candidate_joins(state, &request.project_id, director)?;
     }
-    let workspace_root = match workspace_root {
-        Some(root) if create_workspace_root => Some(ensure_workspace_root(root)?),
-        Some(root) => Some(canonical_workspace_root(root)?),
-        None => None,
+    let root = required_workspace_root(workspace_root)?;
+    let workspace_root = if create_workspace_root {
+        ensure_workspace_root(root)?
+    } else if prepared_workspace {
+        root.to_owned()
+    } else {
+        canonical_workspace_root(root)?
     };
     let committed_at = now();
     let membership = match director {
@@ -396,7 +407,7 @@ fn create_project(
         created_at: committed_at.clone(),
         updated_at: committed_at.clone(),
         archived_at: None,
-        workspace_root,
+        workspace_root: Some(workspace_root),
         allow_director_ultrafast: false,
         last_director_epoch: None,
     };

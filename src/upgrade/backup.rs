@@ -5,7 +5,10 @@
 //! (a consistent snapshot; never db + -wal + -shm byte copies); every other
 //! file is copied and verified by sha256 against the stopped home;
 //! `home-manifest.json` lists both. `runtime/artifacts` and native homes are
-//! never copied. A rollback never restores this backup over newer data by
+//! never copied. `wt/` also stays outside the snapshot. It holds complete
+//! Git checkouts and the adjoining reservation and external binding records.
+//! A rollback leaves those working copies and their metadata in place.
+//! A rollback never restores this backup over newer data by
 //! itself: only the selection files ([`SELECTION_ITEMS`]) come back, newly
 //! created stores are moved aside (never deleted).
 
@@ -17,6 +20,7 @@ use serde::{Deserialize, Serialize};
 /// Single files under the cutex home.
 pub const STATE_FILES: &[&str] = &[
     "config.json",
+    crate::config::project_workspace_root::SETTING,
     "accounts.json",
     "im-sessions.json",
     "state.json",
@@ -53,6 +57,7 @@ pub const STATE_DIRS: &[&str] = &[
     "runtime/agent-management",
     "runtime/management-v2",
     "runtime/director-address",
+    "runtime/project-agendas",
     "runtime/storage",
     "runtime/profile-link",
     "runtime/claude",
@@ -61,6 +66,7 @@ pub const STATE_DIRS: &[&str] = &[
     "personal-assistant-workspaces",
     "runtime/schedules",
     "runtime/owner-notify",
+    "runtime/operation-notices",
     "runtime/owner-pins",
     "runtime/documents",
     "runtime/owner-rotation",
@@ -279,6 +285,9 @@ mod durability_hook {
 /// root, then publish its closed bytes at the (possibly deep) final path.
 /// SQLite never opens the final destination or creates its sidecars.
 pub fn sqlite_snapshot(source: &Path, dest: &Path, scratch_root: &Path) -> anyhow::Result<()> {
+    crate::platform::lock_accounting::check_slow_operation(
+        crate::platform::lock_accounting::SlowOperation::SqliteMaintenance,
+    );
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }

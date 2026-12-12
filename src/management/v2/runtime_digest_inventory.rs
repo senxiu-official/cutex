@@ -1,4 +1,5 @@
 //! Advisory disk inventory. Request threads never open or hash historical files.
+use crate::platform::lock_accounting::checked_operation;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -95,7 +96,7 @@ fn digest(path: &Path) -> Option<String> {
         hash.update(&buffer[..size]);
         let expected = Duration::from_secs_f64(bytes as f64 / BYTES_PER_SECOND as f64);
         if let Some(pause) = expected.checked_sub(start.elapsed()) {
-            std::thread::sleep(pause);
+            checked_operation!(RetrySleep, std::thread::sleep(pause));
         }
     }
     Some(format!("{:x}", hash.finalize()))
@@ -237,8 +238,8 @@ impl Inventory {
                     let wake = startup_work
                         .as_ref()
                         .map_or(next_check, |(at, _)| next_check.min(*at));
-                    let path = match receiver
-                        .recv_timeout(wake.saturating_duration_since(Instant::now()))
+                    let path = match checked_operation!(ThreadWait, receiver
+                        .recv_timeout(wake.saturating_duration_since(Instant::now())))
                     {
                         Ok(Work::Digest(path)) => path,
                         Ok(Work::Wake) => continue,
@@ -249,8 +250,8 @@ impl Inventory {
                     // due time. Digest requests remain bounded and pending during this delay.
                     if let Some((at, _)) = startup_work.as_ref() {
                         while Instant::now() < *at {
-                            match maintenance_rx
-                                .recv_timeout(at.saturating_duration_since(Instant::now()))
+                            match checked_operation!(ThreadWait, maintenance_rx
+                                .recv_timeout(at.saturating_duration_since(Instant::now())))
                             {
                                 Ok(work) => run_maintenance(work),
                                 Err(_) => break,

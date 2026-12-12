@@ -35,6 +35,7 @@
 //! Every new behaviour stays behind the internal switch
 //! `management.inputLedger.enabled` (config.json, default off; [`enabled`]).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -3216,7 +3217,7 @@ impl InputLedger {
     pub(crate) fn ensure_sweeper(&'static self) {
         self.sweeper.get_or_init(|| {
             let spawned = std::thread::Builder::new().name("cutex-input-publish".into()).spawn(move || loop {
-                std::thread::sleep(SWEEP_EVERY);
+                checked_operation!(RetrySleep, std::thread::sleep(SWEEP_EVERY));
                 if !self.outbox_on() || !self.outbox_pending().unwrap_or(false) {
                     continue;
                 }
@@ -3393,7 +3394,7 @@ pub fn record(session: &str, input_id: &str, expect: Expect, next: Next) -> Opti
 // `cutex/input/lease/release`, HTTP)
 
 pub fn is_method(method: &str) -> bool {
-    matches!(method, GET_METHOD | LIST_METHOD | DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_disposal::METHOD)
+    matches!(method, GET_METHOD | LIST_METHOD | DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_disposal::METHOD | super::input_ledger_wake::METHOD)
 }
 
 /// Unread tracking that can be disposed by logical identity. Native read evidence
@@ -3513,12 +3514,13 @@ fn dispatch_with_redrive(
     if !enabled() {
         return Err(disabled_error());
     }
-    if matches!(method, DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD) && !owner {
+    if matches!(method, DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_ledger_wake::METHOD) && !owner {
         return Err(route_error("owner_required", format!("{method} is the owner's (Management root credential)"), false));
     }
     let object = params.as_object().ok_or_else(|| route_error("invalid_request", "params must be an object".into(), false))?;
     let ledger = default_ledger().map_err(|error| ledger_error(LedgerError::Storage(error)))?;
     match method {
+        super::input_ledger_wake::METHOD => super::input_ledger_wake::skip_wait(ledger, cutex_session_id, params),
         GET_METHOD => {
             if object.keys().any(|key| key != "inputIds") {
                 return Err(route_error("invalid_request", "cutex/input/get accepts only inputIds".into(), false));

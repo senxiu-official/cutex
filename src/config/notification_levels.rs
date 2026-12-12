@@ -70,8 +70,10 @@ impl NotificationLevelSettings {
     pub fn resolve(&self, registry: &Registry, _owner: &OwnerNotifySettings) -> Resolved {
         let event_preset = self.event_preset_id(registry).to_string();
         let mut event_levels = preset_event_levels(registry, &event_preset);
+        let mut has_explicit_inherited_level = false;
         for (id, level) in &self.event_levels {
             if let (Some(slot), Some(level)) = (event_levels.get_mut(id), Level::parse(level)) {
+                has_explicit_inherited_level |= *slot == level && registry.has_event_method_defaults(id);
                 *slot = level;
             }
         }
@@ -80,7 +82,11 @@ impl NotificationLevelSettings {
             .iter()
             .map(|preset| (preset.id.clone(), preset_event_levels(registry, &preset.id)))
             .collect();
-        let event_preset_effective = matching_preset(&event_preset, &event_candidates, &event_levels);
+        let event_preset_effective = if has_explicit_inherited_level {
+            "custom".to_string()
+        } else {
+            matching_preset(&event_preset, &event_candidates, &event_levels)
+        };
 
         let method_preset = self.method_preset_id(registry).to_string();
         let mut matrix = registry.preset_matrix(&method_preset).unwrap_or_default();
@@ -98,6 +104,28 @@ impl NotificationLevelSettings {
             .filter_map(|preset| registry.preset_matrix(&preset.id).map(|matrix| (preset.id.clone(), matrix)))
             .collect();
         let method_preset_effective = matching_preset(&method_preset, &method_candidates, &matrix);
+        let mut event_methods = BTreeMap::new();
+        if let Some(preset) = registry.method_preset(&method_preset) {
+            for (event, defaults) in &preset.event_methods {
+                if self.event_levels.get(event).and_then(|level| Level::parse(level)).is_some() {
+                    continue;
+                }
+                let Some(level) = event_levels.get(event).map(|level| level.as_str()) else { continue };
+                let Some(base) = matrix.get(level) else { continue };
+                let explicit_cells = self.methods.get(level);
+                let mut row = base.clone();
+                for (method, value) in defaults {
+                    if registry.fixed(level, method).is_none() && !explicit_cells.is_some_and(|cells| cells.contains_key(method)) {
+                        if let Some(cell) = row.get_mut(method) {
+                            *cell = *value;
+                        }
+                    }
+                }
+                if &row != base {
+                    event_methods.insert(event.clone(), row);
+                }
+            }
+        }
         Resolved {
             event_preset,
             event_preset_effective,
@@ -105,6 +133,7 @@ impl NotificationLevelSettings {
             method_preset,
             method_preset_effective,
             matrix,
+            event_methods,
             project_overrides: self
                 .project_overrides
                 .iter()
@@ -134,7 +163,8 @@ impl NotificationLevelSettings {
     /// ```
     ///
     /// A preset clears that table's changed cells (applied before the cells
-    /// of the same request); a cell equal to the preset is not stored; `null`
+    /// of the same request); a cell equal to the preset is not stored unless
+    /// an explicit level is needed to select the level-wide methods; `null`
     /// removes one; fixed cells are ignored. `projectOverrides` merges per
     /// key (`null` deletes).
     pub fn patched(&self, value: &Value, registry: &Registry, _owner: &OwnerNotifySettings) -> Result<Self, String> {
@@ -170,7 +200,7 @@ impl NotificationLevelSettings {
                             let level = Level::parse(level).ok_or_else(|| {
                                 format!("notificationLevels.events.levels.{id}: must be urgent, needsYou, inform, record or null")
                             })?;
-                            if level == event.level_in(&preset) {
+                            if level == event.level_in(&preset) && !registry.has_event_method_defaults(id) {
                                 next.event_levels.remove(id);
                             } else {
                                 next.event_levels.insert(id.clone(), level.as_str().to_string());

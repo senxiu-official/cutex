@@ -21,6 +21,23 @@ pub fn ask_error(error: Error) -> AskError {
     )
 }
 
+fn declaration_error(error: Error, current_revision: Option<u64>) -> AskError {
+    match error {
+        Error::RevisionConflict => {
+            let detail = match current_revision {
+                Some(revision) => format!("The current continuation revision is {revision}. To replace the declaration, set continuation.expectedRevision to {revision} and use a new action_id."),
+                None => "There is no continuation revision for this declaration. Omit continuation.expectedRevision and use a new action_id.".into(),
+            };
+            AskError::new(error.code(), detail).with(json!({"expectedRevision": current_revision}))
+        }
+        Error::UnverifiedChild => AskError::new(error.code(),
+            "A listed child could not be verified as a delegation created in this attempt. Use the delegation IDs returned by agent_delegate in the current attempt, or choose a timed wake."),
+        Error::ConditionUnsupported => AskError::new(error.code(),
+            "Child wake conditions support cutex delegations. Use kind=delegation for a child created in this attempt, or choose a timed wake."),
+        _ => ask_error(error),
+    }
+}
+
 pub fn current_director(ask: &AskRecord) -> Option<String> {
     let snapshot = crate::asks::directory::Directory::director_snapshot_shared().ok()?;
     let project = crate::agent_management::ProjectId::new(ask.project_id.clone()?).ok()?;
@@ -153,7 +170,7 @@ pub fn capture_claude_task(
         return Ok(Ordinary);
     }
     let id = candidate.ask_id.clone();
-    store.with_state(|state| {
+    store.edit_background_notice(&id, session, |state| {
         let Some(ask) = state.asks.get(&id) else { return Ordinary };
         let Some((index, stage)) = task_source(ask, session, generation, turn) else { return Ordinary };
         if let Some(previous) = &stage.background_notice {
@@ -201,15 +218,7 @@ pub(in crate::asks) fn private_task_text(ask: &AskRecord, from_attempt: u32) -> 
         .map(|notice| notice.text.as_str())
 }
 
-fn exact_lease(state: &AskState, context: &AttemptIdentity) -> bool {
-    if state
-        .presence
-        .get(&context.owner_session_id)
-        .and_then(|p| p.runtime_generation)
-        .is_some_and(|generation| generation != context.runtime_generation)
-    {
-        return false;
-    }
+fn matches_bound_lease(state: &AskState, context: &AttemptIdentity) -> bool {
     state.leases.get(&context.owner_session_id).is_some_and(|lease| {
         lease.runtime_generation == context.runtime_generation && lease.turn_id.as_deref() == Some(&context.parent_turn_id)
             && matches!(&lease.holder, LeaseHolder::Ask { ask_id, attempt }
@@ -281,7 +290,9 @@ pub fn declare_current(
             .flatten()
         })
         .ok_or_else(|| ask_error(Error::NotCurrentHandler))?;
-    if !exact_lease(state, &context) || request.expected_attempt_id != context.attempt_id {
+    let live_generation_matches = state.presence.get(caller).and_then(|presence| presence.runtime_generation)
+        .is_none_or(|generation| generation == context.runtime_generation);
+    if !live_generation_matches || !matches_bound_lease(state, &context) || request.expected_attempt_id != context.attempt_id {
         return Err(ask_error(Error::NotCurrentHandler));
     }
     guards.stopped |= ask
@@ -293,11 +304,15 @@ pub fn declare_current(
         .awaiting
         .as_ref()
         .is_some_and(|wait| ask.current_attempt().is_some_and(|a| a.n == wait.attempt));
-    let child_facts=super::delegation_children::collect(state,&context,request.wake.as_ref()).map_err(ask_error)?;
+    if let Some(detail) = request.argument_issue() {
+        return Err(AskError::new(Error::InvalidArguments.code(), detail));
+    }
+    let child_facts=super::delegation_children::collect(state,&context,request.wake.as_ref())
+        .map_err(|error| declaration_error(error, None))?;
     let receipt = state
         .update_ask(ask_id, now, |ask| {
             let mut data=ask.bounded_continuation.clone();
-            super::delegation_children::apply(&mut data,child_facts)?;
+            super::delegation_children::apply(&mut data,child_facts).map_err(ask_error)?;
             let result=data.declare(
                 &actor,
                 &context,
@@ -306,12 +321,11 @@ pub fn declare_current(
                 guards,
                 ConditionSupport{native_children:false,delegation_children:true},
                 now,
-            )?;
+            ).map_err(|error| declaration_error(error, data.current.as_ref().map(|plan| plan.revision)))?;
             ask.bounded_continuation=data;
-            Ok(result)
+            Ok::<_, AskError>(result)
         })
-        .ok_or_else(|| ask_error(Error::NotCurrentHandler))?
-        .map_err(ask_error)?;
+        .ok_or_else(|| ask_error(Error::NotCurrentHandler))??;
     changed_and_notice(state, ask_id, current_director, now);
     Ok(
         json!({"accepted": true, "continuation": projection_record(&receipt.continuation), "replayed": receipt.replayed}),
@@ -474,6 +488,16 @@ pub fn observe_tool_progress(activity: &mut model::Activity, item: &Value) {
     };
     let bytes = serde_json::to_vec(&evidence).expect("tool evidence is JSON");
     activity.continuation_tool_digests.insert(crate::asks::sha256_hex(&bytes));
+    cap_tool_digests(activity);
+}
+
+pub(crate) fn merge_tool_progress(activity: &mut model::Activity, observation: model::Activity) {
+    activity.continuation_tool_effect |= observation.continuation_tool_effect;
+    activity.continuation_tool_digests.extend(observation.continuation_tool_digests);
+    cap_tool_digests(activity);
+}
+
+fn cap_tool_digests(activity: &mut model::Activity) {
     if activity.continuation_tool_digests.len() > TOOL_DIGEST_LIMIT {
         activity.continuation_tool_digests.pop_last();
     }
@@ -524,7 +548,9 @@ pub fn finish_turn(
     if ask.bounded_continuation.current.is_none() {
         return false;
     }
-    if !exact_lease(state, context)
+    // A completion proves the exact leased occurrence, even if the runtime
+    // has since reported a new generation. New declarations require live authority.
+    if !matches_bound_lease(state, context)
         || ask
             .current_attempt()
             .is_none_or(|attempt| format!("{}#{}", ask.ask_id, attempt.n) != context.attempt_id)
@@ -598,7 +624,7 @@ pub fn finish_turn(
                 question.state = QuestionState::Stale;
             }
         }
-        // exact_lease was checked in this transaction; never release another
+        // The bound lease was checked in this transaction; never release another
         // delegation's new lease in response to this old turn.
         state.leases.remove(&context.owner_session_id);
     }

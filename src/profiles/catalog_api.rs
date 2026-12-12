@@ -68,13 +68,21 @@ pub struct CatalogState {
     pub catalog: Option<Value>,
 }
 
-pub fn load(account: &StoredAccount) -> anyhow::Result<CatalogState> {
-    let snapshot = settings_api::codex_snapshot(account);
-    let path = snapshot
+fn catalog_path(account: &StoredAccount, snapshot: &CodexProfileConfigSnapshot) -> anyhow::Result<Option<PathBuf>> {
+    snapshot
         .model_catalog_json
         .as_deref()
         .map(|setting| resolve_catalog_path(account, setting))
-        .transpose()?;
+        .transpose()
+}
+
+pub(crate) fn current_catalog_path(account: &StoredAccount) -> anyhow::Result<Option<PathBuf>> {
+    catalog_path(account, &settings_api::codex_snapshot_checked(account)?)
+}
+
+pub fn load(account: &StoredAccount) -> anyhow::Result<CatalogState> {
+    let snapshot = settings_api::codex_snapshot(account);
+    let path = catalog_path(account, &snapshot)?;
     let catalog = match &path {
         Some(path) => match std::fs::read(path) {
             Ok(bytes) => Some(
@@ -100,6 +108,48 @@ pub fn discovered(account: &StoredAccount) -> Option<ModelCatalog> {
 
 fn int(row: &Value, key: &str) -> Option<i64> {
     row.get(key).and_then(Value::as_i64)
+}
+
+fn wire_input_modalities(value: Option<&Value>) -> Value {
+    match value {
+        None => json!(["text", "image"]),
+        Some(value) if value.as_array().is_some_and(|items| !items.is_empty()) => value.clone(),
+        Some(_) => json!(["text"]),
+    }
+}
+
+/// Some Native adapters or older runtimes omit their model capabilities.
+pub fn complete_native_model_list(response: &mut Value) {
+    if let Some(rows) = response.pointer_mut("/result/data").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            let modalities = wire_input_modalities(row.get("inputModalities"));
+            row.insert("inputModalities".into(), modalities);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn model_lists_default_missing_modalities_but_preserve_text_only() {
+    let mut response = json!({"result":{"data":[
+        {"model":"missing"}, {"model":"null","inputModalities":null},
+        {"model":"empty","inputModalities":[]}, {"model":"text","inputModalities":["text"]},
+    ],"nextCursor":"page-two"}});
+    complete_native_model_list(&mut response);
+    let rows = response["result"]["data"].as_array().unwrap();
+    for (index, row) in rows.iter().enumerate() {
+        let expected = if index == 0 { json!(["text", "image"]) } else { json!(["text"]) };
+        assert_eq!(row["inputModalities"], expected);
+        let mut catalog_row = json!({"slug": row["model"]});
+        match index {
+            1 => catalog_row["input_modalities"] = Value::Null,
+            2 => catalog_row["input_modalities"] = json!([]),
+            3 => catalog_row["input_modalities"] = json!(["text"]),
+            _ => {}
+        }
+        assert_eq!(model_view(&catalog_row, &CodexProfileConfigSnapshot::default(), &[])["inputModalities"], expected);
+    }
+    assert_eq!(response["result"]["nextCursor"], "page-two");
 }
 
 /// camelCase view of one catalog row plus the effective limits after the
@@ -133,7 +183,7 @@ pub fn model_view(row: &Value, snapshot: &CodexProfileConfigSnapshot, discovered
         "autoCompactTokenLimit": catalog_auto_compact,
         "autoCompactPercent": int(row, "auto_compact_percent"), // r290 P13
         "effectiveContextWindowPercent": int(row, "effective_context_window_percent"),
-        "inputModalities": row.get("input_modalities").cloned().unwrap_or(json!(["text", "image"])),
+        "inputModalities": wire_input_modalities(row.get("input_modalities")),
         "supportedReasoningEfforts": efforts,
         "serviceTiers": row.get("service_tiers"),
         "defaultServiceTier": row.get("default_service_tier"),

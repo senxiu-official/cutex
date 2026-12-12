@@ -31,6 +31,7 @@
 //! `attachment_too_large` (`details.maxBytes`), 415
 //! `unsupported_media_type` (`details.supported`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::TcpStream;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -383,7 +384,7 @@ pub fn remove_session_attachments(cutex_session_id: &str) {
 
 fn remove_session_attachments_in(root: &Path, cutex_session_id: &str) {
     let dir = root.join(session_dir_name(cutex_session_id));
-    match std::fs::remove_dir_all(&dir) {
+    match checked_operation!(BulkDelete, std::fs::remove_dir_all(&dir)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => eprintln!("attachments: could not remove {}: {error}", dir.display()),

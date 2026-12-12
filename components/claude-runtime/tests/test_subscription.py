@@ -175,6 +175,34 @@ async def test_missing_terminal_fails_without_retry(sh):
     assert len(sh.provider.requests) == 1
 
 
+@pytest.mark.parametrize('mode', ['auto', 'plan'])
+async def test_unchecked_auto_mode_result_is_classified_and_never_retried(sh, mode):
+    async def behavior(**kw):
+        await emit_reply(kw['on_message'], kw['session_id'], 'partial answer',
+                         is_error=True, errors=[
+                             'Auto mode could not check some actions Claude tried, so they did not run: '
+                             'fixture-sensitive-arguments. To run them, use another permission mode. [auto_mode_unchecked]',
+                         ])
+
+    sh.provider.behavior = behavior
+    tid = await sh.thread()
+    if mode == 'plan':
+        await sh.server.approvals.set_plan(tid, True)
+    else:
+        await sh.server.approvals.configure(tid, mode)
+    turn = await sh.turn(tid, 'one attempt only')
+    await sh.drain()
+    result = sh.store.turn(turn)
+    assert result['status'] == 'failed'
+    error = result['error']
+    assert 'automatic permission check could not verify' in error['message']
+    assert 'fixture-sensitive-arguments' not in str(error)
+    assert json.loads(error['additionalDetails']) == {'diagnosticCode': 'auto_mode_unchecked'}
+    completed = next(event for event in sh.out if event.get('method') == 'turn/completed')
+    assert completed['params']['turn']['error'] == error
+    assert len(sh.provider.requests) == 1
+
+
 async def test_foreign_session_stream_rejected(sh):
     async def behavior(**kw):
         await kw['on_message']({'type': 'system', 'data': {'session_id': 'other-agent'}})

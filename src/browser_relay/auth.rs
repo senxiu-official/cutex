@@ -1,4 +1,5 @@
 //! Explicit browser-only authority; never broadens ordinary Management routes.
+use crate::platform::lock_accounting::checked_operation;
 use super::{model::*, state::DesktopIdentity};
 use crate::http::server::SimpleHttpRequest;
 use crate::management::server::ManagementRequestContext;
@@ -159,10 +160,10 @@ fn live_fence(request: &SimpleHttpRequest, port: u16) -> Result<serde_json::Valu
             .ok_or_else(denied)?;
         headers.push_str(&format!("{key}: {value}\r\n"));
     }
-    let mut socket = TcpStream::connect_timeout(
+    let mut socket = checked_operation!(Http, TcpStream::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         Duration::from_millis(500),
-    )
+    ))
     .map_err(|_| unavailable())?;
     socket
         .set_read_timeout(Some(Duration::from_secs(1)))

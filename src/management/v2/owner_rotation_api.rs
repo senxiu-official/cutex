@@ -544,6 +544,7 @@ impl RotationEffects for DaemonEffects {
             name: spec.name.clone(),
             project_id: Some(rotation.project_id.clone()),
             cwd: Some(spec.cwd.clone()),
+            worktree: None,
             profile: spec.profile.clone(),
             variant_id: None,
             start: false,

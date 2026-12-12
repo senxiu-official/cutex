@@ -327,6 +327,7 @@ class SessionOperations:
             mapping = {e.get('forkedFrom', {}).get('messageUuid'): e['uuid'] for e in api.entries(result['sessionId'])} if keep else {}
             self._copy_projection(target_store, tid, target_id, turns[:keep], result['sessionId'], bool(keep), params, mapping)
             return self.audit(action_id, {'threadId': target_id, 'nativeSessionId': result['sessionId'],
+                'cwd': target_store.thread(target_id)['cwd'],
                 'stateDir': str(target_store.directory), 'forkedThroughTurnId': ids[keep - 1] if keep else None,
                 'sourceThreadId': tid, 'sourceRuntime': None, 'sourceRuntimeUntouched': True,
                 'fileCheckpointsCopied': False})
@@ -375,6 +376,7 @@ class SessionOperations:
             self._copy_projection(target_store, tid, target_id, turns[:keep], result['sessionId'], bool(keep), params, mapping)
             source_runtime = await self.restore_runtime(tid, online, offline)
             receipt = self.audit(action_id, {'threadId': target_id, 'nativeSessionId': result['sessionId'],
+                'cwd': target_store.thread(target_id)['cwd'],
                 'stateDir': str(target_store.directory), 'forkedThroughTurnId': ids[keep - 1] if keep else None,
                 'sourceThreadId': tid, 'sourceRuntime': source_runtime, 'fileCheckpointsCopied': False})
             return receipt
@@ -393,7 +395,8 @@ class SessionOperations:
         with target.transaction():
             require(target.db.execute('SELECT 1 FROM threads WHERE id=?', (new_id,)).fetchone() is None, 'target thread already exists', -32009)
             target.db.execute('INSERT INTO threads(id,model,cwd,created,updated,instructions,name) VALUES(?,?,?,?,?,?,?)',
-                (new_id, params.get('launchDefaults', {}).get('model') or params.get('model') or source['model'], source['cwd'], now, now,
+                (new_id, params.get('launchDefaults', {}).get('model') or params.get('model') or source['model'],
+                 params.get('targetCwd', source['cwd']), now, now,
                  params.get('instructions', source['instructions']), params.get('name') or source['name']))
             props = self.store.thread_properties(tid)
             props.update(forkedFromId=tid)

@@ -22,8 +22,18 @@ pub struct ExportedSchema {
 
 pub const SCHEMAS: &[ExportedSchema] = &[
     ExportedSchema {
+        name: "runtime-setup-v1", title: "Owner runtime setup",
+        routes: &["GET /v2/components/runtime-setup", "POST /v2/components/runtime-setup/refresh", "POST /v2/components/runtime-setup/install", "POST /v2/components/runtime-setup/detect"],
+        text: include_str!("schema/export/runtime-setup-v1.json"),
+    },
+    ExportedSchema {
+        name: "member-scopes", title: "Project member scopes",
+        routes: &["GET /v2/agent-management/member-scopes", "POST /v2/agent-management/member-scopes"],
+        text: include_str!("schema/export/member-scopes.json"),
+    },
+    ExportedSchema {
         name: "personal-assistant-project-creation", title: "Personal Assistant project creation",
-        routes: &["GET|PATCH /v2/personal-assistants/{id}", "GET /v2/approvals",
+        routes: &["GET|PATCH /v2/personal-assistants/{id}", "POST /v2/personal-assistants", "GET /v2/approvals",
             "POST /v2/approvals/{id}/approve", "POST /v2/approvals/{id}/deny",
             "pa_project_manage createProject", "pa_project_action_status"],
         text: include_str!("schema/export/personal-assistant-project-creation.json"),
@@ -49,6 +59,12 @@ pub const SCHEMAS: &[ExportedSchema] = &[
         name:"project-table",title:"Project table summaries and owner lifecycle batches",
         routes:&["GET /v2/agent-management/projects?includeTableSummary=true", "GET /v2/agent-management/projects/{id}?includeTableSummary=true", "GET /v2/summary?includeTableSummary=true", "POST /v2/agent-management/projects/archive-batch"],
         text:include_str!("schema/export/project-table.json"),
+    },
+    ExportedSchema {
+        name: "project-permanent-delete", title: "Confirmed permanent project deletion",
+        routes: &["GET /v2/agent-management/projects/{projectId}/delete-preview",
+            "POST /v2/agent-management/projects/{projectId}/delete"],
+        text: include_str!("schema/export/project-permanent-delete.json"),
     },
     // r290 P6
     ExportedSchema {name:"board",title:"Host project board",routes:&["GET /v2/board", "If-None-Match / ETag"],text:include_str!("schema/export/board.json")},
@@ -146,6 +162,12 @@ pub const SCHEMAS: &[ExportedSchema] = &[
         name: "profile-relay-runtimes", title: "Profile provider interface addresses",
         routes: &["GET /v2/profiles", "GET|PATCH /v2/profiles/{profile}", "POST /v2/profiles", "GET /v2/profile-presets", "GET /v2/capabilities profile-relay-runtimes"],
         text: include_str!("schema/export/profile-relay-runtimes.json"),
+    },
+    ExportedSchema {
+        name: "archived-workspace-stats", title: "Archived workspace statistics",
+        routes: &["GET /v2/storage/archived-workspaces", "GET /v2/storage/archived-workspaces/{projectId}",
+            "POST /v2/storage/archived-workspaces/{projectId}/scan", "DELETE /v2/storage/archived-workspaces/{projectId}/scan/{scanId}"],
+        text: include_str!("schema/export/archived-workspace-stats.json"),
     },
     ExportedSchema {
         name: "storage-cleanup", title: "Owner desktop storage cleanup",
@@ -385,6 +407,12 @@ pub const SCHEMAS: &[ExportedSchema] = &[
     super::skills_archive::EXPORTED_SCHEMA,
     super::runtime_skills::EXPORTED_SCHEMA,
     super::runtime_restore_api::EXPORTED_SCHEMA,
+    ExportedSchema {
+        name: "owner-notify-settings",
+        title: "Owner notification agent settings",
+        routes: &["GET|PATCH /v2/settings ownerNotify", "GET|PATCH /v2/settings/owner-notify/agents/{id}"],
+        text: include_str!("schema/export/owner-notify-settings.json"),
+    },
     super::quota_continue::EXPORTED_SCHEMA,
     super::claude_runtime_api::EXPORTED_SCHEMA,
     super::clients_api::EXPORTED_SCHEMA,
@@ -538,6 +566,29 @@ pub fn assert_valid(name: &str, definition: &str, value: &Value) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn project_delete_schema_matches_confirm_request_and_preview() {
+        let name = "project-permanent-delete";
+        let schema = SCHEMAS.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(
+            crate::role_revision::sha256_bytes(schema.text.as_bytes()).as_str(),
+            "6b029095b96c89d612529742b17faea52ad570db163c3ce203cf57aee92f9481",
+        );
+        let digest = "a".repeat(64);
+        assert_valid(name, "request", &json!({"actionId":"request-1","previewDigest":digest}));
+        assert!(!validator(name, "request").unwrap().is_valid(&json!({"actionId":"request-1"})));
+        assert_valid(name, "controlRequest", &json!({"actionId":"request-1","previewDigest":digest,
+            "expectedControlRevision":0,"operation":"abandon"}));
+        assert_valid(name, "controlReceipt", &json!({"controlRevision":1,"step":"memory","state":"abandoned"}));
+        assert_valid(name, "preview", &json!({
+            "contractVersion":1,"projectId":"p","projectRevision":2,"previewDigest":digest,
+            "deletes":[{"kind":"project_memory","count":2,"bytes":4096}],
+            "members":[{"sessionId":"cutex.example","name":"Research Lead","hostId":"host"}],
+            "retainedPaths":[{"kind":"project_workspace","path":"/example/p","hostId":"host"}],
+            "blockers":[]
+        }));
+    }
+
     // r290 P13
     #[test]
     fn context_schema_matches_runtime_resources_and_percent_writes() {
@@ -584,7 +635,7 @@ mod tests {
         assert!(!validator("sessions", "newAgentMemoryInjection").unwrap().is_valid(&json!({"memoryInjection":null})));
         use sha2::{Digest,Sha256};
         for (name,expected) in [
-            ("sessions","130e6d55f96513cc2b51d9b85df17c82a25d8df771bf09913ecc808e7ba6b155".to_string()),
+            ("sessions","a829aec6ba9b1ebbf6c046e596e52049865689a6e297580291f8ae04708d76e6".to_string()),
             ("events","8896b6e8967e149d6445abe47a5af4f3b52435993660e10c877e7a27261abe45".to_string()),
         ] {
             let text=SCHEMAS.iter().find(|s|s.name==name).unwrap().text;
@@ -687,7 +738,7 @@ mod tests {
     fn profile_relay_runtimes_schema_snapshot_matches_real_profiles_and_presets() {
         use sha2::{Digest, Sha256};
         let schema = SCHEMAS.iter().find(|s| s.name == "profile-relay-runtimes").unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(schema.text.as_bytes())), "b91254fa4b9e3890d2d6e94ba4b9c50634b12de3440d333eb1e7b505004be844");
+        assert_eq!(format!("{:x}", Sha256::digest(schema.text.as_bytes())), "2049171578c2e16b1b9f64143ca8c52b3145e299eab74c98d4225444ac7dfd93");
         let _home = crate::profiles::lifecycle::tests::TestHome::new();
         for body in [
             json!({"name":"ds","kind":"apiKey","preset":"deepseek"}),

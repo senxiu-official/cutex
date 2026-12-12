@@ -298,7 +298,8 @@ fn personal_assistants_http_owner_scope_creation_recovery_and_revoke() {
     let project = "fresh-empty-private-project";
     let project_req:HumanManagementProjectMutationRequest=serde_json::from_value(json!({
         "schema":"cutex/human-management-project-mutation/v1","action_id":AgentActionId::new("new-private-project").unwrap(),"project_id":project,
-        "operation":{"kind":"create_project","presentation":{"display_name":"Empty private test","badge_label":"T","color":"blue"}}
+        "operation":{"kind":"create_project","workspace_root":root,
+            "presentation":{"display_name":"Empty private test","badge_label":"T","color":"blue"}}
     })).unwrap();
     (ctx.execute_management_project_mutation)(
         &HumanManagementPrincipal::authenticated(),
@@ -396,6 +397,15 @@ fn personal_assistants_http_owner_scope_creation_recovery_and_revoke() {
         .unwrap()
         .is_empty());
     let before = host::with_directory(|dir| Ok((dir.project_states.len(), dir.agents.len()))).unwrap();
+    let mut profile_clash = body.clone();
+    profile_clash["config"]["name"] = json!("TEST-PROFILE");
+    let raw = send("POST", base, owner, profile_clash);
+    assert!(raw.starts_with("HTTP/1.1 409"), "{raw}");
+    let response = response_json(&raw);
+    assert_eq!(response["error"]["code"], "name_is_profile");
+    assert_eq!(response["error"]["details"]["suggestion"], "TEST-PROFILE-2");
+    assert!(Store::open_default().unwrap().list("", 10).unwrap().is_empty());
+    assert_eq!(host::with_directory(|dir| Ok((dir.project_states.len(), dir.agents.len()))).unwrap(), before);
     let mut unsupported = body.clone();
     unsupported["config"]["profile"] = json!("unsupported-profile");
     let rejected = send("POST", base, owner, unsupported);
@@ -1037,6 +1047,35 @@ fn personal_assistants_http_owner_scope_creation_recovery_and_revoke() {
     let renamed=crate::session::store::shared_session_row(session).unwrap().unwrap();
     assert_eq!(renamed.formal_agent_name.as_deref(),Some("小爱测试"));
     assert_eq!(renamed.cutex_session_id,session);
+    let before_rename = store.get(id).unwrap();
+    let raw = send("PATCH", &assistant_path, owner, json!({
+        "actionId":"rename-profile-clash", "expectedRevision":before_rename.revision,
+        "change":{"kind":"name","name":"TEST-PROFILE"},
+    }));
+    assert!(raw.starts_with("HTTP/1.1 409"), "{raw}");
+    let response = response_json(&raw);
+    assert_eq!(response["error"]["code"], "name_is_profile");
+    assert_eq!(store.get(id).unwrap(), before_rename);
+    assert!(crate::personal_assistants::naming_host::status(&store, id).unwrap().is_none());
+    assert_eq!(crate::session::store::shared_session_row(session).unwrap().unwrap().formal_agent_name.as_deref(), Some("小爱测试"));
+
+    // Seed the pre-fix state: the PA settings write committed while the
+    // bound agent and coordination project still have the previous name.
+    use crate::personal_assistants::naming::{Names, RenameIntent};
+    let rejected_name = "test-profile";
+    let previous = Names { session_name: "小爱测试".into(), project_display_name: "小爱测试".into() };
+    let desired = Names { session_name: rejected_name.into(), project_display_name: rejected_name.into() };
+    let intent = RenameIntent::plan(&before_rename, rejected_name, "old-stuck-rename", previous, desired).unwrap().unwrap();
+    store.configure_named("owner", id, "old-stuck-rename", before_rename.revision,
+        &crate::personal_assistants::Update::Name { name: rejected_name.into() }, Some(&intent), |_| Ok(())).unwrap();
+    let error = crate::personal_assistants::naming_host::reconcile_locked(
+        &store, id, &HumanManagementPrincipal::authenticated(), &ctx,
+    ).unwrap_err();
+    assert_eq!(error.downcast_ref::<crate::agent_names::NameError>().unwrap().code, "name_is_profile");
+    assert!(crate::personal_assistants::naming::pending(&store.connection().unwrap(), id).unwrap().is_none());
+    assert_eq!(crate::session::store::shared_session_row(session).unwrap().unwrap().formal_agent_name.as_deref(), Some("小爱测试"));
+    patch("repair-rejected-name", json!({"kind":"name","name":"小爱测试 已恢复"}));
+    patch("return-original-name", json!({"kind":"name","name":"小爱测试"}));
     let before_collision=store.list("",100).unwrap().len();
     let collision=response_json(&send("POST",base,owner,json!({"actionId":"collision-r301","config":{"name":"小爱测试","profile":"test-profile","homeInstanceId":crate::management::instance::instance_id(),"projectRefs":[]}})));
     assert_eq!(collision["error"]["code"],"assistant_name_collision");

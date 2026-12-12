@@ -30,8 +30,9 @@ pub fn is_tool(name: &str) -> bool {
 }
 
 const START_DESCRIPTION: &str = "Start a cutex workflow: a JavaScript orchestration script that fans work out to fresh one-shot agents. \
-Use it ONLY when the owner explicitly asked for a workflow (\"use a workflow\", 「用工作流」, /workflow); never because a task looks big. \
-The owner must approve the run plan (name, phases, profiles, limits) before it starts; the result says pendingApproval — end your turn then. \
+You may propose a workflow when defined steps benefit from independent parallel work, such as a multi-host preflight or batch review. The owner may also ask directly. \
+Set initiated to agent_proposal or owner_request and briefly explain why a workflow fits in reason. The owner decides on the approval card. End your turn after submitting. \
+If the owner declines, do not propose the same work again unless the owner brings it up. \
 When the run ends you get a [workflow completion] message with the result; do not poll.\n\
 Script (plain JS, not TypeScript; Claude Code Workflow dialect): it must begin with `export const meta = {name, description, whenToUse?, phases?: [{title, detail}]}` as a pure literal, then a body using top-level await / return:\n\
 - agent(prompt, {label?, phase?, schema?, profile?, model?, effort?}) → Promise: the step's final message (string), or with `schema` (JSON Schema, object root, required ⊆ properties) the validated object; null when the step failed. Each call is a new agent with no context but the prompt (it runs in your cwd with your sandbox). Throws agent_limit / budget_exhausted / profile_not_approved.\n\
@@ -67,6 +68,8 @@ pub fn definitions() -> Vec<Value> {
                     "script_path": {"type": "string", "description": "A draft file under your cwd (from an earlier result) instead of script."},
                     "args": {"description": "Any JSON value, passed to the script as `args` verbatim (send arrays / objects as JSON, not as a string)."},
                     "name": {"type": "string", "description": "Display name (default meta.name)."},
+                    "reason": {"type": "string", "minLength": 1, "maxLength": MAX_WORKFLOW_REASON_CHARS, "description": "Why a workflow fits this work. Required with agent_proposal."},
+                    "initiated": {"type": "string", "enum": ["owner_request", "agent_proposal"], "description": "Whether the owner asked directly or the agent proposed the workflow."},
                     "limits": limits,
                     "default_profile": {"type": "string", "description": "Profile for steps without opts.profile (default: yours)."},
                     "resume_from_run_id": {"type": "string", "description": "A finished run of yours: its finished steps are reused (same prompt + options)."},
@@ -149,6 +152,10 @@ struct StartArgs {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    initiated: Option<WorkflowInitiator>,
+    #[serde(default)]
     limits: Option<LimitsRequest>,
     #[serde(default)]
     default_profile: Option<String>,
@@ -216,12 +223,19 @@ fn read_draft(path: &str, roots: &[PathBuf]) -> Result<(String, PathBuf), Value>
 }
 
 fn run_brief(run: &RunRecord) -> Value {
-    json!({
+    let mut view = json!({
         "run_id": run.run_id, "seq": run.seq, "name": run.name, "state": run.state, "stop_reason": run.stop_reason,
         "phase": run.current_phase, "counts": run.counts, "tokens": run.tokens, "limits": run.limits,
         "approval_id": run.approval_id, "created_at": run.created_at, "ended_at": run.ended_at,
         "script_path": run.draft_path, "error": run.error,
-    })
+    });
+    if let Some(reason) = &run.reason {
+        view["reason"] = json!(reason);
+    }
+    if let Some(initiated) = run.initiated {
+        view["initiated"] = json!(initiated);
+    }
+    view
 }
 
 fn owned_run(store: &WorkflowStore, caller: &str, run_id: &str) -> Result<RunRecord, Value> {
@@ -254,6 +268,18 @@ pub fn handle(caller: &str, tool: &str, arguments: Value, action_id: &str) -> Va
 fn parse<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, Value> {
     serde_json::from_value(if arguments.is_null() { json!({}) } else { arguments })
         .map_err(|e| refusal("invalid_arguments", e.to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_start_mcp_schema_offers_agent_proposals() {
+    let tools = definitions();
+    let start = tools.iter().find(|tool| tool["name"] == WORKFLOW_START).unwrap();
+    assert!(start["description"].as_str().unwrap().contains("You may propose a workflow"));
+    assert_eq!(start["inputSchema"]["properties"]["reason"]["maxLength"], 300);
+    assert_eq!(start["inputSchema"]["properties"]["initiated"]["enum"], json!(["owner_request", "agent_proposal"]));
+    let arguments: StartArgs = parse(json!({"reason": "Parallel review", "initiated": "agent_proposal"})).unwrap();
+    assert_eq!(arguments.initiated, Some(WorkflowInitiator::AgentProposal));
 }
 
 fn start(caller: &str, arguments: Value, action_id: &str) -> Result<Value, Value> {
@@ -300,6 +326,8 @@ fn start(caller: &str, arguments: Value, action_id: &str) -> Result<Value, Value
         draft_path: draft_path.clone(),
         args: args.args,
         name: args.name,
+        reason: args.reason,
+        initiated: args.initiated,
         limits: args.limits.unwrap_or_default(),
         default_profile: args.default_profile,
         resume_from_run_id: args.resume_from_run_id,

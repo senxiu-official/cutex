@@ -1,5 +1,6 @@
 //! Bounded fresh continuation after a typed terminal model-overload failure.
 //! This journal never contains/replays the original owner input or tool call.
+use crate::platform::lock_accounting::checked_operation;
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -373,7 +374,7 @@ impl Store {
                         !immediate && std::time::Instant::now() < deadline,
                         "retry journal process lock busy"
                     );
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(2)));
                 }
             }
         };
@@ -397,7 +398,7 @@ impl Store {
                         !immediate && std::time::Instant::now() < deadline,
                         "retry journal OS lock busy"
                     );
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(2)));
                 }
                 Err(e) => return Err(e.into()),
             }

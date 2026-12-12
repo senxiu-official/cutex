@@ -44,6 +44,7 @@ impl BootstrapExecutionPermit<'_> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         use crate::session::service::*;
         use crate::session::store::*;
+        prepare_session_store_for_adoption(path, true, self.provider)?;
         let prepared = self.provider.prepare_bootstrap_catalog(self.intent.spec()?)?;
         let catalog = StockCatalogRead::Locked(prepared.as_ref());
         self.intent.validate_evidence(catalog)?;
@@ -65,6 +66,7 @@ impl BootstrapExecutionPermit<'_> {
             bundle_sha256: self.intent.bundle_sha256.clone(),
         };
         contract.validate()?;
+        let temp_root_id = crate::management::v2::storage_directories::temp_root_for_adoption()?;
         with_locked_session_store(path, |sessions| {
             if let Some(prior) = crate::session::receipt_retention::explicit_launch_receipt(sessions, &key)? {
                 let ExplicitLaunchActionReceipt::Bootstrap(prior) = prior else {
@@ -92,7 +94,10 @@ impl BootstrapExecutionPermit<'_> {
                     .any(|s| s.codex_session_id.as_deref() == Some(native)),
                 "bootstrap native identity already mapped without same-action receipt"
             );
-            let adopted = adopt_cutex_session_from_with_catalog(
+            // This permit already pins the reviewed v2 home. Applying the
+            // managed defaults must not adopt a second home from the current
+            // default deployment and then overwrite the resulting v4 pin.
+            let (session_key, _) = set_adoption_defaults(
                 sessions,
                 native,
                 CutexSessionEnsureSeed {
@@ -100,7 +105,7 @@ impl BootstrapExecutionPermit<'_> {
                     cwd: spec.cwd.clone(),
                     profile: spec.profile.clone(),
                 },
-                CutexSessionAdoptOptions {
+                &CutexSessionAdoptOptions {
                     display_name: Some(&spec.name),
                     managed_cwd: Some(spec.cwd.clone()),
                     groups: spec.groups.clone(),
@@ -109,15 +114,15 @@ impl BootstrapExecutionPermit<'_> {
                     model_defaults: Some(spec.model.clone()),
                     reasoning_defaults: Some(spec.reasoning.clone()),
                 },
-                None,
-                catalog,
             )?;
+            let adopted = finish_adoption(sessions, native, session_key)?;
             let record = sessions
                 .sessions
                 .get_mut(&adopted.key)
                 .ok_or_else(|| anyhow::anyhow!("bootstrap adoption missing"))?;
             record.stamp_created_by_at_creation(creator.as_ref())?;
             record.memory_injection = spec.memory_injection;
+            record.runtime_temp_root_id = temp_root_id;
             record.formal_agent_name = Some(spec.name.clone());
             // Existing Bus routing metadata, explicitly included in review;
             // this is not Cutex Project membership or an identity inference.
@@ -424,5 +429,145 @@ impl AgentManagementProvider {
                 Ok((current, review.clone(), true))
             })
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::paths;
+    use crate::profiles::lifecycle::tests::TestHome;
+    use crate::session::store::load_cutex_session_store_from_path;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    fn write_verified(path: &Path, bytes: &str) -> serde_json::Value {
+        fs::write(path, bytes).unwrap();
+        let path = path.canonicalize().unwrap();
+        json!({"sha256": file_sha256(&path).unwrap(), "path": path})
+    }
+
+    #[test]
+    fn reviewed_bootstrap_keeps_its_explicit_home_with_a_selected_deployment() {
+        let home = TestHome::new();
+        let host = crate::platform::host::current_host_name();
+        let native_home = paths::host_codex_home_dir().unwrap();
+        fs::create_dir_all(native_home.join("sessions")).unwrap();
+        let native_home = native_home.canonicalize().unwrap();
+        let native = uuid::Uuid::new_v4().to_string();
+        fs::write(
+            native_home.join("sessions").join(format!("rollout-2026-10-09T00-00-00-{native}.jsonl")),
+            format!("{}\n", json!({"type":"session_meta", "payload":{"id": native}})),
+        ).unwrap();
+        let bundle = home.root().join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        let companion = if cfg!(windows) { "codex-code-mode-host.exe" } else { "codex-code-mode-host" };
+        let bundle_bytes = serde_json::to_vec(&json!({
+            "version": 4, "upstream_commit": "fixture",
+            "executable": write_verified(&bundle.join("codex-app-server"), "app server"),
+            "code_mode_host": write_verified(&bundle.join(companion), "companion"),
+            "facade": write_verified(&bundle.join("cutex-mcp"), "facade"),
+            "schema": write_verified(&bundle.join("schema.json"), "{}"),
+            "shared_config": write_verified(&native_home.join("config.toml"), "model = \"fixture\"\n"),
+        })).unwrap();
+        let manifest = bundle.join("bundle.json");
+        fs::write(&manifest, bundle_bytes).unwrap();
+        let manifest = manifest.canonicalize().unwrap();
+        let default_dir = paths::runtime_dir().unwrap().join("light");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::write(default_dir.join("deployment.json"), serde_json::to_vec(&json!({
+            "native_home": native_home,
+            "bundle_manifest": bundle.join("unused-default.json"),
+        })).unwrap()).unwrap();
+
+        let account_id = uuid::Uuid::new_v4().to_string();
+        fs::write(paths::accounts_path().unwrap(), serde_json::to_vec(&json!({
+            "version": crate::profiles::model::STORE_VERSION,
+            "active_account_id": null,
+            "accounts": [{"id": account_id, "name": "fixture", "email": null, "plan_type": null, "last_used_at": null}],
+        })).unwrap()).unwrap();
+        let profile = crate::profiles::materialize::materialized_profiles_dir().unwrap().join(account_id);
+        fs::create_dir_all(&profile).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        fs::write(profile.join("config.toml"), format!(
+            "model = \"fixture\"\nmodel_provider = \"fixture\"\n\
+             [model_providers.fixture]\nname = \"fixture\"\nbase_url = \"http://{}\"\n\
+             wire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n",
+            listener.local_addr().unwrap(),
+        )).unwrap();
+        let spec = ManagedAgentSpec {
+            memory_injection: true,
+            name: "Reviewed bootstrap".into(),
+            cwd: home.root().to_string_lossy().into_owned(),
+            profile: Some("fixture".into()),
+            runtime_backend: "host".into(),
+            model: "fixture".into(),
+            reasoning: "medium".into(),
+            permissions: "danger-full-access".into(),
+            approval_policy: "never".into(),
+            sandbox_mode: "danger-full-access".into(),
+            groups: vec!["test".into()],
+            expose_to_im: false,
+            pin: false,
+        };
+        let configuration = crate::launch::stock::bootstrap_configuration_with_catalog(
+            &spec, StockCatalogRead::Direct,
+        ).unwrap();
+        let groups = crate::agent_bus::groups::normalize_registered_agent_groups(
+            spec.groups.clone(), None, &spec.cwd,
+        );
+        let provider = AgentManagementProvider::open(home.root().join("provider")).unwrap();
+        let project_id = ProjectId::new("bootstrap-fixture").unwrap();
+        let director = CutexSessionId::new("cutex.bootstrap-director").unwrap();
+        let authority = ProjectAuthority {
+            project_id: project_id.clone(),
+            authorized_director_session: director.clone(),
+            authority_epoch: 1,
+            updated_at: super::super::store::now(),
+        };
+        provider.store().with_state(true, |mut state| {
+            state.schema = AgentManagementStoreSchema::V2;
+            state.projects.insert(project_id.clone(), authority.clone());
+            Ok((state, (), true))
+        }).unwrap();
+        let action = AgentActionId::new("reviewed-bootstrap-fixture").unwrap();
+        let review = BootstrapIntentReview {
+            version: 2,
+            request: AgentManagementRequest {
+                schema: AgentManagementSchema::V1,
+                action_id: action.clone(),
+                project_id: Some(project_id),
+                operation: AgentOperation::Create {
+                    spec, bootstrap_intent: Some(action),
+                    start_mode: AgentStartMode::BootstrapOnly, frozen_message: None,
+                },
+            },
+            director,
+            authority_sha256: super::super::store::request_sha256(&authority).unwrap(),
+            store_revision: provider.store().snapshot().unwrap().store_revision,
+            native_home,
+            bundle_sha256: file_sha256(&manifest).unwrap(),
+            bundle_manifest: manifest,
+            configuration,
+            runtime_groups: groups,
+            expires_at_unix: chrono::Utc::now().timestamp() + 60,
+            job_mcp: None,
+        };
+        let path = home.root().join("sessions.json");
+        let id = {
+            let _locks = provider.fence_locks("test reviewed adoption").unwrap().register(provider.store());
+            let permit = BootstrapExecutionPermit { provider: &provider, intent: &review };
+            let id = permit.adopt(&path, &native).unwrap();
+            assert_eq!(permit.adopt(&path, &native).unwrap(), id);
+            id
+        };
+        let sessions = load_cutex_session_store_from_path(&path).unwrap();
+        let record = &sessions.sessions[id.as_str()];
+        assert_eq!(record.host_id, host);
+        let contract = record.explicit_launch.as_ref().unwrap();
+        assert_eq!(contract.version, 2);
+        assert_eq!(contract.native_home, review.native_home);
+        assert!(!default_dir.join("agents").join(native).exists());
     }
 }

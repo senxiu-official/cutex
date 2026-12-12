@@ -65,7 +65,6 @@ fn mutate_retire(
     // The transaction released the session store lock: settle the retired
     // session's delegations as target (asks store lock only).
     cutex::asks::lifecycle::settle_retired_target_default(&transition.cutex_session_id);
-    cutex::management::v2::archive_jobs::after_archive(&transition.cutex_session_id, transition.revision);
     Ok(archive_receipt(&transition))
 }
 
@@ -117,6 +116,7 @@ impl CutexSessionArchiveTransaction for ManagementArchiveTransaction {
         &mut self,
         record: &CutexSessionRecord,
     ) -> Result<(), CutexSessionArchiveError> {
+        cutex::platform::lock_accounting::check_slow_operation(cutex::platform::lock_accounting::SlowOperation::RuntimeStop);
         if record.dsh_session.is_some() {
             cutex::runtime::dsh::close(&record.cutex_session_id, record.runtime_generation)
                 .map_err(|error| CutexSessionArchiveError::RuntimeStopFailed { detail: format!("{error:#}") })?;

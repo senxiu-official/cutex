@@ -1,5 +1,6 @@
 //! The official Antigravity CLI and its owner-subscription usage view.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-#[cfg(all(windows, target_arch = "x86_64"))]
 use sha2::{Digest, Sha256};
 
 use crate::profiles::quota::Gauge;
@@ -15,10 +15,21 @@ use crate::profiles::quota::Gauge;
 pub const COMPONENT: &str = "antigravity-runtime";
 pub const VERSION: &str = "1.5.20";
 
-/// Initial Windows x64 artifact from Google's official stable manifest, with a
-/// valid Google LLC Authenticode signature. Linux needs a separately accepted pin.
-#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+/// Windows executable from Google's stable manifest, with Google Authenticode.
 const WINDOWS_X64_SHA256: &str = "60c16388d756f661f0286eef2a1911bda8d6e4ed82e810eee528803b2fed709d";
+/// Linux executable extracted from the 1.5.20 archive after verification
+/// against Google's published linux-x64/manifest.json SHA-512.
+const LINUX_X64_SHA256: &str = "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48";
+
+const fn official_sha256() -> Option<&'static str> {
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        Some(WINDOWS_X64_SHA256)
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some(LINUX_X64_SHA256)
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -29,6 +40,16 @@ pub struct OfficialCli {
 }
 
 impl OfficialCli {
+    pub(super) fn pinned(executable: PathBuf) -> Result<Self> {
+        let sha256 =
+            official_sha256().context("Antigravity has no accepted CLI pin for this platform")?;
+        Ok(Self {
+            executable,
+            version: VERSION.into(),
+            sha256: sha256.into(),
+        })
+    }
+
     /// The owner supplies an official install. Configuration never downloads
     /// or discovers a vendor CLI on an agent's workspace PATH.
     pub fn bind(executable: &Path) -> Result<Self> {
@@ -36,30 +57,18 @@ impl OfficialCli {
             executable.is_absolute(),
             "Antigravity CLI path must be absolute"
         );
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        let executable = executable
-            .canonicalize()
-            .context("Antigravity CLI is missing")?;
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        anyhow::bail!("Antigravity has no accepted CLI pin for this platform");
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        {
-            let cli = Self {
-                executable,
-                version: VERSION.into(),
-                sha256: WINDOWS_X64_SHA256.into(),
-            };
-            cli.verify()?;
-            let cwd = state_path("version-probe")?;
-            let mut command = cli.command(&cwd);
-            private_cli_environment(&mut command, &cwd)?;
-            let output = run_bounded(command.arg("--version"))?;
-            ensure!(
-                output.trim() == cli.version,
-                "Antigravity CLI version does not match the pin"
-            );
-            Ok(cli)
-        }
+        let mut cli = Self::pinned(executable.to_path_buf())?;
+        cli.executable = cli.executable.canonicalize().context("Antigravity CLI is missing")?;
+        cli.verify()?;
+        let cwd = state_path("version-probe")?;
+        let mut command = cli.command(&cwd);
+        private_cli_environment(&mut command, &cwd)?;
+        let output = run_bounded(command.arg("--version"))?;
+        ensure!(
+            output.trim() == cli.version,
+            "Antigravity CLI version does not match the pin"
+        );
+        Ok(cli)
     }
 
     pub fn verify(&self) -> Result<()> {
@@ -71,28 +80,22 @@ impl OfficialCli {
             self.version == VERSION,
             "Antigravity CLI version is not accepted"
         );
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        anyhow::bail!("Antigravity has no accepted CLI pin for this platform");
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        {
-            ensure!(
-                self.sha256 == WINDOWS_X64_SHA256,
-                "Antigravity CLI pin is not accepted"
-            );
-            let mut file =
-                std::fs::File::open(&self.executable).context("Antigravity CLI is missing")?;
-            ensure!(
-                file.metadata()?.is_file(),
-                "Antigravity executable is not a regular file"
-            );
-            let mut hash = Sha256::new();
-            std::io::copy(&mut file, &mut hash)?;
-            ensure!(
-                format!("{:x}", hash.finalize()) == self.sha256,
-                "Antigravity CLI changed since the accepted pin"
-            );
-            Ok(())
-        }
+        let sha256 =
+            official_sha256().context("Antigravity has no accepted CLI pin for this platform")?;
+        ensure!(self.sha256 == sha256, "Antigravity CLI pin is not accepted");
+        let mut file =
+            std::fs::File::open(&self.executable).context("Antigravity CLI is missing")?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "Antigravity executable is not a regular file"
+        );
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        ensure!(
+            format!("{:x}", hash.finalize()) == self.sha256,
+            "Antigravity CLI changed since the accepted pin"
+        );
+        Ok(())
     }
 
     pub fn command(&self, cwd: &Path) -> Command {
@@ -139,6 +142,26 @@ fn configure_environment(command: &mut Command, cwd: &Path) {
             command.env(key, value);
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(address) = linux_session_bus_address() {
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
+    }
+}
+
+/// User services need the same Secret Service as the owner's terminal, even
+/// when systemd has not passed the bus address in their environment.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_session_bus_address() -> Option<String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if let Ok(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        return Some(address);
+    }
+    // SAFETY: geteuid takes no arguments and has no memory side effects.
+    let uid = unsafe { libc::geteuid() };
+    let path = format!("/run/user/{uid}/bus");
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    (metadata.file_type().is_socket() && metadata.uid() == uid).then(|| format!("unix:path={path}"))
 }
 
 fn private_cli_environment(command: &mut Command, cwd: &Path) -> Result<()> {
@@ -170,8 +193,8 @@ fn run_bounded(command: &mut Command) -> Result<String> {
         .context("could not start the official Antigravity CLI")?;
     #[cfg(windows)]
     if let Err(error) = crate::platform::windows_job::assign_suspended_worker(&job, &child) {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = checked_operation!(ProcessStop, child.kill());
+        let _ = checked_operation!(ProcessWait, child.wait());
         return Err(error.context("isolate the Antigravity probe"));
     }
     let stdout = child.stdout.take().context("missing Antigravity stdout")?;
@@ -190,8 +213,8 @@ fn run_bounded(command: &mut Command) -> Result<String> {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = checked_operation!(ProcessStop, child.kill());
+                let _ = checked_operation!(ProcessWait, child.wait());
                 anyhow::bail!("official Antigravity CLI did not complete");
             }
         }
@@ -202,8 +225,8 @@ fn run_bounded(command: &mut Command) -> Result<String> {
         status.success(),
         "official Antigravity CLI returned an error"
     );
-    let bytes = reader
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    let bytes = checked_operation!(ThreadWait, reader
+        .recv_timeout(deadline.saturating_duration_since(Instant::now())))
         .context("Antigravity CLI did not close stdout")??;
     ensure!(
         bytes.len() <= 64 * 1024,
@@ -299,6 +322,13 @@ pub fn parse_usage(output: &str, observed_at: i64) -> Result<Vec<Gauge>> {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn restored_antigravity_cli_binding_uses_the_linux_pin() {
+        let cli = OfficialCli::pinned(PathBuf::from("/owner/agy")).unwrap();
+        assert_eq!(cli.sha256, LINUX_X64_SHA256);
+    }
+
     fn envelope(text: &str, tokens: u64) -> String {
         serde_json::json!({
             "status": "SUCCESS", "response": text, "usage": {"total_tokens": tokens},
@@ -338,14 +368,34 @@ mod tests {
     }
 }
 
-pub const ADAPTER_VERSION: &str = "antigravity-r1";
+pub const ADAPTER_VERSION: &str = "antigravity-r10";
 pub fn valid_adapter_version(version: &str) -> bool {
-    version == ADAPTER_VERSION
-        || version
-            .strip_prefix("antigravity-r1-source-")
-            .is_some_and(|digest| {
-                digest.len() == 12 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
+    let Some((base, digest)) = version.split_once("-source-") else {
+        return matches!(version, "antigravity-r1" | "antigravity-r2" | "antigravity-r3" | "antigravity-r4" | "antigravity-r5" | "antigravity-r6" | "antigravity-r7" | "antigravity-r8" | "antigravity-r9" | ADAPTER_VERSION);
+    };
+    matches!(base, "antigravity-r1" | "antigravity-r2" | "antigravity-r3" | "antigravity-r4" | "antigravity-r5" | "antigravity-r6" | "antigravity-r7" | "antigravity-r8" | "antigravity-r9" | ADAPTER_VERSION)
+        && digest.len() == 12
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[test]
+fn accepts_existing_and_current_antigravity_adapter_pins() {
+    assert!(valid_adapter_version("antigravity-r1"));
+    assert!(valid_adapter_version("antigravity-r1-source-ec199bdf83c9"));
+    assert!(valid_adapter_version("antigravity-r2"));
+    assert!(valid_adapter_version(ADAPTER_VERSION));
+    assert!(valid_adapter_version("antigravity-r2-source-0123456789ab"));
+    assert!(!valid_adapter_version("antigravity-r2-source-0123456789ax"));
+    assert!(!valid_adapter_version("antigravity-r2-source-0123456789abc"));
+    assert!(valid_adapter_version("antigravity-r3-source-0123456789ab"));
+    assert!(valid_adapter_version("antigravity-r4"));
+    assert!(valid_adapter_version("antigravity-r5-source-0123456789ab"));
+    assert!(valid_adapter_version("antigravity-r6-source-0123456789ab"));
+    assert!(valid_adapter_version("antigravity-r7-source-0123456789ab"));
+    assert!(valid_adapter_version("antigravity-r8-source-0123456789ab"));
+    assert!(valid_adapter_version("antigravity-r9-source-0123456789ab"));
+    assert!(valid_adapter_version("antigravity-r10-source-0123456789ab"));
+    assert!(!valid_adapter_version("antigravity-r11-source-0123456789ab"));
 }
 pub const CLI_ENV: &str = "CUTEX_ANTIGRAVITY_CLI";
 pub const NODE_ENV: &str = "CUTEX_ANTIGRAVITY_NODE";
@@ -385,12 +435,16 @@ impl Deployment {
                 "Antigravity adapter dependency is missing"
             );
         }
+        Self::validate_node_root(&self.node_root)
+    }
+
+    pub(crate) fn validate_node_root(node_root: &Path) -> Result<()> {
         ensure!(
-            self.node_root.is_absolute(),
+            node_root.is_absolute(),
             "Antigravity Node dependency root must be absolute"
         );
         let package: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(self.node_root.join("node_modules/ws/package.json"))
+            &std::fs::read(node_root.join("node_modules/ws/package.json"))
                 .context("Antigravity requires the pinned ws Node package")?,
         )?;
         ensure!(
@@ -414,14 +468,6 @@ impl Deployment {
             self,
             "Antigravity deployment",
         )
-    }
-}
-
-fn cli_pin(executable: PathBuf) -> OfficialCli {
-    OfficialCli {
-        executable,
-        version: VERSION.into(),
-        sha256: WINDOWS_X64_SHA256.into(),
     }
 }
 
@@ -455,7 +501,7 @@ pub fn require_session(record: &crate::session::model::CutexSessionRecord) -> Re
         node: session.node.clone(),
         adapter: session.adapter.clone(),
         node_root: session.install_root.clone(),
-        cli: cli_pin(session.dsh_cli.clone()),
+        cli: OfficialCli::pinned(session.dsh_cli.clone())?,
         adapter_version: session.deployment_version.clone(),
     };
     pinned.verify()
@@ -492,10 +538,18 @@ pub fn create_profile_agent(
     name: &str,
     workspace: &Path,
     plan: &crate::profiles::runtime_variants::LaunchPlan,
-    model: Option<String>,
-    effort: Option<String>,
     managed: bool,
     creator: Option<crate::session::model::SessionCreatedBy>,
+    overrides: crate::runtime::dsh::DshCreateOverrides,
+) -> Result<crate::session::model::CutexSessionRecord> {
+    create_profile_agent_before_commit(name, workspace, plan, managed, creator, overrides, || Ok(()))
+}
+
+pub fn create_profile_agent_before_commit(
+    name: &str, workspace: &Path, plan: &crate::profiles::runtime_variants::LaunchPlan,
+    managed: bool, creator: Option<crate::session::model::SessionCreatedBy>,
+    overrides: crate::runtime::dsh::DshCreateOverrides,
+    before_commit: impl FnOnce() -> Result<()>,
 ) -> Result<crate::session::model::CutexSessionRecord> {
     use crate::runtime::dsh::{AcpFlavor, DshSession};
     use crate::session::model::CutexSessionRecord;
@@ -512,6 +566,9 @@ pub fn create_profile_agent(
         workspace.is_absolute() && workspace.is_dir(),
         "absolute Antigravity workspace required"
     );
+    let crate::runtime::dsh::DshCreateOverrides {
+        model, reasoning_effort: effort, permissions, sandbox_mode, approval_policy,
+    } = overrides;
     if let Some(model) = model.as_deref() {
         ensure!(
             crate::runtime::kimi::valid_model(model),
@@ -573,6 +630,9 @@ pub fn create_profile_agent(
         crate::agent_bus::groups::normalize_registered_agent_groups(Vec::new(), None, &record.cwd);
     record.model_defaults = model.clone();
     record.reasoning_defaults = effort.clone();
+    record.permission_defaults = permissions;
+    record.sandbox_mode = sandbox_mode;
+    record.approval_policy = approval_policy;
     record.profile_binding = Some(plan.binding(
         model.clone(),
         effort.clone(),
@@ -595,8 +655,10 @@ pub fn create_profile_agent(
         api_key_env: String::new(),
         spike: false,
     });
+    let path = crate::session::store::cutex_sessions_path()?;
+    before_commit()?;
     crate::session::store::with_locked_session_rows(
-        &crate::session::store::cutex_sessions_path()?,
+        &path,
         |rows| {
             ensure!(
                 !managed
@@ -626,7 +688,7 @@ fn status_row(state: &str) -> serde_json::Value {
 
 pub fn cached_status() -> serde_json::Value {
     let deployment = Deployment::read();
-    if !cfg!(all(windows, target_arch = "x86_64")) || deployment.is_err() {
+    if official_sha256().is_none() || deployment.is_err() {
         return status_row(if std::env::var_os(CLI_ENV).is_some() {
             "componentMissing"
         } else {
@@ -813,7 +875,7 @@ pub fn component_status() -> (
     Option<&'static str>,
 ) {
     use crate::profiles::runtime_variants::Status;
-    if !cfg!(all(windows, target_arch = "x86_64")) {
+    if official_sha256().is_none() {
         return (Status::ComponentNotInstalled, Some("platformUnsupported"));
     }
     if Deployment::read()

@@ -25,13 +25,51 @@ pub(super) struct Location {
     pub binding: Option<(u64, u64)>,
     #[serde(default)]
     pub selected_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<bool>,
+}
+
+impl Location {
+    pub(super) fn automatic(&self) -> bool {
+        self.automatic.unwrap_or(false)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PutRequest {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    path: Option<PathBuf>,
+    #[serde(default, deserialize_with = "optional_path")]
+    path: Option<Option<PathBuf>>,
+    #[serde(default)]
+    automatic: Option<bool>,
+}
+
+fn optional_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<PathBuf>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+fn update(home: &Path, request: PutRequest) -> anyhow::Result<Location> {
+    let previous = read(home)?;
+    let enabled = request.automatic == Some(true);
+    let Some(path) = request.path.unwrap_or_else(|| previous.path.clone()) else {
+        ensure!(!enabled, "an archive location is required");
+        return Ok(Location::default());
+    };
+    let path = validate(home, &path, true)?;
+    let binding = super::storage_cleanup_fs::archive_directory_identity(&path)?;
+    let selected_at = if previous.binding == Some(binding) && previous.automatic() == enabled {
+        previous.selected_at.unwrap_or_else(chrono::Utc::now)
+    } else {
+        chrono::Utc::now()
+    };
+    Ok(Location {
+        path: Some(path),
+        binding: Some(binding),
+        selected_at: Some(selected_at),
+        automatic: enabled.then_some(true),
+    })
 }
 
 pub(super) fn is_path(path: &str) -> bool {
@@ -166,6 +204,15 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> any
             .and_then(|body| super::archive_jobs::preview(&home, body))
         {
             Ok(value) => write_json_response(stream, 200, "OK", &value),
+            Err(error) if error.is::<super::archive_jobs::ArchiveLocationFull>() => write_v2_error(
+                stream,
+                507,
+                "Insufficient Storage",
+                super::archive_jobs::LOCATION_FULL,
+                &error.to_string(),
+                true,
+                json!({}),
+            ),
             Err(error) => write_v2_error(
                 stream,
                 400,
@@ -184,36 +231,29 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> any
         "GET" => read(&home)?,
         "PUT" => {
             let _requests = super::archive_jobs::request_lock(&home)?;
-            let parsed = (|| -> anyhow::Result<Location> {
-                let request: PutRequest = serde_json::from_slice(&request.body)?;
-                let Some(path) = request.path else {
-                    return Ok(Location::default());
-                };
-                let path = validate(&home, &path, true)?;
-                let binding = super::storage_cleanup_fs::archive_directory_identity(&path)?;
-                let previous = read(&home)?;
-                let selected_at =
-                    if previous.path.as_ref() == Some(&path) && previous.binding == Some(binding) {
-                        previous.selected_at.unwrap_or_else(chrono::Utc::now)
-                    } else {
-                        chrono::Utc::now()
-                    };
-                Ok(Location {
-                    path: Some(path),
-                    binding: Some(binding),
-                    selected_at: Some(selected_at),
-                })
-            })();
+            let parsed = serde_json::from_slice(&request.body)
+                .map_err(anyhow::Error::from)
+                .and_then(|body| update(&home, body))
+                .map_err(super::archive_jobs::archive_write_error);
             let location = match parsed {
                 Ok(value) => value,
                 Err(error) => {
+                    let full = error.is::<super::archive_jobs::ArchiveLocationFull>();
                     return write_v2_error(
                         stream,
-                        400,
-                        "Bad Request",
-                        "archive_location_invalid",
+                        if full { 507 } else { 400 },
+                        if full {
+                            "Insufficient Storage"
+                        } else {
+                            "Bad Request"
+                        },
+                        if full {
+                            super::archive_jobs::LOCATION_FULL
+                        } else {
+                            "archive_location_invalid"
+                        },
                         &format!("{error:#}"),
-                        false,
+                        full,
                         json!({}),
                     );
                 }
@@ -233,7 +273,14 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> any
             );
         }
     };
-    write_json_response(stream, 200, "OK", &json!({"path":value.path}))
+    write_json_response(
+        stream,
+        200,
+        "OK",
+        &json!({
+            "path":value.path, "configuredPath":value.path, "automatic":value.automatic(),
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -288,6 +335,47 @@ mod tests {
         .unwrap();
         assert!(read(&home).unwrap().path.is_none());
         assert!(target.is_dir());
+    }
+
+    #[test]
+    fn archive_location_old_files_and_path_only_put_stay_off_and_r328_readable() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct R328 {
+            path: Option<PathBuf>,
+            binding: Option<(u64, u64)>,
+            selected_at: Option<chrono::DateTime<chrono::Utc>>,
+        }
+        let parent = Fixture::new();
+        let home = parent.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let path = validate(&home, &parent.path().join("archive"), true).unwrap();
+        let binding = super::super::storage_cleanup_fs::archive_directory_identity(&path).unwrap();
+        fs::write(
+            home.join(FILE),
+            serde_json::to_vec(&json!({
+                "path":path,"binding":binding,"selected_at":chrono::DateTime::from_timestamp(100,0)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!read(&home).unwrap().automatic());
+        let update_with = |body| update(&home, serde_json::from_value(body).unwrap()).unwrap();
+        let put = update_with(json!({"path":path}));
+        assert!(!put.automatic());
+        let old: R328 = serde_json::from_value(serde_json::to_value(&put).unwrap()).unwrap();
+        assert_eq!(old.path.as_deref(), Some(path.as_path()));
+        assert_eq!(old.binding, Some(binding));
+        assert_eq!(old.selected_at, chrono::DateTime::from_timestamp(100, 0));
+        let enabled = update_with(json!({"automatic":true}));
+        assert!(enabled.automatic());
+        assert!(serde_json::from_value::<R328>(serde_json::to_value(&enabled).unwrap()).is_err());
+        write_private_pretty_json_atomic(&home.join(FILE), &enabled, "test enabled archive")
+            .unwrap();
+        let disabled = update_with(json!({"automatic":false}));
+        assert!(!disabled.automatic());
+        assert!(serde_json::from_value::<R328>(serde_json::to_value(&disabled).unwrap()).is_ok());
+        assert!(update_with(json!({"path":null})).path.is_none());
     }
 
     #[test]

@@ -1,6 +1,14 @@
 OpenAI Codex
 Copyright 2025 OpenAI
 
+The Native model prompt is from Codex 0.154.0, codex-rs/models-manager/prompt.md,
+commit 6b9826e3aa83b1a5947db50f4332cb9c65f1b340, under the Apache License 2.0.
+See native_model_prompt.LICENSE. Cutex's native_model_prompt_neutral.md
+changes the opening role description and removes the vendor attribution.
+The vendored DeepSeek catalog contains a separate Codex-derived prompt.
+Cutex removes its Codex and GPT identity wording when producing a preset
+or replacing that exact legacy prompt in a launch catalog.
+
 This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
 Copyright (c) 2016-2022 Florian Dehau
 Copyright (c) 2023-2025 The Ratatui Developers

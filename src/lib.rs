@@ -21,6 +21,7 @@ pub mod artifacts;
 /// Asks (委托): call/return between persistent agents.
 pub mod asks;
 pub mod catalog;
+pub(crate) mod chat_bubbles;
 pub mod components;
 pub mod cli;
 pub mod compat;
@@ -42,6 +43,7 @@ pub mod notify;
 pub mod observability;
 pub mod owner_notify;
 pub mod owner_pins;
+pub mod project_agendas;
 pub mod platform;
 pub mod profiles;
 pub mod profile_quota_agents; // r290 P12.

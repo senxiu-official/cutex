@@ -242,7 +242,7 @@ impl KeyedStore for SessionRepository {
         let lock = super::super::super::open_store_lock(
             &parent.join(super::super::super::CUTEX_SESSIONS_LOCK_FILE),
         )?;
-        FileExt::lock_exclusive(&lock).map_err(anyhow::Error::from)?;
+        let lock = FileGuard::acquire(lock, Lock::SessionStore).map_err(anyhow::Error::from)?;
         let (commit,wakes,written)=self.db.write(|tx| {
             let current=read_revision(tx.sql())?;
             let next=current.checked_add(1).context("session revision overflow")?;

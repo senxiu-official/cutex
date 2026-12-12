@@ -135,7 +135,8 @@ impl Relay {
         offline_ms: u64,
     ) -> Result<Value> {
         registration.validate()?;
-        registration.capabilities.retain(|value| value == super::model::IDENTITIES_V1);
+        registration.capabilities.retain(|value| matches!(value.as_str(),
+            super::model::IDENTITIES_V1 | super::model::ACTION_BATCH_V1 | super::model::ACTION_BATCH_READBACK_V1));
         identity.check()?;
         let mut state = self
             .state

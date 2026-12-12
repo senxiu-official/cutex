@@ -1,6 +1,6 @@
 // r266 controls on ACP agents (DSH, Kimi): the scenario shared by
 // stop-pause-daemon.test.mjs (real DSH) and tests/r266c-kimi-stop-pause.test.mjs
-// (real Kimi CLI). host-a QA r265b-kimi B2/B3:
+// (real Kimi CLI). Windows QA r265b-kimi B2/B3:
 //  1. owner stop of a running delegation (POST /v2/delegations/{id}/stop ->
 //     StopAttempt -> exact interrupt) ends exactly that turn over ACP, same
 //     runtime occurrence, never replayed;

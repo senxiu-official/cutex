@@ -43,7 +43,7 @@ pub fn write_private_bytes_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()
 }
 
 pub(crate) fn copy_private_file_atomic(path: &Path, source: &mut fs::File) -> anyhow::Result<()> {
-    write_atomic(path, true, |file| io::copy(source, file).map(|_| ()))
+    write_atomic(path, true, |file| io::copy(source, file).map(|_| ()), || Ok(true)).map(drop)
 }
 
 pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
@@ -55,14 +55,23 @@ fn write_bytes_atomic_with_privacy(
     data: &[u8],
     owner_only: bool,
 ) -> anyhow::Result<()> {
-    write_atomic(path, owner_only, |file| file.write_all(data))
+    write_atomic(path, owner_only, |file| file.write_all(data), || Ok(true)).map(drop)
+}
+
+pub(super) fn write_private_bytes_if_current(
+    path: &Path,
+    data: &[u8],
+    still_current: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    write_atomic(path, true, |file| file.write_all(data), still_current)
 }
 
 fn write_atomic(
     path: &Path,
     owner_only: bool,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> anyhow::Result<()> {
+    still_current: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
     #[cfg(not(any(unix, windows)))]
     let _ = owner_only;
     let parent = path
@@ -81,7 +90,7 @@ fn write_atomic(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let tmp_path = atomic_write_temp_path(path);
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<bool> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -117,6 +126,9 @@ fn write_atomic(
         drop(file);
         #[cfg(test)]
         test_hook::stage(test_hook::Stage::Written, &tmp_path);
+        if !still_current()? {
+            return Ok(false);
+        }
         replace_file_atomic(&tmp_path, path)
             .with_context(|| format!("Failed to replace {}", path.display()))?;
         #[cfg(unix)]
@@ -128,9 +140,9 @@ fn write_atomic(
         }
         sync_parent_dir_after_atomic_replace(path)
             .with_context(|| format!("Failed to sync parent dir for {}", path.display()))?;
-        Ok(())
+        Ok(true)
     })();
-    if result.is_err() {
+    if !matches!(&result, Ok(true)) {
         let _ = fs::remove_file(&tmp_path);
     }
     result
@@ -235,7 +247,7 @@ pub(crate) fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::File::open(parent)?.sync_all()?;
     }
@@ -243,7 +255,7 @@ fn sync_parent_dir_after_atomic_replace(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir_after_atomic_replace(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir_after_atomic_replace(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 

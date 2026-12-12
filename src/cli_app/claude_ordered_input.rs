@@ -83,6 +83,8 @@ fn drive_at_boundary(
     );
     let store = AskStore::open_default()?;
     let handle = manager().handle_for_generation(session, generation)?;
+    let deferred_recovery = super::super::asks_claude::adapter_capabilities(session, generation)
+        .is_some_and(|caps| caps["externalInputDeferredRecovery"] == 1);
     let binding = ExternalInputBinding {
         version: 1,
         owner_id: session.into(),
@@ -157,12 +159,16 @@ fn drive_at_boundary(
             let passive = if candidates.is_empty() {
                 StartBudget::default()
             } else {
+                let remaining = cutoff.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
                 validate_capacity(
                     &binding,
                     handle.request_with_timeout(
                         CAPACITY_METHOD,
                         capacity_params(&binding),
-                        cutoff.saturating_duration_since(Instant::now()),
+                        remaining,
                     )?,
                 )?
             };
@@ -193,6 +199,7 @@ fn drive_at_boundary(
                                     &candidate.id,
                                     &budget,
                                     settings.preview_bytes as usize,
+                                    crate::cli_app::asks_claude::supports_delegation_source(session, generation),
                                     now,
                                 )?
                             else {
@@ -210,10 +217,14 @@ fn drive_at_boundary(
                             let canonical_digest = snapshot
                                 .semantic_sha256
                                 .context("automatic Bus source is unverified")?;
+                            let remaining = cutoff.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return Ok(Break(()));
+                            }
                             let request = handle.request_with_timeout(
                                 "claude/input/status",
                                 json!({"threadId":thread, "messageId":candidate.id}),
-                                cutoff.saturating_duration_since(Instant::now()),
+                                remaining,
                             );
                             match probe_legacy_inbox(request)? {
                                 Break(()) => return Ok(Break(())),
@@ -235,7 +246,7 @@ fn drive_at_boundary(
                             )?;
                             Member {
                                 envelope: super::super::claude_ingress::envelope_for_runtime(
-                                    session, thread, generation, &payload, super::super::asks_claude::adapter_capabilities(session,generation).is_some_and(|c|c["externalInputImagesV1"]==true),
+                                    session, thread, generation, &payload, super::super::asks_claude::adapter_capabilities(session,generation).as_ref(),
                                 )?,
                                 origin: Origin::Bus { canonical_digest },
                             }
@@ -252,7 +263,7 @@ fn drive_at_boundary(
                         &store
                             .queue_repository()?
                             .admission_with_state(session, &state)?,
-                    )
+                    )?
                 {
                     return Ok(None);
                 }
@@ -290,7 +301,7 @@ fn drive_at_boundary(
             }
             Ok(plan)
         },
-        |method, params| {
+        |method, mut params| {
             if method == cutex::app_server::external_input::automatic_batch::SUBMIT_METHOD
                 && params["messages"].as_array().is_some_and(|members| {
                     members
@@ -302,6 +313,9 @@ fn drive_at_boundary(
             }
             let timeout =
                 if method == cutex::app_server::external_input::automatic_batch::STATUS_METHOD {
+                    if deferred_recovery {
+                        params["deferRecovery"] = json!(true);
+                    }
                     Duration::from_millis(250)
                 } else {
                     Duration::from_secs(3)
@@ -344,6 +358,7 @@ mod tests {
                 source: Source::Bus,
                 received_at: now,
                 may_wake: true,
+                skip_wait: false,
             })
             .collect();
         let mut probes = Vec::new();

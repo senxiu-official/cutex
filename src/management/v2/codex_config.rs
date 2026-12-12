@@ -20,6 +20,7 @@
 //! codexHome, error: { code, message, data } }`.
 //! Cutex failures use the usual v2 error envelope (400/403/405/502/503/504).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
@@ -539,8 +540,20 @@ impl CodexConfigHost {
                 .unwrap_or(OAUTH_DEFAULT_KEEP)
                 .min(OAUTH_MAX_KEEP)
         });
-        let mut result = warm.spawned.endpoint.request(method, params);
         let codex_home = warm.spawned.codex_home.clone();
+        let mut result = if matches!(method, "config/value/write" | "config/batchWrite") {
+            let path = codex_home.join("config.toml");
+            let _lock = path.parent().filter(|parent| parent.is_dir())
+                .map(|_| crate::config::text::lock_codex_config(&path))
+                .transpose().map_err(|error| CatalogError::Launch(error.to_string()))?;
+            let result = write_config(warm.spawned.endpoint.as_mut(), method, params);
+            if result.is_ok() {
+                crate::config::text::audit_codex_config_write(method, &path);
+            }
+            result
+        } else {
+            warm.spawned.endpoint.request(method, params)
+        };
         if method == WINDOWS_SANDBOX_SETUP_METHOD {
             if let Ok(response) = &mut result {
                 let completed = wait_for_setup_completed(warm.spawned.endpoint.as_mut(), self.setup_wait);
@@ -631,6 +644,33 @@ impl CodexConfigHost {
 /// Wait for native's `windowsSandbox/setupCompleted` (`{mode, success,
 /// error}`); `Value::Null` when it does not arrive within `wait` or the
 /// transport fails (the outcome is then unknown; readiness tells).
+fn write_config(endpoint: &mut dyn CatalogEndpoint, method: &str, params: Value) -> Result<Value, CatalogError> {
+    if params.get("expectedVersion").is_some_and(|version| !version.is_null()) {
+        return endpoint.request(method, params);
+    }
+    // Reapply the original key edits after a pre-write conflict. An explicit
+    // caller version is a user precondition and must never be silently retried.
+    for attempt in 0..3 {
+        let read = endpoint.request("config/read", json!({"includeLayers": true}))?;
+        let version = read["layers"].as_array().and_then(|layers| layers.iter().find(|layer| {
+            layer["name"]["type"] == "user" && layer["name"]["profile"].is_null()
+        })).and_then(|layer| layer["version"].as_str());
+        let mut edit = params.clone();
+        if let Some(version) = version {
+            edit["expectedVersion"] = json!(version);
+        }
+        let result = endpoint.request(method, edit);
+        let conflict = matches!(&result, Err(CatalogError::Rpc { error, .. }) if
+            error.data.as_ref().is_some_and(|data|
+                data.get("config_write_error_code").or_else(|| data.get("configWriteErrorCode"))
+                    .and_then(Value::as_str) == Some("configVersionConflict")));
+        if !conflict || attempt == 2 {
+            return result;
+        }
+    }
+    unreachable!("the last config attempt always returns its result")
+}
+
 fn wait_for_setup_completed(endpoint: &mut dyn CatalogEndpoint, wait: Duration) -> Value {
     let deadline = Instant::now() + wait;
     loop {
@@ -650,7 +690,7 @@ fn wait_for_setup_completed(endpoint: &mut dyn CatalogEndpoint, wait: Duration) 
 
 pub fn spawn_reaper(host: Arc<CodexConfigHost>, generation: u64) {
     std::thread::spawn(move || loop {
-        std::thread::sleep(REAPER_INTERVAL);
+        checked_operation!(RetrySleep, std::thread::sleep(REAPER_INTERVAL));
         if !host.reap(generation, Instant::now()) {
             break;
         }
@@ -1487,6 +1527,34 @@ command = \"g\"
 
     fn validated(value: Value) -> ValidatedCodexRequest {
         validate_codex_request(&body(value)).unwrap()
+    }
+
+    #[test]
+    fn implicit_config_write_retries_the_same_keys_against_a_fresh_version() {
+        let factory = FakeFactory::default();
+        let read = |version| Ok(json!({"layers":[{"name":{"type":"user","profile":null},"version":version}]}));
+        factory.replies.lock().unwrap().extend([
+            read("first"),
+            Err(CatalogError::Rpc {
+                method: "config/value/write".into(),
+                error: RpcError { code: -32600, message: "version conflict".into(),
+                    data: Some(json!({"config_write_error_code":"configVersionConflict"})) },
+            }),
+            read("new"),
+            Ok(json!({"status":"ok"})),
+        ]);
+        let host = Arc::new(CodexConfigHost::new(Box::new(factory.clone()), Duration::from_secs(60)));
+        let request = validated(json!({"requestId":"write","method":"config/value/write",
+            "params":{"keyPath":"model","value":"fixture","mergeStrategy":"replace"}}));
+        let (status, _, _, is_error) = respond(&host, &request);
+        assert_eq!((status,is_error), (200,false));
+        let calls = factory.log.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        for (index, version) in [(1, "first"), (3, "new")] {
+            assert_eq!(calls[index], ("config/value/write".into(), json!({
+                "keyPath":"model","value":"fixture","mergeStrategy":"replace","expectedVersion":version,
+            })));
+        }
     }
 
     #[test]

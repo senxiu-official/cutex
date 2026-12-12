@@ -18,6 +18,7 @@ use chrono::NaiveDate;
 use chrono::Utc;
 use serde::Serialize;
 
+use crate::config::usage_pricing::Currency;
 use super::model::parse_timestamp;
 use super::model::TokenUsageBreakdown;
 use super::model::UsageLedger;
@@ -25,6 +26,7 @@ use super::model::UsageLedgerEntry;
 use super::model::UsageSample;
 use super::estimate::PriceContext;
 use super::estimate::PriceOrigin;
+use super::estimate::{FxQuote, SamplePrice};
 use super::pricing::derive_sample_estimates;
 
 pub const MAX_RANGE_DAYS: i64 = 366;
@@ -84,6 +86,33 @@ pub struct UsageLabels {
     pub projects: HashMap<String, (String, String)>,
     /// Extra usage source id -> its current configuration.
     pub sources: HashMap<String, UsageSourceLabel>,
+    /// Billing metadata for both the immutable profile id and its current name.
+    pub profile_billing: HashMap<String, UsageBillingMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageBillingMode {
+    Subscription,
+    Api,
+    Mixed,
+}
+
+impl UsageLabels {
+    fn billing(&self, sample: &UsageSample) -> Option<UsageBillingMode> {
+        if let Some(source) = &sample.source {
+            let billing = self.sources.get(&source.id).map(|current| current.billing.as_str())
+                .or(source.billing.as_deref());
+            return match billing {
+                Some("subscription") => Some(UsageBillingMode::Subscription),
+                Some("api") => Some(UsageBillingMode::Api),
+                _ => None,
+            };
+        }
+        if sample.profile_deleted { return None; }
+        let profile = sample.profile_id.as_ref().or(sample.profile.as_ref())?;
+        self.profile_billing.get(profile).copied()
+    }
 }
 
 /// Current label / kind / billing of a configured extra usage source.
@@ -163,6 +192,13 @@ pub struct UsageAmounts {
     /// price library, built-in rate cards; see `priceSources`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_cost: Option<f64>,
+    /// Original amount when all priced samples use the same non-USD currency.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_cost: Option<OriginalCost>,
+    /// Subscription API equivalent, API estimate, or a mixture. Omitted if
+    /// the row's mode cannot be determined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_mode: Option<UsageBillingMode>,
     /// Tokens of samples no price applies to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unpriced_tokens: Option<u64>,
@@ -179,6 +215,14 @@ pub struct UsageAmounts {
     pub priced_as: Option<Vec<String>>,
     /// Built-in public API-equivalent USD estimate (priced samples only).
     pub api_equivalent_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OriginalCost {
+    pub currency: &'static str,
+    pub amount: f64,
+    #[serde(flatten)]
+    quote: FxQuote,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -234,15 +278,19 @@ struct Accumulator {
     max_request_input: u64,
     tokens: TokenUsageBreakdown,
     cost: f64,
+    original_costs: BTreeMap<Currency, f64>,
     unpriced_tokens: u64,
     unpriced_requests: u64,
     sources: std::collections::BTreeSet<PriceOrigin>,
     priced_as: std::collections::BTreeSet<String>,
     api_usd_nanos: u128,
+    billing: std::collections::BTreeSet<Option<UsageBillingMode>>,
 }
 
 impl Accumulator {
-    fn add(&mut self, sample: &UsageSample, cost: Option<(f64, PriceOrigin)>, priced_as: Option<&str>, api_nanos: Option<u128>) {
+    fn add(&mut self, sample: &UsageSample, cost: Option<(f64, SamplePrice)>, priced_as: Option<&str>,
+           api_nanos: Option<u128>, billing: Option<UsageBillingMode>) {
+        self.billing.insert(billing);
         if let Some(to) = priced_as {
             if !self.priced_as.contains(to) {
                 self.priced_as.insert(to.to_string());
@@ -269,9 +317,10 @@ impl Accumulator {
             .saturating_add(s.reasoning_output_tokens);
         t.total_tokens = t.total_tokens.saturating_add(s.total_tokens);
         match cost {
-            Some((cost, origin)) => {
+            Some((cost, price)) => {
                 self.cost += cost;
-                self.sources.insert(origin);
+                *self.original_costs.entry(price.currency).or_default() += price.amount;
+                self.sources.insert(price.origin);
             }
             None => {
                 self.unpriced_tokens = self.unpriced_tokens.saturating_add(s.total_tokens);
@@ -283,7 +332,25 @@ impl Accumulator {
         }
     }
 
-    fn finish(&self, with_prices: bool) -> UsageAmounts {
+    fn finish(&self, pricing: Option<&PriceContext>) -> UsageAmounts {
+        let with_prices = pricing.is_some();
+        let original_cost = pricing.and_then(|context| {
+            let (&currency, &amount) = self.original_costs.first_key_value()?;
+            (self.original_costs.len() == 1 && currency != Currency::Usd).then(|| OriginalCost {
+                currency: currency.code(),
+                amount: round_cost(amount),
+                quote: context.fx_quote(currency),
+            })
+        });
+        let billing_mode = if self.billing.contains(&Some(UsageBillingMode::Subscription))
+            && self.billing.contains(&Some(UsageBillingMode::Api))
+        {
+            Some(UsageBillingMode::Mixed)
+        } else if self.billing.len() == 1 {
+            self.billing.first().copied().flatten()
+        } else {
+            None
+        };
         UsageAmounts {
             turns: self.turns.len() as u64,
             requests: self.requests,
@@ -294,7 +361,9 @@ impl Accumulator {
             output: self.tokens.output_tokens,
             reasoning_output: self.tokens.reasoning_output_tokens,
             total: self.tokens.total_tokens,
-            estimated_cost: with_prices.then_some(round_cost(self.cost)),
+            estimated_cost: (with_prices && !self.sources.is_empty()).then_some(round_cost(self.cost)),
+            original_cost,
+            billing_mode,
             unpriced_tokens: with_prices.then_some(self.unpriced_tokens),
             unpriced_requests: with_prices.then_some(self.unpriced_requests),
             price_sources: with_prices.then(|| {
@@ -376,7 +445,10 @@ impl<'a> UsageAggregation<'a> {
             return;
         }
         let (identity, key) = row_key(&query.group_by, sample, day, self.labels);
-        let (cost, priced_as) = self.pricing.map(|context| context.price_mapped(sample)).unwrap_or((None, None));
+        let (cost, priced_as) = self.pricing.map(|context| {
+            let (price, mapped) = context.original_price_mapped(sample);
+            (price.map(|price| (context.to_display(price), price)), mapped)
+        }).unwrap_or((None, None));
         if self.pricing.is_some() && cost.is_none() {
             let attribution = &sample.attribution;
             let model = model_key(attribution.model.as_deref());
@@ -394,12 +466,13 @@ impl<'a> UsageAggregation<'a> {
         }
         let api_nanos =
             derive_sample_estimates(&sample.attribution, &sample.tokens).api_equivalent_usd_nanos;
+        let billing = self.labels.billing(sample);
         self.rows
             .entry(identity)
             .or_insert_with(|| (key, Accumulator::default()))
             .1
-            .add(sample, cost, priced_as, api_nanos);
-        self.totals.add(sample, cost, priced_as, api_nanos);
+            .add(sample, cost, priced_as, api_nanos, billing);
+        self.totals.add(sample, cost, priced_as, api_nanos, billing);
     }
 
     /// `ledger_warnings` (invalid ledger lines) come first, as before.
@@ -413,20 +486,19 @@ impl<'a> UsageAggregation<'a> {
         }
         let query = self.query;
         let pricing = self.pricing;
-        let with_prices = pricing.is_some();
         UsageQueryResult {
             contract_version: 2,
             from: query.from.format("%Y-%m-%d").to_string(),
             to: query.to.format("%Y-%m-%d").to_string(),
             group_by: query.group_by.clone(),
-            totals: self.totals.finish(with_prices),
+            totals: self.totals.finish(pricing),
             rows: self
                 .rows
                 .into_values()
                 .map(|(key, acc)| UsageRow {
                     profile_state: key.profile_state,
                     key,
-                    amounts: acc.finish(with_prices),
+                    amounts: acc.finish(pricing),
                 })
                 .collect(),
             currency: pricing.map(|context| context.display.code().to_string()),

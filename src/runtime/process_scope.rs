@@ -15,6 +15,7 @@
 //! and the PID-based stop signals its whole process family
 //! (`platform::process::terminate_process_and_wait`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::fmt;
 #[cfg(any(target_os = "linux", windows))]
 use std::time::Duration;
@@ -720,10 +721,10 @@ fn current_systemd_scope_support(_require_launcher: bool) -> SystemdScopeSupport
 
 #[cfg(target_os = "linux")]
 fn systemd_run_has_required_options() -> bool {
-    let output = Command::new("systemd-run")
+    let output = checked_operation!(ProcessStart, Command::new("systemd-run")
         .arg("--help")
         .stdin(Stdio::null())
-        .output();
+        .output());
     let Ok(output) = output else {
         return false;
     };

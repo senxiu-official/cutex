@@ -2,6 +2,8 @@
 //! with the same cutex input lock and durable roster as Codex operations.
 use anyhow::{ensure, Context};
 use cutex::management::control_plane::HumanManagementPrincipal;
+use cutex::management::v2::managed_worktrees;
+use cutex::management::v2::session_coordination::{OperationLane, OperationReservation};
 use cutex::management::v2::session_fork::{default_fork_name, SessionForkRequest};
 use cutex::management::v2::user_input::UserInputExecutionError;
 use cutex::session::model::CutexSessionRecord;
@@ -191,18 +193,29 @@ fn fork_history_facts(
     Ok((bytes, false, warning))
 }
 
-pub(super) fn fork(
+pub(super) fn fork<'lane>(
     principal: &HumanManagementPrincipal,
+    scope: &str,
     source: &CutexSessionRecord,
     request: &SessionForkRequest,
     target_profile: Option<&cutex::profiles::model::StoredAccount>,
+    source_reservation: (&'lane OperationLane, OperationReservation<'lane>),
 ) -> Result<Value, UserInputExecutionError> {
+    if request.worktree.is_some() && !source.claude_session.as_ref().is_some_and(|binding| {
+        cutex::runtime::claude::adapter_features(&binding.deployment.adapter_source)["forkWorktreeCwd"] == true
+    }) {
+        return Err(managed_worktrees::error(
+            "worktree_runtime_unsupported",
+            "the source Claude runtime does not support a worktree cwd for forks",
+            false,
+        ));
+    }
     let run = || -> anyhow::Result<Value> {
         ensure!(
             !source.is_retired(),
             "restore the archived agent before forking"
         );
-        let template = fork_template(source, target_profile)?;
+        let mut template = fork_template(source, target_profile)?;
         let path = cutex::session::store::cutex_sessions_path()?;
         let store = cutex::session::store::load_cutex_session_store()?;
         let taken = |name: &str| {
@@ -218,6 +231,9 @@ pub(super) fn fork(
             )
         });
         ensure!(!taken(&name), "an agent named {name} already exists");
+        let (mut worktree, source_operation) = super::session_fork::prepare_fork_worktree(
+            scope, source, request, &name, source_reservation,
+        )?;
         let id = format!("cutex.{}", uuid::Uuid::new_v4());
         let thread = uuid::Uuid::new_v4().to_string();
         let target = cutex::config::paths::runtime_dir()?
@@ -229,16 +245,29 @@ pub(super) fn fork(
             .lock()
             .map_err(|_| anyhow::anyhow!("session input lock poisoned"))?;
         let mut params = json!({"lastTurnId": request.after_turn_id, "targetThreadId": thread, "targetStateDir": target, "name": name});
+        if let Some(worktree) = &mut worktree {
+            template.cwd = worktree.cwd().to_string_lossy().into_owned();
+            params["targetCwd"] = json!(&template.cwd);
+        }
         if target_profile.is_some() {
             let session = template.claude_session.as_ref().unwrap();
             params["launchDefaults"] =
                 json!({"model":session.model,"effort":session.effort.map(|e|e.as_str())});
         }
-        let facts = cutex::runtime::claude::structure::request(
+        let facts = cutex::runtime::claude::structure::request_before_mutation(
             &source.cutex_session_id,
             "claude/thread/fork",
             params,
+            || {
+                if let Some(worktree) = &mut worktree {
+                    managed_worktrees::mark_native_started(worktree)?;
+                }
+                Ok(())
+            },
         )?;
+        if worktree.is_some() {
+            ensure!(facts["cwd"].as_str() == Some(&template.cwd), "Claude did not persist the requested worktree cwd");
+        }
         drop(guard);
         refresh_observer(source, &facts["sourceRuntime"])?;
         let record = cutex::runtime::claude::structure::fork_record_with_creator(
@@ -286,6 +315,9 @@ pub(super) fn fork(
             )
         })?;
 
+        // The child projection and durable identity exist. Import takes the
+        // host authority fence, so it must run outside the source lane.
+        drop(source_operation);
         if source.agent_enabled {
             import_and_assign(principal, source, &id, &name).with_context(|| {
                 format!("fork {id} exists; roster import or project assignment incomplete")
@@ -309,7 +341,10 @@ pub(super) fn fork(
         result["forkBoundaryNote"] = json!(origin.boundary_note());
         Ok(result)
     };
-    run().map_err(|e| failure("session_fork_failed", e))
+    run().map_err(|error| match error.downcast::<UserInputExecutionError>() {
+        Ok(error) => error,
+        Err(error) => failure("session_fork_failed", error),
+    })
 }
 
 #[cfg(test)]

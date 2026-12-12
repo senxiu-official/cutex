@@ -1,3 +1,20 @@
+## 0.2.9 "Beautiful World"
+
+- The scheduler backs off when a continuation route is denied. Owner message admission now runs after releasing the AskStore lock. These changes reduce repeated checks and lock contention on those paths.
+  调度器在续接路由被拒绝后退避重试。处理主人消息时，先释放 AskStore 锁再进行准入判断，减少这些路径上的重复检查和锁竞争。
+- With Native 0.177.3-r77, eligible accounts can select GPT-6.3 Astra. DeepSeek profiles pass request image budgets to Native.
+  搭配 Native 0.177.3-r77，具备模型权限的账户可选择 GPT-6.3 Astra。DeepSeek 配置会将请求图片预算传给 Native。
+- Claude keeps messages queued while tool approval is pending. ACP sessions can reconnect after the service restarts. Interrupted turns retain their interruption status.
+  Claude 在等待工具审批时保留排队消息。服务重启后可重新连接 ACP 会话，中断的轮次保留中断状态。
+- This release targets Windows x64 and Linux x64. Before upgrading, save a consistent offline backup of your data and settings.
+  本版提供 Windows x64 和 Linux x64 构建。升级前请离线备份完整数据与设置。
+
+## 0.2.8 "Beautiful World"
+
+Keeps Claude message delivery responsive while the adapter recovers receipts. Reduces management CPU use and fixes Director handoff and initial session loading.
+
+修复 Claude 收据恢复期间的消息积压，降低管理服务 CPU 占用，并修复主管交接和会话首屏加载。
+
 ## 0.2.7 "Beautiful World"
 
 Adds macOS Apple silicon release builds, ordered image delivery and personal assistant communications. Ships Native 0.172.0-r74, Claude r66, DSH r6 and Kimi r5. Job Service uses the original signed 0.1.3 package.

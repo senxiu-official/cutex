@@ -17,6 +17,7 @@
 //! SQLite v1 and supports the exact previous SQLite build on current data;
 //! see `docs/management-v2-session-deltas.md` for its R0 contract.
 
+use crate::platform::lock_accounting::checked_operation;
 use crate::session::shared_rows::SharedOrdRows;
 use std::collections::HashMap;
 use std::fs;
@@ -29,7 +30,7 @@ use std::time::Duration;
 
 use anyhow::bail;
 use anyhow::Context;
-use fs2::FileExt;
+use crate::platform::lock_accounting::{FileGuard, Lock};
 use rusqlite::params;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
@@ -50,7 +51,7 @@ pub(super) mod name_ledger;
 pub(crate) const SCHEMA_VERSION: i64 = 1;
 /// Value of `cutexSessionStore` in the sentinel left at the old JSON path.
 pub const SENTINEL_MARKER: &str = "migrated-to-sqlite";
-const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+const BUSY_TIMEOUT: Duration = crate::store::sqlite_contention::RUNTIME_BUSY_TIMEOUT;
 const IMPORTING_INFIX: &str = ".importing-";
 const MAX_POOLED_PER_PATH: usize = 2;
 const MAX_POOLED_PATHS: usize = 4;
@@ -211,14 +212,28 @@ fn open_connection(db: &Path, create: bool) -> anyhow::Result<Connection> {
     // WAL + NORMAL (owner decision 2026-10-09): a committed transaction
     // survives a process crash; an OS crash / power loss may drop the last
     // commits but never corrupts the database.
-    connection.pragma_update(None, "journal_mode", "WAL")?;
-    connection.pragma_update(None, "synchronous", "NORMAL")?;
+    session_sqlite(connection.pragma_update(None, "journal_mode", "WAL").map_err(Into::into), "journal_mode", "autocommit")?;
+    session_sqlite(connection.pragma_update(None, "synchronous", "NORMAL").map_err(Into::into), "synchronous", "autocommit")?;
     Ok(connection)
+}
+
+fn session_sqlite<T>(result: anyhow::Result<T>, phase: &'static str, mode: &'static str) -> anyhow::Result<T> {
+    crate::store::sqlite_contention::context(result, "sessions", phase, mode, BUSY_TIMEOUT.as_millis())
+}
+
+fn session_transaction(connection: &mut Connection, behavior: TransactionBehavior) -> anyhow::Result<rusqlite::Transaction<'_>> {
+    let mode = match behavior {
+        TransactionBehavior::Deferred => "deferred",
+        TransactionBehavior::Immediate => "immediate",
+        TransactionBehavior::Exclusive => "exclusive",
+        _ => "unknown",
+    };
+    session_sqlite(connection.transaction_with_behavior(behavior).map_err(Into::into), "begin", mode)
 }
 
 fn open_existing(db: &Path) -> anyhow::Result<Connection> {
     let mut connection = open_connection(db, false)?;
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let version: i64 = session_sqlite(connection.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(Into::into), "read_schema_version", "autocommit")?;
     if version != SCHEMA_VERSION {
         bail!(
             "cutex session database {} has schema version {version}, this cutex supports {SCHEMA_VERSION} (a newer cutex wrote it?)",
@@ -227,6 +242,7 @@ fn open_existing(db: &Path) -> anyhow::Result<Connection> {
     }
     indexed::install(&mut connection)?;
     indexed::install_stock_evidence_indexes(&mut connection)?;
+    indexed::install_registration_indexes(&mut connection)?;
     name_ledger::install(&mut connection)?;
     Ok(connection)
 }
@@ -335,7 +351,7 @@ fn parsed_row() {
     PARSED_ROWS.with(|count| count.set(count.get() + 1));
 }
 
-fn read_revision(connection: &Connection) -> anyhow::Result<u64> {
+pub(super) fn read_revision(connection: &Connection) -> anyhow::Result<u64> {
     crate::store::metrics::note(
         "session-store",
         crate::store::metrics::OpCounts {
@@ -554,14 +570,14 @@ pub(super) fn shared(json_path: &Path) -> anyhow::Result<Arc<CutexSessionStore>>
     let _refresh = REFRESH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    with_connection(&db, |connection| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    session_sqlite(with_connection(&db, |connection| {
+        let transaction = session_transaction(connection, TransactionBehavior::Deferred)?;
         let snapshot = refresh(&transaction, take_cached(&db))?;
         transaction.finish()?;
         let store = Arc::clone(&snapshot.store);
         put_cached(&db, snapshot);
         Ok(store)
-    })
+    }), "read_snapshot", "deferred")
 }
 
 /// Forgets what this process knows about `db` (as if it had just started).
@@ -784,14 +800,23 @@ pub(super) fn commit_locked(
     store: &CutexSessionStore,
     site: Site,
 ) -> anyhow::Result<()> {
+    commit_locked_with_member_settings(json_path, store, site, None)
+}
+
+pub(super) fn commit_locked_with_member_settings(
+    json_path: &Path,
+    store: &CutexSessionStore,
+    site: Site,
+    member: Option<(&str, Option<String>)>,
+) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     let db = ensure_ready(json_path, true, true)?.context("cutex session database missing")?;
     let expected = store.store_revision.get();
     let _refresh = REFRESH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let next = with_connection(&db, |connection| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = with_connection(&db, |connection| {
+        let transaction = session_transaction(connection, TransactionBehavior::Immediate)?;
         let current = read_revision(&transaction)?;
         if current != expected {
             return Err(CutexSessionStoreRevisionConflict {
@@ -807,6 +832,11 @@ pub(super) fn commit_locked(
         // The database is at `current`, so the snapshot at `current` is
         // exactly what is on disk: diff against it in memory.
         let snapshot = refresh(&transaction, take_cached(&db))?;
+        if let Some((key, project)) = member {
+            if let (Some(before), Some(after)) = (snapshot.store.sessions.get(key), store.sessions.get(key)) {
+                crate::agent_bus::operation_notices::write_member_settings(&transaction, before, after, project)?;
+            }
+        }
         let mut changes = Changes::default();
         write_sessions(&transaction, json_path.parent(), &snapshot.store, store, rev, &mut changes)?;
         each_receipt_map!(write_map(
@@ -826,7 +856,8 @@ pub(super) fn commit_locked(
             put_cached(&db, patched);
         }
         Ok(next)
-    })?;
+    });
+    let next = session_sqlite(result, "write_store_cas", "immediate")?;
     store.store_revision.set(next);
     trace_commit("whole store", site, started);
     Ok(())
@@ -840,6 +871,7 @@ pub(super) fn commit_locked(
 /// holding only those rows); a touched key missing from `values` is a delete.
 #[derive(Default)]
 pub(super) struct TouchedRows {
+    pub operation_facts: Vec<crate::agent_bus::operation_notices::Fact>,
     pub preserve_json: std::collections::BTreeSet<String>,
     pub values: CutexSessionStore,
     pub sessions: std::collections::BTreeSet<String>,
@@ -848,8 +880,70 @@ pub(super) struct TouchedRows {
 
 impl TouchedRows {
     pub fn is_empty(&self) -> bool {
-        self.sessions.is_empty() && self.receipts.is_empty()
+        self.sessions.is_empty() && self.receipts.is_empty() && self.operation_facts.is_empty()
     }
+}
+
+pub(super) struct PreparedSessionWrite {
+    base: Arc<CutexSessionStore>,
+    revision: u64,
+    touched: TouchedRows,
+}
+
+/// Compare the caller's whole-store replacement to one committed revision
+/// before taking the cross-process writer fence. Commit rechecks the revision.
+pub(super) fn prepare_session_write(path: &Path, store: &CutexSessionStore) -> anyhow::Result<PreparedSessionWrite> {
+    let base = shared(path)?;
+    let expected = store.store_revision.get();
+    let revision = base.store_revision.get();
+    if revision != expected {
+        return Err(CutexSessionStoreRevisionConflict { expected, actual: revision }.into());
+    }
+    let mut touched = TouchedRows::default();
+    for (key, record) in &store.sessions {
+        if base.sessions.get(key) != Some(record) {
+            touched.sessions.insert(key.clone());
+            touched.values.sessions.insert(key.clone(), record.clone());
+        }
+    }
+    for key in base.sessions.keys().filter(|key| !store.sessions.contains_key(*key)) {
+        touched.sessions.insert(key.clone());
+    }
+    each_receipt_map!(prepare_receipt_changes(&base, store, &mut touched));
+    Ok(PreparedSessionWrite { base, revision, touched })
+}
+
+fn prepare_receipt_changes<M: ReceiptMap>(
+    before: &CutexSessionStore,
+    after: &CutexSessionStore,
+    touched: &mut TouchedRows,
+) -> anyhow::Result<()> {
+    let old = M::map(before);
+    let new = M::map(after);
+    for (key, row) in new {
+        if old.get(key) != Some(row) {
+            touched.receipts.insert((M::NAME, key.clone()));
+            let value = new.shared(key).context("existing receipt has no shared body")?;
+            M::map_mut(&mut touched.values).insert_shared(key.clone(), value);
+        }
+    }
+    for key in old.keys().filter(|key| !new.contains_key(*key)) {
+        touched.receipts.insert((M::NAME, key.clone()));
+    }
+    Ok(())
+}
+
+pub(super) fn commit_prepared_session_write(
+    path: &Path,
+    store: &CutexSessionStore,
+    prepared: PreparedSessionWrite,
+    site: Site,
+    member: Option<(&str, Option<String>)>,
+) -> anyhow::Result<()> {
+    let PreparedSessionWrite { base, revision, touched } = prepared;
+    let revision = commit_touched_rows(path, revision, &mut Some(base), &touched, site, true, member)?;
+    store.store_revision.set(revision);
+    Ok(())
 }
 
 fn write_touched_sessions(
@@ -1009,14 +1103,26 @@ pub(super) fn commit_rows_locked(
     touched: &TouchedRows,
     site: Site,
 ) -> anyhow::Result<u64> {
+    commit_touched_rows(json_path, expected, base, touched, site, false, None)
+}
+
+fn commit_touched_rows(
+    json_path: &Path,
+    expected: u64,
+    base: &mut Option<Arc<CutexSessionStore>>,
+    touched: &TouchedRows,
+    site: Site,
+    advance_unchanged: bool,
+    member: Option<(&str, Option<String>)>,
+) -> anyhow::Result<u64> {
     let db = ensure_ready(json_path, true, true)?.context("cutex session database missing")?;
     let started = std::time::Instant::now();
     let _refresh = REFRESH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let snapshot = base.as_ref().context("row snapshot missing")?;
-    let outcome = with_connection(&db, |connection| {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = with_connection(&db, |connection| {
+        let transaction = session_transaction(connection, TransactionBehavior::Immediate)?;
         let current = read_revision(&transaction)?;
         if current != expected {
             return Err(CutexSessionStoreRevisionConflict {
@@ -1029,6 +1135,11 @@ pub(super) fn commit_rows_locked(
             .checked_add(1)
             .context("cutex session store revision overflow")?;
         let rev = i64::try_from(next).context("cutex session store revision overflow")?;
+        if let Some((key, project)) = member {
+            if let (Some(before), Some(after)) = (snapshot.sessions.get(key), touched.values.sessions.get(key)) {
+                crate::agent_bus::operation_notices::write_member_settings(&transaction, before, after, project)?;
+            }
+        }
         let mut changes = Changes::default();
         write_touched_sessions(&transaction, json_path.parent(), snapshot, touched, rev, &mut changes)?;
         each_receipt_map!(write_touched_map(
@@ -1038,10 +1149,11 @@ pub(super) fn commit_rows_locked(
             rev,
             &mut changes
         ));
-        if changes.sessions.is_empty() && changes.receipts.is_empty() {
+        if !advance_unchanged && changes.sessions.is_empty() && changes.receipts.is_empty() && touched.operation_facts.is_empty() {
             transaction.finish()?;
             return Ok(None);
         }
+        for fact in &touched.operation_facts { crate::agent_bus::operation_notices::append(&transaction, fact)?; }
         transaction.execute(
             "UPDATE meta SET value = ?1 WHERE key = 'store_revision'",
             params![next.to_string()],
@@ -1049,7 +1161,8 @@ pub(super) fn commit_rows_locked(
         transaction.commit()?;
         WRITTEN_ROW_BYTES.fetch_add(changes.bytes, std::sync::atomic::Ordering::Relaxed);
         Ok(Some((next, changes)))
-    })?;
+    });
+    let outcome = session_sqlite(result, "write_touched_rows_cas", "immediate")?;
     let Some((next, changes)) = outcome else {
         trace_commit("rows, unchanged", site, started);
         return Ok(expected);
@@ -1076,7 +1189,7 @@ pub(super) fn commit_rows_locked(
     if base.is_none() {
         *base = Some(shared(json_path)?);
     }
-    trace_commit("rows", site, started);
+    trace_commit(if advance_unchanged { "whole store" } else { "rows" }, site, started);
     Ok(next)
 }
 
@@ -1127,7 +1240,7 @@ pub(super) fn trace_commit(kind: &str, site: Site, started: std::time::Instant) 
 
 static READY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-fn is_ready(db: &Path) -> bool {
+pub(super) fn is_ready(db: &Path) -> bool {
     READY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1202,7 +1315,7 @@ pub enum OpenOutcome {
 /// Makes sure the database for `json_path` exists and the old JSON store is
 /// imported. Returns the database path, or `None` when there is no store and
 /// `create` is false. `lock_held`: the caller already holds the store file
-/// lock (taking it again from the same process would deadlock).
+/// lock and initialized the store before taking it.
 pub(super) fn ensure_ready(
     json_path: &Path,
     create: bool,
@@ -1240,17 +1353,12 @@ pub(super) fn ensure_ready_outcome(
             parent.display()
         )
     })?;
-    let lock = if lock_held {
-        None
-    } else {
-        let lock = super::open_store_lock(&parent.join(super::CUTEX_SESSIONS_LOCK_FILE))?;
-        FileExt::lock_exclusive(&lock).context("Failed to lock cutex session store")?;
-        Some(lock)
-    };
-    let result = ensure_ready_locked(json_path, &db, create);
-    if let Some(lock) = lock {
-        let _ = FileExt::unlock(&lock);
-    }
+    anyhow::ensure!(!lock_held, "session store must be initialized before taking its writer lock");
+    let stale = scan_stale_imports(&db)?;
+    let lock = super::open_store_lock(&parent.join(super::CUTEX_SESSIONS_LOCK_FILE))?;
+    let lock = FileGuard::acquire(lock, Lock::SessionStore).context("Failed to lock cutex session store")?;
+    let result = ensure_ready_locked(json_path, &db, create, stale);
+    let _ = lock.unlock();
     let outcome = result?;
     if outcome != OpenOutcome::Absent {
         mark_ready(&db);
@@ -1260,8 +1368,13 @@ pub(super) fn ensure_ready_outcome(
     }
 }
 
-fn ensure_ready_locked(json_path: &Path, db: &Path, create: bool) -> anyhow::Result<OpenOutcome> {
-    remove_stale_imports(db)?;
+fn ensure_ready_locked(
+    json_path: &Path,
+    db: &Path,
+    create: bool,
+    stale: Vec<PathBuf>,
+) -> anyhow::Result<OpenOutcome> {
+    remove_stale_imports(db, stale)?;
     let legacy = read_legacy(json_path)?;
     if db.is_file() {
         let connection = open_existing(db)?;
@@ -1375,25 +1488,50 @@ fn unique_sibling(path: &Path, suffix: &str) -> anyhow::Result<PathBuf> {
     Ok(candidate)
 }
 
-fn remove_stale_imports(db: &Path) -> anyhow::Result<()> {
+fn scan_stale_imports(db: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let prefix = format!("{}{IMPORTING_INFIX}", file_name(db)?);
     let parent = db.parent().context("database path has no parent")?;
+    crate::platform::lock_accounting::check_slow_operation(
+        crate::platform::lock_accounting::SlowOperation::DirectoryScan,
+    );
     let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
+    let mut candidates = Vec::new();
     for entry in entries {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            // Only importers write these, and they hold the store lock we
-            // hold now: whatever is left is from a crashed import.
-            fs::remove_file(entry.path()).with_context(|| {
-                format!(
-                    "failed to remove stale session import {}",
-                    entry.path().display()
-                )
-            })?;
+            candidates.push(entry.path());
+        }
+    }
+    Ok(candidates)
+}
+
+fn import_stage(db: &Path) -> anyhow::Result<PathBuf> {
+    Ok(db.with_file_name(format!("{}{IMPORTING_INFIX}pending", file_name(db)?)))
+}
+
+fn remove_stale_imports(db: &Path, mut candidates: Vec<PathBuf>) -> anyhow::Result<()> {
+    // Only the writer-lock holder creates or publishes an import. The old
+    // names are unique per attempt. The fixed name also covers an importer
+    // that created its stage after our scan and crashed before releasing
+    // the writer lock. A successful concurrent publisher may already have
+    // moved or removed any of these files.
+    let stage = import_stage(db)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = stage.as_os_str().to_owned();
+        name.push(suffix);
+        candidates.push(PathBuf::from(name));
+    }
+    for path in candidates {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| {
+                format!("failed to remove stale session import {}", path.display())
+            }),
         }
     }
     Ok(())
@@ -1483,12 +1621,7 @@ fn build_database(
     build: impl FnOnce(&mut Connection) -> anyhow::Result<()>,
     verify: impl FnOnce(&Connection) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let temp = db.with_file_name(format!(
-        "{}{IMPORTING_INFIX}{}-{}",
-        file_name(db)?,
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
+    let temp = import_stage(db)?;
     let result = (|| {
         create_private_file(&temp)?;
         {
@@ -1570,6 +1703,7 @@ fn verify_map<M: ReceiptMap>(
 }
 
 fn import(json_path: &Path, db: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    crate::platform::lock_accounting::check_legacy_session_import();
     crate::config::paths::ensure_not_real_state(json_path)?;
     crate::config::paths::ensure_not_real_state(db)?;
     let started = std::time::Instant::now();

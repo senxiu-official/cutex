@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
 
-[下载](https://github.com/senxiu-official/cutex/releases) · [更新记录](CHANGELOG.md) · [可选组件](components/README.md)
+**0.2.9 Beautiful World** — 版本说明见 [CHANGELOG.md](CHANGELOG.md)。
 
 > **当前限制：**
 > - **手机推送 / 配对手机**：还没有公开的手机应用。
@@ -22,7 +22,9 @@ Profile 和用量。
 [桌面端](https://github.com/senxiu-official/cutex-desktop)，另外还有命令行（`cutex …`）和会话 TUI
 （不带参数运行 `cutex`）。
 
-后端支持 Linux x64 和 Windows x64 主机。macOS 目前仅提供 Cutex Desktop，用于连接运行 cutex 的兼容远端主机。macOS 本地后端和 Native 运行时将在修复后提供。
+支持 Linux 和 Windows（x64）。
+
+0.2 系列统一使用 **Beautiful World** 名称；0.1 系列为 **First Take**。
 
 ## 功能
 
@@ -75,7 +77,7 @@ Profile 和用量。
 
 ## 安装
 
-可以用发布的二进制安装，也可以从源码构建。完整的安装指南两种方式都涵盖，包括 cutex、
+可以用发布的二进制安装，也可以从源码构建。完整的安装指南两种方式都涵盖，包括 Linux 和 Windows 上的 cutex、
 cute-codex、可选组件和桌面端，人照着做或者交给编程助手执行都可以：
 
 **[AGENT-INSTALL.md](https://github.com/senxiu-official/cutex-desktop/blob/release/docs/install/AGENT-INSTALL.md)**
@@ -89,7 +91,8 @@ GitHub Actions 从对应标签的提交构建的 `cutex` + `cutex-mcp`（Linux x
 minisign -Vm <文件> -P RWRH9INhAb2gACJAg/h5EBjbudos2LXj6K+5hRBEGeVLDKaKzE+FICmS
 ```
 
-Linux 和 Windows 可按指南 B 节设置托管安装，通过 `cutex upgrade` 或桌面端更新后端。
+指南的 B 节把它们装成托管安装，之后通过 `cutex upgrade` 或桌面端的后端更新升级。Windows 和 macOS 的桌面应用没有用付费
+证书做代码签名，第一次启动时 Windows SmartScreen 和 macOS Gatekeeper 会提示（指南写了该点哪里）；这里的命令行程序不受影响。
 
 **从源码**单独构建 cutex（Rust 1.95）：
 

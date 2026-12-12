@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use super::instructions::MEMORY_FILE_EDITING_INSTRUCTION;
+
 use crate::session::model::{CutexSessionRecord, CutexSessionRuntimeBackend};
 
 /// Introduction, labelled inputs (every marker below is rendered by cutex).
@@ -35,7 +37,7 @@ const TOOLS: &str = "
 - agent_tell: a note that needs no result. agent_list: who you can reach, and your open delegations.
 - owner_notify (if listed): only when the owner must know or decide something now.
 - alarm_set: remind yourself (or another agent) later.
-- workflow_start (if listed): only when the owner explicitly asks for a workflow; never because a task looks big. The owner approves the plan; the result comes as a `[workflow completion]` message from cutex (not from the owner).
+- workflow_start (if listed): propose a workflow for independent parallel steps or at the owner's request. Give a reason and end your turn. If declined, only retry at the owner's request. Results arrive as `[workflow completion]`.
 - artifact_publish: save files the owner will open/keep (reports, figures, pages, downloads). Use chat or paths for status, short answers, test summaries and logs. show defaults to false.
 - Cite it with the returned markdown link (`cutex:artifact/…`), not its text.
 - Reuse the name for new versions. artifact_list / artifact_read: project artifacts.
@@ -112,6 +114,11 @@ pub fn render_cutex_harness_with(facts: &HarnessFacts) -> String {
         None => out.push_str(&format!("- Host: {} ({})\n", facts.host, facts.os)),
     }
     out.push_str(&format!("- Working directory: {}\n", facts.cwd));
+    if facts.cutex_tools && facts.role.as_deref().is_some_and(|role| role.starts_with("Director of project ")) {
+        out.push_str("\n");
+        out.push_str(crate::agent_management::member_scope::ROUTING_GUIDANCE);
+        out.push('\n');
+    }
     out
 }
 
@@ -210,6 +217,7 @@ fn launch_harness_for_role(record: &CutexSessionRecord, normal_pa: bool) -> Opti
     let harness = if normal_pa {
         Some(format!("{}\n\n# Personal Assistant\n\n{}",harness.unwrap_or_default(),crate::personal_assistants::runtime_policy::ROLE_PROMPT))
     } else { harness };
+    let harness=crate::project_agendas::context::append_guidance(harness,&record.cutex_session_id);
     let fork = crate::session::fork::boundary_note(&record.cutex_session_id);
     match (harness, fork) {
         (Some(mut harness), Some(note)) => {
@@ -423,11 +431,17 @@ pub fn compose_claude_sections(
         }
         let pointer = memory.lines().find(|line| line.starts_with("Full index: "))
             .unwrap_or("Full index: MEMORY.md in the project's memory directory.");
-        let note = format!("\n[# Memory cut here to fit the system prompt. Before relying on memory, read the full index; this excerpt is incomplete.]\n{pointer}\n");
+        let mut note = format!("\n[# Memory cut here to fit the system prompt. Before relying on memory, read the full index; this excerpt is incomplete.]\n{pointer}\n");
         let used = join_sections(&sections).len() + 2;
-        let room = budget.saturating_sub(used + note.len());
-        let cut = whole_line_prefix(memory, room).trim_end_matches('\n');
-        sections.push(("memory", format!("{cut}{note}")));
+        let cut = |note: &str| whole_line_prefix(memory, budget.saturating_sub(used + note.len())).trim_end_matches('\n');
+        if used + note.len() + MEMORY_FILE_EDITING_INSTRUCTION.len() + 1 <= budget
+            && memory.lines().any(|line| line == MEMORY_FILE_EDITING_INSTRUCTION)
+            && !cut(&note).lines().any(|line| line == MEMORY_FILE_EDITING_INSTRUCTION)
+        {
+            note.push_str(MEMORY_FILE_EDITING_INSTRUCTION);
+            note.push('\n');
+        }
+        sections.push(("memory", format!("{}{note}", cut(&note))));
     }
     sections
 }
@@ -546,6 +560,25 @@ mod tests {
     }
 
     #[test]
+    fn compact_memory_section_keeps_the_file_editing_instruction() {
+        let scope = super::super::ProjectMemoryScope {
+            project_id: crate::agent_management::ProjectId::new("fixture").unwrap(),
+            dir: "/project/memory".into(),
+        };
+        let memory = super::super::render_memory_instructions(&scope, None);
+        for budget in [450, 16 * 1024] {
+            let sections = compose_claude_sections(None, None, None, "# File references".into(), Some(memory.clone()), budget);
+            let text = join_sections(&sections);
+            assert!(text.len() <= budget);
+            assert_eq!(text.lines().filter(|line| *line == MEMORY_FILE_EDITING_INSTRUCTION).count(), 1);
+            if budget == 450 {
+                assert!(text.contains("Before relying on memory, read the full index"));
+                assert!(!text.contains("How to save a memory"));
+            }
+        }
+    }
+
+    #[test]
     fn shortening_never_keeps_a_partial_first_line() {
         assert_eq!(whole_line_prefix("中文大行\nnext\n", 5), "");
         assert_eq!(whole_line_prefix("first\n中文大行\n", 10), "first\n");
@@ -569,6 +602,7 @@ mod tests {
         // Reproduce r276.1 with the same facts/files: its shorter guidance,
         // original note and byte-prefix/last-newline implementation.
         let legacy_memory = memory
+            .replace(&format!("{MEMORY_FILE_EDITING_INSTRUCTION}\n"), "Write one fact per markdown file in that directory with your normal file tools. ")
             .replace(&format!("Full index: `{}`\n\n", scope.dir.join("MEMORY.md").display()), "")
             .replace(". Prepend new entries at the top so the newest memories survive truncation; update an existing entry in place:", ":");
         let mut baseline = vec![("cutex", render_cutex_harness_with(&facts()))];
@@ -634,7 +668,7 @@ mod tests {
             "agent_list:",
             "owner_notify",
             "alarm_set:",
-            "workflow_start (if listed): only when the owner explicitly asks",
+            "workflow_start (if listed): propose a workflow",
             "## Output",
             "with show: true; it opens beside the conversation",
             "service_register, cutex:service/<slug>",
@@ -715,6 +749,11 @@ mod tests {
             assert_eq!(text.contains("- agent_delegate: tracked work for another persistent cutex agent. With the default notification setting, cutex delivers the result automatically. delegation_wait, when listed, can wait for it in this turn.\n"), tools);
         }
         assert!(render_cutex_harness_with(&director).contains("agent_create requires name; its optional task is delegated to the new agent and the result comes back to you)"));
+        let guidance = crate::agent_management::member_scope::ROUTING_GUIDANCE;
+        assert!(render_cutex_harness_with(&director).contains(guidance));
+        let mut operator = director.clone();
+        operator.role = Some("operator of project X".into());
+        assert!(!render_cutex_harness_with(&operator).contains(guidance));
         assert!(!render_cutex_harness_with(&facts()).contains("- Role:"));
     }
 

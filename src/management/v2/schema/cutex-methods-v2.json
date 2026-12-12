@@ -575,6 +575,7 @@
       "properties": {
         "text": { "type": "string", "minLength": 1, "maxLength": 262144 },
         "actionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "projectId": { "type": ["string", "null"], "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$" },
         "followUp": { "type": ["string", "null"], "minLength": 1 },
         "review": { "type": "boolean" },
         "ifBusy": { "enum": ["queue", "fail"] },
@@ -800,7 +801,13 @@
       "properties": {
         "profile": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
         "afterTurnId": { "type": ["string", "null"], "minLength": 1 },
-        "name": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 }
+        "name": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "worktree": {
+          "type": ["object", "null"],
+          "required": ["baseSha"],
+          "additionalProperties": false,
+          "properties": { "baseSha": { "type": "string", "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$" } }
+        }
       }
     },
     "sessionForkResult": {
@@ -820,7 +827,8 @@
         "forkedThroughTurnId": { "type": ["string", "null"] },
         "name": { "$ref": "#/$defs/nonEmptyString" },
         "session": { "type": "object" },
-        "warnings": { "type": "array", "items": { "$ref": "#/$defs/structuralOperationWarning" } }
+        "warnings": { "type": "array", "items": { "$ref": "#/$defs/structuralOperationWarning" } },
+        "worktreeWarning": { "const": "worktree_checkout_filters_disabled" }
       }
     },
     "sessionForked": {
@@ -910,6 +918,7 @@
         "expectedRuntimeGeneration": { "$ref": "#/$defs/safeInteger" },
         "reason": { "type": "string" },
         "force": { "type": "boolean" },
+        "requireIdle": { "type": "boolean", "description": "For runtime/offline only. When true, require expectedRuntimeGeneration, refuse force, and stop only when the current runtime is proven idle." },
         "requestedBy": {
           "type": "object",
           "additionalProperties": false,
@@ -2273,7 +2282,15 @@
     },
     "servicesRevealRequested": { "type": "object", "required": ["slug", "hostId", "ownerCutexSessionId", "path", "requestedAt"], "properties": { "slug": { "type": "string" }, "hostId": { "type": "string" }, "ownerCutexSessionId": { "type": ["string", "null"] }, "path": { "type": "string" }, "requestedAt": { "type": "string" } } },
     "peersChanged": {"type":"object","required":["peerId","reason"],"properties":{"peerId":{"type":"string"},"reason":{"type":"string"}}},
-    "usersChanged": {"type":"object","required":["userId","reason"],"description":"Capability peer-owner-profile: a user's displayName / avatar changed without an owner action (reason peerProfile: pulled from paired peer peerId). Re-read GET /v2/users.","properties":{"userId":{"type":"string"},"reason":{"type":"string"},"peerId":{"type":"string"}}},
+    "usersChanged": {"type":"object","required":["userId","reason"],"description":"A paired peer profile changed (peerProfile with peerId), or a user appearance changed (chatBubble). Re-read the relevant user record.","properties":{"userId":{"type":"string"},"reason":{"type":"string"},"peerId":{"type":"string"}}},
+    "chatBubblesChanged": {
+      "oneOf": [
+        {"type":"object","required":["area"],"additionalProperties":false,"properties":{"area":{"const":"library"}}},
+        {"type":"object","required":["area","userId"],"additionalProperties":false,"properties":{"area":{"const":"user"},"userId":{"$ref":"#/$defs/nonEmptyString"}}},
+        {"type":"object","required":["area","userId","publisherId","packId"],"additionalProperties":false,"properties":{"area":{"const":"colors"},"userId":{"$ref":"#/$defs/nonEmptyString"},"publisherId":{"$ref":"#/$defs/nonEmptyString"},"packId":{"$ref":"#/$defs/nonEmptyString"}}},
+        {"type":"object","required":["area","assistantId"],"additionalProperties":false,"properties":{"area":{"const":"personalAssistant"},"assistantId":{"$ref":"#/$defs/nonEmptyString"}}}
+      ]
+    },
     "profilesChanged": {"type":"object","additionalProperties":false,"required":["profileId","fields","updatedAt"],"properties":{"profileId":{"$ref":"#/$defs/nonEmptyString"},"fields":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["avatarStyle"]}},"updatedAt":{"type":"string","format":"date-time"}}},
     "crossHost": {"type":"object","additionalProperties":false,"required":["direction","peer","receipt"],"properties":{"direction":{"enum":["inbound","outbound"]},"peer":{"type":"object","additionalProperties":false,"required":["instanceId","label"],"properties":{"instanceId":{"type":"string","pattern":"^ci-[0-9a-fA-F]{32}$"},"label":{"type":"string"}}},"receipt":{"type":"object","additionalProperties":false,"required":["state","reason","confirmedAt"],"properties":{"state":{"enum":["queuedAtSource","deliveredToPeer","accepted","failed","outcomeUnknown"]},"reason":{"enum":[null,"sourceRoutingRefused","destinationRoutingRefused","peerRefusedUnspecified","peerUnreachable","peerCredentialRefused","peerIdentityChanged","peerVersionMismatch","peerRemoved","peerDisabled","peerRejectedRequest","destinationRejected","destinationFailed","cancelled","interrupted","outcomeUnknown"]},"confirmedAt":{"type":["string","null"],"format":"date-time"}}}}},
     "peerAsk": {"type":"object","additionalProperties":true,"properties":{"crossHost":{"$ref":"#/$defs/crossHost"},"remote":{"type":["object","null"],"additionalProperties":true,"properties":{"peerId":{"type":"string"},"label":{"type":"string"},"targetName":{"type":"string"},"syncState":{"type":"string"},"lastError":{"type":["string","null"],"maxLength":512,"description":"Sanitized single-line diagnostic, at most 512 UTF-8 bytes."},"interruptReason":{"type":["string","null"]},"remoteState":{"type":["object","null"],"properties":{"text":false,"lastError":{"type":["string","null"],"maxLength":512,"description":"Sanitized single-line diagnostic, at most 512 UTF-8 bytes."}},"description":"Portable peer snapshot metadata; answer text is omitted. Unknown state strings are retained."},"lateAnswer":{"type":["object","null"],"properties":{"text":false,"lastError":{"type":["string","null"],"maxLength":512,"description":"Sanitized single-line diagnostic, at most 512 UTF-8 bytes."},"artifactId":{"type":["string","null"]},"preview":{"type":["string","null"]}},"description":"Late answer metadata with local artifactId and bounded preview; no inline text and no new delivery."}}},"requester":{"type":"object","required":["kind"],"properties":{"kind":{"enum":["agent","owner","peer"]},"peer":{"type":"object","required":["peerId","label"],"properties":{"peerId":{"type":"string"},"label":{"type":"string"}}},"cutexSessionId":{"type":"string"},"name":{"type":["string","null"]},"peerId":{"type":"string"},"label":{"type":"string","description":"Single-line sanitized display label."},"claimedCaps":{"type":"object","additionalProperties":true,"properties":{"sandbox":{"type":["string","null"]},"networkAccess":{"type":"boolean"},"unrestrictedServices":{"type":"boolean"}},"description":"Capabilities claimed by the remote requester; display only, never approval authority."}}},"hold":{"type":["object","null"],"properties":{"reason":{"type":"string","description":"Includes peerUnreachable, peerIdentityChanged, peerVersionMismatch and peerUnknown. Unknown peer state is display-only and never drives local scheduling."},"raw":{"type":"string"}}},"hops":{"type":"integer","minimum":0},"lateAnswer":{"type":["object","null"],"properties":{"text":false,"lastError":{"type":["string","null"],"maxLength":512,"description":"Sanitized single-line diagnostic, at most 512 UTF-8 bytes."},"artifactId":{"type":["string","null"]},"preview":{"type":["string","null"]}},"description":"Late answer metadata with local artifactId and bounded preview; no inline text and no new delivery."},"resultUndeliverable":{"type":"boolean"},"interruptReason":{"type":["string","null"]}}},
@@ -2552,6 +2569,22 @@
         "detectedAt": { "$ref": "#/$defs/timestamp" }
       }
     },
+    "autoOnlineOnBootPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": { "enabled": { "type": "boolean" } }
+    },
+    "acpApprovalPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "authority": { "enum": ["cutex", "native"] },
+        "authorityChosen": { "const": true },
+        "nativeMode": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "skipPermissions": { "type": "boolean" }
+      }
+    },
     "sessionResult": {
       "type": "object",
       "additionalProperties": true,
@@ -2561,6 +2594,7 @@
         "revision": { "$ref": "#/$defs/positiveSafeInteger" },
         "profile": { "type": ["string", "null"] },
         "configuredProfile": { "type": ["string", "null"] },
+        "acpApproval": { "type": "object" },
         "effectiveNextLaunch": {
           "type": "object",
           "additionalProperties": false,
@@ -2657,6 +2691,7 @@
         },
         "launchProfile": { "$ref": "#/$defs/launchProfileReceipt" },
         "runtimeAgentId": { "type": ["string", "null"] },
+        "runtimeUpdatedAt": { "type": "string", "description": "On idle-only offline success, including an already-offline runtime, the opaque fence to pass as expectedRuntimeUpdatedAt to runtime/online." },
         "actionId": { "$ref": "#/$defs/nonEmptyString" },
         "attachCommand": { "$ref": "#/$defs/nonEmptyString" }
       }
@@ -2920,6 +2955,7 @@
         { "if": { "properties": { "method": { "const": "cutex/services/changed" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/servicesChanged" } } } },
         { "if": { "properties": { "method": { "const": "cutex/peers/changed" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/peersChanged" } } } },
         { "if": { "properties": { "method": { "const": "cutex/users/changed" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/usersChanged" } } } },
+        { "if": { "properties": { "method": { "const": "cutex/chatBubbles/changed" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/chatBubblesChanged" } } } },
         { "if": { "properties": { "method": { "const": "cutex/profiles/changed" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/profilesChanged" } } } },
         { "if": { "properties": { "method": { "const": "cutex/services/revealRequested" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/servicesRevealRequested" } } } },
         { "if": { "properties": { "method": { "const": "cutex/alarms/changed" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/alarmsChanged" } } } },
@@ -2951,6 +2987,8 @@
                 "cutex/session/retire",
                 "cutex/session/restore",
                 "cutex/session/defaults/update",
+                "cutex/session/acpApproval/update",
+                "cutex/session/autoOnlineOnBoot/update",
                 "cutex/session/memberSettings/revert",
                 "cutex/session/profile/set",
                 "cutex/session/profile/clear",
@@ -2982,7 +3020,7 @@
             "cutex/userInput/queue/flush",
             "cutex/userInput/queue/pause",
             "cutex/userInput/queue/resume",
-            "cutex/turn/stop", "cutex/ask/create", "cutex/ask/stop", "cutex/ask/close", "cutex/ask/retry", "cutex/ask/respond", "cutex/ask/resume", "cutex/ask/reopen", "cutex/agentBus/wake", "cutex/asks/pause", "cutex/asks/resume", "cutex/agent/pause", "cutex/agent/resume", "cutex/ownerNotify/ack", "cutex/ownerNotify/reply", "cutex/ownerNotify/dismiss", "cutex/ownerNotify/delete", "cutex/safetyCheck/grant", "cutex/safetyCheck/dismiss", "cutex/input/get", "cutex/input/list", "cutex/input/dismiss", "cutex/input/dispose", "cutex/input/lease/release", "cutex/userInput/queue/merge", "cutex/input/retry", "cutex/input/interruptSend", "cutex/input/hold"
+            "cutex/turn/stop", "cutex/ask/create", "cutex/ask/stop", "cutex/ask/close", "cutex/ask/retry", "cutex/ask/respond", "cutex/ask/resume", "cutex/ask/reopen", "cutex/agentBus/wake", "cutex/asks/pause", "cutex/asks/resume", "cutex/agent/pause", "cutex/agent/resume", "cutex/ownerNotify/ack", "cutex/ownerNotify/reply", "cutex/ownerNotify/dismiss", "cutex/ownerNotify/delete", "cutex/safetyCheck/grant", "cutex/safetyCheck/dismiss", "cutex/input/get", "cutex/input/list", "cutex/input/dismiss", "cutex/input/dispose", "cutex/input/lease/release", "cutex/userInput/queue/merge", "cutex/input/retry", "cutex/input/interruptSend", "cutex/input/hold", "cutex/input/skipWait"
           ]
         },
         "params": { "type": "object" }
@@ -2993,6 +3031,8 @@
         { "if": { "properties": { "method": { "const": "cutex/agent/resume" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/agentResumeParams" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/memberSettings/revert" } } }, "then": { "properties": { "params": { "type": "object", "required": ["eventId"], "additionalProperties": false, "properties": { "eventId": { "type": "string", "minLength": 1, "maxLength": 36 } } } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/defaults/update" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionDefaultsUpdate" } } } },
+        { "if": { "properties": { "method": { "const": "cutex/session/acpApproval/update" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/acpApprovalPatch" } } } },
+        { "if": { "properties": { "method": { "const": "cutex/session/autoOnlineOnBoot/update" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/autoOnlineOnBootPatch" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/profile/set" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionProfileSet" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/profile/clear" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/expectedRevision" } } } },
         { "if": { "properties": { "method": { "const": "cutex/session/metadata/update" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/sessionMetadataUpdate" } } } },
@@ -3032,6 +3072,7 @@
         { "if": { "properties": { "method": { "const": "cutex/userInput/queue/merge" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/queueMerge" } } } },
         { "if": { "properties": { "method": { "const": "cutex/input/retry" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/inputRetry" } } } },
         { "if": { "properties": { "method": { "const": "cutex/input/hold" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/inputHold" } } } },
+        { "if": { "properties": { "method": { "const": "cutex/input/skipWait" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/inputSkipWait" } } } },
         { "if": { "properties": { "method": { "const": "cutex/input/interruptSend" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/inputInterruptSend" } } } }
       ]
     },
@@ -3054,6 +3095,8 @@
             "cutex/session/retire",
             "cutex/session/restore",
             "cutex/session/defaults/update",
+            "cutex/session/acpApproval/update",
+            "cutex/session/autoOnlineOnBoot/update",
             "cutex/session/memberSettings/revert",
             "cutex/session/profile/set",
             "cutex/session/profile/clear",
@@ -3085,13 +3128,15 @@
                 "cutex/userInput/queue/flush",
                 "cutex/userInput/queue/pause",
                 "cutex/userInput/queue/resume",
-                "cutex/turn/stop", "cutex/ask/create", "cutex/ask/stop", "cutex/ask/close", "cutex/ask/retry", "cutex/ask/respond", "cutex/ask/resume", "cutex/ask/reopen", "cutex/agentBus/wake", "cutex/asks/pause", "cutex/asks/resume", "cutex/agent/pause", "cutex/agent/resume", "cutex/ownerNotify/ack", "cutex/ownerNotify/reply", "cutex/ownerNotify/dismiss", "cutex/ownerNotify/delete", "cutex/safetyCheck/grant", "cutex/safetyCheck/dismiss", "cutex/input/get", "cutex/input/list", "cutex/input/dismiss", "cutex/input/dispose", "cutex/input/lease/release", "cutex/userInput/queue/merge", "cutex/input/retry", "cutex/input/interruptSend", "cutex/input/hold"
+                "cutex/turn/stop", "cutex/ask/create", "cutex/ask/stop", "cutex/ask/close", "cutex/ask/retry", "cutex/ask/respond", "cutex/ask/resume", "cutex/ask/reopen", "cutex/agentBus/wake", "cutex/asks/pause", "cutex/asks/resume", "cutex/agent/pause", "cutex/agent/resume", "cutex/ownerNotify/ack", "cutex/ownerNotify/reply", "cutex/ownerNotify/dismiss", "cutex/ownerNotify/delete", "cutex/safetyCheck/grant", "cutex/safetyCheck/dismiss", "cutex/input/get", "cutex/input/list", "cutex/input/dismiss", "cutex/input/dispose", "cutex/input/lease/release", "cutex/userInput/queue/merge", "cutex/input/retry", "cutex/input/interruptSend", "cutex/input/hold", "cutex/input/skipWait"
               ]
             },
             "result": true
           },
           "allOf": [
             { "if": { "properties": { "method": { "const": "cutex/session/get" } } }, "then": { "properties": { "result": { "$ref": "#/$defs/sessionResult" } } } },
+            { "if": { "properties": { "method": { "const": "cutex/session/acpApproval/update" } } }, "then": { "properties": { "result": { "type": "object", "required": ["acpApproval"], "properties": { "acpApproval": { "type": "object" } } } } } },
+            { "if": { "properties": { "method": { "const": "cutex/session/autoOnlineOnBoot/update" } } }, "then": { "properties": { "result": { "type": "object", "required": ["autoOnlineOnBoot"], "properties": { "autoOnlineOnBoot": { "type": "boolean" } } } } } },
             { "if": { "properties": { "method": { "enum": ["cutex/session/profile/set", "cutex/session/profile/clear"] } } }, "then": { "properties": { "result": { "$ref": "#/$defs/sessionResult" } } } },
             { "if": { "properties": { "method": { "const": "cutex/session/metadata/update" } } }, "then": { "properties": { "result": { "$ref": "#/$defs/sessionMetadata" } } } },
             { "if": { "properties": { "method": { "const": "cutex/session/profile/switch" } } }, "then": { "properties": { "result": { "$ref": "#/$defs/sessionProfileSwitchResult" } } } },
@@ -3129,6 +3174,7 @@
             { "if": { "properties": { "method": { "const": "cutex/userInput/queue/merge" } } }, "then": { "properties": { "result": { "$ref": "#/$defs/queueMergeResult" } } } },
             { "if": { "properties": { "method": { "const": "cutex/input/retry" } } }, "then": { "properties": { "result": { "$ref": "#/$defs/inputRetryResult" } } } },
             { "if": { "properties": { "method": { "const": "cutex/input/hold" } } }, "then": { "properties": { "result": { "$ref": "#/$defs/inputHoldResult" } } } },
+            { "if": { "properties": { "method": { "const": "cutex/input/skipWait" } } }, "then": { "properties": { "result": { "$ref": "#/$defs/inputSkipWaitResult" } } } },
             { "if": { "properties": { "method": { "const": "cutex/input/interruptSend" } } }, "then": { "properties": { "result": { "$ref": "#/$defs/inputInterruptSendResult" } } } }
           ]
         }
@@ -3154,6 +3200,8 @@
     "inputListResult": {"type":"object","additionalProperties":false,"required":["ledgerEpoch","stateRevision","records","complete"],"properties":{"ledgerEpoch":{"$ref":"#/$defs/nonEmptyString"},"stateRevision":{"$ref":"#/$defs/safeInteger"},"records":{"type":"array","items":{"$ref":"#/$defs/inputRecord"}},"complete":{"type":"boolean"},"resyncRequired":{"type":"boolean"},"delivery":{"$ref":"#/$defs/sessionDelivery"}}},
     "inputHold": {"description":"057: hold or release one queued notice until explicitly released.","type":"object","additionalProperties":false,"required":["inputId","expectedRev","held"],"properties":{"inputId":{"$ref":"#/$defs/nonEmptyString"},"expectedRev":{"$ref":"#/$defs/positiveSafeInteger"},"held":{"type":"boolean"}}},
     "inputHoldResult": {"type":"object","additionalProperties":false,"required":["ledgerEpoch","stateRevision","record"],"properties":{"ledgerEpoch":{"$ref":"#/$defs/nonEmptyString"},"stateRevision":{"$ref":"#/$defs/safeInteger"},"record":{"$ref":"#/$defs/inputRecord"}}},
+    "inputSkipWait": {"type":"object","additionalProperties":false,"required":["inputId","expectedRev"],"properties":{"inputId":{"$ref":"#/$defs/nonEmptyString"},"expectedRev":{"$ref":"#/$defs/positiveSafeInteger"}}},
+    "inputSkipWaitResult": {"type":"object","additionalProperties":false,"required":["ledgerEpoch","stateRevision","outcome","record"],"properties":{"ledgerEpoch":{"$ref":"#/$defs/nonEmptyString"},"stateRevision":{"$ref":"#/$defs/safeInteger"},"outcome":{"enum":["nextStep","alreadyNextStep"]},"record":{"$ref":"#/$defs/inputRecord"}}},
     "inputRetry": {"description":"cutex/input/retry params (054 §2.14; registered with C5).","type":"object","additionalProperties":false,"required":["inputId","expectedRev"],"properties":{"inputId":{"$ref":"#/$defs/nonEmptyString"},"expectedRev":{"$ref":"#/$defs/positiveSafeInteger"}}},
     "inputDispose": {"type":"object","additionalProperties":false,"required":["inputId"],"properties":{"inputId":{"type":"string","minLength":1,"maxLength":4096}}},
     "inputDisposeResult": {"type":"object","additionalProperties":false,"required":["inputId","cutexSessionId","dispositionId","requestedAt","appliedAt","effect"],"properties":{"inputId":{"type":"string"},"cutexSessionId":{"type":"string"},"dispositionId":{"type":"string"},"requestedAt":{"type":"string"},"appliedAt":{"type":["string","null"]},"effect":{"type":"string"}}},

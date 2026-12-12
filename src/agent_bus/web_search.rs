@@ -25,6 +25,7 @@
 //!   added to the usage ledger under the profile (turn id = the calling turn when known).
 //! - Search results are untrusted web content; the result says so.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -358,11 +359,11 @@ pub fn search(target: &SearchTarget, query: &str, timeout: Duration) -> Result<S
     let agent = crate::profiles::model_discovery::provider_agent(timeout, &target.proxy)
         .map_err(|_| failure("profile_unavailable", "The profile's proxy setting is invalid (an http:// or https:// proxy URL is needed).".into(), None))?;
     let body = request_body(&target.wire_model, query);
-    let response = agent
+    let response = checked_operation!(Http, agent
         .post(target.responses_url.as_str())
         .header("Authorization", &format!("Bearer {}", target.key))
         .header("Accept", "application/json")
-        .send_json(&body);
+        .send_json(&body));
     let mut response = match response {
         Ok(response) => response,
         Err(ureq::Error::Timeout(_)) => {

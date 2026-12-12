@@ -5,6 +5,7 @@
   "anyOf": [
     {"$ref":"#/$defs/CreateAction"},
     {"$ref":"#/$defs/CreationPolicyPatch"},
+    {"$ref":"#/$defs/AssistantCreateWithProjectCreation"},
     {"$ref":"#/$defs/ApprovalCard"},
     {"$ref":"#/$defs/ApproveProject"},
     {"$ref":"#/$defs/ProjectCreationActionStatus"}
@@ -30,10 +31,10 @@
       "required":["actionId","expectedAssistantRevision","projectRef","expectedProjectRevision","expectedAuthorityEpoch","operation"],
       "properties":{"actionId":{"type":"string"},"expectedAssistantRevision":{"$ref":"#/$defs/Revision"},
         "projectRef":{"$ref":"#/$defs/ProjectRef"},"expectedProjectRevision":{"const":0},"expectedAuthorityEpoch":{"const":0},
-        "operation":{"type":"object","additionalProperties":false,"required":["kind","presentation"],"properties":{
+        "operation":{"type":"object","additionalProperties":false,"required":["kind","presentation","setup"],"properties":{
           "kind":{"const":"createProject"},"presentation":{"$ref":"#/$defs/Presentation"},
-          "setup":{"type":"object","additionalProperties":false,"required":["workspace","firstTask"],"properties":{
-            "workspace":{"$ref":"#/$defs/WorkspaceChoice"},"director":{"$ref":"#/$defs/DirectorOptions"},"firstTask":{"$ref":"#/$defs/FirstTask"}}}}}}},
+          "setup":{"type":"object","additionalProperties":false,"required":["workspace"],"properties":{
+            "workspace":{"$ref":"#/$defs/WorkspaceChoice"},"director":{"$ref":"#/$defs/DirectorOptions"},"noDirector":{"type":"boolean"},"firstTask":{"$ref":"#/$defs/FirstTask"}}}}}}},
     "CreationPolicyInput": {"type":"object","additionalProperties":false,"properties":{
       "autoConfirm":{"type":"boolean","default":false},"allowedWorkspaceRoots":{"type":"array","uniqueItems":true,"items":{"type":"string"}},
       "defaultProjectRoot":{"type":["string","null"]}}},
@@ -41,6 +42,9 @@
       "properties":{"actionId":{"type":"string"},"expectedRevision":{"$ref":"#/$defs/Revision"},
         "change":{"type":"object","additionalProperties":false,"required":["kind","policy"],"properties":{
           "kind":{"const":"projectCreation"},"policy":{"$ref":"#/$defs/CreationPolicyInput"}}}}},
+    "AssistantCreateWithProjectCreation": {"type":"object","required":["actionId","config"],"properties":{
+      "actionId":{"type":"string"},"config":{"type":"object"},
+      "projectCreation":{"anyOf":[{"$ref":"#/$defs/CreationPolicyInput"},{"type":"null"}]}}},
     "DirectoryAnchor": {"type":"object","required":["path","identity"],"properties":{
       "path":{"type":"string"},"identity":{"type":"string","description":"Opaque directory identity."}}},
     "CreationPolicyView": {"type":"object","required":["autoConfirm","allowedWorkspaceRoots"],"properties":{
@@ -54,8 +58,10 @@
         {"type":"object","required":["kind","parent","directoryName"],"properties":{"kind":{"const":"new"},
           "parent":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}},
         {"type":"object","required":["kind","hostHome","directoryName"],"properties":{"kind":{"const":"managedRootNew"},
-          "hostHome":{"$ref":"#/$defs/DirectoryAnchor"},"existingRoot":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}}]},
-      "director":{"type":"object","required":["name","profile","model","reasoning","cwd","runtime_backend"],"properties":{
+          "hostHome":{"$ref":"#/$defs/DirectoryAnchor"},"existingRoot":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}},
+        {"type":"object","required":["kind","root","directoryName"],"properties":{"kind":{"const":"hostRootNew"},
+          "root":{"type":"string"},"existingRoot":{"$ref":"#/$defs/DirectoryAnchor"},"directoryName":{"type":"string"}}}]},
+      "director":{"type":["object","null"],"required":["name","profile","model","reasoning","cwd","runtime_backend"],"properties":{
         "name":{"type":"string"},"profile":{"type":"string"},"model":{"type":"string"},"reasoning":{"type":"string"},
         "cwd":{"type":"string"},"runtime_backend":{"enum":["host","claude_subscription"]}}},
       "firstTask":{"anyOf":[{"$ref":"#/$defs/FirstTask"},{"type":"null"}]}}},
@@ -63,6 +69,7 @@
       "expectedProposalDigest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"projectName":{"type":["string","null"]},
       "workspace":{"anyOf":[{"$ref":"#/$defs/WorkspaceChoice"},{"type":"null"}]},
       "director":{"anyOf":[{"$ref":"#/$defs/DirectorOptions"},{"type":"null"}]},
+      "noDirector":{"type":"boolean","description":"Set true to remove the proposed Director and first task."},
       "firstTask":{"description":"Omit to keep the proposed task. Send null or an empty string to remove it.","anyOf":[{"$ref":"#/$defs/FirstTask"},{"const":""},{"type":"null"}]}}},
     "ApproveProject": {"type":"object","additionalProperties":false,"required":["projectCreation"],"properties":{
       "note":{"type":["string","null"]},"client":{"type":["object","null"]},"projectCreation":{"$ref":"#/$defs/OwnerSelection"}}},
@@ -81,7 +88,7 @@
       "assistantId":{"type":"string"},"approvalId":{"type":"string"},"decisionSource":{"const":"ownerSetting"},
       "projectRef":{"$ref":"#/$defs/ProjectRef"},"outcomeUnknown":{"type":"boolean"},
       "execution":{"type":"object","required":["state","code"],"properties":{"state":{"const":"blocked"},"code":{"type":"string"}}},
-      "result":{"type":"object","properties":{"directorSessionId":{"type":"string"},
+      "result":{"type":"object","properties":{"directorSessionId":{"type":["string","null"]},
         "directorRuntime":{"type":"object","required":["status"],"properties":{"status":{"enum":["ready","blocked"]},"code":{"type":"string"}}},
         "firstTaskDelivery":{"enum":["notRequested","pending","queued"]},"firstTaskRequestId":{"type":"string"}}}}}
   }

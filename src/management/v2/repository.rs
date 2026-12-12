@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -1975,7 +1976,7 @@ impl EventRepository {
     fn read_first_record_locked(&self) -> anyhow::Result<Option<EventEnvelope>> {
         // One directory listing instead of failed opens of every empty slot
         // below the oldest retained file (this runs for every page).
-        let present = match fs::read_dir(&self.root) {
+        let present = match checked_operation!(DirectoryScan, fs::read_dir(&self.root)) {
             Ok(entries) => entries
                 .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
                 .collect::<HashSet<_>>(),

@@ -62,7 +62,7 @@ pub(super) fn compact(row: &Value) -> Value {
     for key in ["name", "id", "profile", "model", "status", "queue"] {
         out.insert(key.into(), row.get(key).cloned().unwrap_or(Value::Null));
     }
-    for key in ["avatar", "avatarPicture"] {
+    for key in ["avatar", "avatarPicture", "scope", "scopeMissing"] {
         if let Some(avatar) = row.get(key).filter(|value| !value.is_null()) {
             out.insert(key.into(), avatar.clone());
         }
@@ -78,6 +78,11 @@ pub(super) fn compact(row: &Value) -> Value {
 }
 
 pub(super) fn remote_row(mut row: Value, full: bool) -> Value {
+    if let Some(object) = row.as_object_mut() {
+        object.remove("note");
+        object.remove("scope");
+        object.remove("scopeMissing");
+    }
     row["id"] = row["cutexSessionId"].clone();
     if full { row } else { compact(&row) }
 }

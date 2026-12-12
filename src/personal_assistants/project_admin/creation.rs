@@ -24,7 +24,7 @@ use crate::{
 pub(crate) struct CreationPlan {
     pub presentation: ProjectPresentationInput,
     pub workspace: WorkspacePlan,
-    pub director: ManagedAgentSpec,
+    pub director: Option<ManagedAgentSpec>,
     pub first_task: Option<String>,
 }
 
@@ -59,22 +59,24 @@ impl CreationPlan {
         let options = setup.as_ref().map_or(&empty, |setup| &setup.director);
         let policy = assistant.project_creation.clone().unwrap_or_default();
         let workspace = WorkspacePlan::resolve(&policy, choice)?;
-        let profile = options
-            .profile
-            .as_deref()
-            .unwrap_or(&assistant.config.profile);
-        let default_name = default_director_name(&presentation.display_name, project);
-        let formal_name = available_director_name(
-            project,
-            options.name.as_deref().unwrap_or(&default_name),
-        )?;
-        let director = planner(profile, options, &formal_name, &workspace.path())?;
-        director.validate()?;
+        let director = if setup.as_ref().is_some_and(|setup| setup.no_director == Some(true)) {
+            None
+        } else {
+            let profile = options.profile.as_deref().unwrap_or(&assistant.config.profile);
+            let default_name = default_director_name(&presentation.display_name, project);
+            let formal_name = available_director_name(
+                project,
+                options.name.as_deref().unwrap_or(&default_name),
+            )?;
+            let director = planner(profile, options, &formal_name, &workspace.path())?;
+            director.validate()?;
+            Some(director)
+        };
         Ok(Self {
             presentation: effective_presentation(presentation, project),
             workspace,
             director,
-            first_task: setup.as_ref().map(|setup| setup.first_task.clone()),
+            first_task: setup.as_ref().and_then(|setup| setup.first_task.clone()),
         })
     }
 }
@@ -104,10 +106,10 @@ fn default_director_name(display_name: &str, project: &str) -> String {
 }
 
 fn available_director_name(project: &str, base: &str) -> Result<String> {
-    use crate::session::store::{assert_formal_name_available_at, cutex_sessions_path, load_cutex_session_store_shared};
+    use crate::session::store::{assert_formal_name_available_at, cutex_sessions_path, select_session_rows_at};
 
     let path = cutex_sessions_path()?;
-    let sessions = load_cutex_session_store_shared()?;
+    let sessions = select_session_rows_at(&path, |record| record.formal_agent_name.is_some())?;
     let scope = NameScope::for_project(Some(project));
     select_director_name(base, |candidate| {
         // The Director is staged outside the roster before it is seated in the project.
@@ -115,7 +117,7 @@ fn available_director_name(project: &str, base: &str) -> Result<String> {
             &path,
             &NameScope::Unassigned,
             None,
-            sessions.sessions.values(),
+            sessions.iter().map(|(_, record)| record.as_ref()),
             candidate,
         )?;
         assert_formal_name_available_at(&path, &scope, candidate, None)
@@ -129,7 +131,7 @@ fn select_director_name(base: &str, mut check: impl FnMut(&str) -> Result<()>) -
         match check(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.downcast_ref::<NameError>().is_some_and(|error| {
-                matches!(error.code, "assistant_name_collision" | "agent_name_reserved")
+                matches!(error.code, "assistant_name_collision" | "agent_name_reserved" | "name_is_profile")
             }) => {}
             Err(error) => return Err(error),
         }
@@ -159,9 +161,10 @@ mod director_name_tests {
         let name = select_director_name("Research", |candidate| match candidate {
             "Research" => Err(NameError::new("assistant_name_collision", "active agent").into()),
             "Research 2" => Err(NameError::new("agent_name_reserved", "old agent name").into()),
+            "Research 3" => Err(NameError::new("name_is_profile", "profile name").into()),
             _ => Ok(()),
         }).unwrap();
-        assert_eq!(name, "Research 3");
+        assert_eq!(name, "Research 4");
 
         let long = "名".repeat(MAX_FORMAL_NAME_CHARS);
         let name = select_director_name(&long, |candidate| {
@@ -220,16 +223,13 @@ impl WorkspacePlan {
                     })
                 }
                 None => {
-                    let home = crate::config::paths::config_dir()?;
-                    let path = home
-                        .to_str()
-                        .ok_or_else(|| fault("invalid_workspace_root"))?;
-                    let canonical = crate::agent_management::canonical_workspace_root(path)?;
-                    let host_home = workspace::DirectoryAnchor::capture(canonical)?;
-                    let existing_root = workspace::existing_managed_project_root(&host_home)?;
-                    Ok(Self::ManagedRootNew {
-                        host_home,
-                        existing_root,
+                    // The root is the owner-selected host setting. Create only
+                    // that parent here so approval bodies keep r320's anchored
+                    // "new" format. The project's directory still needs approval.
+                    let root = crate::config::project_workspace_root::creation_root()?;
+                    crate::config::project_workspace_root::materialize(&root)?;
+                    Ok(Self::New {
+                        parent: workspace::DirectoryAnchor::capture(root)?,
                         directory_name: directory_name.clone(),
                     })
                 }
@@ -255,6 +255,17 @@ impl WorkspacePlan {
     }
 
     pub(crate) fn revalidate_choice(&self, policy: &ProjectCreationPolicy) -> Result<()> {
+        if let (Self::New { parent, .. }, None) = (self, &policy.default_project_root) {
+            let current = crate::config::project_workspace_root::creation_root()
+                .map_err(|_| fault("project_workspace_changed"))?;
+            require(parent.path() == current, "project_workspace_changed")?;
+            parent.reopen()?;
+            return Ok(());
+        }
+        // The previous implicit Cutex-home root needs a fresh proposal.
+        if matches!(self, Self::ManagedRootNew { .. }) {
+            return Err(fault("project_workspace_changed"));
+        }
         let choice = match self {
             Self::Existing { directory } => ProjectWorkspace::Existing {
                 path: directory.path().into(),
@@ -266,20 +277,7 @@ impl WorkspacePlan {
             }
         };
         let actual = Self::resolve(policy, &choice)?;
-        let same = match (self, &actual) {
-            (
-                Self::ManagedRootNew {
-                    host_home: expected,
-                    existing_root: None,
-                    ..
-                },
-                Self::ManagedRootNew {
-                    host_home: actual, ..
-                },
-            ) => expected == actual,
-            _ => self == &actual,
-        };
-        require(same, "project_workspace_changed")
+        require(self == &actual, "project_workspace_changed")
     }
 
     pub(crate) fn stage(&self, policy: &ProjectCreationPolicy) -> Result<PreparedWorkspace> {
@@ -294,19 +292,8 @@ impl WorkspacePlan {
             } => Ok(PreparedWorkspace::Staged {
                 receipt: workspace::StagedWorkspace::prepare(parent, directory_name)?,
             }),
-            Self::ManagedRootNew {
-                host_home,
-                existing_root,
-                directory_name,
-            } => {
-                let parent = match existing_root {
-                    Some(parent) => parent.clone(),
-                    None => workspace::managed_project_root(host_home)?,
-                };
-                Ok(PreparedWorkspace::Staged {
-                    receipt: workspace::StagedWorkspace::prepare(&parent, directory_name)?,
-                })
-            }
+            // A pending proposal at the old implicit root must be reviewed again.
+            Self::ManagedRootNew { .. } => Err(fault("project_workspace_changed")),
         }
     }
 }
@@ -350,7 +337,7 @@ pub(crate) struct OwnerDecision {
 /// Auto-confirm follows the existing grant envelope and Profile approval
 /// policy. If the effective launch cannot be authorized by this setting,
 /// the same project-creation card is still available to the owner.
-pub(crate) fn can_auto_confirm(assistant: &Assistant, spec: &ManagedAgentSpec) -> Result<bool> {
+pub(crate) fn can_auto_confirm(assistant: &Assistant, spec: Option<&ManagedAgentSpec>) -> Result<bool> {
     use crate::agent_management::envelope::{
         clamp_or_refuse, effective_tool_permissions, requested_from_spec, PermissionEnvelope,
     };
@@ -368,6 +355,7 @@ pub(crate) fn can_auto_confirm(assistant: &Assistant, spec: &ManagedAgentSpec) -
     let Some(caller) = crate::session::store::shared_session_row(session)? else {
         return Ok(false);
     };
+    let Some(spec) = spec else { return Ok(true); };
     let Ok(envelope) = PermissionEnvelope::from_record(&caller) else {
         return Ok(false);
     };
@@ -399,6 +387,8 @@ pub(crate) struct OwnerSelection {
     pub project_name: Option<String>,
     pub workspace: Option<ProjectWorkspace>,
     pub director: Option<ProjectDirectorOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_director: Option<bool>,
     #[serde(default, deserialize_with = "first_task_edit")]
     pub first_task: Option<String>,
 }
@@ -427,6 +417,9 @@ impl OwnerSelection {
         }
         if let Some(task) = self.first_task.as_ref().filter(|task| !task.is_empty()) {
             super::bounded(task, crate::personal_assistants::inbox::MAX_OUTCOME_BYTES)?;
+        }
+        if self.no_director == Some(true) {
+            require(self.director.is_none() && self.first_task.as_deref().is_none_or(str::is_empty), "invalid_arguments")?;
         }
         Ok(())
     }
@@ -505,18 +498,35 @@ impl Proposal {
         )?;
         if decision.decided_by.by == "owner-setting" {
             require(
-                can_auto_confirm(&row, &plan.director)?,
+                can_auto_confirm(&row, plan.director.as_ref())?,
                 "project_creation_approval_changed",
             )?;
         }
         Ok(row)
     }
 
+    pub(crate) fn prepare_workspace_publication(&self, store: &Store) -> Result<WorkspacePublication> {
+        let db = store.connection()?;
+        let durable = by_approval(&db, &self.approval_id)?
+            .ok_or_else(|| fault("project_creation_approval_changed"))?;
+        let assistant = Store::by_session(&db, self.session_id.as_str())?;
+        let policy = assistant.project_creation.unwrap_or_default();
+        let plan = self.decision.as_ref().and_then(|value| value.approved_plan.as_ref())
+            .ok_or_else(|| fault("project_creation_approval_pending"))?;
+        let anchor = durable.workspace_progress.as_ref().and_then(|progress| progress.published.as_ref())
+            .ok_or_else(|| fault("project_workspace_changed"))?;
+        require(Path::new(anchor.path()) == plan.workspace.path(), "project_workspace_changed")?;
+        plan.workspace.revalidate_choice(&policy)?;
+        let handle = anchor.reopen()?;
+        Ok(WorkspacePublication { policy, anchor: anchor.clone(), handle })
+    }
+
     pub(crate) fn with_current_approval<T>(
         &self,
         store: &Store,
         directory: &crate::agent_management::AgentManagementSnapshot,
-        director_id: &CutexSessionId,
+        director_id: Option<&CutexSessionId>,
+        workspace: &WorkspacePublication,
         apply: impl FnOnce(&Assistant, &CreationPlan, &workspace::DirectoryAnchor) -> Result<T>,
     ) -> Result<T> {
         let plan = self
@@ -525,6 +535,9 @@ impl Proposal {
             .and_then(|value| value.approved_plan.as_ref())
             .ok_or_else(|| fault("project_creation_approval_pending"))?;
         let mut db = store.connection()?;
+        // The recovery worker retries this intent. Never wait for a PA
+        // transaction while holding host lifecycle authority.
+        db.busy_timeout(std::time::Duration::ZERO)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let durable = by_approval(&tx, &self.approval_id)?
             .ok_or_else(|| fault("project_creation_approval_changed"))?;
@@ -533,11 +546,11 @@ impl Proposal {
             "project_creation_approval_changed",
         )?;
         require(
-            durable
+            plan.director.is_some() == director_id.is_some() && durable
                 .director_progress
                 .as_ref()
                 .and_then(|progress| progress.cutex_session_id.as_ref())
-                == Some(director_id),
+                == director_id,
             "project_creation_director_changed",
         )?;
         let assistant = Store::by_session(&tx, self.session_id.as_str())?;
@@ -553,18 +566,17 @@ impl Proposal {
         let project =
             crate::agent_management::ProjectId::new(&self.request.project_ref.project_id)?;
         super::authorize_project(directory, &project, &self.request)?;
-        let policy = assistant.project_creation.clone().unwrap_or_default();
-        plan.workspace.revalidate_choice(&policy)?;
         let published = durable
             .workspace_progress
             .as_ref()
             .and_then(|progress| progress.published.as_ref())
             .ok_or_else(|| fault("project_workspace_changed"))?;
         require(
-            Path::new(published.path()) == plan.workspace.path(),
+            published == &workspace.anchor
+                && assistant.project_creation.clone().unwrap_or_default() == workspace.policy,
             "project_workspace_changed",
         )?;
-        let _workspace = published.reopen()?;
+        published.check_current_identity(&workspace.handle)?;
         apply(&assistant, plan, published)
     }
 
@@ -687,11 +699,18 @@ impl Proposal {
         }
         plan.presentation.validate()?;
         plan.workspace = resolve_workspace(choice.workspace.as_ref(), &plan.workspace)?;
-        plan.director =
-            resolve_director(choice.director.as_ref(), &plan.director, &plan.workspace)?;
-        plan.director.validate()?;
         if let Some(task) = &choice.first_task {
             plan.first_task = (!task.is_empty()).then(|| task.clone());
+        }
+        if choice.no_director == Some(true) {
+            plan.director = None;
+            plan.first_task = None;
+        } else if let Some(original) = &plan.director {
+            let director = resolve_director(choice.director.as_ref(), original, &plan.workspace)?;
+            director.validate()?;
+            plan.director = Some(director);
+        } else {
+            require(choice.director.is_none() && plan.first_task.is_none(), "invalid_arguments")?;
         }
         Ok(plan)
     }
@@ -758,6 +777,12 @@ impl Proposal {
             decided_at,
         })
     }
+}
+
+pub(crate) struct WorkspacePublication {
+    policy: ProjectCreationPolicy,
+    anchor: workspace::DirectoryAnchor,
+    handle: std::fs::File,
 }
 
 pub(super) fn approved_director(
@@ -1003,11 +1028,18 @@ pub(crate) fn materialize_workspace(
         .is_some_and(|decision| decision.decided_by.by == "owner-setting")
     {
         require(
-            can_auto_confirm(&assistant, &plan.director)?,
+            can_auto_confirm(&assistant, plan.director.as_ref())?,
             "project_creation_approval_changed",
         )?;
     }
     let policy = assistant.project_creation.unwrap_or_default();
+    if matches!(&plan.workspace, WorkspacePlan::ManagedRootNew { .. }) {
+        if let Some(published) = proposal.workspace_progress.as_ref().and_then(|progress| progress.published.as_ref()) {
+            require(Path::new(published.path()) == plan.workspace.path(), "project_workspace_changed")?;
+            published.reopen()?;
+            return Ok(published.clone());
+        }
+    }
     plan.workspace.revalidate_choice(&policy)?;
 
     let mut progress = match proposal.workspace_progress.clone() {
@@ -1029,7 +1061,7 @@ pub(crate) fn materialize_workspace(
     let current = proposal.current_assistant(store, None)?;
     if proposal.decision.as_ref().is_some_and(|decision| decision.decided_by.by == "owner-setting") {
         require(
-            can_auto_confirm(&current, &plan.director)?,
+            can_auto_confirm(&current, plan.director.as_ref())?,
             "project_creation_approval_changed",
         )?;
     }
@@ -1068,7 +1100,7 @@ pub(crate) fn prepare_offline_director(
     store: &Store,
     approval_id: &str,
     preparer: super::ProjectDirectorPreparer,
-) -> Result<CutexSessionId> {
+) -> Result<Option<CutexSessionId>> {
     let initial = find_for_approval(store, approval_id)?;
     let _lock = store.provisioning_lock(&initial.assistant_id)?;
     let proposal = find_for_approval(store, approval_id)?;
@@ -1083,10 +1115,11 @@ pub(crate) fn prepare_offline_director(
         .ok_or_else(|| fault("project_creation_approval_pending"))?;
     if decision.decided_by.by == "owner-setting" {
         require(
-            can_auto_confirm(&assistant, &plan.director)?,
+            can_auto_confirm(&assistant, plan.director.as_ref())?,
             "project_creation_approval_changed",
         )?;
     }
+    let Some(spec) = &plan.director else { return Ok(None); };
     let workspace = proposal
         .workspace_progress
         .as_ref()
@@ -1111,13 +1144,13 @@ pub(crate) fn prepare_offline_director(
         }
     };
     if let Some(session) = &progress.cutex_session_id {
-        return Ok(session.clone());
+        return Ok(Some(session.clone()));
     }
     let prior = progress.clone();
     let action = proposal.director_creation_action()?;
     let session = preparer(
         super::ProjectDirectorPreparation {
-            spec: &plan.director,
+            spec,
             creation_action: &action,
             requester: proposal.session_id(),
             owner_approved_workspace: decision.decided_by.by == "owner",
@@ -1144,7 +1177,7 @@ pub(crate) fn prepare_offline_director(
     let mut finished = progress.clone();
     finished.cutex_session_id = Some(session.clone());
     set_director_progress(store, approval_id, Some(&progress), &finished)?;
-    Ok(session)
+    Ok(Some(session))
 }
 
 fn set_director_progress(
@@ -1226,7 +1259,7 @@ pub(crate) fn advance_approved_creation(
         }
         materialize_workspace(store, &approval_id)?;
         let director = prepare_offline_director(store, &approval_id, preparer)?;
-        provider.publish_approved_project(store, &proposal, &director)?;
+        provider.publish_approved_project(store, &proposal, director.as_ref())?;
         Ok(())
     };
     let result = process();

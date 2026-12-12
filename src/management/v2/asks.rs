@@ -118,7 +118,7 @@ fn store_unavailable(error: anyhow::Error) -> RouteError {
     RouteError {
         status: 503,
         code: "asks_unavailable",
-        message: "the ask store could not be read".into(),
+        message: "the delegation store could not be read".into(),
         details: json!({ "diagnostic": format!("{error:#}") }),
     }
 }
@@ -278,7 +278,7 @@ fn route_json_with_receipt_loader(
             let ask = state
                 .asks
                 .get(ask_id)
-                .ok_or_else(|| not_found("ask_not_found", "no ask has this id", json!({"askId": ask_id})))?;
+                .ok_or_else(|| not_found("ask_not_found", "no delegation matches this ID", json!({"askId": ask_id})))?;
             let positions = admission_positions(store, &state, &[ask]).map_err(unavailable)?;
             let receipts = read_receipts(&[ask]);
             let view = crate::asks::view::owner_view_with_receipts(
@@ -291,7 +291,7 @@ fn route_json_with_receipt_loader(
             let ask = state
                 .asks
                 .get(ask_id)
-                .ok_or_else(|| not_found("ask_not_found", "no ask has this id", json!({"askId": ask_id})))?;
+                .ok_or_else(|| not_found("ask_not_found", "no delegation matches this ID", json!({"askId": ask_id})))?;
             let cursor = match query("cursor") {
                 None => 0,
                 Some(value) => value.parse::<usize>().map_err(|_| bad_request("cursor must be a byte offset"))?,
@@ -496,7 +496,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
         Ok(store) => store,
         Err(error) => {
             return super::server::write_v2_error(stream, 503, "Service Unavailable", "asks_unavailable",
-                "the ask store is unavailable", true, json!({"diagnostic": format!("{error:#}")}))
+                "the delegation store is unavailable", true, json!({"diagnostic": format!("{error:#}")}))
         }
     };
     match route_json(&store, &request.path, &route) {
@@ -585,9 +585,10 @@ pub fn publish_pending_notices(store: &AskStore) {
 // resume / reopen on an ask it sees whose requester or target is `{id}`
 // (P2 access, `access::ask_command_target`); create and pause / resume
 // stay the owner's:
-// - `cutex/ask/create {text, actionId, followUp?, review?, ifBusy?,
+// - `cutex/ask/create {text, actionId, followUp?, projectId?, review?, ifBusy?,
 //   attachments?}`: an owner ask to session `{id}` (never gated) →
-//   `{ask, created}`.
+//   `{ask, created}`. Send `projectId` only if the host advertises `project-agendas-v1`.
+//   Omit the entire field on r329 and r330. Both reject it even when its value is `null`.
 // - `cutex/ask/stop {askId}`: dequeue, or interrupt the running attempt
 //   with the gate-preserving interrupt → `{ask, stopping}`.
 // - `cutex/ask/close {askId, outcome: accepted|abandoned}` → `{ask}`.
@@ -672,6 +673,9 @@ pub fn execute_command(
     };
     match method {
         CREATE_METHOD => {
+            let owner_project: Option<crate::agent_management::ProjectId> =
+                serde_json::from_value(params["projectId"].clone())
+                    .map_err(|_| AskError::new("invalid_project_id", "Invalid owner project ID"))?;
             let directory = world.directory()?;
             let target = directory.resolve(None, cutex_session_id)?.clone();
             crate::personal_assistants::boundaries::delegation_handler(&target.cutex_session_id)?;
@@ -705,6 +709,7 @@ pub fn execute_command(
             }
             let body = crate::asks::tools::ask_body(store, text, attachments, &[target.cutex_session_id.clone()], now)?;
             let new = crate::asks::store::NewAsk {
+                owner_project,
                 ask_id: None,
                 action_id: action_id.to_string(),
                 requester: Requester::Owner,
@@ -1295,6 +1300,8 @@ mod tests {
         use super::super::contract_validation::{validate_cutex_request, validate_cutex_response};
         let request = |method: &str, params: Value| json!({"requestId": "r-1", "method": method, "params": params});
         validate_cutex_request(&request(CREATE_METHOD, json!({"text": "hi", "actionId": "a-1", "review": true}))).unwrap();
+        validate_cutex_request(&request(CREATE_METHOD, json!({"text":"hi","actionId":"selected","projectId":"alpha"}))).unwrap();
+        assert!(validate_cutex_request(&request(CREATE_METHOD, json!({"text":"hi","actionId":"bad","projectId":"invalid project"}))).is_err());
         validate_cutex_request(&request(STOP_METHOD, json!({"askId": "ask-1"}))).unwrap();
         validate_cutex_request(&request(RETRY_METHOD, json!({"askId": "ask-1"}))).unwrap();
         validate_cutex_request(&request(CLOSE_METHOD, json!({"askId": "ask-1", "outcome": "accepted"}))).unwrap();

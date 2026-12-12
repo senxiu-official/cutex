@@ -15,6 +15,7 @@ use anyhow::anyhow;
 use anyhow::Context;
 use chrono::Utc;
 use serde_json::Value;
+use crate::app_server::external_input::ImageCapability;
 
 use crate::agent_bus::audit::append_agent_bus_audit_record;
 use crate::agent_bus::groups::agent_from_register_request;
@@ -125,7 +126,7 @@ pub fn notify_agent_bus_message_available() {
 
 #[derive(Clone, Copy)]
 pub struct AgentBusRequestHandlers {
-    pub pa_read_accepts_images: fn(&str,&str,u64)->bool,
+    pub pa_read_image_capability: fn(&str, &str, u64) -> ImageCapability,
     pub personal_assistant_project_activity: crate::personal_assistants::project_activity::Loader,
     pub personal_assistant_runtime_status: fn(&str) -> anyhow::Result<Option<crate::app_server::manager::AppServerManagedRuntimeStatus>>,
     pub personal_assistant_director_runtime: fn(
@@ -217,8 +218,22 @@ pub fn handle_agent_bus_request(
     token: Option<&str>,
     job_service_token: Option<&str>,
     handlers: AgentBusRequestHandlers,
+    service_identity: Option<super::service_identity::ServiceIdentity>,
 ) -> anyhow::Result<()> {
     let request = read_simple_http_request(stream)?;
+    if let Some((path, query)) = request.path.split_once('?') {
+        if request.method == "GET" && matches!(path, super::service_identity::PROOF_PATH | super::service_identity::DAEMON_PROOF_PATH) {
+            if let (Some(identity), Some(token)) = (service_identity, token.filter(|value| !value.is_empty())) {
+                let local = stream.local_addr()?;
+                if local.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback() {
+                    if let Some(proof) = identity.answer(token, query, local.port(), path) {
+                        return write_http_response(stream, 200, "OK", "text/plain", proof.as_bytes());
+                    }
+                }
+            }
+            return write_http_response(stream, 400, "Bad Request", "text/plain", b"Agent Bus identity proof unavailable");
+        }
+    }
     // Removed routes answer before authentication and before any state access.
     if let Some(message) = removed_route(&request.path) {
         return write_json_response(
@@ -313,21 +328,27 @@ pub fn handle_agent_bus_request(
                 let mut blocks=Vec::new();
                 if value["ownerImages"].as_array().is_some_and(|items|!items.is_empty()) {
                     let call:Value=serde_json::from_slice(&request.body)?;
-                    if call["tool"]=="director_request_image_read" {
+                    if matches!(call["tool"].as_str(), Some("director_request_image_read" | "pa_communication_read")) {
                         let session=invocation.caller_cutex_session.as_str();
-                        if (handlers.pa_read_accepts_images)(session,thread,generation) {
+                        let capability = (handlers.pa_read_image_capability)(session, thread, generation);
+                        if let Some(code) = capability.reason_code() {
+                            value["imageReasonCode"] = serde_json::json!(code);
+                            value["imageStatus"] = serde_json::json!(match capability {
+                                ImageCapability::ModelUnsupported => "此模型无法看图",
+                                ImageCapability::RuntimeUnsupported => "此运行时无法传输图片",
+                                ImageCapability::Unknown => "暂时无法确认图片能力",
+                                ImageCapability::Supported => unreachable!(),
+                            });
+                        } else if call["tool"] == "director_request_image_read" {
                             let mut read=crate::personal_assistants::crosshost_requests::director_images::read_for_director(
                                 &crate::personal_assistants::Store::open_default()?,session,
                                 call["arguments"]["requestId"].as_str().unwrap_or_default(),
                                 call["arguments"]["imageIndex"].as_u64().unwrap_or(u64::MAX) as usize,true)?;
                             blocks=read["paImageBlocks"].as_array_mut().map(std::mem::take).unwrap_or_default();
-                        } else { value["imageStatus"]=serde_json::json!("此模型无法看图"); }
-                    } else if call["tool"]=="pa_communication_read" {
-                        let session=invocation.caller_cutex_session.as_str();
-                        if (handlers.pa_read_accepts_images)(session,thread,generation) {
+                        } else {
                             blocks=crate::personal_assistants::communications::read_image_blocks(session,
                                 call["arguments"]["communicationId"].as_str().unwrap_or_default())?;
-                        } else { value["imageStatus"]=serde_json::json!("此模型无法看图"); }
+                        }
                     }
                 }
                 let mut output=serde_json::json!({"ok":true,"result":value});
@@ -491,6 +512,20 @@ pub fn handle_agent_bus_request(
                             let world = crate::asks::scheduler::HostWorld::load();
                             timing.stage(ControlStage::Dispatch);
                             let send = |tell: &crate::asks::tools::TellSend<'_>| -> anyhow::Result<serde_json::Value> {
+                                let relayed_at = if let Some(source) = tell.owner_source {
+                                    let generation = request.headers.get(super::mcp::GENERATION_HEADER)
+                                        .and_then(|value| value.parse().ok()).unwrap_or(0);
+                                    let thread = request.headers.get(super::mcp::THREAD_HEADER)
+                                        .map(String::as_str).unwrap_or("");
+                                    if let Err(refused) = verify_tell_owner_source(
+                                        &invocation, generation, thread, source, handlers.personal_assistant_runtime_status,
+                                    ) {
+                                        return Ok(refused);
+                                    }
+                                    Some(chrono::Utc::now())
+                                } else {
+                                    None
+                                };
                                 let payload = crate::agent_bus::model::AgentBusSendRequest {
                                     to: tell.to.to_string(),
                                     all_groups: true,
@@ -525,12 +560,20 @@ pub fn handle_agent_bus_request(
                                         Some(refused) => Ok(refused),
                                         None => Err(error),
                                     },
-                                    sent => sent,
+                                    sent => {
+                                        if sent.as_ref().is_ok_and(|result| result["ok"] != false) {
+                                            if let Some(at) = relayed_at {
+                                                crate::asks::wake::note_owner_activity_at(tell.to, at);
+                                            }
+                                        }
+                                        sent
+                                    }
                                 }
                             };
                             let wake_chain = |from: &str, to: &str, turn: &str| {
+                                let owner_activity = store.latest_pair_owner_activity(from, to).ok()?;
                                 crate::management::v2::agent_bus_state::agent_bus_message_repository()
-                                    .and_then(|repository| repository.wake_into_turn(from, to, turn))
+                                    .and_then(|repository| repository.wake_into_turn(from, to, turn, owner_activity))
                                     .ok()
                                     .flatten()
                             };
@@ -560,9 +603,18 @@ pub fn handle_agent_bus_request(
                                 crate::asks::tools::handle_native_child_read(&ctx,&request.body)
                             } else if request.path == crate::asks::short_ids::PATH {
                                 timing.stage(ControlStage::ContextRead);
-                                crate::asks::short_ids::handle(&ctx, &request.body)
+                                let mut result = crate::asks::short_ids::handle(&ctx, &request.body);
+                                if result["ok"] != true {
+                                    if let Some((alias, replacement)) = crate::asks::tools::deprecated_alias(&request.body) {
+                                        super::deprecated_tools::annotate(&mut result, &caller, alias, replacement);
+                                    }
+                                }
+                                result
                             } else {
-                                let result = crate::asks::tools::handle(&ctx, &request.body);
+                                let mut result = crate::asks::tools::handle(&ctx, &request.body);
+                                if let Some((alias, replacement)) = crate::asks::tools::deprecated_alias(&request.body) {
+                                    super::deprecated_tools::annotate(&mut result, &caller, alias, replacement);
+                                }
                                 attach_pa_director_start(state, handlers, &request, &invocation, result)
                             }
                         }
@@ -1235,6 +1287,7 @@ pub fn handle_agent_bus_request(
                         .as_ref()
                         .and_then(|sparse| crate::agent_management::delegated_task(sparse, &payload))
                         .map(str::to_string);
+                    let title = sparse.as_ref().and_then(|s| s.operation.delegation_title());
                     let caller = invocation.caller_cutex_session.clone();
                     let action_id = payload.action_id.clone();
                     let facade = crate::asks::tools::facade_level(
@@ -1244,7 +1297,7 @@ pub fn handle_agent_bus_request(
                     let pending = match &delegated {
                         Some(task) => Some(crate::agent_management::AgentManagementStore::open_default().and_then(|store| {
                             crate::asks::create_task::remember_pending(&store, action_id.as_str(), crate::asks::create_task::PendingTask {
-                                caller: caller.as_str().to_owned(), task: task.clone(), facade,
+                                caller: caller.as_str().to_owned(), task: task.clone(), title: title.map(str::to_owned), facade,
                                 recorded_at: chrono::Utc::now().to_rfc3339() })?;
                             Ok(store)
                         })?),
@@ -1252,7 +1305,7 @@ pub fn handle_agent_bus_request(
                     };
                     let mut response = (handlers.agent_management)(state, invocation, payload)?;
                     if let Some(task) = delegated {
-                        crate::asks::create_task::attach(&mut response, caller.as_str(), &task, action_id.as_str(), facade);
+                        crate::asks::create_task::attach(&mut response, caller.as_str(), &task, title, action_id.as_str(), facade);
                     }
                     if let Some(store) = pending {
                         if let Err(error) = crate::asks::create_task::settle_pending(&store, action_id.as_str(), &response) {
@@ -1275,6 +1328,7 @@ pub fn handle_agent_bus_request(
                         }
                     }
                     attach_launch_approval_note(&mut response, approval_note);
+                    crate::agent_management::member_scope::attach_creation_hint(&mut response);
                     return write_control_response(stream, &mut timing, &response);
                 }
                 Err(_) => {
@@ -1434,6 +1488,27 @@ fn sender_session_of(state: &Arc<Mutex<AgentBusState>>, agent: &str) -> Option<S
         let record = sessions.sessions.values().find(|record| record.current_runtime_agent_id.as_deref() == Some(agent))?;
         Some(record.cutex_session_id.clone())
     })
+}
+
+pub(crate) fn verify_tell_owner_source(
+    invocation: &AgentManagementInvocation,
+    generation: u64,
+    thread: &str,
+    source: &crate::personal_assistants::owner_instruction::SourceRef,
+    load_status: impl FnOnce(&str) -> anyhow::Result<Option<crate::app_server::manager::AppServerManagedRuntimeStatus>>,
+) -> Result<(), serde_json::Value> {
+    use crate::personal_assistants::{owner_instruction, project_admin::VerifiedCaller};
+    let verify = || -> anyhow::Result<()> {
+        let caller = VerifiedCaller::verify(invocation.clone(), generation, thread)?;
+        let current = load_status(caller.session_id().as_str())?
+            .filter(|status| status.connected && status.runtime_generation == generation && status.thread_id == thread)
+            .and_then(|status| status.active_turn_id);
+        anyhow::ensure!(current.is_some() && current == source.turn_id, "owner source is outside the current turn");
+        let verified = owner_instruction::verify(&caller, source)?;
+        anyhow::ensure!(verified.runtime_generation() == Some(generation), "owner source is from another runtime generation");
+        Ok(())
+    };
+    verify().map_err(|_| crate::asks::tools::refuse_tell_owner_source())
 }
 
 /// 054 owner decision 2: a tell / send to a durable session without a runtime
@@ -1858,7 +1933,7 @@ fn agent_launch_policy_refusal(
             format!(
                 "{} Offending fields: {}",
                 refusal.detail(),
-                serde_json::to_string(&refusal.violations).unwrap_or_default()
+                serde_json::to_string(&refusal.fields()).unwrap_or_default()
             ),
         );
     }
@@ -3376,7 +3451,7 @@ mod tests {
     fn route_test_handlers() -> AgentBusRequestHandlers {
         AgentBusRequestHandlers {
             personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
-            pa_read_accepts_images: |_,_,_| false,
+            pa_read_image_capability: |_,_,_| ImageCapability::RuntimeUnsupported,
             personal_assistant_runtime_status: |_| Ok(None),
             personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
             plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
@@ -3826,6 +3901,7 @@ mod tests {
             Some("route-token"),
             Some("job-service-route-token"),
             handlers,
+            None,
         ) {
             write_http_response(
                 &mut server,

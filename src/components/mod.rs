@@ -217,6 +217,24 @@ pub fn version_dir(layout: &Layout, name: &str, version: &str) -> PathBuf {
     components_dir(layout).join(name).join(version)
 }
 
+pub(crate) fn adapter_round(version: &str, prefix: &str) -> Option<u32> {
+    let label = version.split_once("-source-").map_or(version, |(label, _)| label);
+    let round = label.strip_prefix(prefix)?;
+    if let Some((number, rc)) = round.split_once("-rc") {
+        rc.parse::<u32>().ok()?;
+        return number.parse().ok();
+    }
+    round.parse().ok()
+}
+
+#[test]
+fn adapter_round_supports_numbered_release_candidates() {
+    assert_eq!(adapter_round("dsh-r8-rc1", "dsh-r"), Some(8));
+    assert_eq!(adapter_round("dsh-r8-rc1-source-0123456789ab", "dsh-r"), Some(8));
+    assert_eq!(adapter_round("dsh-r8-rc", "dsh-r"), None);
+    assert_eq!(adapter_round("dsh-r8-preview", "dsh-r"), None);
+}
+
 fn state_path(layout: &Layout) -> PathBuf {
     components_dir(layout).join("state.json")
 }
@@ -413,6 +431,38 @@ fn cached_manifest_path(layout: &Layout, release: &str) -> PathBuf {
         .join(format!("{release}.json"))
 }
 
+/// Identify a local release-kit inventory using the service-install record.
+fn private_kit_release(layout: &Layout, release: &str) -> anyhow::Result<Option<crate::upgrade::integrity::ReleaseFiles>> {
+    use crate::upgrade::{integrity, manifest};
+    let path = layout.release_dir(release).join(crate::upgrade::stage::MANIFEST_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("read installed release manifest"),
+    };
+    let inventory: Value = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) if value["schema"] == "cutex/private-kit-release-manifest/v1" => value,
+        _ => return Ok(None),
+    };
+    let record = integrity::read(layout, release)
+        .context("private release kit has no valid release file record")?;
+    let files: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(inventory["files"].clone()).context("private kit file hashes")?;
+    ensure!(
+        record.source == integrity::SOURCE_SERVICE_INSTALL
+            && record.artifact_sha256.is_none()
+            && inventory["release"] == release
+            && record.manifest_sha256.as_deref() == Some(&manifest::sha256_hex(&bytes))
+            && files == record.files,
+        "private release kit inventory does not match its service-install record"
+    );
+    Ok(Some(record))
+}
+
+fn manifest_unverified(release: &str, e: anyhow::Error) -> anyhow::Error {
+    upgrade_error(409, "release_unverified", format!("the manifest of release {release} does not verify: {e:#}"))
+}
+
 /// The running release's verified manifest (its release dir, else the
 /// cached copy); `None` without one.
 pub fn release_manifest(
@@ -425,13 +475,10 @@ pub fn release_manifest(
         return Ok(None);
     }
     let release = layout.active_release()?;
-    let unverified = |e: anyhow::Error| {
-        upgrade_error(
-            409,
-            "release_unverified",
-            format!("the manifest of release {release} does not verify: {e:#}"),
-        )
-    };
+    let unverified = |e| manifest_unverified(&release, e);
+    if private_kit_release(layout, &release).map_err(unverified)?.is_some() {
+        return Ok(None);
+    }
     if layout
         .release_dir(&release)
         .join(crate::upgrade::stage::MANIFEST_FILE)
@@ -477,7 +524,12 @@ pub fn fetch_release_manifest(
         return Ok(Some(manifest));
     }
     let release = layout.active_release()?;
-    if dev_build(&release) || keys.is_empty() {
+    if private_kit_release(layout, &release)
+        .map_err(|e| manifest_unverified(&release, e))?
+        .is_some()
+        || dev_build(&release)
+        || keys.is_empty()
+    {
         return Ok(None);
     }
     let settings = crate::upgrade::state::Settings::load(layout);
@@ -813,6 +865,30 @@ pub fn install_with(
     exec: &dyn Exec,
     lock: Lock,
 ) -> anyhow::Result<Value> {
+    install_with_policy(layout, keys, handler, request, exec, lock, None)
+}
+
+pub(crate) fn install_public(
+    layout: Option<&Layout>,
+    keys: &[PublicKey],
+    name: &str,
+    request: &InstallRequest,
+    exec: &dyn Exec,
+    snapshot: &index::public_runtime::Snapshot,
+) -> anyhow::Result<Value> {
+    ensure!(request.from_source.is_none() && request.version.is_some(), "public installs require an explicit version");
+    install_with_policy(layout, keys, handler(name)?.as_ref(), request, exec, Lock::Held, Some(snapshot))
+}
+
+fn install_with_policy(
+    layout: Option<&Layout>,
+    keys: &[PublicKey],
+    handler: &dyn Handler,
+    request: &InstallRequest,
+    exec: &dyn Exec,
+    lock: Lock,
+    public: Option<&index::public_runtime::Snapshot>,
+) -> anyhow::Result<Value> {
     supported(handler)?;
     let layout = managed(layout, keys)?;
     let name = handler.metadata().name.clone();
@@ -846,29 +922,53 @@ pub fn install_with(
             (version, dir, ORIGIN_SOURCE)
         }
         None => {
-            let offer = if let Some(version) = &request.version {
+            let offer = if let Some(snapshot) = public {
+                snapshot.resolve(layout, keys, &name, request.version.as_deref().expect("public version"))?
+            } else if let Some(version) = &request.version {
                 index::resolve(layout, keys, &name, Some(version))?
             } else {
-                fetch_release_manifest(layout, keys)?.ok_or_else(|| {
-                    let candidate = index::resolve(layout, keys, &name, None).ok();
-                    match candidate {
-                        Some(candidate) => UpgradeError::boxed(409, "component_source_only",
-                            format!("this source build has no release manifest; choose verified component version {} explicitly", candidate.offer.version),
-                            json!({"name":name,"offeredVersion":candidate.offer.version,
-                                "suggestedRequest":{"version":candidate.offer.version}})),
-                        None => UpgradeError::boxed(409, "component_source_only",
-                            format!("this cutex release has no signed manifest (source install): use `cutex component install {name} --from-source <checkout>`"), json!({"name":name})),
+                let private = if layout.is_managed() {
+                    let release = layout.active_release()?;
+                    private_kit_release(layout, &release)
+                        .map_err(|e| manifest_unverified(&release, e))?
+                } else {
+                    None
+                };
+                let private_install = private.is_some();
+                let offer = if let Some(record) = private {
+                    let release = record.release;
+                    let files = crate::upgrade::integrity::file_hashes(layout, &release)
+                        .map_err(|e| manifest_unverified(&release, e))?;
+                    if files != record.files {
+                        return Err(manifest_unverified(
+                            &release,
+                            anyhow::anyhow!("installed binaries do not match the private release kit"),
+                        ));
                     }
-                })?;
-                let offer = index::legacy_resolve(layout, keys, &name)?;
+                    index::resolve(layout, keys, &name, None)?
+                } else {
+                    fetch_release_manifest(layout, keys)?.ok_or_else(|| {
+                        let candidate = index::resolve(layout, keys, &name, None).ok();
+                        match candidate {
+                            Some(candidate) => UpgradeError::boxed(409, "component_source_only",
+                                format!("this source build has no release manifest; choose verified component version {} explicitly", candidate.offer.version),
+                                json!({"name":name,"offeredVersion":candidate.offer.version,
+                                    "suggestedRequest":{"version":candidate.offer.version}})),
+                            None => UpgradeError::boxed(409, "component_source_only",
+                                format!("this cutex release has no signed manifest (source install): use `cutex component install {name} --from-source <checkout>`"), json!({"name":name})),
+                        }
+                    })?;
+                    index::legacy_resolve(layout, keys, &name)?
+                };
                 if let Some(previous) = &previous {
                     let provenance = read_receipt(&version_dir(layout, &name, &previous.selected))
                         .and_then(|r| r.selection_source);
-                    if provenance
+                    let independent_selection = provenance
                         .as_ref()
                         .and_then(|v| v["kind"].as_str())
-                        .is_some_and(|kind| kind != "releaseManifest")
-                        && previous.selected != offer.offer.version
+                        .is_some_and(|kind| kind != "releaseManifest");
+                    if previous.selected != offer.offer.version
+                        && (private_install || independent_selection)
                     {
                         return Err(upgrade_error(
                             409,
@@ -945,8 +1045,12 @@ pub fn install_with(
             Some(index::CommitLock::acquire(layout)?)
         };
         let current = if let Some(initial) = &resolved {
-            let current = if request.version.is_some() {
+            let current = if let Some(snapshot) = public {
+                snapshot.resolve(layout, keys, &name, &version)?
+            } else if request.version.is_some() {
                 index::resolve(layout, keys, &name, Some(&version))?
+            } else if initial.provenance["kind"] != "releaseManifest" {
+                index::resolve(layout, keys, &name, None)?
             } else {
                 index::legacy_resolve(layout, keys, &name)?
             };
@@ -1238,14 +1342,30 @@ pub fn status_of(
     } else {
         states::MISSING
     };
-    let pins = layout.map(|l| handler.pins(l)).unwrap_or_default();
+    let (pins, agent_counts) = match layout {
+        Some(layout) if matches!(meta.name.as_str(),
+            dsh_runtime::NAME | kimi_runtime::NAME | crate::runtime::antigravity::COMPONENT) =>
+        {
+            match dsh_runtime::component_pins(layout, &meta.name) {
+                Ok(counts) => (counts.total, Some((counts.active, counts.archived))),
+                Err(_) => (Default::default(), None),
+            }
+        }
+        Some(layout) => (handler.pins(layout), None),
+        None => (Default::default(), None),
+    };
     let versions: Vec<Value> = layout
         .map(|l| installed_versions(l, &meta.name))
         .unwrap_or_default()
         .into_iter()
         .map(|version| {
             let size = layout.map(|l| dir_size(&version_dir(l, &meta.name, &version))).unwrap_or(0);
-            json!({ "version": version, "pinnedBy": pins.get(&version).copied().unwrap_or(0), "sizeBytes": size })
+            let mut view = json!({ "version": version, "pinnedBy": pins.get(&version).copied().unwrap_or(0), "sizeBytes": size });
+            if let Some((active, archived)) = &agent_counts {
+                view["activeAgentCount"] = json!(active.get(&version).copied().unwrap_or(0));
+                view["archivedAgentCount"] = json!(archived.get(&version).copied().unwrap_or(0));
+            }
+            view
         })
         .collect();
     let mut view = json!({
@@ -1752,11 +1872,21 @@ pub fn publish(params: Value) {
 /// `select`, `stop`, …). One operation runs at a time (upgrade.lock), so a
 /// single hook suffices.
 static PROGRESS: std::sync::Mutex<Option<fn(&str)>> = std::sync::Mutex::new(None);
+static DOWNLOAD_PROGRESS: std::sync::Mutex<Option<fn(u64, u64)>> = std::sync::Mutex::new(None);
 
 pub fn set_progress_hook(hook: Option<fn(&str)>) {
     if let Ok(mut slot) = PROGRESS.lock() {
         *slot = hook;
     }
+}
+
+pub(crate) fn set_download_progress_hook(hook: Option<fn(u64, u64)>) {
+    if let Ok(mut slot) = DOWNLOAD_PROGRESS.lock() { *slot = hook; }
+}
+
+fn download_progress(downloaded: u64, total: u64) {
+    let hook = DOWNLOAD_PROGRESS.lock().ok().and_then(|slot| *slot);
+    if let Some(hook) = hook { hook(downloaded, total); }
 }
 
 fn progress(step: &str) {

@@ -272,6 +272,7 @@ mod tests {
             last_error: None,
             last_attempt: None,
             system_notice_data: None,
+            retirement: None,
         }
     }
 

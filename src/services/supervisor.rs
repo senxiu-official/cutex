@@ -7,6 +7,7 @@
 //! 15 s (every 2 s while something is starting) with bounded concurrency, and
 //! persists runtime facts to `state.json` for other readers.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -222,6 +223,7 @@ struct Running {
     generation: u64,
     spawned_at: Instant,
     reached: bool,
+    resource_cpu: Option<super::resources::CpuBaseline>,
 }
 
 struct Entry {
@@ -243,6 +245,11 @@ impl Entry {
     fn new(record: &ServiceRecord, persisted: Option<RuntimeSnapshot>) -> Self {
         let mut snapshot = persisted.unwrap_or(RuntimeSnapshot {
             idle_stop_at: None,
+            idle_blocked_reason: None,
+            resources: None,
+            record_created_at: None,
+            active_connections: 0,
+            leases: 0,
             last_traffic_at: None,
             health: ServiceHealth::Unreachable,
             last_seen_at: None,
@@ -254,10 +261,17 @@ impl Entry {
             last_exit_at: None,
             next_restart_at: None,
         });
+        if snapshot.record_created_at.as_ref().is_some_and(|created| created != &record.created_at) {
+            snapshot.last_traffic_at = None;
+        }
+        snapshot.record_created_at = Some(record.created_at.clone());
+        snapshot.active_connections = 0;
+        snapshot.leases = 0;
         let crash_looped = record.lifetime == super::store::ServiceLifetime::Ephemeral
             && snapshot.health == ServiceHealth::CrashLooped;
         snapshot.pid = None;
         snapshot.started_at = None;
+        snapshot.resources = None;
         snapshot.next_restart_at = None;
         if record.lifetime == super::store::ServiceLifetime::Persistent {
             snapshot.restarts = 0;
@@ -311,10 +325,13 @@ struct Inner {
     revision: Option<u64>,
     settings: ServicesSettings,
     records: BTreeMap<String, ServiceRecord>,
+    activity: Arc<super::usage::Activity>,
+    activity_unreadable: bool,
     entries: HashMap<String, Entry>,
     generation: u64,
     state_dirty: bool,
     last_health: Option<Instant>,
+    last_resource_sample: Option<Instant>,
     shutdown: bool,
     /// Slugs whose `restartRequestedAt` changed since the last reload
     /// (`service_restart`, possibly written by the Agent Bus process).
@@ -322,13 +339,35 @@ struct Inner {
     registry_stamp: Option<crate::platform::file_stamp::FileStamp>,
     reclaim_inputs: Option<ReclaimInputs>,
     next_reclaim: Option<chrono::DateTime<chrono::Utc>>,
-    watch_session_archive: bool,
-    watch_project_archive: bool,
-    watch_ephemeral_activity: bool,
+    reclaim_watch: ReclaimWatch,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReclaimWatch {
+    session_archive: bool,
+    project_archive: bool,
+    ephemeral_activity: bool,
+}
+
+impl ReclaimWatch {
+    fn for_registry(registry: &Registry) -> Self {
+        let mut watch = Self::default();
+        for record in registry.services.values().filter(|record| {
+            record.lifetime == super::store::ServiceLifetime::Ephemeral && !record.archived
+        }) {
+            watch.ephemeral_activity = true;
+            if registry.settings.reclaim_on_owner_archive {
+                watch.session_archive |= record.owner_scope.is_session() && record.owner_cutex_session_id.is_some();
+                watch.project_archive |= !record.owner_scope.is_session() && record.project_id.is_some();
+            }
+        }
+        watch
+    }
 }
 
 #[derive(Clone,PartialEq,Eq)]
 struct ReclaimInputs {
+    activity_current: bool,
     /// SQL roster commit stamp (project archive watch).
     roster: Option<crate::agent_management::RosterStamp>,
     registry: Option<crate::platform::file_stamp::FileStamp>,
@@ -338,8 +377,13 @@ struct ReclaimInputs {
     traffic: u64,
 }
 
+type WakeUses = BTreeMap<(String, String), (ServiceRecord, chrono::DateTime<chrono::Utc>, &'static str)>;
+
 pub struct Supervisor {
-    idle_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    activity_cache: super::usage::Cache,
+    wake_uses: Mutex<WakeUses>,
+    state_writer_active: std::sync::atomic::AtomicBool,
+    idle_gates: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     store: ServiceStore,
     inner: Mutex<Inner>,
     wake: Condvar,
@@ -353,6 +397,9 @@ impl Supervisor {
         let default_cwd = crate::config::paths::home_dir().unwrap_or_else(std::env::temp_dir);
         let lifecycle = super::lifecycle::for_store(&store);
         Arc::new(Self {
+            activity_cache: super::usage::Cache::default(),
+            wake_uses: Mutex::new(WakeUses::new()),
+            state_writer_active: std::sync::atomic::AtomicBool::new(false),
             idle_gates: Mutex::new(HashMap::new()),
             lifecycle,
             store,
@@ -372,14 +419,18 @@ impl Supervisor {
     pub fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         std::fs::create_dir_all(self.store.dir())?;
         self.store.mutate(|_| Ok(()))?;
+        let activity = self.read_activity();
+        self.mark_overdue_before_start(&activity.activity)?;
         reap_previous_processes(&self.store);
-        self.reclaim();
+        self.reclaim_with_activity(&activity);
         let mut events = Vec::new();
         {
             let mut inner = self.inner.lock().expect("services supervisor");
+            inner.activity = activity.activity;
+            inner.activity_unreadable = !activity.current;
             self.reload_locked(&mut inner, &mut events, true);
             self.reconcile_locked(&mut inner, &mut events);
-            self.persist_locked(&mut inner);
+            self.persist_locked(&mut inner, &mut events);
         }
         self.emit(events);
         let supervisor = self.clone();
@@ -391,6 +442,10 @@ impl Supervisor {
 
     /// Stop the loop and every supervised process (tests / shutdown).
     pub fn shutdown(&self) {
+        self.flush_released_leases();
+        self.flush_proxy_use(true);
+        self.flush_wake_uses();
+        self.flush_state();
         let mut inner = self.inner.lock().expect("services supervisor");
         inner.shutdown = true;
         for entry in inner.entries.values_mut() {
@@ -406,7 +461,22 @@ impl Supervisor {
     }
 
     fn emit(&self, events: Vec<ServiceEvent>) {
-        for event in events {
+        self.flush_state();
+        if events.is_empty() {
+            return;
+        }
+        let (activity, records): (_, Vec<_>) = {
+            let inner = self.inner.lock().expect("services supervisor");
+            let records = events.iter().map(|event| event.slug.as_ref().and_then(|slug| inner.records.get(slug)).cloned()).collect();
+            (Arc::clone(&inner.activity), records)
+        };
+        for (mut event, record) in events.into_iter().zip(records) {
+            if let (Some(view), Some(record)) = (&mut event.service, record) {
+                if view["createdAt"].as_str() == Some(record.created_at.as_str()) {
+                    let traffic = super::traffic::snapshot_for(&record);
+                    super::usage::augment(view, &record, super::usage::last(&activity, &record), traffic.last_traffic_at.as_deref());
+                }
+            }
             (self.sink)(event);
         }
     }
@@ -432,11 +502,17 @@ impl Supervisor {
 
     /// One supervision pass (also called directly by tests).
     pub fn tick(self: &Arc<Self>) {
-        self.stop_idle_services();
-        self.reclaim();
+        self.flush_released_leases();
+        self.flush_proxy_use(false);
+        self.flush_wake_uses();
+        let activity = self.read_activity();
+        self.stop_idle_services(&activity, chrono::Utc::now());
+        self.reclaim_with_activity(&activity);
         let mut events = Vec::new();
         let due = {
             let mut inner = self.inner.lock().expect("services supervisor");
+            inner.activity = activity.activity;
+            inner.activity_unreadable = !activity.current;
             self.reload_locked(&mut inner, &mut events, false);
             self.reconcile_locked(&mut inner, &mut events);
             let starting = inner
@@ -454,11 +530,61 @@ impl Supervisor {
         };
         self.emit(events);
         self.run_pending_restarts();
+        self.sample_process_resources();
         if due {
             self.probe_all();
         }
-        let mut inner = self.inner.lock().expect("services supervisor");
-        self.persist_locked(&mut inner);
+        let mut events = Vec::new();
+        self.persist_locked(&mut self.inner.lock().expect("services supervisor"), &mut events);
+        self.emit(events);
+    }
+
+    /// Sample live managed processes together. The lock is released before
+    /// opening process handles or enumerating the host.
+    fn sample_process_resources(&self) {
+        let targets = {
+            let mut inner = self.inner.lock().expect("services supervisor");
+            if inner.last_resource_sample.is_some_and(|last| last.elapsed() < super::resources::INTERVAL) {
+                return;
+            }
+            let targets: Vec<_> = inner.records.iter().filter_map(|(slug, record)| {
+                if record.runtime != ServiceRuntime::Managed {
+                    return None;
+                }
+                let running = inner.entries.get(slug)?.running.as_ref()?;
+                (!running.tree.has_exited()).then(|| (slug.clone(), running.generation, Arc::clone(&running.tree)))
+            }).collect();
+            if targets.is_empty() {
+                return;
+            }
+            inner.last_resource_sample = Some(Instant::now());
+            targets
+        };
+        let trees: Vec<_> = targets.iter().map(|(_, _, tree)| tree.as_ref()).collect();
+        let readings = checked_operation!(ProcessScan, super::resources::sweep(&trees));
+        let at = Instant::now();
+        let sampled_at = now_rfc3339();
+        let samples = {
+            let mut inner = self.inner.lock().expect("services supervisor");
+            let mut samples = BTreeMap::new();
+            for ((slug, generation, _), reading) in targets.into_iter().zip(readings) {
+                if inner.records.get(&slug).is_none_or(|record| record.runtime != ServiceRuntime::Managed) {
+                    continue;
+                }
+                let Some(entry) = inner.entries.get_mut(&slug) else { continue; };
+                let Some(running) = entry.running.as_mut()
+                    .filter(|running| running.generation == generation && !running.tree.has_exited())
+                else { continue; };
+                entry.snapshot.resources = reading.finish(&mut running.resource_cpu, at, &sampled_at);
+                if let Some(sample) = super::resources::CachedSample::from_snapshot(&entry.snapshot) {
+                    samples.insert(slug, sample);
+                }
+            }
+            samples
+        };
+        if let Err(error) = self.store.save_resources(&samples) {
+            eprintln!("services: could not save process resources: {error:#}");
+        }
     }
 
     /// Restart the services an owning agent asked to restart
@@ -571,7 +697,10 @@ impl Supervisor {
                         running.tree.kill();
                     }
                 }
-                super::traffic::forget(&slug);
+                if let Some(previous) = &previous {
+                    super::traffic::forget_record(previous);
+                }
+                self.lifecycle.forget(&slug);
             }
             let entry = inner
                 .entries
@@ -739,9 +868,11 @@ impl Supervisor {
             generation,
             spawned_at: Instant::now(),
             reached: false,
+            resource_cpu: None,
         });
         entry.next_restart = None;
         entry.snapshot.pid = Some(tree.pid());
+        entry.snapshot.resources = None;
         entry.snapshot.started_at = Some(now_rfc3339());
         entry.snapshot.next_restart_at = None;
         entry.snapshot.health = if record.runtime == ServiceRuntime::Worker { ServiceHealth::Reachable } else { ServiceHealth::Starting };
@@ -755,7 +886,7 @@ impl Supervisor {
         let _ = std::thread::Builder::new()
             .name(format!("cutex-service-wait-{slug}"))
             .spawn(move || {
-                let code = child.wait().ok().and_then(|status| status.code());
+                let code = checked_operation!(ProcessWait, child.wait()).ok().and_then(|status| status.code());
                 tree.mark_exited();
                 // Children of an exited root die with it.
                 tree.kill();
@@ -816,6 +947,7 @@ impl Supervisor {
             let uptime = running.spawned_at.elapsed();
             entry.running = None;
             entry.snapshot.pid = None;
+            entry.snapshot.resources = None;
             entry.snapshot.last_exit_code = code;
             entry.snapshot.last_exit_at = Some(now_rfc3339());
             entry.logs.note(&format!(
@@ -892,7 +1024,7 @@ impl Supervisor {
                     })
                     .collect();
                 for handle in handles {
-                    if let Ok((slug, ok)) = handle.join() {
+                    if let Ok((slug, ok)) = checked_operation!(ThreadWait, handle.join()) {
                         results.insert(slug, ok);
                     }
                 }
@@ -948,38 +1080,132 @@ impl Supervisor {
         self.emit(events);
     }
 
-    fn persist_locked(&self, inner: &mut Inner) {
-        let now = chrono::Utc::now();
-        for (slug, entry) in &mut inner.entries {
-            if let Some(at) = super::traffic::take_persisted_timestamp(slug) {
-                if entry.snapshot.last_traffic_at.as_ref() != Some(&at) {
+    fn flush_proxy_use(&self, force: bool) {
+        let pending = {
+            let inner = self.inner.lock().expect("services supervisor");
+            inner.records.values().filter_map(|record| {
+                super::traffic::take_persisted_timestamp_for(record, force).map(|at| (record.clone(), at))
+            }).collect::<Vec<_>>()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        if let Err(error) = super::usage::record_proxies(&self.store, &pending) {
+            for (record, _) in pending {
+                super::traffic::retry_persist(&record);
+            }
+            eprintln!("services: could not save proxy activity: {error}");
+            return;
+        }
+        let mut inner = self.inner.lock().expect("services supervisor");
+        for (record, at) in pending {
+            if inner.records.get(&record.slug).is_none_or(|current| current.created_at != record.created_at) {
+                continue;
+            }
+            if let Some(entry) = inner.entries.get_mut(&record.slug) {
+                if super::usage::latest(entry.snapshot.last_traffic_at.as_deref(), Some(&at)) == Some(&at) {
                     entry.snapshot.last_traffic_at = Some(at);
                     inner.state_dirty = true;
                 }
             }
+        }
+    }
+
+    pub(crate) fn read_activity(&self) -> super::usage::Snapshot {
+        let pending = self.wake_uses.lock().expect("service wake activity").clone();
+        let mut activity = self.activity_cache.read(&self.store);
+        for (key, (_, at, kind)) in pending.iter() {
+            let newest = activity.activity.get(key).and_then(|value| super::lifecycle::parse_time(&value.at));
+            if newest.is_none_or(|newest| *at > newest) {
+                Arc::make_mut(&mut activity.activity).insert(key.clone(), super::usage::Usage {
+                    at: at.to_rfc3339(),
+                    kind: (*kind).into(),
+                });
+            }
+        }
+        activity
+    }
+
+    fn record_wake_use(&self, record: &ServiceRecord, at: chrono::DateTime<chrono::Utc>, kind: &'static str) {
+        if let Err(error) = super::usage::record(&self.store, record, at, kind) {
+            eprintln!("services: could not save wake activity for {}: {error}", record.slug);
+            self.defer_wake_use(record.clone(), at, kind);
+        }
+    }
+
+    fn defer_wake_use(&self, record: ServiceRecord, at: chrono::DateTime<chrono::Utc>, kind: &'static str) {
+        let mut pending = self.wake_uses.lock().expect("service wake activity");
+        let key = (record.slug.clone(), record.created_at.clone());
+        if pending.get(&key).is_none_or(|(_, existing, _)| *existing < at) {
+            pending.insert(key, (record, at, kind));
+        }
+    }
+
+    fn flush_wake_uses(&self) {
+        let pending = self.wake_uses.lock().expect("service wake activity").clone();
+        for (key, (record, at, kind)) in pending {
+            if super::usage::record(&self.store, &record, at, kind).is_ok() {
+                let mut current = self.wake_uses.lock().expect("service wake activity");
+                if current.get(&key).is_some_and(|(_, queued_at, _)| *queued_at == at) {
+                    current.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn persist_locked(&self, inner: &mut Inner, events: &mut Vec<ServiceEvent>) {
+        let now = chrono::Utc::now();
+        for (slug, entry) in &mut inner.entries {
             if let Some(record) = inner.records.get(slug) {
                 let traffic = super::traffic::snapshot_for(record);
+                let leases = self.lifecycle.facts(slug, now).0;
+                inner.state_dirty |= (entry.snapshot.leases == 0) != (leases == 0)
+                    || (entry.snapshot.active_connections == 0) != (traffic.active_connections == 0);
+                entry.snapshot.leases = leases;
+                entry.snapshot.active_connections = traffic.active_connections;
                 // Match the persisted lastTrafficAt cadence, rather than writing
                 // state on every packet. Live connections and leases still clear
                 // the estimate immediately; Management views use live facts.
-                let at = self.lifecycle.idle_stop_at(record, entry.snapshot.last_traffic_at.as_deref(), entry.snapshot.started_at.as_deref(), traffic.active_connections, now).map(|at| at.to_rfc3339());
+                let usage = super::usage::last(&inner.activity, record).map(|value| value.at.as_str());
+                let proxy = entry.snapshot.last_traffic_at.as_deref();
+                let current = !inner.activity_unreadable;
+                let at = current.then(|| self.lifecycle.idle_stop_at(record, super::usage::latest(usage, proxy), traffic.active_connections, now)).flatten().map(|at| at.to_rfc3339());
+                let reason = super::lifecycle::idle_blocked_reason(record, &inner.settings, current);
+                let block_changed = entry.snapshot.idle_blocked_reason.as_deref() != reason;
+                if block_changed {
+                    entry.snapshot.idle_blocked_reason = reason.map(str::to_owned);
+                    inner.state_dirty = true;
+                }
                 if entry.snapshot.idle_stop_at != at {
                     entry.snapshot.idle_stop_at = at;
                     inner.state_dirty = true;
                 }
+                if block_changed {
+                    events.push(ServiceEvent {
+                        reason: "updated",
+                        slug: Some(slug.clone()),
+                        service: Some(service_view(record, Some(&entry.snapshot))),
+                    });
+                }
             }
         }
-        if !inner.state_dirty {
+    }
+
+    fn flush_state(&self) {
+        // Elect a single flush without holding the state mutex during I/O.
+        let Some(_writer) = idle_supervisor::IdleReservation::try_acquire(&self.state_writer_active) else {
             return;
-        }
-        let state: BTreeMap<String, RuntimeSnapshot> = inner
-            .entries
-            .iter()
-            .map(|(slug, entry)| (slug.clone(), entry.snapshot.clone()))
-            .collect();
-        match self.store.save_state(&state) {
-            Ok(()) => inner.state_dirty = false,
-            Err(error) => eprintln!("services: could not save state: {error:#}"),
+        };
+        let state: BTreeMap<String, RuntimeSnapshot> = {
+            let mut inner = self.inner.lock().expect("services supervisor");
+            if !std::mem::take(&mut inner.state_dirty) {
+                return;
+            }
+            inner.entries.iter().map(|(slug, entry)| (slug.clone(), entry.snapshot.clone())).collect()
+        };
+        if let Err(error) = self.store.save_state(&state) {
+            self.inner.lock().expect("services supervisor").state_dirty = true;
+            eprintln!("services: could not save state: {error:#}");
         }
     }
 
@@ -1014,12 +1240,15 @@ impl Supervisor {
 
     /// Pull a registry change made through this process in right away.
     pub fn sync(self: &Arc<Self>) {
+        let activity = self.read_activity();
         let mut events = Vec::new();
         {
             let mut inner = self.inner.lock().expect("services supervisor");
+            inner.activity = activity.activity;
+            inner.activity_unreadable = !activity.current;
             self.reload_locked(&mut inner, &mut events, false);
             self.reconcile_locked(&mut inner, &mut events);
-            self.persist_locked(&mut inner);
+            self.persist_locked(&mut inner, &mut events);
         }
         self.emit(events);
         self.run_pending_restarts();
@@ -1027,6 +1256,7 @@ impl Supervisor {
     }
 
     pub fn view(&self, slug: &str) -> ServicesResult<Value> {
+        let activity = self.read_activity();
         let inner = self.inner.lock().expect("services supervisor");
         let record = inner
             .records
@@ -1034,174 +1264,183 @@ impl Supervisor {
             .ok_or_else(|| ServicesError::not_found(slug))?;
         let mut view = service_view(record, inner.entries.get(slug).map(|entry| &entry.snapshot));
         let traffic = super::traffic::snapshot_for(record);
+        super::usage::augment(&mut view, record, super::usage::last(&activity.activity, record), traffic.last_traffic_at.as_deref());
         self.lifecycle.augment_view(
             record,
             &inner.settings,
             traffic.last_traffic_at.as_deref(),
             traffic.active_connections,
+            activity.current,
             &mut view,
         );
         Ok(view)
     }
 
+    #[cfg(test)]
     fn reclaim(&self) {
+        self.reclaim_with_activity(&self.read_activity());
+    }
+
+    fn reclaim_with_activity(&self, snapshot: &super::usage::Snapshot) {
         let now = chrono::Utc::now();
-        // The registry lock makes the predicate and delete atomic against lifetime upgrades.
-        // Lock order is supervisor -> registry, like reconciliation; leases never take either lock.
-        let mut inner = self.inner.lock().expect("services supervisor");
-        let inputs = self.reclaim_inputs(&inner);
-        if inner.reclaim_inputs.as_ref() == Some(&inputs)
-            && inner.next_reclaim.is_none_or(|deadline| now < deadline)
+        let (watch, previous_inputs, previous_activity, next) = {
+            let inner = self.inner.lock().expect("services supervisor");
+            (inner.reclaim_watch, inner.reclaim_inputs.clone(), Arc::clone(&inner.activity), inner.next_reclaim)
+        };
+        let inputs = self.reclaim_inputs(watch, snapshot.current);
+        if previous_inputs.as_ref() == Some(&inputs) && previous_activity == snapshot.activity
+            && next.is_none_or(|deadline| now < deadline)
         {
             return;
         }
-        let result = self.store.mutate(|registry| {
-            inner.watch_ephemeral_activity = registry.services.values().any(|record| {
-                record.lifetime == super::store::ServiceLifetime::Ephemeral && !record.archived
-            });
-            inner.watch_session_archive = registry.settings.reclaim_on_owner_archive
-                && registry.services.values().any(|record| {
-                    record.lifetime == super::store::ServiceLifetime::Ephemeral
-                        && record.owner_scope.is_session()
-                        && record.owner_cutex_session_id.is_some()
-                });
-            inner.watch_project_archive = registry.settings.reclaim_on_owner_archive
-                && registry.services.values().any(|record| {
-                    record.lifetime == super::store::ServiceLifetime::Ephemeral
-                        && !record.owner_scope.is_session()
-                        && record.project_id.is_some()
-                });
-            // Sample before reading the predicates. Changes during or after
-            // this transaction remain visible as dirty on the next tick.
-            let inputs = self.reclaim_inputs(&inner);
-            // Only the owners' archived state is needed. Read it from the shared
-            // session-store snapshot (no whole-store copy), and only when some
-            // service has an owner: an empty or ownerless registry does no
-            // session-store work at all. The snapshot's own locks never take the
-            // supervisor or registry lock, so reading it here keeps the order.
-            let archived_owners = owners_archived(registry.services.values());
-            let archived_projects = projects_archived(registry.services.values());
-            let victims: Vec<_> = registry
-                .services
-                .values()
-                .filter_map(|record| {
-                    let traffic = super::traffic::snapshot_for(record);
-                    let archived = if record.owner_scope.is_session() {
-                        record
-                            .owner_cutex_session_id
-                            .as_ref()
-                            .is_some_and(|owner| archived_owners.contains(owner.as_str()))
-                    } else {
-                        record
-                            .project_id
-                            .as_ref()
-                            .is_some_and(|project| archived_projects.contains(project.as_str()))
-                    };
-                    self.lifecycle
-                        .reason(
-                            record,
-                            &registry.settings,
-                            traffic.last_traffic_at.as_deref(),
-                            traffic.active_connections,
-                            archived,
-                            now,
-                        )
-                        .map(|reason| (record.clone(), reason))
-                })
-                .collect();
-            for (record, reason) in &victims {
-                if let Some(entry) = inner.entries.get_mut(&record.slug) {
-                    if let Some(running) = entry.running.take() {
-                        running.tree.kill();
-                    }
-                }
-                registry.services.remove(&record.slug);
-                registry.tombstones.insert(
-                    record.slug.clone(),
-                    super::lifecycle::tombstone(&record, reason, now),
-                );
+
+        let registry = match self.store.load() {
+            Ok(registry) => registry,
+            Err(error) => {
+                eprintln!("services: reclamation failed: {error}");
+                return;
             }
-            let cutoff = now - chrono::Duration::days(registry.settings.tombstone_days.into());
-            registry.tombstones.retain(|_, tomb| {
-                super::lifecycle::parse_time(&tomb.reclaimed_at).is_some_and(|at| at > cutoff)
-            });
-            let next = self.next_reclaim_at(registry, now);
-            Ok((victims, next, inputs))
-        });
+        };
+        let watch = ReclaimWatch::for_registry(&registry);
+        let inputs = self.reclaim_inputs(watch, snapshot.current);
+        let archived_owners = watch.session_archive
+            .then(|| owners_archived(registry.services.values())).unwrap_or_default();
+        let archived_projects = watch.project_archive
+            .then(|| projects_archived(registry.services.values())).unwrap_or_default();
+
+        // A changed snapshot must be picked up on the next pass. No supervisor
+        // mutex spans archive reads or the durable registry transaction.
+        let archive_versions = self.reclaim_inputs(watch, snapshot.current);
+        if archive_versions.roster != inputs.roster || archive_versions.session_revision != inputs.session_revision {
+            return;
+        }
+        let reason = |record: &ServiceRecord, settings: &ServicesSettings| {
+            let archived = if record.owner_scope.is_session() {
+                record.owner_cutex_session_id.as_deref().is_some_and(|owner| archived_owners.contains(owner))
+            } else {
+                record.project_id.as_deref().is_some_and(|project| archived_projects.contains(project))
+            };
+            if snapshot.current {
+                let traffic = super::traffic::snapshot_for(record);
+                let use_at = super::usage::last(&snapshot.activity, record).map(|value| value.at.as_str());
+                self.lifecycle.reason(
+                    record, settings,
+                    super::usage::latest(traffic.last_traffic_at.as_deref(), use_at),
+                    traffic.active_connections, archived, now,
+                )
+            } else {
+                super::lifecycle::archive_reclaim_reason(record, settings, archived)
+            }
+        };
+        let cutoff = now - chrono::Duration::days(registry.settings.tombstone_days.into());
+        let keep_tombstone = |tomb: &super::store::ServiceTombstone| {
+            super::lifecycle::parse_time(&tomb.reclaimed_at).is_some_and(|at| at > cutoff)
+        };
+        let may_change = registry.services.values().any(|record| reason(record, &registry.settings).is_some())
+            || registry.tombstones.values().any(|tomb| !keep_tombstone(tomb));
+        let result = if may_change {
+            self.store.mutate(|current| {
+                if current.revision != registry.revision {
+                    return Ok(None);
+                }
+                let victims: Vec<_> = current.services.values().filter_map(|record| {
+                    reason(record, &current.settings).map(|reason| (record.clone(), reason))
+                }).collect();
+                for (record, reason) in &victims {
+                    current.services.remove(&record.slug);
+                    current.tombstones.insert(
+                        record.slug.clone(),
+                        super::lifecycle::tombstone(record, reason, now),
+                    );
+                }
+                current.tombstones.retain(|_, tomb| keep_tombstone(tomb));
+                let next = self.next_reclaim_at(current, snapshot, now);
+                Ok(Some((victims, next)))
+            })
+        } else {
+            Ok(Some((Vec::new(), self.next_reclaim_at(&registry, snapshot, now))))
+        };
+        let (victims, next) = match result {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("services: reclamation failed: {error}");
+                return;
+            }
+        };
         let mut events = Vec::new();
-        match result {
-            Ok((victims, next, inputs)) => {
-                inner.next_reclaim = next;
-                inner.reclaim_inputs = Some(inputs);
-                for (record, _) in victims {
+        let mut stopped = Vec::new();
+        {
+            let mut inner = self.inner.lock().expect("services supervisor");
+            inner.activity = Arc::clone(&snapshot.activity);
+            inner.activity_unreadable = !snapshot.current;
+            inner.next_reclaim = next;
+            inner.reclaim_watch = watch;
+            inner.reclaim_inputs = Some(inputs);
+            for (record, _) in &victims {
+                let replaced = inner.records.get(&record.slug).is_some_and(|current| current.created_at != record.created_at);
+                if !replaced {
                     self.lifecycle.forget(&record.slug);
                     inner.records.remove(&record.slug);
-                    inner.entries.remove(&record.slug);
+                    if let Some(running) = inner.entries.remove(&record.slug).and_then(|entry| entry.running) {
+                        stopped.push(running);
+                    }
                     super::traffic::forget(&record.slug);
                     inner.state_dirty = true;
                     events.push(ServiceEvent {
                         reason: "reclaimed",
-                        slug: Some(record.slug),
+                        slug: Some(record.slug.clone()),
                         service: None,
                     });
                 }
             }
-            Err(error) => eprintln!("services: reclamation failed: {error}"),
         }
-        drop(inner);
+        for running in stopped {
+            running.tree.kill();
+        }
+        for (record, _) in victims {
+            super::usage::retire(&self.store, &record);
+        }
         self.emit(events);
     }
 
-    fn reclaim_inputs(&self, inner: &Inner) -> ReclaimInputs {
+    fn reclaim_inputs(&self, watch: ReclaimWatch, activity_current: bool) -> ReclaimInputs {
         use crate::platform::file_stamp::FileStamp;
-        let scopes = Vec::new();
         // SQLite commits cannot be inferred from WAL file timestamps (notably
         // on Windows with open handles). Use its shared incremental revision.
-        let session_revision = inner
-            .watch_session_archive
-            .then(|| {
-                crate::session::store::with_cutex_session_store(|store| store.store_revision.get())
-                    .ok()
-            })
-            .flatten();
-        let roster = inner
-            .watch_project_archive
-            .then(|| crate::config::paths::runtime_dir().ok())
-            .flatten()
-            .and_then(|root| crate::agent_management::roster_stamp(&root.join("agent-management/v1")));
+        let session_revision = watch.session_archive.then(|| {
+            crate::session::store::with_cutex_session_store(|store| store.store_revision.get()).ok()
+        }).flatten();
+        let roster = watch.project_archive.then(|| crate::config::paths::runtime_dir().ok())
+            .flatten().and_then(|root| crate::agent_management::roster_stamp(&root.join("agent-management/v1")));
+        let uses_activity = watch.ephemeral_activity && activity_current;
         ReclaimInputs {
+            activity_current,
             roster,
             registry: FileStamp::of(&self.store.registry_path()),
-            scopes,
+            scopes: Vec::new(),
             session_revision,
-            leases: if inner.watch_ephemeral_activity {
-                self.lifecycle.revision()
-            } else {
-                0
-            },
-            traffic: if inner.watch_ephemeral_activity {
-                super::traffic::revision()
-            } else {
-                0
-            },
+            leases: if uses_activity { self.lifecycle.revision() } else { 0 },
+            traffic: if uses_activity { super::traffic::revision() } else { 0 },
         }
     }
 
     fn next_reclaim_at(
         &self,
         registry: &Registry,
+        snapshot: &super::usage::Snapshot,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Option<chrono::DateTime<chrono::Utc>> {
         let mut deadlines = Vec::new();
         for record in registry.services.values().filter(|record| {
-            record.lifetime == super::store::ServiceLifetime::Ephemeral && !record.archived
+            snapshot.current && record.lifetime == super::store::ServiceLifetime::Ephemeral && !record.archived
         }) {
             deadlines.extend(super::lifecycle::expires_at(record, &registry.settings));
             let traffic = super::traffic::snapshot_for(record);
             deadlines.extend(self.lifecycle.idle_at(
                 record,
                 &registry.settings,
-                traffic.last_traffic_at.as_deref(),
+                super::usage::latest(traffic.last_traffic_at.as_deref(), super::usage::last(&snapshot.activity, record).map(|value| value.at.as_str())),
                 traffic.active_connections,
                 now,
             ));
@@ -1264,10 +1503,17 @@ impl Supervisor {
             self.ready_for_proxy_with_notice(slug, wake_notice)?;
             return self.view(slug);
         }
-        self.store.set_stopped_with_notice(slug, false, notice, preserve_owner_stop)?;
+        let updated = self.store.set_stopped_with_notice(slug, false, notice, preserve_owner_stop)?;
+        if let Some((action, _)) = notice {
+            let kind = if action == super::change_notice::Action::Restart { "restart" } else { "start" };
+            super::usage::record(&self.store, &updated, chrono::Utc::now(), kind)?;
+        }
+        let activity = self.read_activity();
         {
             let mut inner = self.inner.lock().expect("services supervisor");
             let mut events = Vec::new();
+            inner.activity = activity.activity;
+            inner.activity_unreadable = !activity.current;
             self.reload_locked(&mut inner, &mut events, false);
             if let Some(entry) = inner.entries.get_mut(slug) {
                 entry.idle_waking = false;
@@ -1279,7 +1525,7 @@ impl Supervisor {
                 entry.snapshot.health = ServiceHealth::Stopped;
             }
             self.reconcile_locked(&mut inner, &mut events);
-            self.persist_locked(&mut inner);
+            self.persist_locked(&mut inner, &mut events);
             drop(inner);
             self.emit(events);
         }
@@ -1302,7 +1548,7 @@ impl Supervisor {
                 entry.next_restart = None;
             }
             self.reconcile_locked(&mut inner, &mut events);
-            self.persist_locked(&mut inner);
+            self.persist_locked(&mut inner, &mut events);
             drop(inner);
             self.emit(events);
         }
@@ -1510,7 +1756,7 @@ impl Supervisor {
             let mut watch = crate::management::listeners::RevocationWatch::for_stream(stream)?;
             loop {
                 if watch.disconnected()? { return Ok(()); }
-                match receiver.recv_timeout(crate::management::listeners::STREAM_TICK) {
+                match checked_operation!(ThreadWait, receiver.recv_timeout(crate::management::listeners::STREAM_TICK)) {
                     Ok(LogEvent::Output(end, text)) => {
                         write_sse(stream, "log", Some(end), &json!({"text": text.as_str()}))?;
                         last_write = Instant::now();
@@ -1873,6 +2119,133 @@ mod tests {
     /// owned service it does not read the store at all; owner archival still
     /// reclaims (archived and missing owners), live owners keep theirs.
     #[test]
+    fn snapshot_coalesces_active_connection_counts_until_they_cross_zero() {
+        let store = temp_store();
+        let (record, _) = store.register(serde_json::from_value(json!({"slug":"state-coalesce"})).unwrap(),
+            &super::super::store::Caller::Owner).unwrap();
+        let supervisor = Supervisor::new(store.clone(), Box::new(|_| {}));
+        supervisor.sync();
+        assert_eq!(store.load_state()[&record.slug].active_connections, 0);
+        let first = super::super::traffic::begin_for(&record);
+        supervisor.sync();
+        assert_eq!(store.load_state()[&record.slug].active_connections, 1);
+        let second = super::super::traffic::begin_for(&record);
+        supervisor.sync();
+        assert_eq!(supervisor.snapshots()[&record.slug].active_connections, 2);
+        assert_eq!(store.load_state()[&record.slug].active_connections, 1);
+        drop(first);
+        drop(second);
+        supervisor.sync();
+        assert_eq!(store.load_state()[&record.slug].active_connections, 0);
+    }
+
+    #[test]
+    #[ignore = "private owned child for managed-process resource sampling"]
+    fn process_resource_tree_fixture() {
+        const FIXTURE: &str = "services::supervisor::tests::process_resource_tree_fixture";
+        let ready = std::env::var_os("CUTEX_RESOURCE_TEST_READY").expect("private resource fixture marker");
+        if std::env::var_os("CUTEX_RESOURCE_TEST_CHILD").is_none() {
+            let _ = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", FIXTURE, "--ignored"])
+                .env("CUTEX_RESOURCE_TEST_CHILD", "1")
+                .status().unwrap();
+            return;
+        }
+        let memory = vec![1u8; 32 * 1024 * 1024];
+        std::hint::black_box(&memory);
+        std::fs::write(ready, "ready").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        std::hint::black_box(memory);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn background_sampler_exposes_the_managed_tree_and_clears_it_after_stop() {
+        const FIXTURE: &str = "services::supervisor::tests::process_resource_tree_fixture";
+        let store = temp_store().with_port_probe(|_| true);
+        let ready = store.dir().join("resident-child.ready");
+        let (record, _) = store.register(RegisterRequest {
+            slug: "resource-tree".into(),
+            runtime: Some("managed".into()),
+            command: Some(ServiceCommand::Argv(vec![
+                std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+                "--exact".into(), FIXTURE.into(), "--ignored".into(),
+            ])),
+            env: Some(BTreeMap::from([("CUTEX_RESOURCE_TEST_READY".into(), ready.to_string_lossy().into_owned())])),
+            ..Default::default()
+        }, &Caller::Owner).unwrap();
+        let (supervisor, _) = recording_supervisor(store.clone());
+        struct Stop(Arc<Supervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) { self.0.shutdown(); }
+        }
+        let _stop = Stop(supervisor.clone());
+        supervisor.sync();
+        assert!(wait_until(Duration::from_secs(12), || ready.exists()));
+        let slug = &record.slug;
+        assert!(supervisor.view(slug).unwrap()["process"].get("sampledAt").is_none());
+        let state_stamp = crate::platform::file_stamp::FileStamp::of(&store.state_path()).unwrap();
+
+        supervisor.sample_process_resources();
+        let first = supervisor.view(slug).unwrap()["process"].clone();
+        assert!(first["rssBytes"].as_u64().is_some_and(|rss| rss >= 32 * 1024 * 1024));
+        assert!(first["sampledAt"].is_string());
+        assert!(first.get("cpuPercent").is_none());
+        supervisor.sample_process_resources();
+        assert_eq!(supervisor.view(slug).unwrap()["process"], first);
+
+        // Admit the second observation without sleeping for the normal interval.
+        supervisor.inner.lock().unwrap().last_resource_sample = None;
+        supervisor.sample_process_resources();
+        supervisor.flush_state();
+        assert_eq!(
+            crate::platform::file_stamp::FileStamp::of(&store.state_path()),
+            Some(state_stamp),
+        );
+        let view = supervisor.view(slug).unwrap();
+        assert!(view["process"]["cpuPercent"].is_number());
+        crate::management::v2::schema_export::assert_valid("services", "service", &view);
+        assert!(store.load_state()[slug].resources.is_none());
+        let bus_view = service_view(&record, store.load_view_state().get(slug));
+        assert_eq!(bus_view["process"], view["process"]);
+
+        let stopped = supervisor.stop_service(slug).unwrap();
+        for key in ["rssBytes", "cpuPercent", "sampledAt"] {
+            assert!(stopped["process"].get(key).is_none());
+        }
+        assert!(store.load_view_state()[slug].resources.is_none());
+    }
+
+    #[test]
+    fn idle_block_reason_projects_to_state_and_clears_after_recovery() {
+        let store = temp_store().with_port_probe(|_| true);
+        let (record, _) = store.register(RegisterRequest {
+            slug: "ledger-state".into(),
+            lifetime: Some("ephemeral".into()),
+            ..Default::default()
+        }, &Caller::Owner).unwrap();
+        let (supervisor, events) = recording_supervisor(store.clone());
+        let ledger = store.dir().join("activity.sqlite");
+        std::fs::write(&ledger, b"broken activity ledger").unwrap();
+        supervisor.sync();
+        let view = supervisor.view(&record.slug).unwrap();
+        let code = super::super::usage::UNREADABLE;
+        assert_eq!(view["idleBlockedReason"], code);
+        assert!(view["idleReclaimAt"].is_null());
+        assert_eq!(store.load_state()[&record.slug].idle_blocked_reason.as_deref(), Some(code));
+        assert!(events.lock().unwrap().iter().any(|event| {
+            event.service.as_ref().is_some_and(|service| service["idleBlockedReason"] == code)
+        }));
+
+        std::fs::remove_file(ledger).unwrap();
+        supervisor.sync();
+        let view = supervisor.view(&record.slug).unwrap();
+        assert!(view.get("idleBlockedReason").is_none());
+        assert!(!view["idleReclaimAt"].is_null());
+        assert!(store.load_state()[&record.slug].idle_blocked_reason.is_none());
+    }
+
+    #[test]
     fn reclaim_reads_only_owner_state_without_copying_the_session_store() {
         use crate::session::model::{CutexSessionArchiveState, CutexSessionRecord, CutexSessionStore};
         use crate::session::store::whole_store_copies_on_this_thread;
@@ -1943,10 +2316,12 @@ mod tests {
                 "{slug}"
             );
         }
-        // Settle our own registry changes, then retire the remaining owner
-        // without touching the service registry. SQLite revision invalidates
-        // the previously cached future deadline.
+        // Retiring the remaining owner must reclaim its registration even
+        // while the usage ledger prevents every timed idle action.
+        std::fs::write(store.dir().join("activity.sqlite"), b"broken activity ledger").unwrap();
+        assert!(!supervisor.read_activity().current);
         supervisor.reclaim();
+        assert!(store.get("live-owner").is_ok());
         let mut latest=crate::session::store::load_cutex_session_store_shared().unwrap().as_ref().clone();
         latest.sessions.get_mut("cutex.live").unwrap().archive_state=CutexSessionArchiveState::Retired;
         crate::session::store::save_cutex_session_store(&latest).unwrap();
@@ -2080,6 +2455,46 @@ mod tests {
         supervisor.reclaim();
         assert!(store.get("kept").is_ok());
         assert_eq!(super::super::store::REGISTRY_READS.with(|n| n.get()), 2); // due scan + this get
+    }
+
+    #[test]
+    fn busy_ledger_before_first_read_defers_ephemeral_reclaim() {
+        use crate::services::{lifecycle::Lifecycle, usage};
+
+        let store = temp_store();
+        let (record, _) = store.register(RegisterRequest {
+            slug: "busy-ephemeral".into(),
+            port: Some(40125),
+            lifetime: Some("ephemeral".into()),
+            ..Default::default()
+        }, &Caller::Owner).unwrap();
+        let now = chrono::Utc::now();
+        store.mutate(|registry| {
+            registry.services.get_mut(&record.slug).unwrap().created_at =
+                (now - chrono::Duration::hours(3)).to_rfc3339();
+            Ok(())
+        }).unwrap();
+        let record = store.get(&record.slug).unwrap();
+        let mut supervisor = Supervisor::new(store.clone(), Box::new(|_| {}));
+        Arc::get_mut(&mut supervisor).unwrap().lifecycle =
+            Arc::new(Lifecycle::new(now - chrono::Duration::hours(2)));
+        assert_eq!(supervisor.lifecycle.reason(&record, &store.load().unwrap().settings, None, 0, false, now),
+            Some("idle"));
+        usage::record(&store, &record, now, "lease").unwrap();
+        let writer = rusqlite::Connection::open(store.dir().join("activity.sqlite")).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let snapshot = supervisor.read_activity();
+        assert!(!snapshot.current);
+        assert!(snapshot.activity.is_empty());
+        supervisor.reclaim_with_activity(&snapshot);
+        assert!(store.get(&record.slug).is_ok());
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        let fresh = supervisor.read_activity();
+        assert!(fresh.current);
+        assert_eq!(usage::last(&fresh.activity, &record).unwrap().kind, "lease");
+        supervisor.reclaim_with_activity(&fresh);
+        assert!(store.get(&record.slug).is_ok());
     }
 
     #[test]

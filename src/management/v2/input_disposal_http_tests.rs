@@ -15,6 +15,7 @@ fn owner_dispose_http_ignores_busy_operation_lane_and_runtime_progress() {
     )
     .unwrap();
     record.registration_class = crate::agent_bus::model::AgentRegistrationClass::Persistent;
+    record.workspace_migration_id = Some(uuid::Uuid::new_v4());
     let mut sessions = crate::session::store::with_cutex_session_store(Clone::clone).unwrap();
     sessions.sessions.insert(id.clone(), record);
     crate::session::store::save_cutex_session_store(&sessions).unwrap();
@@ -72,6 +73,7 @@ fn owner_disposition_is_self_idempotent_but_not_read_only() {
     for method in ["cutex/input/dispose", "cutex/input/dismiss"] {
         assert!(!super::super::request_idempotency::method_needs_idempotency(method));
         assert!(!super::super::request_idempotency::READ_ONLY_METHODS.contains(&method));
+        assert!(!workspace_request_needs_lane(method));
     }
     assert!(super::super::request_idempotency::method_needs_idempotency(
         "cutex/input/retry"

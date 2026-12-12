@@ -565,7 +565,7 @@ pub(super) fn event_asks(state: &AskState, event: &EventOutboxRecord) -> Vec<Str
 
 /// Rebuild an event's native identity from its frozen payload. Only new
 /// owner carries have an explicit type; legacy events keep their old rule.
-pub(super) fn event_submission(state: &AskState, event: &EventOutboxRecord, text: String) -> Submission {
+pub(crate) fn event_submission(state: &AskState, event: &EventOutboxRecord, text: String) -> Submission {
     let event_type = match event.view.as_ref().and_then(|view| view["data"]["ownerCarryEventType"].as_str()) {
         Some(render::ANSWER_EVENT) => render::ANSWER_EVENT,
         Some(render::QUESTION_EVENT) => render::QUESTION_EVENT,
@@ -573,6 +573,7 @@ pub(super) fn event_submission(state: &AskState, event: &EventOutboxRecord, text
         _ => render::QUESTION_EVENT,
     };
     Submission {
+        delegation_source_v1: event.delegation_source_v1,
         message_id: event.native_message_id.clone(), source_agent: None,
         event_type, text, asks: event_asks(state, event), attempt: None, view: event.view.clone(),
     }
@@ -607,9 +608,10 @@ pub fn fit_returns(
     budget: &crate::app_server::external_input::size::Budget,
     message_id: &str,
     preview_bytes: usize,
+    delegation_source_v1: bool,
 ) -> FittedReturns {
     use crate::app_server::external_input::size::canonical_item_bytes;
-    let source = super::scheduler::submission_source(None);
+    let source = super::scheduler::choose_submission_source(None, delegation_source_v1);
     let limit = Some(budget.notice_limit());
     let is_answer = |item: &ReturnItem| matches!(item, ReturnItem::Answer { .. });
     let fits = |has_answer: bool, pieces: &[String], overlength: &[String], later: usize| {
@@ -660,6 +662,27 @@ pub fn fit_returns(
     fitted
 }
 
+pub(crate) fn recipient_packet(session: &str, state: &AskState, deliveries: &[&DeliveryRecord],
+    items: &[ReturnItem], budget: &crate::app_server::external_input::size::Budget,
+    message_id: &str, preview_bytes: usize, delegation_source_v1: bool) -> FittedReturns {
+    let mut fitted = fit_returns(items, budget, message_id, preview_bytes, delegation_source_v1);
+    let facts: Vec<_> = fitted.included.iter().filter_map(|i|
+        crate::project_agendas::result_notices::fact(state, deliveries[*i])).collect();
+    let source = super::scheduler::choose_submission_source(None, delegation_source_v1);
+    let size = |text: &str| crate::app_server::external_input::size::canonical_item_bytes(
+        message_id, &source, fitted.event_type, text);
+    let note = crate::project_agendas::result_notices::result_note(session, &facts, |note| {
+        let text = format!("{}\n\n{note}", fitted.text);
+        budget.fits(size(&text), text.len())
+    });
+    if let Ok(Some(note)) = note {
+        fitted.text.push_str("\n\n");
+        fitted.text.push_str(&note);
+        fitted.item_bytes = size(&fitted.text);
+    }
+    fitted
+}
+
 /// Render one occurrence for its own position in a mixed automatic batch.
 /// The receiver's ordinary result budget and overlength rendering apply.
 pub fn prepare_automatic_result(
@@ -669,6 +692,7 @@ pub fn prepare_automatic_result(
     delivery_id: &str,
     budget: &crate::app_server::external_input::size::Budget,
     preview_bytes: usize,
+    delegation_source_v1: bool,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<(crate::management::v2::automatic_input::PreparedResult, Submission)>> {
     let Some(delivery) = state.deliveries.get(delivery_id)
@@ -677,7 +701,7 @@ pub fn prepare_automatic_result(
     let Some(item) = return_item(store, state, delivery) else { return Ok(None); };
     let items = [item];
     let message_id = new_id("cutex-ordered-result");
-    let fitted = fit_returns(&items, budget, &message_id, preview_bytes);
+    let fitted = recipient_packet(session, state, &[delivery], &items, budget, &message_id, preview_bytes, delegation_source_v1);
     if fitted.included.is_empty() {
         if !fitted.unfit.is_empty() {
             super::pause_admission::with_state_or(store, (), |current, _| {
@@ -702,12 +726,14 @@ pub fn prepare_automatic_result(
         fitted.text.as_bytes(), "text/plain; charset=utf-8", &[], None, now,
     )?;
     let prepared = crate::management::v2::automatic_input::PreparedResult {
+        delegation_source_v1,
         source: delivery.clone(),
         native_message_id: message_id.clone(),
         artifact_id,
         view: view.clone(),
     };
     let submission = Submission {
+        delegation_source_v1,
         message_id,
         source_agent: None,
         event_type: fitted.event_type,
@@ -842,6 +868,7 @@ fn detach_from_event(state: &mut AskState, event_id: &str, delivery_ids: &[Strin
 /// reconciler waits for the native consuming-turn receipt.
 pub fn stage_owner_results(
     store: &AskStore, session: &str, generation: u64,
+    delegation_source_v1: bool,
     settings: crate::config::documents::DocumentSettings,
     now: DateTime<Utc>, submit: impl FnOnce(&Submission) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
@@ -859,7 +886,8 @@ pub fn stage_owner_results(
     let items: Vec<_> = pairs.iter().map(|(_, item)| item.clone()).collect();
     let budget = crate::app_server::external_input::size::ReceiverLimit::RawText(
         crate::app_server::external_input::size::TRANSPORT_TEXT_MAX as u64).budget(settings.margin_percent);
-    let fitted = fit_returns(&items, &budget, &message_id, settings.preview_bytes as usize);
+    let deliveries: Vec<_> = pairs.iter().map(|(id, _)| &state.deliveries[id]).collect();
+    let fitted = recipient_packet(session, &state, &deliveries, &items, &budget, &message_id, settings.preview_bytes as usize, delegation_source_v1);
     // Preserve overflow policy and FIFO rather than silently dropping rows.
     if !fitted.deferred.is_empty() || !fitted.unfit.is_empty() { return Ok(false); }
     let view = super::views::results_view(&items,
@@ -877,6 +905,7 @@ pub fn stage_owner_results(
         let event_id = super::delivery::coalesce_selected_into_event(state, session, &message_id,
             pairs.iter().map(|(id, _)| id.clone()).collect(), now)?;
         let event = state.events.get_mut(&event_id).expect("reserved event");
+        event.delegation_source_v1 = delegation_source_v1;
         event.event_artifact = Some(artifact);
         event.view = Some(view.clone());
         let asks = event_asks(state, &state.events[&event_id]);
@@ -893,7 +922,7 @@ pub fn stage_owner_results(
           return Ok(false);
       }
     // Even an indeterminate RPC retains this exact identity, never replays.
-    let submitted = submit(&Submission { message_id: message_id.clone(), source_agent: None, event_type: fitted.event_type,
+    let submitted = submit(&Submission { delegation_source_v1, message_id: message_id.clone(), source_agent: None, event_type: fitted.event_type,
         text: fitted.text, asks, attempt: None, view: Some(view) });
     // Native IO was attempted either way: `sending` until the receipt.
     let ids: Vec<String> = pairs.iter().map(|(id, _)| id.clone()).collect();
@@ -1220,7 +1249,7 @@ pub fn admit_events(
             // A live runtime another cutex process started: reconnect (never
             // launch) and deliver on a later tick.
             if let Err(error) = runtime.reconnect(&requester) {
-                eprintln!("asks: reconnect of {requester} failed: {error:#}");
+                eprintln!("delegation: reconnect of {requester} failed: {error:#}");
             }
             continue;
         }
@@ -1317,7 +1346,9 @@ pub fn admit_events(
         if all_items.is_empty() { continue; }
         let settings = world.documents();
         let budget = status.receiver_limit.budget(settings.margin_percent);
-        let fitted = fit_returns(&all_items, &budget, &message_id, settings.preview_bytes as usize);
+        let delegation_source_v1 = runtime.supports_delegation_source(&requester, status.runtime_generation);
+        let deliveries: Vec<_> = pairs.iter().map(|(id, _)| &state.deliveries[id]).collect();
+        let fitted = recipient_packet(&requester, &state, &deliveries, &all_items, &budget, &message_id, settings.preview_bytes as usize, delegation_source_v1);
         let ids_of = |indexes: &[usize]| -> Vec<String> { indexes.iter().map(|index| pairs[*index].0.clone()).collect() };
         let unfit=ids_of(&fitted.unfit);
         let items: Vec<ReturnItem> = fitted.included.iter().map(|index| all_items[*index].clone()).collect();
@@ -1351,6 +1382,7 @@ pub fn admit_events(
             if !reserve_result_turn(state,&key,&requester,limits.auto_turns_per_hour,now){budget_held=true;return None;}
             let Some(event_id)=super::delivery::coalesce_selected_into_event(state,&requester,&message_id,selected.clone(),now) else {refund_result_turn(state,&key,now);return None;};
             let event=state.events.get_mut(&event_id).expect("reserved event");
+            event.delegation_source_v1 = delegation_source_v1;
             event.event_artifact=Some(artifact.clone());event.view=Some(results_view.clone());
             let event=event.clone();
             let lease = AdmissionLease {
@@ -1375,6 +1407,7 @@ pub fn admit_events(
             continue;
         }
         let submission = Submission {
+            delegation_source_v1,
             message_id,
             source_agent: None,
             event_type,
@@ -1658,7 +1691,7 @@ mod tests {
             s.events.get_mut(&id).unwrap().view=Some(view.clone());
             s.leases.insert(REQUESTER.into(),AdmissionLease{cutex_session_id:REQUESTER.into(),holder:LeaseHolder::Event{event_id:id},
                 native_message_id:message.into(),runtime_generation:1,turn_id:None,since:now_rfc3339(now)});
-            Submission{message_id:message.into(),source_agent:None,event_type:"ANSWER",text:"answer".into(),asks:vec![],attempt:None,view:Some(view)}
+            Submission{delegation_source_v1: false, message_id:message.into(),source_agent:None,event_type:"ANSWER",text:"answer".into(),asks:vec![],attempt:None,view:Some(view)}
         }).unwrap();
         assert!(stop_answer_submission(&store.snapshot().unwrap(),REQUESTER,1,&submission).unwrap());
         store.with_state(|s|super::super::control::owner_stop(s,REQUESTER,now)).unwrap();
@@ -1881,7 +1914,7 @@ mod tests {
         let long = || "a \"quoted\" line\n".repeat(400);
         let items: Vec<ReturnItem> = (0..20).map(|n| answer(n, long())).collect();
         let budget = ReceiverLimit::Default.budget(10);
-        let fitted = fit_returns(&items, &budget, "cutex-ask-event-1", 800);
+        let fitted = fit_returns(&items, &budget, "cutex-ask-event-1", 800, false);
         assert!(!fitted.included.is_empty() && !fitted.deferred.is_empty(), "{fitted:?}");
         assert!(fitted.unfit.is_empty());
         assert_eq!(fitted.included.len() + fitted.deferred.len(), 20);
@@ -1895,12 +1928,12 @@ mod tests {
         assert!(fitted.text.contains("delegation_read (cutex server) with delegation=\"delegation-0\""), "{}", fitted.text);
         assert!(fitted.text.contains("they follow in the next one"));
         // One short result fits whole at level 0.
-        let short = fit_returns(&[answer(9, "done: 42".into())], &budget, "m", 800);
+        let short = fit_returns(&[answer(9, "done: 42".into())], &budget, "m", 800, false);
         assert_eq!(short.included, vec![0]);
         assert!(short.text.contains("done: 42") && !short.text.contains("continues") && !short.text.contains("overlength in this batch"));
         // A receiver too small for even a pointer: never an event.
         let tiny = ReceiverLimit::Item(400).budget(0);
-        let none = fit_returns(&items[..1], &tiny, "m", 800);
+        let none = fit_returns(&items[..1], &tiny, "m", 800, false);
         assert_eq!((none.included.len(), none.unfit), (0, vec![0]));
     }
 
@@ -2241,7 +2274,7 @@ mod tests {
             let queue = store.queue_repository().unwrap();
             assert!(!queue.owner_may_start(REQUESTER, None).unwrap(), "old result-first route blocks the owner");
             let message = std::cell::RefCell::new(String::new());
-            let result = stage_owner_results(&store, REQUESTER, 1, world.documents(), now, |submission| {
+            let result = stage_owner_results(&store, REQUESTER, 1, false, world.documents(), now, |submission| {
                 assert_eq!(submission.asks, [ask.clone()]);
                 assert!(submission.view.is_some());
                 let envelope = submission.envelope(&crate::launch::stock::ExternalInputBinding {
@@ -2262,7 +2295,7 @@ mod tests {
             assert!(!state.leases.contains_key(REQUESTER));
             assert!(state.next_step_leases.contains_key(REQUESTER));
             assert!(state.deliveries.values().all(|d| d.state == DeliveryState::QueuedAsEvent));
-            assert!(!stage_owner_results(&store, REQUESTER, 1, world.documents(), now,
+            assert!(!stage_owner_results(&store, REQUESTER, 1, false, world.documents(), now,
                 |_| panic!("same note must not be resent")).unwrap());
             runtime.set(REQUESTER, |status| {
                 status.active_turn_id = Some("owner-turn".into());

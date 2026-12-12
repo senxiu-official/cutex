@@ -1,5 +1,6 @@
 //! Cross-platform process liveness and termination helpers.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashSet;
 #[cfg(unix)]
 use std::io;
@@ -214,6 +215,7 @@ pub fn terminate_process_and_wait(
     pid: u32,
     force: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessStop);
     if pid == 0 {
         anyhow::bail!("invalid runtime pid: 0");
     }
@@ -350,6 +352,7 @@ pub fn any_process_is_running(pids: &[u32]) -> bool {
 }
 
 fn wait_for_processes_exit(pids: &[u32], timeout: Duration) -> bool {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessWait);
     let started = Instant::now();
     while started.elapsed() < timeout {
         if !any_process_is_running(pids) {
@@ -401,12 +404,12 @@ fn terminate_process(pid: u32, force: bool) -> anyhow::Result<()> {
             let script = format!(
                 "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Stop-Process -Id {pid} -Force -ErrorAction Stop }}"
             );
-            let status = Command::new("powershell")
+            let status = checked_operation!(ProcessStart, Command::new("powershell")
                 .args(["-NoProfile", "-Command", &script])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
+                .status())
                 .with_context(|| format!("Failed to start Stop-Process for runtime pid {pid}"))?;
             if status.success() || !process_is_running(pid) {
                 return Ok(());
@@ -457,10 +460,10 @@ while ($changed) {{
 $known | Sort-Object
 "#
     );
-    let output = Command::new("powershell")
+    let output = checked_operation!(ProcessStart, Command::new("powershell")
         .args(["-NoProfile", "-Command", &script])
         .stdin(Stdio::null())
-        .output()
+        .output())
         .context("Failed to query Windows process tree")?;
     if !output.status.success() {
         anyhow::bail!(
@@ -639,7 +642,7 @@ fn windows_fallback_running_process_ids() -> Option<HashSet<u32>> {
 }
 
 #[cfg(windows)]
-fn windows_snapshot_running_process_ids() -> Option<HashSet<u32>> {
+pub(crate) fn windows_snapshot_running_process_ids() -> Option<HashSet<u32>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -669,10 +672,10 @@ fn windows_snapshot_running_process_ids() -> Option<HashSet<u32>> {
 
 #[cfg(windows)]
 fn windows_tasklist_running_process_ids() -> Option<HashSet<u32>> {
-    let output = Command::new("tasklist")
+    let output = checked_operation!(ProcessStart, Command::new("tasklist")
         .args(["/FO", "CSV", "/NH"])
         .stdin(Stdio::null())
-        .output()
+        .output())
         .ok()?;
     if !output.status.success() {
         return None;

@@ -456,8 +456,10 @@ small projects.
   `after_turn` and is allowed only where `agent_delegate` to that target would run without owner review
   (target visible in `agent_list`, agent-enabled, delegation gate not required); otherwise `wake_not_allowed`
   and nothing is sent. Loop guard: a wake back to the agent whose wake started the caller's current turn
-  continues that chain (`wakeChain` + 1); a chain above 3 is sent as a note (`wakeDowngraded: true`). The
-  result is `{ok, to, name, messageId?, deliveryKind, recipientState, wakeDowngraded?, detail}`; `detail` says what
+  continues that chain (`wakeChain` + 1) until an owner operation on either agent resets it.
+  A chain above the host's configured limit (default 5) is sent as a note.
+  The result includes `deliveryKind`, `wakeDowngraded: true`, and `wakeDowngradedReason: "loop_guard"` on downgrade.
+  The result also carries `ok`, `to`, `name`, optional `messageId`, `recipientState`, and `detail` which says what
   will happen given the recipient's state (busy / idle / offline) at send time.
   For local plain notes and delegation revisions, `messageId` is the bus send receipt's `id`, equal to
   that send's `cutex/agentBus/messageSent.params.messageId`. Replaying the same `action_id` returns the

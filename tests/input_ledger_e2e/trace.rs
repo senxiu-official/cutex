@@ -605,7 +605,7 @@ pub fn assert_never(trace: &Trace, input_id: &str, label_prefix: &str) {
 // history, the owner route's legacy events and submit marker, the session's
 // deliveries meanwhile, the longest gap in settle-thread writes, and the
 // Management slow-lock / slow-path lines whose interval overlaps the stay
-// (`cutex-asks-lock-slow`, `cutex-control-slow`, `cutex-submit-slow`,
+// (`cutex-delegations-lock-slow` or `cutex-asks-lock-slow`, `cutex-control-slow`, `cutex-submit-slow`,
 // `cutex-lock-accounting`). Test-only; read-only.
 
 /// Inputs named by deadline violations (`#<entry> …: <input> left … after

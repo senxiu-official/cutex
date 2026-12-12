@@ -125,6 +125,7 @@ pub enum LifecycleError {
     Invalid(String),
     NotFound,
     NameConflict(String),
+    NameIsAgent { name: String, suggestion: String },
     InUse(Vec<SessionRef>),
     IsDefault(String),
     Store(anyhow::Error),
@@ -136,6 +137,8 @@ impl std::fmt::Display for LifecycleError {
             Self::Invalid(message) => f.write_str(message),
             Self::NotFound => f.write_str("no profile has this ID or name"),
             Self::NameConflict(name) => write!(f, "a profile named {name} already exists"),
+            Self::NameIsAgent { name, suggestion } => write!(f,
+                "'{name}' belongs to an active or archived agent on this host. Choose another profile name, such as '{suggestion}'."),
             Self::InUse(sessions) => write!(
                 f,
                 "{} session(s) still reference this profile",
@@ -155,6 +158,8 @@ impl From<anyhow::Error> for LifecycleError {
         Self::Store(error)
     }
 }
+
+impl std::error::Error for LifecycleError {}
 
 /// New profile names: 1-64 visible characters, no surrounding whitespace,
 /// no control characters, no `/` or `\` (names are addressable as one
@@ -207,6 +212,20 @@ pub(crate) fn ensure_available(
     } else {
         Ok(())
     }
+}
+
+/// Check an explicitly chosen profile name. Existing profiles are loaded as stored.
+pub fn refuse_agent_name(store: &AccountsStore, name: &str) -> Result<(), LifecycleError> {
+    use crate::agent_names::{free_name, profile_name_key};
+    let agent_names = crate::session::store::formal_names()?;
+    if agent_names.iter().any(|agent| profile_name_key(agent) == profile_name_key(name)) {
+        return Err(LifecycleError::NameIsAgent {
+            name: name.to_string(),
+            suggestion: free_name(name, MAX_PROFILE_NAME_CHARS,
+                agent_names.into_iter().chain(store.accounts.iter().flat_map(|profile| [profile.name.clone(), profile.id.clone()]))),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn base_account(name: &str, cli_kind: CliKind, source: &str) -> StoredAccount {
@@ -283,6 +302,7 @@ pub fn create_profile(request: &NewProfile) -> Result<StoredAccount, LifecycleEr
     let _guard = lock();
     let mut store = load_store()?;
     ensure_available(&store, &name, None)?;
+    refuse_agent_name(&store, &name)?;
 
     let mut account;
     match request.kind {
@@ -318,6 +338,8 @@ pub fn create_profile(request: &NewProfile) -> Result<StoredAccount, LifecycleEr
         }
         NewProfileKind::Chatgpt => {
             account = base_account(&name, CliKind::Codex, "official");
+            // An omitted model follows the selected Native catalog at creation
+            // time, including after a runtime update or a new sign-in.
             let config = request
                 .model
                 .as_ref()
@@ -409,6 +431,7 @@ pub fn duplicate_profile(source: &str, name: &str) -> Result<StoredAccount, Life
         .position(|account| account.id == source || account.name == source)
         .ok_or(LifecycleError::NotFound)?;
     ensure_available(&store, &name, None)?;
+    refuse_agent_name(&store, &name)?;
     let source_account = store.accounts[index].clone();
     let mut copy = source_account.clone();
     copy.id = uuid::Uuid::new_v4().to_string();
@@ -756,6 +779,15 @@ pub fn rename_profile(target: &str, new_name: &str) -> Result<RenameOutcome, Lif
 
 /// Caller must hold the profile lifecycle lock across the entire transaction.
 pub(crate) fn rename_profile_locked(target: &str, new_name: &str) -> Result<RenameOutcome, LifecycleError> {
+    rename_profile_locked_impl(target, new_name, true)
+}
+
+/// Restore this PATCH's previous name while its lifecycle lock is still held.
+pub(crate) fn revert_profile_rename_locked(target: &str, old_name: &str) -> Result<RenameOutcome, LifecycleError> {
+    rename_profile_locked_impl(target, old_name, false)
+}
+
+fn rename_profile_locked_impl(target: &str, new_name: &str, new_choice: bool) -> Result<RenameOutcome, LifecycleError> {
     let new_name = validate_profile_name(new_name).map_err(LifecycleError::Invalid)?;
     let mut store = load_store()?;
     let index = store
@@ -774,6 +806,9 @@ pub(crate) fn rename_profile_locked(target: &str, new_name: &str) -> Result<Rena
         });
     }
     ensure_available(&store, &new_name, Some(&profile_id))?;
+    if new_choice && crate::agent_names::profile_name_key(&new_name) != crate::agent_names::profile_name_key(&old_name) {
+        refuse_agent_name(&store, &new_name)?;
+    }
 
     // 1. Session records (CAS on the whole session store, retried).
     let (sessions, mut references, mut state, _config) =
@@ -947,6 +982,39 @@ pub(crate) mod tests {
             Some(NewProfileKind::ApiKey)
         );
         assert_eq!(NewProfileKind::parse("api-key"), None);
+    }
+
+    #[test]
+    fn profile_collision_refuses_profile_creation_and_rename_to_existing_agent_name() {
+        let _home = TestHome::new();
+        let path = crate::session::store::cutex_sessions_path().unwrap();
+        let mut record = session("cutex.profile-clash", "Old");
+        record.formal_agent_name = Some("Worker".into());
+        crate::session::store::with_locked_session_rows(&path, |rows| {
+            rows.insert_session("cutex.profile-clash", record);
+            rows.commit()?;
+            Ok(())
+        }).unwrap();
+        let mut request = NewProfile {
+            name: "wORKER".into(), kind: NewProfileKind::Dsh, preset: None,
+            base_url: None, model: None, api_key: None,
+        };
+        assert!(matches!(create_profile(&request),
+            Err(LifecycleError::NameIsAgent { suggestion, .. }) if suggestion == "wORKER-2"));
+        request.name = "Clean profile".into();
+        let existing = create_profile(&request).unwrap();
+        assert!(matches!(rename_profile(&existing.id, "worker"),
+            Err(LifecycleError::NameIsAgent { .. })));
+        assert_eq!(load_store().unwrap().accounts[0].name, request.name);
+
+        let mut store = load_store().unwrap();
+        store.accounts[0].name = "Worker".into();
+        save_store(&store).unwrap();
+        assert_eq!(rename_profile(&existing.id, "WORKER").unwrap().account.name, "WORKER");
+        let _lock = lock();
+        rename_profile_locked(&existing.id, "Fresh").unwrap();
+        let reverted = revert_profile_rename_locked(&existing.id, "WORKER").unwrap();
+        assert_eq!(reverted.account.name, "WORKER");
     }
 
     #[test]

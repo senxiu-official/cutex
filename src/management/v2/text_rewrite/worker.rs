@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -107,7 +108,7 @@ impl Running {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
             Ok(Self {
-                child: command.spawn()?,
+                child: checked_operation!(ProcessStart, command.spawn())?,
             })
         }
         #[cfg(windows)]
@@ -119,10 +120,10 @@ impl Running {
                 windows_job::create_agent_job(&format!("cutex-rewrite-{}", uuid::Uuid::new_v4()))
                     .map_err(io::Error::other)?;
             command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-            let mut child = command.spawn()?;
+            let mut child = checked_operation!(ProcessStart, command.spawn())?;
             if let Err(error) = windows_job::assign_suspended_worker(&job, &child) {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = checked_operation!(ProcessStop, child.kill());
+                let _ = checked_operation!(ProcessWait, child.wait());
                 return Err(io::Error::other(error));
             }
             Ok(Self { child, job })
@@ -213,7 +214,7 @@ pub(super) fn run(
             if Instant::now() >= deadline {
                 break Err(Failure::Timeout);
             }
-            match receive.recv_timeout(Duration::from_millis(20)) {
+            match checked_operation!(ThreadWait, receive.recv_timeout(Duration::from_millis(20))) {
                 Ok(result) => break result,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => break Err(Failure::Upstream),

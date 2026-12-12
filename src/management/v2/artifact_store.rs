@@ -57,6 +57,8 @@ pub const EXPORTED_SCHEMA: super::schema_export::ExportedSchema = super::schema_
         "GET /v2/artifact-store",
         "POST /v2/artifact-store",
         "GET /v2/artifact-store/{artifactId}",
+        "GET /v2/artifact-store/{artifactId}/readers",
+        "POST /v2/artifact-store/{artifactId}/versions/{n}/notify-readers",
         "PATCH /v2/artifact-store/{artifactId}",
         "DELETE /v2/artifact-store/{artifactId}",
         "GET /v2/artifact-store/{artifactId}/versions/{n|latest}/content",
@@ -232,6 +234,8 @@ pub fn route(host: &dyn ArtifactHost, method: &str, path: &str, query: &str, bod
         (_, ["usage"] | ["resolve"]) => Err(error(405, "method_not_allowed", "method not allowed")),
         (_, [id, ..]) if !crate::artifacts::is_artifact_id(id) => Err(not_found()),
         ("GET", [id]) => detail(&store()?, id).map(|body| (200, body)),
+        ("GET", [id, "readers"]) => readers(&store()?, id, &params, now).map(|body| (200, body)),
+        ("POST", [id, "versions", version, "notify-readers"]) => notify_readers(&store()?, id, version, body, now).map(|body| (200, body)),
         ("PATCH", [id]) => patch(host, &store()?, id, body, now).map(|body| (200, body)),
         ("DELETE", [id]) => delete(host, &store()?, id).map(|body| (200, body)),
         ("GET", [id, "versions", which, "content"]) => {
@@ -332,10 +336,12 @@ fn content(store: &ArtifactStore, id: &str, which: Which, params: &HashMap<Strin
             .filter(|max| (1..=MAX_MAX_BYTES).contains(max))
             .ok_or_else(|| invalid(format!("maxBytes: 1-{MAX_MAX_BYTES}")))?,
     };
-    let (_, version) = store.version(id, which).map_err(unavailable_any)?.ok_or_else(|| error(404, "artifact_not_found", "no such artifact version"))?;
-    let located = crate::artifacts::read::locate(store, &version);
+    let (artifact, version) = store.version(id, which).map_err(unavailable_any)?.ok_or_else(|| error(404, "artifact_not_found", "no such artifact version"))?;
+    let located = crate::artifacts::read::locate(store, &version, &artifact.scope);
     let mut value = json!({
         "version": version.version,
+        "latestVersion": artifact.latest_version,
+        "versionNotice": crate::artifacts::version_notices::read_notice(id, version.version, artifact.latest_version),
         "encoding": "utf8",
         "content": "",
         "offset": offset,
@@ -355,7 +361,7 @@ fn content(store: &ArtifactStore, id: &str, which: Which, params: &HashMap<Strin
         super::host_files::refuse_root_credential_file(&path)
             .map_err(|denied|error(denied.status,denied.code,denied.message))?;
     }
-    let (bytes, total) = crate::artifacts::read::window_for_version(&path, offset, max_bytes, &version).map_err(|read_error| unavailable(read_error))?;
+    let (bytes, total) = crate::artifacts::read::window_for_version(&path, offset, max_bytes, &version, &artifact.scope).map_err(|read_error| unavailable(read_error))?;
     let more = offset + (bytes.len() as u64) < total;
     value["totalBytes"] = json!(total);
     let text = crate::artifacts::paths::is_text_media(&version.media_type)
@@ -470,6 +476,7 @@ fn publish(host: &dyn ArtifactHost, store: &ArtifactStore, body: &[u8], now: Dat
         purpose: Option<String>,
         #[serde(default)]
         note: Option<String>,
+        notify_readers: Option<bool>,
     }
     let raw: Value = parse_body(body)?;
     let body: Body = parse_body(body)?;
@@ -518,11 +525,12 @@ fn publish(host: &dyn ArtifactHost, store: &ArtifactStore, body: &[u8], now: Dat
         Ok(None) => {}
     }
     let request = PublishRequest {
+        notify_readers: body.notify_readers == Some(true),
         scope,
         path: body.path,
         base: Some(base.clone()),
         roots,
-        pa_workspace: None,
+        private_workspaces: Vec::new(),
         name_bases: vec![base],
         name: body.name,
         kind: body.kind,
@@ -622,6 +630,42 @@ fn patch(host: &dyn ArtifactHost, store: &ArtifactStore, id: &str, body: &[u8], 
     Ok(json!({"artifact": artifact}))
 }
 
+fn readers(store: &ArtifactStore, id: &str, params: &HashMap<String, String>, now: DateTime<Utc>) -> Result<Value, RouteError> {
+    let limit = match params.get("limit") {
+        None => DEFAULT_LIMIT,
+        Some(raw) => raw.parse::<usize>().ok().filter(|n| (1..=MAX_LIMIT).contains(n))
+            .ok_or_else(|| invalid(format!("limit: 1-{MAX_LIMIT}")))?,
+    };
+    let cursor = params.get("cursor").map(|raw| {
+        raw.parse::<i64>().ok().filter(|n| *n > 0).ok_or_else(|| invalid("cursor: a positive reader sequence"))
+    }).transpose()?;
+    let artifact = store.get(id).map_err(unavailable_any)?.ok_or_else(not_found)?;
+    crate::artifacts::version_notices::reader_page(store, &artifact, cursor, limit, now, false).map_err(unavailable_any)
+}
+
+fn notify_readers(store: &ArtifactStore, id: &str, number: &str, body: &[u8], now: DateTime<Utc>) -> Result<Value, RouteError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Body {
+        note: Option<String>,
+        #[serde(default, rename = "statusOnly")]
+        status_only: bool,
+    }
+    let Body { note, status_only } = parse_body(body)?;
+    let Some(Which::Version(version)) = Which::parse(number) else {
+        return Err(invalid("version must be a pinned number"));
+    };
+    if store.version(id, Which::Version(version)).map_err(unavailable_any)?.is_none() {
+        return Err(not_found());
+    }
+    if status_only {
+        if note.is_some() { return Err(invalid("omit note when requesting notification status")); }
+        crate::artifacts::version_notices::notification_status(store, id, version).map_err(unavailable_any)
+    } else {
+        crate::artifacts::version_notices::request_notification(store, id, version, note.as_deref(), now).map_err(unavailable_any)
+    }
+}
+
 fn delete(host: &dyn ArtifactHost, store: &ArtifactStore, id: &str) -> Result<Value, RouteError> {
     let artifact = store.delete(id).map_err(from_store)?;
     host.emit(crate::artifacts::EVENT_UPDATED, crate::artifacts::publish::updated_event(&artifact, "deleted"));
@@ -717,6 +761,12 @@ mod tests {
         assert_eq!(published["version"]["producer"]["kind"], "owner");
         assert_eq!(published["newVersion"], true);
         let id = published["artifact"]["artifactId"].as_str().unwrap().to_string();
+        let status_request = json!({"statusOnly":true});
+        assert_valid("artifacts", "notifyReadersRequest", &status_request);
+        let notification = ok(&host, "POST", &format!("{PATH}/{id}/versions/1/notify-readers"), status_request);
+        assert_eq!(notification["status"], "notRequested");
+        assert_eq!(notification["enqueued"], false);
+        assert_valid("artifacts", "notifyReadersResponse", &notification);
         assert_eq!(published["markdown"], format!("[r.md v1](cutex:artifact/{id}@1)"));
         assert_eq!(published["artifact"]["audience"], "owner");
         assert_eq!(published["artifact"]["purpose"], "report");

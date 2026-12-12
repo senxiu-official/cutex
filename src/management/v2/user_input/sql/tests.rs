@@ -227,7 +227,7 @@ fn warm_owner_ops_are_constant_with_same_session_and_host_history() {
                                 canonical_sha256: "a".repeat(64),
                                 first_seen_at: clock.clone(),
                                 owner_instruction_token: None,
-                                owner_instruction_owner: None, owner_image_source:false,
+                                owner_instruction_owner: None, owner_image_source:false, owner_image_merge:None,
                                 stop_steer: None,
                                 delivery: Some(InputDelivery::Accepted {
                                     thread_id: "t".into(),
@@ -347,7 +347,7 @@ fn sql_expiry_matches_previous_bookkeeping_policy_and_rolls_back_on_error() {
                     canonical_sha256: "hash".into(),
                     first_seen_at: old.clone(),
                     owner_instruction_token: None,
-                    owner_instruction_owner: None, owner_image_source:false,
+                    owner_instruction_owner: None, owner_image_source:false, owner_image_merge:None,
                     stop_steer: None,
                     delivery,
                 },

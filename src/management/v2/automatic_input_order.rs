@@ -50,6 +50,7 @@ pub struct Candidate {
     pub id: String,
     pub received_at: DateTime<Utc>,
     pub may_wake: bool,
+    pub skip_wait: bool,
 }
 
 /// Allocate no sequence on reads. A legacy row without an ordinal precedes
@@ -445,6 +446,7 @@ mod tests {
             id: id.into(),
             received_at,
             may_wake: source == Source::Result,
+            skip_wait: false,
         };
         let ranked = order(
             &path,
@@ -479,12 +481,14 @@ mod tests {
             id: "first".into(),
             received_at: base,
             may_wake: true,
+            skip_wait: false,
         };
         let later = Candidate {
             source: Source::Bus,
             id: "later".into(),
             received_at: base + chrono::Duration::seconds(80),
             may_wake: false,
+            skip_wait: false,
         };
         let initially = window(
             &path,

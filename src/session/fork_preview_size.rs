@@ -1,4 +1,5 @@
 //! Bounded, read-only history-file size preview. Never starts a runtime or validates a turn boundary.
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read};
@@ -355,7 +356,7 @@ fn walk(
         if meta.is_file() {
             file(&path, meta.len())?;
         } else if meta.is_dir() {
-            for entry in fs::read_dir(&path)? {
+            for entry in checked_operation!(DirectoryScan, fs::read_dir(&path))? {
                 budget.entry()?;
                 pending.push((entry?.path(), depth + 1));
             }
@@ -648,7 +649,7 @@ fn claude(root: &Path, id: &str, budget: &mut Budget) -> anyhow::Result<u64> {
     );
     let filename = format!("{id}.jsonl");
     let mut transcript = None;
-    for entry in fs::read_dir(&projects)? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(&projects))? {
         budget.entry()?;
         let entry = entry?;
         let project = entry.path();

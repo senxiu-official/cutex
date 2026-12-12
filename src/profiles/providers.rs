@@ -308,6 +308,7 @@ pub fn presets_json() -> Value {
                     // profile-relay-runtimes: the interfaces a new profile
                     // of this preset uses, on its default addresses.
                     "providerInterfaces": crate::profiles::interface_urls::preset_view(preset),
+                    "protocolCompatibility": {"openaiCompatible":true,"anthropicCompatible":preset.anthropic_base_url().is_some()},
                 })
             })
             .collect(),

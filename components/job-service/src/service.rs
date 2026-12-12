@@ -158,6 +158,7 @@ impl JobService {
     ) -> Result<PrepareRemoteReceipt, JobError> {
         self.authenticate(api_token)?;
         self.require_external_source(source)?;
+        let _admission = self.inner.store.admission()?;
         verify_caller_grant(
             &self.inner.config.grant_key,
             grant,
@@ -248,6 +249,7 @@ impl JobService {
     ) -> Result<SubmitReceipt, JobError> {
         self.authenticate(api_token)?;
         self.require_external_source(&request.source)?;
+        let _admission = self.inner.store.admission()?;
         let digest = crate::grant::remote_request_sha256(&request)?;
         verify_caller_grant(
             &self.inner.config.grant_key,
@@ -303,11 +305,16 @@ impl JobService {
             }
         }
         let mut state = self.inner.state.lock().expect("state mutex poisoned");
-        if let Some(job) = state.jobs.values().find(|job| {
+        let existing = state.jobs.values().find(|job| {
             job.external
                 .as_ref()
                 .is_some_and(|external| external.correlation_token == request.correlation_token)
-        }) {
+        }).cloned();
+        let existing = match existing {
+            Some(job) => Some(job),
+            None => self.inner.store.archived_remote(&request.correlation_token)?,
+        };
+        if let Some(job) = existing {
             if job.request.subscriber_cutex_session_id != grant.payload.subject_cutex_session_id
                 || job.external.as_ref().expect("external match").source != request.source
             {
@@ -332,7 +339,7 @@ impl JobService {
             }
             return Ok(SubmitReceipt {
                 status: "committed".into(),
-                job: agent_job_projection(job.clone()),
+                job: agent_job_projection(job),
                 deduplicated: true,
             });
         }
@@ -350,9 +357,7 @@ impl JobService {
         if prepared.expires_at <= now_secs() {
             return Err(JobError::Unauthorized("remote preparation expired".into()));
         }
-        if state.jobs.len() >= self.inner.config.max_jobs {
-            return Err(JobError::Conflict("job capacity reached".into()));
-        }
+        let subscriber = prepared.subscriber.clone();
         if state.jobs.values().any(|j| {
             j.external.as_ref().is_some_and(|e| {
                 e.source == request.source
@@ -365,6 +370,7 @@ impl JobService {
             ));
         }
         let now = now_secs();
+        self.ensure_record_capacity(&mut state, now)?;
         let job_id = format!("job_{}", uuid::Uuid::new_v4().simple());
         let output_reference = request
             .remote_output_path
@@ -398,7 +404,7 @@ impl JobService {
                 command_summary: None,
                 cwd: String::new(),
                 environment_names: Vec::new(),
-                subscriber_cutex_session_id: prepared.subscriber.clone(),
+                subscriber_cutex_session_id: subscriber,
                 origin: None,
             },
             state: JobState::Registered,
@@ -533,6 +539,12 @@ impl JobService {
             })
         });
         let Some(job) = matches.next() else {
+            if self.inner.store.archived_remote(&request.correlation_token)?.is_some_and(|job| {
+                job.external.is_some_and(|external| external.source == request.source
+                    && normalize_nci_remote_id(&external.remote_id).ok().as_deref() == Some(remote_id.as_str()))
+            }) {
+                return Ok(receipt("terminal_ignored"));
+            }
             return Ok(receipt("unmatched"));
         };
         if matches.next().is_some() {
@@ -628,23 +640,26 @@ impl JobService {
             })
             .map(|job| job.job_id.clone())
             .collect();
-        let [job_id] = matches.as_slice() else {
-            if matches.is_empty() {
-                return Ok(ExternalEventReceipt {
-                    status: "unmatched".into(),
-                    retryable: true,
-                    job_id: None,
-                    revision: None,
-                });
+        let mut job = match matches.as_slice() {
+            [job_id] => state.jobs.get(job_id).expect("matched job").clone(),
+            [] => {
+                let archived = self.inner.store.archived_remote(&event.correlation_token)?
+                    .filter(|job| job.external.as_ref().is_some_and(|external| {
+                        external.source == event.source && normalize_nci_remote_id(&external.remote_id)
+                            .ok().as_deref() == Some(event.remote_id.as_str())
+                    }));
+                let Some(job) = archived else {
+                    return Ok(ExternalEventReceipt {
+                        status: "unmatched".into(), retryable: true, job_id: None, revision: None,
+                    });
+                };
+                job
             }
-            return Ok(ExternalEventReceipt {
-                status: "permanent_conflict".into(),
-                retryable: false,
-                job_id: None,
-                revision: None,
-            });
+            _ => return Ok(ExternalEventReceipt {
+                status: "permanent_conflict".into(), retryable: false, job_id: None, revision: None,
+            }),
         };
-        let mut job = state.jobs.get(job_id).expect("matched job").clone();
+        let job_id = job.job_id.clone();
         let external = job.external.as_mut().expect("matched external job");
         if let Some(previous) = external
             .source_events
@@ -723,7 +738,7 @@ impl JobService {
             let item = state
                 .outbox
                 .values()
-                .find(|item| item.job_id == *job_id)
+                .find(|item| item.job_id == job_id)
                 .expect("inserted outbox");
             project_outbox(&mut job, item);
         }
@@ -845,6 +860,7 @@ impl JobService {
     ) -> Result<SubmitReceipt, JobError> {
         self.authenticate(api_token)?;
         validate_request(&request)?;
+        let _admission = self.inner.store.admission()?;
         if !request.environment.is_empty() {
             return Err(JobError::Unauthorized(
                 "JS1 does not permit request environment injection".into(),
@@ -861,8 +877,7 @@ impl JobService {
         let digest = semantic_request_sha256(&request)?;
         {
             let state = self.inner.state.lock().expect("state mutex poisoned");
-            if let Some(job_id) = state.action_index.get(&request.action_id) {
-                let existing = state.jobs.get(job_id).expect("action index is consistent");
+            if let Some(existing) = self.job_for_action(&state, &request.action_id)? {
                 if existing.request_sha256 != digest {
                     return Err(JobError::Conflict(
                         "action ID was reused with different semantics".into(),
@@ -870,7 +885,7 @@ impl JobService {
                 }
                 return Ok(SubmitReceipt {
                     status: "committed".into(),
-                    job: existing.clone(),
+                    job: existing,
                     deduplicated: true,
                 });
             }
@@ -919,8 +934,7 @@ impl JobService {
         {
             let mut state = self.inner.state.lock().expect("state mutex poisoned");
             // CAS after the earlier read covers concurrent submissions in this process.
-            if let Some(job_id) = state.action_index.get(&request.action_id) {
-                let existing = state.jobs.get(job_id).expect("action index is consistent");
+            if let Some(existing) = self.job_for_action(&state, &request.action_id)? {
                 if existing.request_sha256 != record.request_sha256 {
                     return Err(JobError::Conflict(
                         "action ID was reused with different semantics".into(),
@@ -928,18 +942,16 @@ impl JobService {
                 }
                 return Ok(SubmitReceipt {
                     status: "committed".into(),
-                    job: existing.clone(),
+                    job: existing,
                     deduplicated: true,
                 });
-            }
-            if state.jobs.len() >= self.inner.config.max_jobs {
-                return Err(JobError::Conflict("service job-record capacity reached; acknowledged terminal cleanup is required".into()));
             }
             if self.inner.live.lock().expect("live mutex poisoned").len()
                 >= self.inner.config.max_active_jobs
             {
                 return Err(JobError::Conflict("active job capacity reached".into()));
             }
+            self.ensure_record_capacity(&mut state, now)?;
             state
                 .action_index
                 .insert(request.action_id.clone(), job_id.clone());
@@ -958,6 +970,7 @@ impl JobService {
             &self.inner.store.output_path(&job_id, "stdout"),
             &self.inner.store.output_path(&job_id, "stderr"),
             self.inner.config.per_stream_output_bytes,
+            self.inner.config.cancel_grace,
         ) {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1022,18 +1035,18 @@ impl JobService {
         let watcher_job_id = job_id.clone();
         std::thread::spawn(move || {
             let mut child = spawned.child;
-            let status = child.wait();
+            let mut launcher_status = spawned.launcher_status;
+            let status = process::wait_report(&mut launcher_status);
             let wait_elapsed = spawned.execution_start.monotonic.elapsed();
             let wait_wall = SystemTime::now();
-            // Closing the liveness descriptor asks the sentinel to sweep descendants.
+            // The supervisor sweeps descendants before closing their output pipes.
             let live = inner
                 .live
                 .lock()
                 .expect("live mutex poisoned")
                 .remove(&watcher_job_id);
             drop(live);
-            let mut sentinel = spawned.sentinel;
-            let _ = sentinel.wait();
+            let _ = child.wait();
             let _ = spawned.stdout_drain.join();
             let _ = spawned.stderr_drain.join();
             let mut state = inner.state.lock().expect("state mutex poisoned");
@@ -1118,10 +1131,22 @@ impl JobService {
             serde_json::json!({"schema":"cutex/job-service-capabilities/v1",
             "allowedLaunchers":self.inner.config.allowed_launchers,
             "independentExecutionCwd":true,
+            "maintenanceFence":true,
+            "storeVersionMax":4,
             "sources":self.inner.config.external_sources,
             "externalNotifyFile":self.inner.config.external_notify_file.is_some(),
-            "humanOperations":["list","query","cancel","readOutput","markExternal","closeFollowUp"],"completionDelivery":{"enabled":self.inner.config.completion_enabled,"wireVersion":match self.inner.config.completion_wire_version { CompletionWireVersion::V1 => 1, CompletionWireVersion::V2 => 2 }}}),
+            "humanOperations":["list","query","cancel","readOutput","readOutputTail","activeList","markExternal","closeFollowUp"],"completionDelivery":{"enabled":self.inner.config.completion_enabled,"wireVersion":match self.inner.config.completion_wire_version { CompletionWireVersion::V1 => 1, CompletionWireVersion::V2 => 2 }}}),
         )
+    }
+
+    fn ensure_record_capacity(&self, state: &mut StoredState, now: u64) -> Result<(), JobError> {
+        if state.jobs.len() >= self.inner.config.max_jobs {
+            self.inner.store.prune_terminal(state, now)?;
+        }
+        if state.jobs.len() >= self.inner.config.max_jobs {
+            return Err(JobError::Conflict("service job-record capacity reached; acknowledged terminal cleanup is required".into()));
+        }
+        Ok(())
     }
 
     /// Human read projection: bounded metadata plus a bounded command summary
@@ -1140,6 +1165,8 @@ impl JobService {
             query: String,
             cursor: Option<String>,
             limit: Option<usize>,
+            #[serde(default)]
+            active_only: bool,
         }
         let q: Query = serde_json::from_value(params)?;
         if q.query.len() > 256 || q.cursor.as_ref().is_some_and(|c| c.len() > 160) {
@@ -1163,11 +1190,31 @@ impl JobService {
         let query = q.query.to_lowercase();
         let limit = q.limit.unwrap_or(50).clamp(1, 50);
         let state = self.inner.state.lock().expect("state mutex poisoned");
+        let active_group = |j: &JobRecord| {
+            if j.launch_pending || matches!(j.state, JobState::LaunchPending | JobState::Running)
+                || (j.process_id.is_some() && self.local_process_alive(j))
+            {
+                Some("running")
+            } else if matches!(j.state, JobState::Registered | JobState::Queued | JobState::Stale) {
+                Some("queued")
+            } else {
+                None
+            }
+        };
+        let mut running = 0;
+        let mut queued = 0;
         let mut jobs: Vec<_> = state
             .jobs
             .values()
             .filter(|j| {
-                before.is_none_or(|key| (j.created_at_epoch_secs, j.job_id.as_str()) < key)
+                let active = active_group(j);
+                match active {
+                    Some("running") => running += 1,
+                    Some("queued") => queued += 1,
+                    _ => {}
+                }
+                (!q.active_only || active.is_some())
+                    && before.is_none_or(|key| (j.created_at_epoch_secs, j.job_id.as_str()) < key)
                     && [
                         j.job_id.as_str(),
                         j.request.action_id.as_str(),
@@ -1214,7 +1261,9 @@ impl JobService {
             "stale":self.external_stale(j, now),
             "revision":j.revision
         })).collect();
-        Ok(serde_json::json!({"schema":"cutex/job-list/v1", "data":data, "nextCursor":cursor}))
+        Ok(serde_json::json!({"schema":"cutex/job-list/v1", "data":data, "nextCursor":cursor,
+            "activeCounts":{"running":running,"queued":queued},
+            "retention":{"records":state.jobs.len(),"limit":self.inner.config.max_jobs}}))
     }
 
     pub fn query(&self, api_token: &[u8], job_id: &str) -> Result<JobRecord, JobError> {
@@ -1235,21 +1284,29 @@ impl JobService {
     }
 
     fn query_inner(&self, job_id: &str) -> Result<JobRecord, JobError> {
-        let mut job = self
-            .inner
-            .state
-            .lock()
-            .expect("state mutex poisoned")
-            .jobs
-            .get(job_id)
-            .cloned()
-            .ok_or_else(|| JobError::NotFound(job_id.into()))?;
+        let state = self.inner.state.lock().expect("state mutex poisoned");
+        let mut job = self.job_from_state(&state, job_id)?;
+        drop(state);
         let stale = self.external_stale(&job, now_secs());
         if let Some(external) = &mut job.external {
             external.stale = stale;
         }
         job.observed_process_state = observe_process(&job);
         Ok(job)
+    }
+
+    fn job_from_state(&self, state: &StoredState, job_id: &str) -> Result<JobRecord, JobError> {
+        if let Some(job) = state.jobs.get(job_id) {
+            return Ok(job.clone());
+        }
+        self.inner.store.archived_job(job_id)?.ok_or_else(|| JobError::NotFound(job_id.into()))
+    }
+
+    fn job_for_action(&self, state: &StoredState, action: &str) -> Result<Option<JobRecord>, JobError> {
+        if let Some(id) = state.action_index.get(action) {
+            return self.job_from_state(state, id).map(Some);
+        }
+        self.inner.store.archived_action(action)
     }
 
     fn local_process_alive(&self, job: &JobRecord) -> bool {
@@ -1362,11 +1419,11 @@ impl JobService {
         if current.state.terminal() {
             return Ok(current);
         }
-        let live = self.inner.live.lock().expect("live mutex poisoned");
-        let process = live.get(job_id).ok_or_else(|| {
+        let mut live = self.inner.live.lock().expect("live mutex poisoned");
+        let process = live.get_mut(job_id).ok_or_else(|| {
             JobError::Conflict("running record has no locally owned process".into())
         })?;
-        process::cancel(process, self.inner.config.cancel_grace)?;
+        process::cancel(process)?;
         // submit and terminal watchers acquire state before live. Never acquire
         // state while this guard is held, including in the return expression.
         drop(live);
@@ -1394,6 +1451,17 @@ impl JobService {
         offset: u64,
         max_bytes: usize,
     ) -> Result<OutputPage, JobError> {
+        self.read_output_page(api_token, job_id, stream, Some(offset), max_bytes)
+    }
+
+    pub(crate) fn read_output_page(
+        &self,
+        api_token: &[u8],
+        job_id: &str,
+        stream: &str,
+        offset: Option<u64>,
+        max_bytes: usize,
+    ) -> Result<OutputPage, JobError> {
         self.authenticate(api_token)?;
         let job = self.query_inner(job_id)?;
         if job.external.is_some() {
@@ -1406,7 +1474,10 @@ impl JobService {
         }
         let max = max_bytes.min(self.inner.config.max_read_bytes);
         let path = self.inner.store.output_path(job_id, stream);
-        let (bytes, from, next, omitted) = read_output_ranges(&path, offset, max)?;
+        let (bytes, from, next, omitted) = match offset {
+            Some(offset) => read_output_ranges(&path, offset, max)?,
+            None => read_output_tail(&path, max)?,
+        };
         let summary = if stream == "stdout" {
             &job.stdout
         } else {
@@ -1465,10 +1536,12 @@ impl JobService {
     ) -> Result<(), JobError> {
         self.authenticate(api_token)?;
         let mut state = self.inner.state.lock().expect("state mutex poisoned");
-        let item = state
-            .outbox
-            .get_mut(event_id)
-            .ok_or_else(|| JobError::NotFound(event_id.into()))?;
+        let Some(item) = state.outbox.get_mut(event_id) else {
+            let item = self.inner.store.archived_completion(event_id)?
+                .ok_or_else(|| JobError::NotFound(event_id.into()))?;
+            return if item.result_sha256 == result_sha256 { Ok(()) }
+                else { Err(JobError::Conflict("outbox digest mismatch".into())) };
+        };
         if item.result_sha256 != result_sha256 {
             return Err(JobError::Conflict("outbox digest mismatch".into()));
         }
@@ -1701,6 +1774,30 @@ fn read_output_ranges(
     Ok((Vec::new(), offset, offset, offset.saturating_sub(head_len)))
 }
 
+fn read_output_tail(path: &std::path::Path, max: usize) -> Result<(Vec<u8>, u64, u64, u64), JobError> {
+    let tail_path = path.with_file_name(format!(
+        "{}.tail", path.file_name().expect("output filename").to_string_lossy()
+    ));
+    let max = max as u64;
+    match std::fs::metadata(&tail_path) {
+        Ok(meta) => {
+            let (header, _) = read_bounded(&tail_path, 0, 8)?;
+            let start = u64::from_le_bytes(header.try_into().map_err(|_| JobError::Invalid("invalid output tail header".into()))?);
+            let from = start.saturating_add(meta.len().saturating_sub(8).saturating_sub(max));
+            read_output_ranges(path, from, max as usize)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let end = match std::fs::metadata(path) {
+                Ok(meta) => meta.len(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(err) => return Err(err.into()),
+            };
+            read_output_ranges(path, end.saturating_sub(max), max as usize)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 #[cfg(test)]
 mod output_alignment_tests {
     use super::*;
@@ -1718,6 +1815,10 @@ mod output_alignment_tests {
                 .unwrap()
                 .unwrap();
             let stats = summary(bytes.len() as u64, &path);
+            let (tail, from, next, _) = read_output_tail(&path, 11).unwrap();
+            assert_eq!(tail, b"FINAL ERROR");
+            assert_eq!(from, bytes.len() as u64 - 11);
+            assert_eq!(next, bytes.len() as u64);
             assert_eq!(stats.retained_bytes, 4096);
             assert!(stats.truncated);
             let (head, from, next, gap) = read_output_ranges(&path, 0, 8192).unwrap();

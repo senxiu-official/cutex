@@ -29,6 +29,7 @@ struct Snapshot {
     stamp: Option<(u64, Option<SystemTime>)>,
     by_id: HashMap<String, String>,
     by_name: HashMap<String, String>,
+    name_keys: std::collections::HashSet<String>,
 }
 
 static SNAPSHOT: Mutex<Option<(PathBuf, Snapshot)>> = Mutex::new(None);
@@ -54,6 +55,7 @@ fn with_snapshot<R>(read: impl FnOnce(&Snapshot) -> R) -> R {
     for account in &store.accounts {
         fresh.by_id.insert(account.id.clone(), account.name.clone());
         fresh.by_name.insert(account.name.clone(), account.id.clone());
+        fresh.name_keys.insert(crate::agent_names::profile_name_key(&account.name));
     }
     let result = read(&fresh);
     *guard = Some((path, fresh));
@@ -133,6 +135,14 @@ pub fn current_profile_names() -> Vec<String> {
     crate::profiles::settings_api::load_store()
         .map(|store| available_profile_names(&store))
         .unwrap_or_default()
+}
+
+pub(crate) fn has_profile_name(name: &str) -> bool {
+    with_snapshot(|snapshot| snapshot.name_keys.contains(&crate::agent_names::profile_name_key(name)))
+}
+
+pub(crate) fn profile_name_keys() -> std::collections::HashSet<String> {
+    with_snapshot(|snapshot| snapshot.name_keys.clone())
 }
 
 /// `Profile not found: X. Available profiles: a, b` (names only; an id is

@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 #[cfg(windows)]
 use anyhow::Context;
 
@@ -46,7 +47,7 @@ pub fn try_start_host_foreground_desktop_terminal_with_profile(
             return Ok(true);
         }
 
-        std::process::Command::new("cmd")
+        checked_operation!(ProcessStart, std::process::Command::new("cmd")
             .args([
                 "/C",
                 "start",
@@ -57,7 +58,7 @@ pub fn try_start_host_foreground_desktop_terminal_with_profile(
                 "-Command",
                 &script,
             ])
-            .spawn()
+            .spawn())
             .context("failed to request a visible Windows terminal for cutex session")?;
         Ok(true)
     }
@@ -86,7 +87,7 @@ fn host_foreground_powershell_script(
 #[cfg(windows)]
 fn try_start_windows_terminal(title: &str, cwd: &str, script: &str) -> bool {
     let encoded_script = powershell_encoded_command(script);
-    std::process::Command::new("wt.exe")
+    checked_operation!(ProcessStart, std::process::Command::new("wt.exe")
         .args([
             "--title",
             title,
@@ -98,7 +99,7 @@ fn try_start_windows_terminal(title: &str, cwd: &str, script: &str) -> bool {
             "-EncodedCommand",
             &encoded_script,
         ])
-        .spawn()
+        .spawn())
         .is_ok()
 }
 

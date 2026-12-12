@@ -29,6 +29,7 @@
 //! entry for the same key waits for it outside every lock, then replays.
 //! The keys are memory only: after a crash the durable phase / claim is what
 //! the existing replay and launch-claim sweep recover from.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use crate::platform::lock_accounting::FileGuard;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -207,7 +208,7 @@ fn reacquire(
                 break None;
             }
             let jitter = (uuid::Uuid::new_v4().as_u128() % 151) as u64;
-            std::thread::sleep(std::time::Duration::from_millis(50 + jitter));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50 + jitter)));
         }
     };
     if let Some((guard, fence)) = locks {

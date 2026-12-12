@@ -189,7 +189,7 @@ impl AgentManagementProvider {
                 ensure!(
                     receipt.action_id == action_id
                         && receipt.project_id == project
-                        && receipt.operation == HumanManagementProjectMutationKind::Archive
+                        && matches!(receipt.operation, HumanManagementProjectMutationKind::Archive { archive_members: false })
                         && !receipt.audit_event.performed_by_human_management
                         && current.lifecycle == ProjectLifecycle::Archived,
                     AgentManagementError::Conflict("assistant_self_project_state_changed"),
@@ -210,7 +210,7 @@ impl AgentManagementProvider {
                     &state, &project, director,
                 )),
                 expected_project_revision: Some(current.revision),
-                operation: HumanManagementProjectMutationKind::Archive,
+                operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
             };
             let context = personal_assistant::CommitContext::SelfRecord {
                 key: &key,

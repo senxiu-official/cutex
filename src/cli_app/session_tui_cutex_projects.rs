@@ -51,6 +51,7 @@ struct ProjectCreateEditor {
     display_name: String,
     badge_label: String,
     color: String,
+    workspace_root: String,
     director: Option<cutex::role_revision::CutexSessionId>,
     field: usize,
 }
@@ -142,7 +143,7 @@ pub(super) struct CutexProjectsModel {
     table_state: std::cell::RefCell<TableState>,
     help: Option<Help>,
     leave_review: Option<LeaveReview>,
-    text_cursors: [Option<usize>; 4],
+    text_cursors: [Option<usize>; 5],
     pub(super) open_settings_requested: bool,
     pub(super) member_action_requested: Option<(String, super::session_tui::SelectorEvent)>,
     durable_candidates: Vec<cutex::agent_management::DurableAgentCandidate>,
@@ -191,7 +192,7 @@ impl CutexProjectsModel {
             table_state: Default::default(),
             help: None,
             leave_review: None,
-            text_cursors: [None; 4],
+            text_cursors: [None; 5],
             open_settings_requested: false,
             durable_candidates: Vec::new(),
             import_request: None,
@@ -303,7 +304,7 @@ impl CutexProjectsModel {
     }
 
     fn begin_editor(&mut self) {
-        self.text_cursors = [None; 4];
+        self.text_cursors = [None; 5];
         let Some(details) = self.details.as_ref() else {
             return;
         };
@@ -318,7 +319,7 @@ impl CutexProjectsModel {
     }
 
     fn begin_create(&mut self) {
-        self.text_cursors = [None; 4];
+        self.text_cursors = [None; 5];
         if self.available_agents.is_empty() {
             self.notice = Some(
                 "No persistent durable Agent candidates are available. Adopt an Agent first; an Online runtime is not required.".to_string(),
@@ -329,6 +330,7 @@ impl CutexProjectsModel {
             display_name: String::new(),
             badge_label: "CX".to_string(),
             color: ProjectPaletteColor::Cyan.token(),
+            workspace_root: String::new(),
             director: None,
             field: 0,
         });
@@ -425,7 +427,7 @@ impl CutexProjectsModel {
                 );
                 actions.push(ProjectMutationTarget {
                     label: "Archive Project (recoverable)".to_string(),
-                    operation: HumanManagementProjectMutationKind::Archive,
+                    operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                 });
                 actions
             }
@@ -564,7 +566,7 @@ fn load_model() -> anyhow::Result<CutexProjectsModel> {
         table_state: Default::default(),
         help: None,
         leave_review: None,
-        text_cursors: [None; 4],
+        text_cursors: [None; 5],
         open_settings_requested: false,
         import_name_focused: false,
         durable_candidates,
@@ -797,6 +799,7 @@ fn save_project_create(model: &mut CutexProjectsModel) -> anyhow::Result<()> {
         expected_project_revision: Some(0),
         operation: HumanManagementProjectMutationKind::Create {
             director_cutex_session_id: director.cutex_session_id.clone(),
+            workspace_root: Some(editor.workspace_root.clone()),
             presentation: ProjectPresentationInput {
                 display_name: editor.display_name.clone(),
                 badge_label: editor.badge_label.clone(),
@@ -1010,12 +1013,14 @@ fn project_mutation_summary(request: &HumanManagementProjectMutationRequest) -> 
         HumanManagementProjectMutationKind::Create {
             director_cutex_session_id,
             presentation,
+            workspace_root,
         } => format!(
-            "Create Project {} ({}, badge {} / {}) with Initial Director {}",
+            "Create Project {} ({}, badge {} / {}) in {} with Initial Director {}",
             request.project_id,
             presentation.display_name,
             presentation.badge_label,
             presentation.color.token(),
+            workspace_root.as_deref().unwrap_or("a missing workspace"),
             director_cutex_session_id.as_str()
         ),
         HumanManagementProjectMutationKind::AddMember { cutex_session_id } => {
@@ -1041,7 +1046,7 @@ fn project_mutation_summary(request: &HumanManagementProjectMutationRequest) -> 
             Some(root) => format!("Set Project {} workspace root to {}", request.project_id, root),
             None => format!("Clear Project {} workspace root", request.project_id),
         },
-        HumanManagementProjectMutationKind::Archive => {
+        HumanManagementProjectMutationKind::Archive { .. } => {
             format!("Archive Project {}", request.project_id)
         }
         HumanManagementProjectMutationKind::Restore => {
@@ -1226,7 +1231,7 @@ fn execute_project_mutation(model: &mut CutexProjectsModel) -> anyhow::Result<()
         .project_mutation(&request)?;
     let leaves_active_list = matches!(
         operation,
-        HumanManagementProjectMutationKind::Archive | HumanManagementProjectMutationKind::Remove
+        HumanManagementProjectMutationKind::Archive { .. } | HumanManagementProjectMutationKind::Remove
     );
     model.pending_project_mutation = None;
     model.confirm_selected = false;
@@ -1291,6 +1296,7 @@ fn project_text_field(model: &mut CutexProjectsModel) -> Option<(&mut String, &m
                     1 => &mut e.display_name,
                     2 => &mut e.badge_label,
                     3 => &mut e.color,
+                    4 => &mut e.workspace_root,
                     _ => return None,
                 },
                 e.field,
@@ -1982,7 +1988,7 @@ fn handle_project_widget_key(
             }
             KeyCode::Tab | KeyCode::Down => {
                 if let Some(editor) = model.create_editor.as_mut() {
-                    editor.field = (editor.field + 1).min(4);
+                    editor.field = (editor.field + 1).min(5);
                 }
             }
             KeyCode::BackTab | KeyCode::Up => {
@@ -2008,7 +2014,7 @@ fn handle_project_widget_key(
                 if model
                     .create_editor
                     .as_ref()
-                    .is_some_and(|editor| editor.field < 4)
+                    .is_some_and(|editor| editor.field < 5)
                 {
                     model.create_editor.as_mut().unwrap().field += 1;
                 } else if model.available_agents.is_empty() {
@@ -2261,6 +2267,7 @@ fn render(frame: &mut Frame<'_>, model: &CutexProjectsModel) {
                     1 => e.display_name.as_str(),
                     2 => e.badge_label.as_str(),
                     3 => e.color.as_str(),
+                    4 => e.workspace_root.as_str(),
                     _ => return None,
                 },
             ))
@@ -2801,7 +2808,8 @@ fn render_create_editor(frame: &mut Frame<'_>, area: Rect, model: &CutexProjects
             field(1, "Display name", editor.display_name.clone()),
             field(2, "Badge (1-2 cells)", editor.badge_label.clone()),
             field(3, "Color", editor.color.clone()),
-            field(4, "Initial Director", director),
+            field(4, "Workspace directory", editor.workspace_root.clone()),
+            field(5, "Initial Director", director),
             Line::from(model.durable_candidates.iter().filter(|row| row.cutex_session_id.is_none()).map(|row| format!("Rejected store key {:?}: {}", row.raw_store_key, row.rejection.as_deref().unwrap_or("invalid identity"))).collect::<Vec<_>>().join("; ")),
             Line::from(""),
             Line::from(Span::styled(
@@ -3172,7 +3180,7 @@ mod tests {
             None
         );
         handle_paste(&mut model, "draft-id");
-        for _ in 0..4 {
+        for _ in 0..5 {
             handle_key(&mut model, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         }
         assert_eq!(
@@ -3345,6 +3353,7 @@ mod tests {
         let editor = model.create_editor.as_mut().unwrap();
         editor.project_id = "alpha".into();
         editor.display_name = "Alpha".into();
+        editor.workspace_root = std::env::temp_dir().to_string_lossy().into_owned();
         editor.director = Some(initial_director);
         save_project_create(&mut model).unwrap();
         assert_eq!(model.view, ProjectView::ConfirmImport);
@@ -3837,7 +3846,7 @@ mod tests {
                         project_id: project.project_id.clone(),
                         expected_authority_epoch: Some(project.authority_epoch),
                         expected_project_revision: Some(project.project_revision),
-                        operation: HumanManagementProjectMutationKind::Archive,
+                        operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                     })
                     .unwrap();
                 assert!(
@@ -4057,6 +4066,7 @@ mod tests {
             expected_project_revision: Some(0),
             operation: HumanManagementProjectMutationKind::Create {
                 director_cutex_session_id: id.clone(),
+                workspace_root: Some(std::env::temp_dir().to_string_lossy().into_owned()),
                 presentation: ProjectPresentationInput {
                     display_name: "ScPolyA 中文".into(),
                     badge_label: "SP".into(),
@@ -4185,7 +4195,7 @@ mod tests {
             let editor = model.create_editor.as_mut().unwrap();
             editor.project_id = "new-project".into();
             editor.display_name = "New Project".into();
-            editor.field = 4;
+            editor.field = 5;
         }
         handle_key(
             &mut model,
@@ -4242,7 +4252,7 @@ mod tests {
         editor.project_id = "draft-id".into();
         editor.display_name = "草稿项目".into();
         editor.director = Some(cutex::role_revision::CutexSessionId::new("cutex.second").unwrap());
-        editor.field = 4;
+        editor.field = 5;
         model.begin_director_picker();
         model.available_agents.reverse();
         assert_eq!(
@@ -4338,6 +4348,7 @@ mod tests {
                     display_name: String::new(),
                     badge_label: String::new(),
                     color: "green".into(),
+                    workspace_root: String::new(),
                     director: None,
                     field,
                 });

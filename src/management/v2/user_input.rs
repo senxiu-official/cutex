@@ -146,6 +146,54 @@ pub struct UserInputSubmitCommand {
     pub params: UserInputSubmitParams,
 }
 
+#[derive(PartialEq)]
+struct OwnerSubmitIdentity {
+    session: String,
+    thread: String,
+    request: String,
+    message: String,
+}
+
+thread_local! {
+    static FRESH_OWNER_SUBMIT: std::cell::RefCell<Option<OwnerSubmitIdentity>> = const { std::cell::RefCell::new(None) };
+}
+
+impl UserInputSubmitCommand {
+    fn submit_identity(&self) -> OwnerSubmitIdentity {
+        OwnerSubmitIdentity {
+            session: self.cutex_session_id.clone(),
+            thread: self.thread_id.clone(),
+            request: self.management_request_id.clone(),
+            message: self.params.client_user_message_id.clone(),
+        }
+    }
+
+    pub fn has_fresh_registration_proof(&self) -> bool {
+        FRESH_OWNER_SUBMIT.with(|current| current.borrow().as_ref().is_some_and(|proof|
+            proof.session == self.cutex_session_id && proof.thread == self.thread_id
+                && proof.request == self.management_request_id
+                && proof.message == self.params.client_user_message_id))
+    }
+}
+
+/// Scope the proof that the ingress first registered this exact input.
+/// The route still checks its current delivery and queue under the lane.
+pub fn with_owner_submit_registration<T>(
+    fresh: bool,
+    command: UserInputSubmitCommand,
+    submit: impl FnOnce(UserInputSubmitCommand) -> T,
+) -> T {
+    struct Restore(Option<OwnerSubmitIdentity>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FRESH_OWNER_SUBMIT.with(|current| { current.replace(self.0.take()); });
+        }
+    }
+    let _restore = Restore(FRESH_OWNER_SUBMIT.with(|current|
+        current.replace(fresh.then(|| command.submit_identity()))));
+    submit(command)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum UserInputDisposition {
@@ -222,6 +270,14 @@ pub struct UserInputExecutionError {
     pub outcome_unknown: bool,
 }
 
+impl std::fmt::Display for UserInputExecutionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UserInputExecutionError {}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputQueueItem {
@@ -297,7 +353,30 @@ struct StoredQueueItem {
     admission:Option<super::input_ledger_owner::SourceAdmission>,
     management_request_id: String,
     thread_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    permanent_failure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<QueueRetry>,
     item: UserInputQueueItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct QueueRetry {
+    failures: usize,
+    not_before: chrono::DateTime<Utc>,
+}
+
+const QUEUE_RETRY_DELAYS: [i64; 3] = [2, 8, 30];
+
+pub enum QueueSendHold {
+    Failed,
+    Backoff(chrono::DateTime<Utc>),
+}
+
+impl StoredQueueItem {
+    fn held(&self, now: chrono::DateTime<Utc>) -> bool {
+        self.permanent_failure || self.retry.as_ref().is_some_and(|retry| retry.not_before > now)
+    }
 }
 
 pub const IDENTITY_RETENTION_DAYS: i64 = 30;
@@ -320,6 +399,8 @@ struct ClientInputIdentity {
     owner_instruction_owner: Option<bool>,
     #[serde(default,skip_serializing_if="std::ops::Not::not")]
     owner_image_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_image_merge: Option<String>,
 }
 
 pub struct StopSteerCandidate {
@@ -340,6 +421,7 @@ pub(crate) struct OwnerInstructionDelivery {
     pub owner_instruction_token: Option<String>,
     pub owner_authenticated: Option<bool>,
     pub owner_image_source: bool,
+    pub owner_image_merge: Option<String>,
 }
 
 /// What cutex knows about delivering one clientUserMessageId to native.
@@ -727,6 +809,7 @@ impl UserInputRepository {
                             owner_instruction_token,
                             owner_instruction_owner,
                             owner_image_source,
+                            owner_image_merge: None,
                         },
                     );
                     Ok(ClientIdentityDecision::New)
@@ -795,7 +878,7 @@ impl UserInputRepository {
                         delivery: None,
                         stop_steer: None,
                         owner_instruction_token: None,
-                        owner_instruction_owner: None, owner_image_source:false,
+                        owner_instruction_owner: None, owner_image_source:false, owner_image_merge: None,
                     },
                 );
             }
@@ -849,6 +932,8 @@ impl UserInputRepository {
                 delivery: None,
             };
             state.items.push(StoredQueueItem {
+                permanent_failure: false,
+                retry: None,
                 admission:None,
                 management_request_id: management_request_id.to_string(),
                 thread_id: thread_id.to_string(),
@@ -890,6 +975,7 @@ impl UserInputRepository {
             delivery:identity.delivery,
             owner_instruction_token:identity.owner_instruction_token,
             owner_authenticated:identity.owner_instruction_owner,owner_image_source:identity.owner_image_source,
+            owner_image_merge: identity.owner_image_merge,
         })))
     }
 
@@ -906,7 +992,53 @@ impl UserInputRepository {
         expected: Option<&InputDelivery>,
         new: Option<InputDelivery>,
     ) -> anyhow::Result<bool> {
-        self.set_delivery_inner(cutex_session_id, client_user_message_id, expected, new, None)
+        self.set_delivery_inner(cutex_session_id, client_user_message_id, expected, new, None, None)
+    }
+
+    /// End the reservation and exclude the failed item from admission in the
+    /// same write, so clearing `sending` cannot expose it to another flush.
+    pub fn fail_queued_delivery(&self, session: &str, id: &str, expected: &InputDelivery, deterministic: bool) -> anyhow::Result<bool> {
+        self.set_delivery_inner(session, id, Some(expected), None, None, Some(deterministic))
+    }
+
+    pub(crate) fn rearm_failed_input(&self, session: &str, message: &str) -> anyhow::Result<()> {
+        self.mutate_session(session, &[], true, |store| {
+            if let Some(state) = store.sessions.get_mut(session) {
+                if let Some(stored) = state.items.iter_mut().find(|item|
+                    item.permanent_failure && item.item.client_user_message_id == message) {
+                    stored.permanent_failure = false;
+                    stored.retry = None;
+                    state.queue_revision = next_revision(state.queue_revision)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Reserve an identity while another store protects the admission gate.
+    /// The ordinary queue mutations handle retention; a reservation needs only
+    /// the target identity and may defer when the writer is busy.
+    pub fn try_reserve_delivery(
+        &self,
+        session: &str,
+        id: &str,
+        expected: Option<&InputDelivery>,
+        sending: InputDelivery,
+    ) -> anyhow::Result<Option<bool>> {
+        let result = self.db.try_write(|tx| {
+            let (before, revision) = sql::selected(tx.sql(), session, &[id], false)?;
+            let mut state = before.clone().context("the user input has no registered clientUserMessageId")?;
+            let identity = state.identities.get_mut(id).context("the user input has no registered clientUserMessageId")?;
+            if identity.delivery.as_ref() != expected {
+                return Ok(false);
+            }
+            identity.delivery = Some(sending);
+            identity.stop_steer = None;
+            sql::apply(tx, session, revision, before.as_ref(), Some(&state))?;
+            Ok(true)
+        })?;
+        if result == Some(true) { super::admission::changed(session); }
+        Ok(result)
     }
 
     pub fn accept_steer(
@@ -917,7 +1049,7 @@ impl UserInputRepository {
         accepted: InputDelivery,
     ) -> anyhow::Result<bool> {
         self.set_delivery_inner(session, &params.client_user_message_id, Some(expected), Some(accepted),
-            Some(super::input_ledger_settle::owner_submit_payload(params)))
+            Some(super::input_ledger_settle::owner_submit_payload(params)), None)
     }
 
     fn set_delivery_inner(
@@ -927,18 +1059,30 @@ impl UserInputRepository {
         expected: Option<&InputDelivery>,
         new: Option<InputDelivery>,
         stop_steer: Option<Value>,
+        queue_failure: Option<bool>,
     ) -> anyhow::Result<bool> {
-        self.mutate_session(cutex_session_id, &[client_user_message_id], false, |store| {
-            let identity = store
-                .sessions
-                .get_mut(cutex_session_id)
-                .and_then(|state| state.identities.get_mut(client_user_message_id))
+        self.mutate_session(cutex_session_id, &[client_user_message_id], queue_failure.is_some(), |store| {
+            let state = store.sessions.get_mut(cutex_session_id)
+                .context("the user input has no registered clientUserMessageId")?;
+            let identity = state.identities.get_mut(client_user_message_id)
                 .context("the user input has no registered clientUserMessageId")?;
             if identity.delivery.as_ref() != expected {
                 return Ok(false);
             }
             identity.delivery = new;
             identity.stop_steer = stop_steer;
+            if let Some(deterministic) = queue_failure {
+                if let Some(stored) = state.items.iter_mut().find(|item| item.item.client_user_message_id == client_user_message_id) {
+                    let failures = stored.retry.as_ref().map_or(0, |retry| retry.failures);
+                    stored.retry = QUEUE_RETRY_DELAYS.get(failures).filter(|_| !deterministic).map(|seconds| QueueRetry {
+                        failures: failures + 1,
+                        not_before: Utc::now() + chrono::Duration::seconds(*seconds),
+                    });
+                    stored.permanent_failure = stored.retry.is_none();
+                    state.admission.park_owner(&stored.item.queue_id)?;
+                    state.queue_revision = next_revision(state.queue_revision)?;
+                }
+            }
             Ok(true)
         })
     }
@@ -1025,11 +1169,17 @@ impl UserInputRepository {
         // Owner decision 1 (input ledger switch): the idle agent takes the
         // owner's message before ride-alongs that are already eligible.
         // Read before the fence (the switch may read config.json).
-        let owner_first = super::admission::owner_first(session);
+        // Once the held worker has the lane, it must not wait for the
+        // ride-along whose independent admission is waiting on this claim.
+        let owner_first = super::admission::owner_first(session) || super::owner_held::has_claim(session)?;
         // r274 decision 1 (051): the admission projection (bus reads, config)
         // is computed before the fence; under it only the pause
         // reconciliation and the start predicate run.
-        let admission = self.admission(session)?;
+        let admission = if owner_first {
+            self.numbered_admission(session)?
+        } else {
+            self.admission(session)?
+        };
         match crate::asks::pause_admission::try_with_state(&self.ask_store(), move |state, _| {
             let mut admission = admission;
             if ordinary_send && queue_id.is_none() {
@@ -1171,14 +1321,22 @@ impl UserInputRepository {
     }
 
     pub fn admission(&self, session: &str) -> anyhow::Result<super::admission::AdmissionSnapshot> {
-        self.ask_store().inspect(|asks| self.admission_with_state(session, asks))?
+        // Match list_admission's snapshot boundary. Bus and configuration
+        // reads must not hold the host-wide AskStore lock.
+        let asks = self.ask_store().peek_shared()?.unwrap_or_default();
+        self.admission_with_state(session, &asks)
     }
 
     pub fn admission_with_state(&self, session: &str, asks: &crate::asks::store::AskState) -> anyhow::Result<super::admission::AdmissionSnapshot> {
-        self.read_session(session, &[], true, |store| {
-            let mut state = admission_projection(store.sessions.get(session));
-            self.sync_admission(session, &mut state, asks)
-        })
+        let mut state = self.read_session(session, &[], true,
+            |store| Ok(admission_projection(store.sessions.get(session))))?;
+        self.sync_admission(session, &mut state, asks)
+    }
+
+    /// Read the numbered queue when the caller has no use for ride-alongs.
+    pub fn numbered_admission(&self, session: &str) -> anyhow::Result<super::admission::AdmissionSnapshot> {
+        let asks = self.ask_store().peek_shared()?.unwrap_or_default();
+        self.numbered_admission_with_state(session, &asks)
     }
 
     /// Offline scheduling needs numbered order and holds, but cannot consume
@@ -1199,21 +1357,43 @@ impl UserInputRepository {
     pub(crate) fn sync_asks(&self, before: &crate::asks::store::AskState, asks: &crate::asks::store::AskState) -> anyhow::Result<()> {
         let prior_revision = before.revision;
         let mut sessions = std::collections::BTreeSet::new();
+        let mut metadata_only = std::collections::BTreeSet::new();
         use crate::agent_management::roster_map::Delta;
         let changed = asks.asks.diff(&before.asks);
         for change in &changed {
             let id = match change {
-                Delta::Put(id, ask) => { sessions.insert(ask.target_cutex_session_id.clone()); *id }
+                Delta::Put(id, ask) => {
+                    if before.asks.get(*id).is_some_and(|old| {
+                        old.target_cutex_session_id == ask.target_cutex_session_id
+                            && old.execution == ask.execution
+                            && old.resume_pending() == ask.resume_pending()
+                            && super::admission::is_numbered_ask(old) == super::admission::is_numbered_ask(ask)
+                            && old.seq == ask.seq
+                            && old.created_at == ask.created_at
+                            && old.hold == ask.hold
+                    }) {
+                        // Activity, token usage and artifact observations do
+                        // not change the numbered projection. Keep the wake
+                        // signal without taking the owner DB writer under AskStore.
+                        metadata_only.insert(ask.target_cutex_session_id.clone());
+                        continue;
+                    }
+                    sessions.insert(ask.target_cutex_session_id.clone());
+                    *id
+                }
                 Delta::Delete(id) => *id,
             };
             if let Some(old) = before.asks.get(id) { sessions.insert(old.target_cutex_session_id.clone()); }
         }
-        for (id, delivery) in asks.deliveries.iter().chain(before.deliveries.iter()) {
-            if before.deliveries.get(id) != asks.deliveries.get(id) { sessions.insert(delivery.requester_cutex_session_id.clone()); }
+        if !crate::asks::shared::Shared::ptr_eq(&before.deliveries, &asks.deliveries) {
+            for (id, delivery) in asks.deliveries.iter().chain(before.deliveries.iter()) {
+                if before.deliveries.get(id) != asks.deliveries.get(id) { sessions.insert(delivery.requester_cutex_session_id.clone()); }
+            }
         }
         for session in asks.pauses.keys().chain(before.pauses.keys()).chain(asks.leases.keys()).chain(before.leases.keys()) {
             if before.pauses.get(session) != asks.pauses.get(session) || before.leases.get(session) != asks.leases.get(session) { sessions.insert(session.clone()); }
         }
+        for session in metadata_only.difference(&sessions) { super::admission::changed(session); }
         if sessions.is_empty() { return Ok(()); }
         let approved: std::collections::BTreeSet<String> = changed.into_iter().filter_map(|change| {
             let Delta::Put(id, ask) = change else { return None; };
@@ -1247,11 +1427,15 @@ impl UserInputRepository {
 
     fn numbered_items(session: &str, state: &SessionInputState, asks: &crate::asks::store::AskState) -> Vec<super::admission::AdmissionItem> {
         let mut items = super::admission::ask_items(asks, session);
+        let now = Utc::now();
         for stored in &state.items {
             let item = &stored.item;
+            let state = if stored.held(now) { "held" }
+                else if state.pause.is_some() && !item.bypass_pause { "paused" }
+                else { "waiting" };
             items.push(super::admission::AdmissionItem {
                 kind: "owner".into(), id: item.queue_id.clone(), position: 0, enqueued_at: item.created_at.clone(),
-                state: if state.pause.is_some() && !item.bypass_pause { "paused" } else { "waiting" }.into(),
+                state: state.into(),
                 hold: None, delivery_kind: None, label: None, included_notes: Vec::new(),
             });
         }
@@ -1296,7 +1480,7 @@ impl UserInputRepository {
                     next_step_at = deadline.map(|at| at.to_rfc3339());
                     let now = Utc::now();
                     for row in &mut next_step {
-                        if row.eligible && row.held.is_none() && candidates.iter().any(|item| item.id == row.id) {
+                        if row.eligible && row.held.is_none() && candidates.iter().any(|item| item.id == row.id && !item.skip_wait) {
                             row.timing = if deadline.is_some_and(|at| at <= now) { "nextStep" } else { "afterTurn" }.into();
                             row.next_step_at.clone_from(&next_step_at);
                         }
@@ -1493,9 +1677,8 @@ impl UserInputRepository {
         })
     }
 
-    /// The next item a flush may send: the front item, or while paused the
-    /// first item marked `bypass_pause` (if any). `ignore_pause` (an explicit
-    /// flush) always takes the front item.
+    /// The first eligible queue item. A paused queue permits only a bypass or
+    /// an explicit flush. A known permanent failure requires individual action.
     pub fn next_flushable(
         &self,
         cutex_session_id: &str,
@@ -1506,16 +1689,36 @@ impl UserInputRepository {
                 return Ok(None);
             };
             let paused = state.pause.is_some() && !ignore_pause;
+            let now = Utc::now();
             Ok(state
                 .items
                 .iter()
-                .find(|stored| !paused || stored.item.bypass_pause)
+                .find(|stored| !stored.held(now) && (!paused || stored.item.bypass_pause))
                 .map(|stored| {
                     (
                         stored.management_request_id.clone(),
                         stored.thread_id.clone(),
                         stored.item.clone(),
                     )
+                }))
+        })
+    }
+
+    pub fn next_queue_retry(&self, session: &str) -> anyhow::Result<Option<chrono::DateTime<Utc>>> {
+        self.read_session(session, &[], true, |store| {
+            let now = Utc::now();
+            Ok(store.sessions.get(session).into_iter().flat_map(|state| &state.items)
+                .filter_map(|stored| stored.retry.as_ref().map(|retry| retry.not_before))
+                .filter(|at| *at > now).min())
+        })
+    }
+
+    pub fn queue_send_hold(&self, session: &str, queue_id: &str) -> anyhow::Result<Option<QueueSendHold>> {
+        self.read_session(session, &[], true, |store| {
+            Ok(store.sessions.get(session).and_then(|state| state.items.iter().find(|stored| stored.item.queue_id == queue_id))
+                .and_then(|stored| {
+                    if stored.permanent_failure { Some(QueueSendHold::Failed) }
+                    else { stored.retry.as_ref().map(|retry| QueueSendHold::Backoff(retry.not_before)) }
                 }))
         })
     }
@@ -1582,16 +1785,27 @@ impl UserInputRepository {
             {
                 return Err(QueueInputAlreadySubmitted.into());
             }
+            let identity_sha256 = canonical_input_identity(&stored.item.origin, &input)?;
+            if let Some(identity) = state.identities.get_mut(&stored.item.client_user_message_id) {
+                if identity.canonical_sha256 != identity_sha256 && identity.owner_image_source {
+                    identity.owner_image_merge = super::owner_images::stage_queue_input(
+                        cutex_session_id, &stored.item.client_user_message_id, &identity_sha256, &input,
+                        &[(&stored.item, &identity.canonical_sha256, identity.owner_image_merge.as_deref())],
+                    )?;
+                    identity.owner_image_source = identity.owner_image_merge.is_some();
+                }
+            }
             stored.item.revision = next_revision(stored.item.revision)?;
             stored.item.input = input;
             stored.item.updated_at = Utc::now().to_rfc3339();
             let client_user_message_id = stored.item.client_user_message_id.clone();
             let source_thread = stored.thread_id.clone();
-            let identity_sha256 = canonical_input_identity(&stored.item.origin, &stored.item.input)?;
             let mut item = stored.item.clone();
             item.position = position as u64;
             if let Some(identity) = state.identities.get_mut(&client_user_message_id) {
                 if identity.canonical_sha256 != identity_sha256 {
+                    stored.permanent_failure = false;
+                    stored.retry = None;
                     (identity.owner_instruction_token,identity.owner_instruction_owner) = source(&source_thread,&item)?
                         .map(crate::personal_assistants::owner_instruction::IngressProof::into_parts).unzip();
                 }
@@ -1653,13 +1867,24 @@ impl UserInputRepository {
             };
             let now = Utc::now().to_rfc3339();
             let first = indexes[0];
+            let survivor = &state.items[first].item;
+            let identity_sha256 = canonical_input_identity(&survivor.origin, &merged_input)?;
+            let sources: Vec<_> = indexes.iter().filter_map(|index| {
+                let item = &state.items[*index].item;
+                let identity = state.identities.get(&item.client_user_message_id)?;
+                identity.owner_image_source.then_some((item, identity.canonical_sha256.as_str(), identity.owner_image_merge.as_deref()))
+            }).collect();
+            let owner_image_merge = super::owner_images::stage_queue_input(
+                cutex_session_id, &survivor.client_user_message_id, &identity_sha256, &merged_input, &sources,
+            )?;
             {
+                state.items[first].permanent_failure = false;
+                state.items[first].retry = None;
                 let stored = &mut state.items[first].item;
                 stored.revision = next_revision(stored.revision)?;
                 stored.input = merged_input;
                 stored.updated_at = now.clone();
             }
-            let identity_sha256 = canonical_input_identity(&state.items[first].item.origin, &state.items[first].item.input)?;
             let survivor_id = state.items[first].item.client_user_message_id.clone();
             if let Some(identity) = state.identities.get_mut(&survivor_id) {
                 if identity.canonical_sha256 != identity_sha256 {
@@ -1670,6 +1895,8 @@ impl UserInputRepository {
                         .map(crate::personal_assistants::owner_instruction::IngressProof::into_parts).unzip();
                 }
                 identity.canonical_sha256 = identity_sha256;
+                identity.owner_image_source = owner_image_merge.is_some();
+                identity.owner_image_merge = owner_image_merge;
             }
             let survivor_queue_id = state.items[first].item.queue_id.clone();
             let mut removed = Vec::new();
@@ -1749,6 +1976,21 @@ impl UserInputRepository {
             store.sessions.remove(cutex_session_id);
             Ok(())
         })
+    }
+
+    pub fn prune_unbound_image_inputs(&self) -> anyhow::Result<()> {
+        let mut after = (String::new(), String::new(), String::new());
+        // Lock order: queue writer then images writer. The callback reads the
+        // identity on this same queue transaction, without reacquiring a lock.
+        while let Some(last) = self.db.write(|tx| {
+            super::owner_images::prune_unbound_batch(&after, |session, message, binding| {
+                Ok(sql::identity(tx.sql(), session, message)?.is_some_and(|identity|
+                    identity.owner_image_source && identity.owner_image_merge.as_deref() == Some(binding)))
+            })
+        })? {
+            after = last;
+        }
+        Ok(())
     }
 
     fn mutate_session<T>(&self, session: &str, identities: &[&str], queue: bool,
@@ -2010,7 +2252,7 @@ mod tests {
             ("unknown", 40, Some(InputDelivery::Unknown { thread_id: "t".into(), since: now.to_rfc3339() })),
             ("accepted", 40, Some(InputDelivery::Accepted { thread_id: "t".into(), turn_id: None, accepted_at: now.to_rfc3339() })),
         ] {
-            state.identities.insert(id.into(), ClientInputIdentity { canonical_sha256: "hash".into(), first_seen_at: (now - chrono::Duration::days(days)).to_rfc3339(), delivery, stop_steer: None, owner_instruction_token:None, owner_instruction_owner:None, owner_image_source:false });
+            state.identities.insert(id.into(), ClientInputIdentity { canonical_sha256: "hash".into(), first_seen_at: (now - chrono::Duration::days(days)).to_rfc3339(), delivery, stop_steer: None, owner_instruction_token:None, owner_instruction_owner:None, owner_image_source:false, owner_image_merge:None });
         }
         prune_identities(&mut store, now);
         let identities = &store.sessions["s"].identities;
@@ -2026,6 +2268,55 @@ mod tests {
             "input": [{ "type": "text", "text": text, "text_elements": [] }]
         }))
         .expect("valid params")
+    }
+
+    #[test]
+    fn owner_queue_retry_is_durable_bounded_and_skips_backoff_items() {
+        let root = std::env::temp_dir().join(format!("cutex-owner-queue-retry-{}", Uuid::new_v4()));
+        let mut repo = UserInputRepository::open(&root).unwrap();
+        let session = "session";
+        let first = params("first");
+        let message = &first.client_user_message_id;
+        let QueueEnqueueDecision::Queued(item) = repo.enqueue(session, "thread", "req-a", &first).unwrap()
+            else { panic!("first item missing") };
+        let mut next = params("next");
+        next.client_user_message_id = "next".into();
+        repo.enqueue(session, "thread", "req-b", &next).unwrap();
+        for seconds in QUEUE_RETRY_DELAYS {
+            let sending = InputDelivery::Sending { thread_id: "thread".into(), since: Utc::now().to_rfc3339() };
+            assert!(repo.set_delivery(session, message, None, Some(sending.clone())).unwrap());
+            let started = Utc::now();
+            assert!(repo.fail_queued_delivery(session, message, &sending, false).unwrap());
+            let deadline = repo.next_queue_retry(session).unwrap().unwrap();
+            assert!(deadline >= started + chrono::Duration::seconds(seconds));
+            drop(repo);
+            repo = UserInputRepository::open(&root).unwrap();
+            assert_eq!(repo.next_flushable(session, false).unwrap().unwrap().2.client_user_message_id, "next");
+            let held = repo.list_admission(session).unwrap().3;
+            assert_eq!(held.items[0].state, "held");
+            let error = super::super::queue_order::check_send_hold(&repo, session, &item.queue_id).unwrap_err();
+            assert_eq!(error.code, "queue_input_held");
+            assert!(!error.retryable);
+            assert_eq!(error.details["retryAt"], json!(deadline));
+            repo.mutate_session(session, &[], true, |store| {
+                store.sessions.get_mut(session).unwrap().items[0].retry.as_mut().unwrap().not_before = Utc::now();
+                Ok(())
+            }).unwrap();
+            assert_eq!(repo.next_flushable(session, false).unwrap().unwrap().2.queue_id, item.queue_id);
+            let waiting = repo.list_admission(session).unwrap().3;
+            assert_eq!(waiting.items[0].state, "waiting");
+            assert!(waiting.revision > held.revision);
+            assert_eq!(repo.list_admission(session).unwrap().3.revision, waiting.revision);
+        }
+        let sending = InputDelivery::Sending { thread_id: "thread".into(), since: Utc::now().to_rfc3339() };
+        assert!(repo.set_delivery(session, message, None, Some(sending.clone())).unwrap());
+        assert!(repo.fail_queued_delivery(session, message, &sending, false).unwrap());
+        assert!(repo.next_queue_retry(session).unwrap().is_none());
+        assert!(!super::super::queue_order::check_send_hold(&repo, session, &item.queue_id).unwrap_err().retryable);
+        repo.rearm_failed_input(session, message).unwrap();
+        assert_eq!(repo.next_flushable(session, false).unwrap().unwrap().2.queue_id, item.queue_id);
+        drop(repo);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2357,6 +2648,8 @@ drop(repository);
         };
         repository.enqueue(untouched, "other-thread", "other-owner", &params("other owner")).unwrap();
         let asks = repository.ask_store();
+        // Resolve the host before the writer transaction in this standalone fixture.
+        let _ = crate::platform::host::current_host_name();
         let ask_id = asks.with_state(|state| {
             let mut ask = crate::asks::store::tests::new_ask("changing", "changing ask");
             ask.target_cutex_session_id = active.into();

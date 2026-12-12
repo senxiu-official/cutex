@@ -174,7 +174,15 @@ pub fn persist_cutex_session_store_and_im_record(
     store: &CutexSessionStore,
     key: &str,
 ) -> anyhow::Result<()> {
-    save_cutex_session_store(store)?;
+    if crate::agent_bus::operation_notices::MemberSettingsScope::active() {
+        let roster = crate::agent_management::archive_authority_snapshot_shared()?;
+        let project = crate::memory::project_for_session(&roster, key).map(|project| project.as_str().to_owned());
+        super::store::save_cutex_session_store_with_member_settings(
+            &super::store::cutex_sessions_path()?, store, Some((key, project)),
+        )?;
+    } else {
+        save_cutex_session_store(store)?;
+    }
     persist_cutex_session_im_record(store, key)
 }
 

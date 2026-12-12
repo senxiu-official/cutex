@@ -403,7 +403,7 @@ fn agent_tell_to_name_at_host_sends_once_and_maps_refusals() {
 
     let sent = call(
         "agent_tell",
-        json!({"to":"cutex.00000000-0000-0000-0000-0000000000d1@beta","text":"fyi: see /tmp/a"}),
+        json!({"to":"cutex.00000000-0000-0000-0000-0000000000d1@beta","targetScope":null,"text":"fyi: see /tmp/a"}),
         "t1",
         &asks,
         &w,
@@ -463,6 +463,10 @@ fn agent_tell_to_name_at_host_sends_once_and_maps_refusals() {
         ),
         (
             json!({"to":"cutex.00000000-0000-0000-0000-0000000000d1@beta","text":"x","supersedes":"v2"}),
+            "revisions",
+        ),
+        (
+            json!({"to":"cutex.00000000-0000-0000-0000-0000000000d1@beta","text":"x","delegation":"not-a-local-delegation"}),
             "revisions",
         ),
     ] {
@@ -639,6 +643,10 @@ fn wake_request(id: &str, target: &str, text: &str) -> Value {
 /// as a note marked wakeDowngraded / rate_limited.
 #[test]
 fn receive_wake_needs_policy_and_downgrades_past_the_hourly_cap() {
+    exercise_peer_wake_limit();
+}
+
+pub(crate) fn exercise_peer_wake_limit() -> crate::agent_bus::peer_tell::PeerTellFacts {
     let _home_lock = crate::config::paths::test_home_env_lock();
     let instance = Instance::new(true);
     instance.agents(&[(LOCAL, "local-worker")]);
@@ -719,6 +727,7 @@ fn receive_wake_needs_policy_and_downgrades_past_the_hourly_cap() {
     let third = tells::receive_with(&store, &p, wake_request(&tell_id(4), LOCAL, "and again"), &deliver, &no_caps).unwrap();
     assert_eq!(third["deliveryKind"], "note");
     assert_eq!(third["wakeDowngraded"], true);
+    assert_eq!(third["wakeDowngradedReason"], "rate_limited");
     assert_eq!(third["reason"], "rate_limited");
     {
         let sent = delivered.borrow();
@@ -730,7 +739,9 @@ fn receive_wake_needs_policy_and_downgrades_past_the_hourly_cap() {
     let replay = tells::receive_with(&store, &p, wake_request(&tell_id(4), LOCAL, "and again"), &deliver, &no_caps).unwrap();
     assert_eq!((replay["deduplicated"].as_bool(), replay["wakeDowngraded"].as_bool()), (Some(true), Some(true)));
     assert_eq!(delivered.borrow().len(), 4);
+    let facts = delivered.borrow()[3].2.clone();
     drop(instance);
+    facts
 }
 
 /// Sending a wake: only to a peer that negotiated tells.v2, as
@@ -779,6 +790,7 @@ fn agent_tell_wake_to_name_at_host() {
     let downgraded = tell("w2", true);
     assert_eq!(downgraded["deliveryKind"], "note", "{downgraded}");
     assert_eq!(downgraded["wakeDowngraded"], true);
+    assert_eq!(downgraded["wakeDowngradedReason"], "rate_limited");
     assert_eq!(downgraded["reason"], "rate_limited");
     assert!(downgraded["detail"].as_str().unwrap().contains("as a note, not a wake (rate_limited"), "{downgraded}");
 

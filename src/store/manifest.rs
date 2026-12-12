@@ -116,6 +116,7 @@ pub const DEFAULT_RETENTION: Retention = Retention {
     max_bytes: 8 * 1024 * 1024,
 };
 pub const DEFAULT_MAX_ROW_BYTES: usize = 1024 * 1024;
+pub(crate) const EXTERNAL_WORKTREE_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 /// Stores at or above this 1x size are "hot": they need a fixture area or a slice adding one.
 pub const HOT_BYTES: u64 = 64 * 1024;
 /// Store list of the end-to-end scale gate, relative to the repo root.
@@ -252,12 +253,26 @@ pub static MANIFEST: &[StoreSpec] = &[
         JsonDir { path: "runtime/archive-migration/queue" }, SmallConfig, &domain::OWN_FILE).config(256),
     base("archive-history-locations", &["src/management/v2/archive_records.rs"],
         JsonDir { path: "runtime/archive-migration/locations" }, SmallConfig, &domain::OWN_FILE).config(64 * 1024),
+    base("session-delete-recovery", &["src/cli_app/session_delete.rs", "src/management/v2/session_delete.rs", "src/management/v2/storage_cleanup_fs.rs"],
+        Dir { path: "runtime/session-deletes" }, Blob, &domain::OWN_FILE).key("session or project action", &[K::Project, K::Session]),
     base("archive-location", &["src/management/v2/archive_location.rs", "src/management/v2/archive_inventory.rs"],
         Json { path: "archive-location-v1.json" }, SmallConfig, &domain::OWN_FILE).config(64 * 1024),
-    base("personal-assistants", &["src/personal_assistants/store.rs", "src/personal_assistants/communications.rs", "src/personal_assistants/communications_peer.rs", "src/personal_assistants/profile_access.rs", "src/personal_assistants/project_contacts.rs", "src/personal_assistants/standalone.rs", "src/personal_assistants/owner_rule_edits.rs", "src/personal_assistants/crosshost_outbox.rs", "src/personal_assistants/crosshost_requests.rs", "src/personal_assistants/creation_rules.rs", "src/personal_assistants/inbox.rs", "src/personal_assistants/request_confirmation.rs", "src/personal_assistants/resource_access.rs", "src/personal_assistants/request_notice.rs", "src/personal_assistants/request_stop.rs", "src/personal_assistants/request_followup.rs", "src/personal_assistants/brief_submission.rs", "src/personal_assistants/recurring_health.rs", "src/personal_assistants/owner_views.rs", "src/personal_assistants/owner_settings.rs", "src/personal_assistants/owner_instruction.rs", "src/personal_assistants/own_schedule.rs", "src/personal_assistants/self_actions.rs", "src/personal_assistants/self_local.rs", "src/personal_assistants/self_host.rs", "src/personal_assistants/self_profile.rs", "src/personal_assistants/self_profile_settlement.rs", "src/personal_assistants/self_supersession.rs", "src/personal_assistants/self_runtime.rs", "src/personal_assistants/self_runtime_settlement.rs", "src/personal_assistants/self_settlement.rs", "src/personal_assistants/self_rollback.rs", "src/personal_assistants/self_confirmation.rs", "src/personal_assistants/default_target.rs", "src/personal_assistants/recurring_source.rs", "src/personal_assistants/phase1.rs", "src/personal_assistants/project_scope.rs", "src/personal_assistants/project_rules.rs", "src/personal_assistants/project_admin.rs", "src/personal_assistants/project_admin/creation.rs", "src/personal_assistants/project_admin/roles.rs", "src/personal_assistants/lifecycle.rs", "src/personal_assistants/naming.rs", "src/personal_assistants/naming_host.rs", "src/personal_assistants/rollback.rs", "src/personal_assistants/boundaries.rs"],
+    base("archive-migration-schedule", &["src/management/v2/archive_jobs.rs"],
+        Json { path: "runtime/archive-migration/schedule-v1.json" }, SmallConfig, &domain::OWN_FILE).config(64 * 1024),
+    base("keeper-archive-index", &["src/management/v2/archive_keeper.rs"],
+        Json { path: "runtime/archive-migration/keeper-v1.json" }, SmallConfig, &domain::OWN_FILE)
+        .key("session", &[K::Host, K::Session]).config(4 * 1024 * 1024),
+    base("personal-assistants", &["src/personal_assistants/store.rs", "src/personal_assistants/communications.rs", "src/personal_assistants/communications_peer.rs", "src/personal_assistants/profile_access.rs", "src/personal_assistants/project_contacts.rs", "src/personal_assistants/standalone.rs", "src/personal_assistants/owner_rule_edits.rs", "src/personal_assistants/crosshost_outbox.rs", "src/personal_assistants/crosshost_requests.rs", "src/personal_assistants/creation_rules.rs", "src/personal_assistants/inbox.rs", "src/personal_assistants/request_confirmation.rs", "src/personal_assistants/resource_access.rs", "src/personal_assistants/request_notice.rs", "src/personal_assistants/request_stop.rs", "src/personal_assistants/request_followup.rs", "src/personal_assistants/brief_submission.rs", "src/personal_assistants/recurring_health.rs", "src/personal_assistants/owner_views.rs", "src/personal_assistants/owner_settings.rs", "src/personal_assistants/owner_instruction.rs", "src/personal_assistants/own_schedule.rs", "src/personal_assistants/self_actions.rs", "src/personal_assistants/self_local.rs", "src/personal_assistants/self_host.rs", "src/personal_assistants/self_profile.rs", "src/personal_assistants/self_profile_settlement.rs", "src/personal_assistants/self_supersession.rs", "src/personal_assistants/self_runtime.rs", "src/personal_assistants/self_runtime_settlement.rs", "src/personal_assistants/self_settlement.rs", "src/personal_assistants/self_rollback.rs", "src/personal_assistants/self_confirmation.rs", "src/personal_assistants/default_target.rs", "src/personal_assistants/recurring_source.rs", "src/personal_assistants/phase1.rs", "src/personal_assistants/project_scope.rs", "src/personal_assistants/project_tasks.rs", "src/personal_assistants/project_rules.rs", "src/personal_assistants/project_admin.rs", "src/personal_assistants/project_admin/creation.rs", "src/personal_assistants/project_admin/roles.rs", "src/personal_assistants/lifecycle.rs", "src/personal_assistants/naming.rs", "src/personal_assistants/naming_host.rs", "src/personal_assistants/rollback.rs", "src/personal_assistants/boundaries.rs"],
         Sqlite { file: "runtime/personal-assistants/assistants-v1.sqlite3", tables: &["pa_assistants","pa_actions","pa_audit","pa_requests","pa_memory","pa_notices","pa_reminder_cancellations","pa_calendar_sources","pa_calendar_events","pa_calendar_subscriptions","pa_project_scope_state","pa_project_scope_actions","pa_lifecycle","pa_lifecycle_actions","pa_pending_renames","pa_name_sync","pa_owner_settings","pa_owner_sources","pa_self_actions","pa_recurring_sources","pa_self_profile_stops","pa_self_runtime_stops","pa_self_settlements","pa_creation_approval_rules","pa_request_confirmation_windows","pa_request_owner_confirmations","pa_recurring_health","pa_recurring_health_notices","pa_recurring_brief_runs","pa_crosshost_rule_edits", "pa_project_creation", "pa_project_creation_ready", "pa_project_creation_delivery", "pa_communication_policy", "pa_communication_grants", "pa_communication_messages", "pa_communication_director_sources", "pa_communication_threads", "pa_communication_contacts", "pa_project_contact_requests"] },
         MutableState, &domain::PERSONAL_ASSISTANTS)
         .key("id", &[K::Host,K::Session]).indexes(&["pa_audit_by_assistant","pa_requests_by_source","pa_requests_by_director","pa_requests_due","pa_calendar_agenda","pa_calendar_subscription_due","pa_requests_source_state","pa_requests_project_history","pa_requests_project_state","pa_requests_director_history","pa_requests_director_state","pa_requests_seat_history","pa_closed_schedule","pa_requests_passive_pending","pa_requests_stop_recipient","pa_requests_stop_unassigned","pa_recurring_health_pending","pa_recurring_brief_recent","pa_recurring_brief_submitted","pa_owner_sources_recent","pa_owner_sources_hot","pa_owner_sources_retained","pa_self_actions_state","pa_self_actions_actor","pa_self_actions_effect","pa_self_settlements_latest","pa_creation_approval_rules_pending","pa_crosshost_rule_edits_pending", "pa_project_creation_due", "pa_project_creation_delivery_due", "pa_project_creation_owner_page", "pa_communication_source", "pa_communication_target", "pa_project_contact_recipient"]),
+    base("chat-bubbles", &["src/chat_bubbles/store.rs", "src/chat_bubbles/colors.rs"],
+        Sqlite { file: "runtime/personal-assistants/assistants-v1.sqlite3", tables: &["cutex_chat_bubble_packs", "cutex_chat_bubble_users", "cutex_chat_bubble_assistants", "cutex_chat_bubble_removals", "cutex_chat_bubble_migration", "cutex_chat_bubble_colors", "cutex_chat_bubble_colors_schema", "cutex_chat_bubble_color_revisions"] },
+        MutableState, &domain::PERSONAL_ASSISTANTS)
+        .key("sha256 / user_id / assistant_id / viewer_id and series", &[K::Host]).indexes(&["cutex_chat_bubble_users_by_pack", "cutex_chat_bubble_assistants_by_pack", "cutex_chat_bubble_colors_series"]),
+    base("chat-bubble-packs", &["src/chat_bubbles/files.rs"],
+        Dir { path: "runtime/personal-assistants/chat-bubbles/packs" }, MutableState, &domain::OWN_FILE)
+        .key("sha256", &[K::Host]).grows(0, 0, "content-addressed archives capped at 200 MiB per uploader and 1 GiB per host"),
     base("pa-calendar-subscription-credentials", &["src/personal_assistants/calendar_subscription.rs"],
         Dir { path: crate::personal_assistants::calendar_subscription::CREDENTIAL_TREE }, SmallConfig, &domain::OWN_FILE)
         .key("credential generation", &[K::Host]).config(4096),
@@ -395,6 +410,22 @@ pub static MANIFEST: &[StoreSpec] = &[
         .key("session,event_id", &[K::Host, K::Session])
         .indexes(&["PRIMARY KEY(session,event_id)", "member_settings_page(session,seq)", "member_settings_cursor(session,cursor)", "member_settings_retention(seq)", "member_settings_reverts(session,reverts) WHERE reverts IS NOT NULL"])
         .grows(0, 0, "one projected audit envelope per retained event and one journal checkpoint; journal remains authoritative"),
+    base("member-settings-receipts", &["src/management/v2/member_settings.rs"],
+        JsonDir { path: "runtime/member-settings" }, MutableState, &domain::OWN_FILE)
+        .key("request ID", &[K::Host, K::Session]),
+    base("file-transfer-index", &["src/management/v2/file_data/store.rs"],
+        Sqlite { file: domain::FILE_TRANSFERS.path, tables: &["uploads", "parts", "chunks",
+            "blobs", "files", "downloads", "removals", "deleted_sessions"] },
+        MutableState, &domain::FILE_TRANSFERS)
+        .key("upload, part, attachment, hash, lease and session epoch", &[K::Host, K::Session]),
+    base("file-transfer-parts", &["src/management/v2/file_data/parts.rs", "src/management/v2/file_data/store.rs"],
+        Dir { path: "runtime/file-transfers/v1/parts" }, Blob, &domain::OWN_FILE)
+        .key("part ID", &[K::Host]),
+    base("owner-image-staging", &["src/peers/owner_images/staging.rs"],
+        Sqlite { file: domain::PERSONAL_ASSISTANTS.path, tables: &["image_reservations", "image_chunks"] },
+        MutableState, &domain::PERSONAL_ASSISTANTS)
+        .key("digest, ordinal and byte offset", &[K::Host])
+        .grows(0, 0, "unexpired bytes reserved against the host staging budget"),
     base("request-idempotency", &["src/management/v2/request_idempotency.rs"],
         Sqlite { file: "runtime/management-v2/request-idempotency.sqlite3", tables: &["requests"] },
         MutableState, &domain::REQUEST_IDEMPOTENCY)
@@ -449,6 +480,14 @@ pub static MANIFEST: &[StoreSpec] = &[
         Sqlite { file: "runtime/management-v2/pending-stops.sqlite", tables: &["pending_stop"] },
         MutableState, &domain::PENDING_STOPS)
         .key("session,generation", &[K::Session]),
+    base("project-agendas", &["src/project_agendas/mod.rs", "src/project_agendas/actions.rs", "src/project_agendas/projection.rs",
+        "src/project_agendas/feed.rs", "src/project_agendas/result_notices.rs", "src/project_agendas/selection.rs",
+        "src/project_agendas/tools.rs", "src/project_agendas/views.rs", "src/project_agendas/schema.sql"],
+        Sqlite { file: "runtime/project-agendas/agendas.sqlite3", tables: &["agenda_settings", "agendas", "agenda_refs", "agenda_events", "agenda_actions", "agenda_bindings", "agenda_project_order", "agenda_migrations",
+            "agenda_origins", "agenda_work", "agenda_history", "agenda_work_events", "agenda_members", "agenda_source_cursor",
+            "agenda_selections", "agenda_candidates", "agenda_result_receipts", "agenda_member_results", "agenda_result_batches"] },
+        MutableState, &domain::PROJECT_AGENDAS)
+        .key("project,agenda or scoped action id", &[K::Project]).indexes(&["agendas_by_state", "agenda_refs_by_order", "agenda_events_by_agenda", "agenda_bindings_by_agenda"]),
     base("project-events", &["src/management/v2/project_events.rs"],
         Sqlite { file: "runtime/project-events/journal.sqlite3", tables: &["events", "floors", "meta"] },
         AppendLog, &domain::PROJECT_EVENTS)
@@ -457,10 +496,12 @@ pub static MANIFEST: &[StoreSpec] = &[
         Sqlite { file: "runtime/workflows/runs.sqlite3", tables: &["workflow_run", "workflow_step", "workflow_log"] },
         MutableState, &domain::WORKFLOWS)
         .key("run_id", &[K::Project]).grows(0, 0, "workflow runs and logs"),
-    base("artifacts", &["src/artifacts/store.rs"],
-        Sqlite { file: "runtime/artifacts/artifacts-v1.sqlite3", tables: &["artifacts", "artifact_versions", "artifact_source_stamps", "actions", "capture_files", "turn_windows", "meta"] },
+    base("artifacts", &["src/artifacts/store.rs", "src/artifacts/project_delete.rs", "src/artifacts/store/version_notices.rs"],
+        Sqlite { file: "runtime/artifacts/artifacts-v1.sqlite3", tables: &["artifacts", "artifact_versions", "artifact_source_stamps", "actions", "capture_files", "turn_windows", "meta",
+            "artifact_reads", "artifact_notice_outbox", "artifact_notice_retries"] },
         AppendLog, &domain::ARTIFACTS)
-        .key("artifact_id,version", &[K::Project]).grows(0, 0, "artifact versions"),
+        .key("artifact_id,version for version and outbox rows; artifact_id,version,reader for reads", &[K::Project])
+        .grows(0, 0, "artifact versions"),
     base("documents", &["src/documents/mod.rs", "src/documents/sweep.rs"],
         Sqlite { file: "runtime/documents/documents-v1.sqlite3", tables: &["documents"] },
         MutableState, &domain::DOCUMENTS)
@@ -607,7 +648,9 @@ pub static MANIFEST: &[StoreSpec] = &[
     // PA helper admission changes one roster_extra witness; completion changes
     // that witness and its keyed public receipt atomically. The persistent-map
     // adapter commits only these changed rows, without a history scan.
-    base("agent-management", &["src/agent_management/store.rs", "src/agent_management/roster_sql.rs", "src/agent_management/create_abandon.rs", "src/agent_management/projects/personal_assistant.rs", "src/agent_management/provider/project_helper.rs"],
+    // Permanent project deletion uses keyed roster_extra rows for the project
+    // journal and action-ID index. A completed journal drops the work plan.
+    base("agent-management", &["src/agent_management/store.rs", "src/agent_management/roster_sql.rs", "src/agent_management/create_abandon.rs", "src/agent_management/projects/personal_assistant.rs", "src/agent_management/provider/project_helper.rs", "src/management/v2/project_delete/journal.rs"],
         Sqlite { file: "runtime/agent-management/v1/roster.sqlite3", tables: &["roster_meta", "roster_agents", "roster_projects", "roster_project_states", "roster_project_tombstones", "roster_presentations", "roster_memberships", "roster_grants", "roster_grant_revisions", "roster_actions", "roster_receipts", "roster_events", "roster_extra", "roster_changes", "roster_audit_outbox"] },
         MutableState, &domain::ROSTER)
         .key("agent_id / project_id / action_id", &[K::Host, K::Project])
@@ -625,7 +668,28 @@ pub static MANIFEST: &[StoreSpec] = &[
         .key("session", &[K::Host]).whole("S4"),
     base("agent-bus-audit", &["src/agent_bus/audit.rs"],
         Jsonl { path: "runtime/agent-bus-audit.jsonl" }, AppendLog, &domain::OWN_FILE).append(),
-    base("alarms", &["src/agent_bus/alarms.rs"],
+    base("operation-notices", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::OPERATION_NOTICES.path,
+            tables: &["sources", "source_anchors", "expired_history", "bad_legacy_receipts",
+                "events", "batches", "deliveries", "delivery_review"] },
+        MutableState, &domain::OPERATION_NOTICES)
+        .key("source name, fact ID, batch ID and delivery ID", &[K::Host])
+        .indexes(&["operation_events_due", "operation_events_group", "operation_events_boundary",
+            "operation_batches_due", "operation_deliveries_batch", "operation_delivery_review_due"])
+        .grows(0, 0, "pending operation notices and 90 days of completed delivery history"),
+    base("session-operation-notice-facts", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::SESSIONS.path, tables: &["operation_notice_facts"] }, AppendLog, &domain::SESSIONS)
+        .key("sequence, fact ID", &[K::Host, K::Session]).append(),
+    base("roster-operation-notice-facts", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::ROSTER.path, tables: &["operation_notice_facts"] }, AppendLog, &domain::ROSTER)
+        .key("sequence, fact ID", &[K::Host, K::Project]).append(),
+    base("request-operation-notice-facts", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::REQUEST_IDEMPOTENCY.path, tables: &["operation_notice_facts"] }, AppendLog, &domain::REQUEST_IDEMPOTENCY)
+        .key("sequence, fact ID", &[K::Host]).append(),
+    base("assistant-operation-notice-facts", &["src/agent_bus/operation_notices.rs"],
+        Sqlite { file: domain::PERSONAL_ASSISTANTS.path, tables: &["operation_notice_facts"] }, AppendLog, &domain::PERSONAL_ASSISTANTS)
+        .key("sequence, fact ID", &[K::Host]).append(),
+    base("alarms", &["src/agent_bus/alarms.rs", "src/agent_bus/alarms/retire.rs"],
         Json { path: "runtime/alarms/alarms.json" }, MutableState, &domain::OWN_FILE)
         .key("alarm_id", &[K::Host, K::Recipient]).indexes(&["next_due", "state"])
         .grows(216_915, 0, "alarms incl. fired history")
@@ -659,6 +723,12 @@ pub static MANIFEST: &[StoreSpec] = &[
         Json { path: "services/registry.json" }, MutableState, &domain::OWN_FILE)
         .key("slug", &[K::Host, K::Project]).grows(47_400, 0, "registered services")
         .whole("S11").rollback(Rollback::R1, Some("S11 exporter")),
+    base("service-activity", &["src/services/usage.rs"],
+        Sqlite { file: domain::SERVICE_ACTIVITY.path, tables: &["activity"] },
+        MutableState, &domain::SERVICE_ACTIVITY)
+        .key("slug and registration", &[K::Host])
+        .indexes(&["PRIMARY KEY(slug,registration)"])
+        .grows(0, 0, "one last-use timestamp per registration, retired with the service"),
     base("service-notifications", &["src/services/notifications.rs"],
         Sqlite { file: "services/notifications/service-notifications.sqlite3", tables: &["metadata", "configuration", "notices"] },
         MutableState, &domain::SERVICE_NOTIFICATIONS)
@@ -666,6 +736,29 @@ pub static MANIFEST: &[StoreSpec] = &[
         .indexes(&["notices_slug_seq", "notices_slug_at", "notices_at"])
         .grows(0, 0, "one configuration per service and up to 2,000 retained notice rows per host"),
     // --- users / profiles / small config ----------------------------------------
+    base("project-workspace-root", &["src/config/project_workspace_root.rs"],
+        Json { path: "project-workspace-root.json" }, SmallConfig, &domain::OWN_FILE).config(SMALL),
+    base("storage-default-directories", &["src/management/v2/storage_directories.rs", "src/management/v2/storage_temp_recovery.rs"],
+        Json { path: "storage-default-directories-v1.json" }, SmallConfig, &domain::OWN_FILE)
+        .config(1024 * 1024).grows(0, 0, "up to 256 retained root identities per instance"),
+    base("storage-default-workspaces", &["src/management/v2/storage_directories.rs"],
+        JsonDir { path: "runtime/storage/default-workspaces" }, MutableState, &domain::OWN_FILE)
+        .key("sha256 of normalized workspace path", &[K::Host])
+        .grows(0, 0, "one ownership receipt per allocated external workspace"),
+    base("storage-workspace-migrations", &["src/management/v2/workspace_migrations.rs"],
+        JsonDir { path: "runtime/storage/workspace-migrations" }, MutableState, &domain::OWN_FILE)
+        .key("request_id (UUID); cancel-<request_id> for cancellation", &[K::Host])
+        .grows(0, 0, "one receipt per owner-requested migration batch"),
+    // Best-effort diagnostics. The worker caps the entire snapshot at 4096
+    // identities and an overflow count; it never stores per-call history.
+    base("deprecated-tool-alias-counters", &["src/agent_bus/deprecated_tools.rs"],
+        Json { path: "runtime/deprecated-tool-aliases-v1.json" }, Cache, &domain::OWN_FILE)
+        .key("alias, replacement, caller and runtime", &[K::Host])
+        .grows(0, 4096, "up to 4096 diagnostic counter identities plus an overflow counter")
+        .config(4 * 1024 * 1024),
+    base("archived-workspace-cache", &["src/management/v2/archived_workspace/mod.rs"],
+        JsonDir { path: "runtime/archived-workspaces" }, Cache, &domain::OWN_FILE)
+        .key("project ID and workspace root", &[K::Project]),
     base("browser-identities", &["src/browser_identities/store.rs"],
         Sqlite { file: domain::BROWSER_IDENTITIES.path,
             tables: &["directory", "identities", "desktop_mutations", "peer_receipts"] },
@@ -720,13 +813,36 @@ pub static MANIFEST: &[StoreSpec] = &[
         JsonDir { path: "runtime/claude/sessions/<session>/process-launch-receipt.json" },
         SmallConfig, &domain::OWN_FILE).key("cutex_session_id", &[K::Host, K::Session]).config(64 * 1024),
     base("runtime-intent", &["src/session/runtime_intent.rs"],
-        Json { path: "runtime/runtime-intent/online.json" }, SmallConfig, &domain::OWN_FILE).config(SMALL),
+        Json { path: "runtime/runtime-intent/online.json" }, SmallConfig, &domain::OWN_FILE).config(SMALL)
+        .grows(0, 0, "one online intent per session; pending starts and failures from the latest boot only"),
+    base("acp-approval-settings", &["src/runtime/acp_approval.rs"],
+        JsonDir { path: "runtime/antigravity/<session>/antigravity-approval.json" },
+        SmallConfig, &domain::OWN_FILE).key("cutex_session_id", &[K::Host, K::Session]).config(SMALL),
+    base("acp-repin-pending", &["src/management/v2/acp_runtime_repin.rs"],
+        JsonDir { path: "runtime/acp-repins" }, SmallConfig, &domain::OWN_FILE)
+        .key("cutex_session_id", &[K::Host, K::Session]).config(SMALL),
+    base("acp-repin-previous", &["src/management/v2/acp_runtime_repin.rs"],
+        JsonDir { path: "runtime/acp-repin-previous" }, SmallConfig, &domain::OWN_FILE)
+        .key("cutex_session_id", &[K::Host, K::Session]).config(SMALL),
     base("prompt-cache-key", &["src/launch/prompt_cache_key.rs"],
         Json { path: "runtime/prompt-cache-key.json" }, SmallConfig, &domain::OWN_FILE).config(SMALL),
-    base("memory", &["src/memory/store.rs", "src/memory/index.rs"],
+    base("memory", &["src/memory/store.rs", "src/memory/index.rs", "src/memory/project_delete.rs"],
         Markdown { path: "projects/<key>/memory" }, MutableState, &domain::OWN_FILE).key("project,file", &[K::Project]),
     base("files-revert-journal", &["src/files_revert/journal.rs"],
         Dir { path: "<journal dir>" }, MutableState, &domain::OWN_FILE).key("action", &[K::Session]),
+    base("worktree-reservations", &["src/management/v2/managed_worktrees.rs"],
+        JsonDir { path: "wt/<id>.json and wt/<id>.lock" }, MutableState, &domain::OWN_FILE)
+        .key("request scope,id", &[K::Host, K::Session])
+        .grows(0, 0, "one reservation and advisory lock per managed creation request"),
+    base("external-worktree-bindings", &["src/management/v2/managed_worktrees/ownership.rs"],
+        Json { path: "wt/external.json" }, SmallConfig, &domain::OWN_FILE)
+        .key("session,request", &[K::Host, K::Session])
+        .grows(0, 0, "one binding per external checkout, with up to 4096 rolling request receipts")
+        .config(EXTERNAL_WORKTREE_CONFIG_BYTES),
+    base("managed-checkouts", &["src/management/v2/managed_worktrees.rs"],
+        Dir { path: "wt/<id>/" }, MutableState, &domain::OWN_FILE)
+        .key("id", &[K::Host, K::Session])
+        .grows(0, 0, "one complete Git checkout per reservation, plus user files; outside the upgrade snapshot"),
     base("history-reverts", &["src/cli_app/dsh_structure.rs", "src/cli_app/session_history.rs"],
         Dir { path: "runtime/history-reverts" }, AppendLog, &domain::OWN_FILE).key("action", &[K::Session]).append(),
     base("inbound-mail", &["src/inbound_mail/mod.rs"],

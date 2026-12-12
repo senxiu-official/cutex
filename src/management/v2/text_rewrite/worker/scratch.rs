@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fs::{self, File, Metadata},
     io,
@@ -8,6 +9,7 @@ use anyhow::{ensure, Context};
 use fs2::FileExt;
 
 const LEASE: &str = "active.lock";
+const RETIRED: &str = ".retired-";
 
 pub(super) struct WorkDir {
     path: PathBuf,
@@ -24,7 +26,7 @@ impl WorkDir {
         crate::profiles::materialize::create_private_dir_all(&path)?;
         secure_dir(&path)?;
         let lease = lock_file(&path.join(LEASE), true)?;
-        FileExt::lock_shared(&lease)?;
+        FileExt::try_lock_shared(&lease)?;
         Ok(Self {
             path,
             lease: Some(lease),
@@ -40,7 +42,7 @@ impl WorkDir {
         let _mutation = mutation_lock(&root)?;
         validate_dir(&path)?;
         let lease = lock_file(&path.join(LEASE), false)?;
-        FileExt::lock_shared(&lease)?;
+        FileExt::try_lock_shared(&lease)?;
         Ok(Self {
             path,
             lease: Some(lease),
@@ -57,11 +59,7 @@ impl Drop for WorkDir {
         // Both processes hold shared leases. An orphaned worker can reclaim
         // its own directory on normal exit, including on Unix after daemon loss.
         drop(self.lease.take());
-        if self.path.parent().is_some_and(|root| {
-            mutation_lock(root)
-                .and_then(|_mutation| reclaim(&self.path))
-                .is_err()
-        }) {
+        if reclaim(&self.path).is_err() {
             eprintln!("text rewrite: scratch cleanup incomplete");
         }
     }
@@ -77,16 +75,25 @@ pub(super) fn sweep_startup() -> anyhow::Result<()> {
 
 fn sweep(root: &Path) -> anyhow::Result<()> {
     match fs::symlink_metadata(root) {
-        Ok(_) => {}
+        Ok(metadata) if is_plain_dir(&metadata) => {}
+        Ok(_) => anyhow::bail!("invalid rewrite directory"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
-    let _mutation = mutation_lock(root)?;
     let mut result = Ok(());
-    for entry in fs::read_dir(root)? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(root))? {
         let attempt = entry
             .context("cannot read rewrite entry")
-            .and_then(|entry| reclaim(&entry.path()));
+            .and_then(|entry| {
+                let path = entry.path();
+                if path.file_name().and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix(RETIRED)).is_some_and(rewrite_id)
+                {
+                    remove_retired(&path)
+                } else {
+                    reclaim(&path)
+                }
+            });
         if attempt.is_err() {
             result = attempt;
         }
@@ -105,6 +112,7 @@ fn reclaim(path: &Path) -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     }
     validate_dir(path)?;
+    let root = path.parent().context("rewrite directory parent missing")?;
     let lease_path = path.join(LEASE);
     match fs::symlink_metadata(&lease_path) {
         Ok(metadata) if metadata.is_file() && !is_link(&metadata) => {}
@@ -112,6 +120,7 @@ fn reclaim(path: &Path) -> anyhow::Result<()> {
         // A directory without a lease could be from an older build. An
         // empty directory cannot be holding a persisted draft.
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let _mutation = mutation_lock(root)?;
             return match fs::remove_dir(path) {
                 Ok(()) => Ok(()),
                 Err(error)
@@ -127,26 +136,54 @@ fn reclaim(path: &Path) -> anyhow::Result<()> {
         }
         Err(error) => return Err(error.into()),
     }
-    let lease = lock_file(&lease_path, false)?;
-    match FileExt::try_lock_exclusive(&lease) {
-        Ok(()) => {}
-        Err(error) if crate::platform::file_lock::lock_contended(&error) => return Ok(()),
-        Err(error) => return Err(error.into()),
+    let lease = match lock_file(&lease_path, false) {
+        Ok(file) => file,
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let retired = root.join(format!("{RETIRED}{}", uuid::Uuid::new_v4().simple()));
+    {
+        let _mutation = mutation_lock(root)?;
+        match FileExt::try_lock_exclusive(&lease) {
+            Ok(()) => {}
+            Err(error) if crate::platform::file_lock::lock_contended(&error) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        // Windows needs the lease handle closed before a directory rename.
+        // The root lock excludes attach until the original name disappears.
+        drop(lease);
+        match fs::rename(path, &retired) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
     }
-    // Keep the root lock across the close and deletion window (needed on
-    // Windows). No other Cutex process can attach in between.
-    drop(lease);
-    fs::remove_dir_all(path)?;
-    Ok(())
+    remove_retired(&retired)
 }
 
 fn rewrite_dir_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            uuid::Uuid::parse_str(name)
-                .is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.simple().to_string() == name)
-        })
+        .is_some_and(rewrite_id)
+}
+
+fn rewrite_id(name: &str) -> bool {
+    uuid::Uuid::parse_str(name)
+        .is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.simple().to_string() == name)
+}
+
+fn remove_retired(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_plain_dir(&metadata) => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    match checked_operation!(BulkDelete, fs::remove_dir_all(path)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result.map_err(Into::into),
+    }
 }
 
 fn mutation_lock(root: &Path) -> anyhow::Result<File> {
@@ -244,7 +281,7 @@ impl TestDir {
 #[cfg(test)]
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = checked_operation!(BulkDelete, fs::remove_dir_all(&self.0));
     }
 }
 
@@ -271,6 +308,7 @@ mod tests {
         let lease = lock_file(&active.join(LEASE), true).unwrap();
         FileExt::lock_shared(&lease).unwrap();
         let legacy = directory(uuid::Uuid::new_v4().simple().to_string());
+        let interrupted = directory(format!("{RETIRED}{}", uuid::Uuid::new_v4().simple()));
         let foreign = directory("foreign".into());
         #[cfg(unix)]
         let link = {
@@ -283,6 +321,7 @@ mod tests {
         assert!(active.join("synthetic-draft").is_file());
         assert!(legacy.join("synthetic-draft").is_file());
         assert!(foreign.join("synthetic-draft").is_file());
+        assert!(!interrupted.exists());
         #[cfg(unix)]
         assert!(link.is_symlink());
         drop(lease);

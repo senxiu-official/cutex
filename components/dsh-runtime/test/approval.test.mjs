@@ -29,6 +29,6 @@ test('cutex MCP tools are pre-approved; other tools ask the owner', async t => {
     await runtime.prompt('approval');
     assert.equal(asked.length, 1);
     assert.equal(asked[0].command, 'example {"a":1}');
-    assert.deepEqual(asked[0].availableDecisions, ['accept', 'decline', 'cancel']);
+    assert.deepEqual(asked[0].availableDecisions, ['accept', 'acceptForSession', 'decline', 'cancel']);
   } finally { await runtime.close(); }
 });

@@ -68,6 +68,7 @@ pub enum Scoped {
     /// (project-events): a granted
     /// project; rows of visible agents (asks: visible asks; workflows: owner).
     ProjectEvents,
+    ProjectAgenda,
     ProjectList,
     ProjectRead,
     AskList,
@@ -219,6 +220,8 @@ const SCOPED_RULES: &[Rule] = &[
     Rule { methods: POST, matcher: Matcher::Exact(super::pairing::PAIR_PATH), class: Class::Public },
     Rule { methods: GET, matcher: Matcher::Exact("/v2/capabilities"), class: Class::HostRead },
     Rule { methods: GET, matcher: Matcher::Exact("/v2/host"), class: Class::HostRead },
+    Rule { methods: GET, matcher: Matcher::Exact(super::project_workspace_root::PATH), class: Class::HostRead },
+    Rule { methods: ANY, matcher: Matcher::Exact(super::project_workspace_root::PATH), class: Class::OwnerOnly },
     Rule { methods: GET, matcher: Matcher::Exact(super::identity_api::CHALLENGE_PATH), class: Class::AnyPrincipal },
     Rule { methods: POST, matcher: Matcher::Exact(super::identity_api::CLAIM_PATH), class: Class::AnyPrincipal },
     Rule { methods: GET, matcher: Matcher::Exact(super::session_search::PATH), class: Class::Scoped(Scoped::SessionSearch) },
@@ -243,6 +246,9 @@ const SCOPED_RULES: &[Rule] = &[
     Rule { methods: GET, matcher: Matcher::Exact("/v2/events/stream"), class: Class::Scoped(Scoped::EventStream) },
     Rule { methods: GET, matcher: Matcher::Exact(super::summary::SUMMARY_PATH), class: Class::Scoped(Scoped::Summary) },
     Rule { methods: GET, matcher: Matcher::Exact(super::summary::SUMMARY_EVENTS_PATH), class: Class::Scoped(Scoped::SummaryEvents) },
+    Rule { methods: GET, matcher: Matcher::Shape(|path| super::project_agendas::parse(path).is_some()), class: Class::Scoped(Scoped::ProjectAgenda) },
+    Rule { methods: POST, matcher: Matcher::Shape(super::project_agendas::is_lookup), class: Class::Scoped(Scoped::ProjectAgenda) },
+    Rule { methods: ANY, matcher: Matcher::Shape(|path| super::project_agendas::parse(path).is_some()), class: Class::OwnerOnly },
     Rule { methods: GET, matcher: Matcher::Shape(project_events_shape), class: Class::Scoped(Scoped::ProjectEvents) },
     Rule { methods: GET, matcher: Matcher::Exact("/v2/agent-management/projects"), class: Class::Scoped(Scoped::ProjectList) },
     // r290 P1: artifacts of visible projects / agents, read-only.
@@ -270,6 +276,7 @@ const SCOPED_RULES: &[Rule] = &[
     Rule { methods: GET, matcher: Matcher::Exact(super::clients_api::CLIENTS_PATH), class: Class::AnyPrincipal },
     Rule { methods: POST, matcher: Matcher::Shape(client_close_shape), class: Class::AnyPrincipal },
     Rule { methods: POST, matcher: Matcher::Shape(client_closing_shape), class: Class::AnyPrincipal },
+    Rule { methods: ANY, matcher: Matcher::Shape(super::file_data::is_path), class: Class::OwnerOnly },
 ];
 
 /// Every other route family: owner only (explicitly listed so the
@@ -308,9 +315,13 @@ fn rule_matches(rule: &Rule, method: &str, path: &str) -> bool {
 /// The explicit class of a route, `None` when no rule covers it (treated as
 /// `OwnerOnly`).
 pub fn classify(method: &str, path: &str) -> Option<Class> {
+    if super::chat_bubbles::matches(path) {
+        return Some(Class::AnyPrincipal);
+    }
     if super::mention_grants::matches(path)
         || super::personal_assistants::contacts_project(path).is_some()
         || path == super::project_batch::PATH
+        || super::managed_worktrees::ownership::matches(path)
         || path == crate::personal_assistants::project_activity::LOCAL_PATH
     {
         return Some(Class::OwnerOnly);
@@ -502,6 +513,11 @@ pub fn gate(
     context: ManagementRequestContext,
 ) -> Gate {
     let path = request.path.split('?').next().unwrap_or(&request.path);
+    if super::file_data::is_read(&request.method,path) {
+        // The resource handler checks both current session visibility and
+        // the exact per-device lease. No generic owner dispatch follows it.
+        return Gate::Continue;
+    }
     let class = classify(&request.method, path).unwrap_or(Class::OwnerOnly);
     if !matches!(principal, Principal::Owner) && super::owner_images::received_image_path(path).is_some() {
         return not_found(stream, "image_not_found");
@@ -834,6 +850,13 @@ fn scoped_gate(
             };
             Gate::Handled(super::summary::handle_events_filtered(stream, request, &mut visible))
         }
+        Scoped::ProjectAgenda => {
+            if super::project_agendas::parse(path).is_some_and(|route| scope.sees_project(route.project.as_str())) {
+                Gate::Continue
+            } else {
+                not_found(stream, "project_not_found")
+            }
+        }
         Scoped::ProjectEvents => {
             let Some(route) = super::project_events::parse_route(path) else {
                 return Ok(not_found(stream, "project_not_found"));
@@ -964,6 +987,17 @@ pub fn scope_need(
     pending_method: impl Fn(&str, &Value) -> Option<String>,
 ) -> ScopeNeed {
     use super::server as srv;
+    if super::chat_bubbles::matches(path) {
+        return match method {
+            "GET" | "HEAD" => ScopeNeed::Read,
+            "PATCH" if super::chat_bubbles::own_appearance(path) => ScopeNeed::Chat,
+            _ => ScopeNeed::Full,
+        };
+    }
+    if method == "POST" && super::project_agendas::is_lookup(path) { return ScopeNeed::Read; }
+    if super::file_data::is_read(method,path) {
+        return ScopeNeed::Read;
+    }
     if path == super::profile_link::SECRET_PATH || super::attention::is_path(path) {
         return ScopeNeed::Full;
     }
@@ -1065,6 +1099,16 @@ pub fn device_scope_gate(stream: &mut TcpStream, request: &SimpleHttpRequest, sc
     let token = crate::management::listeners::current_client_token().map(|token| token.token_id);
     let need = scope_need(&request.method, path, &body, token.as_deref(), pending_server_request_method);
     if !scope_allows(scope, need) {
+        if request.method == "POST"
+            && super::server::cutex_request_session_id_from_path(path).is_some()
+            && body["method"].as_str() == Some("cutex/session/autoOnlineOnBoot/update")
+        {
+            return if crate::management::users::caller_is_owner() {
+                deny(stream, "cutex_method_denied", "only the owner with full access can change boot auto-online", json!({}))
+            } else {
+                deny(stream, "owner_required", "this cutex method is the host owner's", json!({ "method": body["method"] }))
+            };
+        }
         let required = if need == ScopeNeed::Chat { "chat" } else { "full" };
         return deny(
             stream,
@@ -1244,13 +1288,25 @@ fn current_user_id() -> Option<String> {
 fn event_visible(event: &super::model::EventEnvelope, scope: &Scope, asks: &AskVisibility, user: Option<&str>) -> bool {
     if event.cutex_session_id == HOST_EVENTS {
         return match (&event.cutex, user) {
+            (Some(message), Some(user)) if message.method == crate::chat_bubbles::CHANGED_EVENT => {
+                match message.params["area"].as_str() {
+                    Some("library") => true,
+                    Some("user" | "colors") => message.params["userId"].as_str() == Some(user),
+                    _ => false,
+                }
+            }
+            (Some(message), Some(user)) if message.method == crate::peers::profiles::USERS_CHANGED
+                && message.params["reason"] == "chatBubble" => {
+                message.params["userId"].as_str() == Some(user)
+            }
             (Some(message), Some(user)) if message.method == crate::management::user_layout::CHANGED => {
                 message.params["docKey"].as_str() == Some(user)
             }
             (Some(message), Some(user)) if message.method.starts_with("cutex/client/") => {
                 super::clients_api::event_for_user(&message.params, user)
             }
-            (Some(message), _) if message.method == super::project_events::APPENDED_EVENT => {
+            (Some(message), _) if message.method == super::project_agendas::CHANGED
+                || message.method == super::project_events::APPENDED_EVENT => {
                 message.params["projectId"].as_str().is_some_and(|project| scope.sees_project(project))
             }
             _ => false,
@@ -1338,6 +1394,9 @@ pub fn filter_projects(value: &mut Value, scope: &Scope) {
 }
 
 fn write_host_read(stream: &mut TcpStream, path: &str, principal: &Principal) -> anyhow::Result<()> {
+    if path == super::project_workspace_root::PATH {
+        return super::project_workspace_root::get(stream);
+    }
     if path == "/v2/host" {
         let mut host = super::host_info::host_resource();
         if !principal.is_owner() {

@@ -59,7 +59,8 @@ pub fn appearance_revisions(account: &StoredAccount) -> Value {
 /// legacy stores on first use; Management refuses rather than half-migrating).
 pub fn load_store() -> anyhow::Result<AccountsStore> {
     let path = crate::config::paths::accounts_path()?;
-    let Some(raw) = read_optional_text(&path)? else {
+    let Some(raw) = read_optional_text(&path)
+        .with_context(|| crate::launch::LaunchPath::new(&path, "profile_registry"))? else {
         return Ok(AccountsStore::default());
     };
     let store: AccountsStore = serde_json::from_str(&raw)
@@ -105,18 +106,15 @@ pub fn native_subagents(account: &StoredAccount) -> Option<bool> {
     })
 }
 
-/// Default of the `delegation_wait` tool: Codex models learned to wait for
-/// subagents, Claude's pattern is "end the turn, get a notification".
-pub fn default_delegation_wait(account: &StoredAccount) -> bool {
-    account.cli_kind == CliKind::Codex
-}
+/// Same-turn delegation waits are opt-in for every runtime.
+pub const DEFAULT_DELEGATION_WAIT: bool = false;
 
 /// Whether agents on this profile are offered `delegation_wait`.
 pub fn delegation_wait(account: &StoredAccount) -> bool {
     account
         .options
         .delegation_wait
-        .unwrap_or_else(|| default_delegation_wait(account))
+        .unwrap_or(DEFAULT_DELEGATION_WAIT)
 }
 
 pub fn browser_tools(account: &StoredAccount) -> bool {
@@ -189,15 +187,17 @@ pub fn default_allow_session_switch(account: &StoredAccount) -> bool {
 }
 
 pub fn codex_snapshot(account: &StoredAccount) -> CodexProfileConfigSnapshot {
+    codex_snapshot_checked(account).unwrap_or_default()
+}
+
+pub(crate) fn codex_snapshot_checked(account: &StoredAccount) -> anyhow::Result<CodexProfileConfigSnapshot> {
     if account.cli_kind != CliKind::Codex {
-        return CodexProfileConfigSnapshot::default();
+        return Ok(CodexProfileConfigSnapshot::default());
     }
-    materialized_account_files(account)
-        .ok()
-        .and_then(|files| read_optional_text(&files.config_path).ok().flatten())
-        .and_then(|raw| extract_profile_config_toml(&raw).ok().flatten())
-        .and_then(|profile| inspect_codex_profile_config(Some(&profile)).ok())
-        .unwrap_or_default()
+    let files = materialized_account_files(account)?;
+    let raw = read_optional_text(&files.config_path)?.context("profile config is missing")?;
+    let profile = extract_profile_config_toml(&raw)?;
+    inspect_codex_profile_config(profile.as_deref())
 }
 
 fn auth_present(account: &StoredAccount) -> bool {
@@ -525,7 +525,7 @@ pub fn profile_item(account: &StoredAccount, config: &CodezConfig, detail: bool)
             "nativeSubagentsExplicit": account.options.native_subagents,
             "nativeSubagentsDefault": codex.then_some(DEFAULT_NATIVE_SUBAGENTS),
             "delegationWaitExplicit": account.options.delegation_wait,
-            "delegationWaitDefault": default_delegation_wait(account),
+            "delegationWaitDefault": DEFAULT_DELEGATION_WAIT,
             "agentTurnQuestionsExplicit": account.options.agent_turn_questions.map(AgentTurnQuestions::as_str),
             "agentTurnQuestionsDefault": (claude).then_some(AgentTurnQuestions::default().as_str()),
             "agentTurnQuestionsOptions": AgentTurnQuestions::ALL.map(AgentTurnQuestions::as_str),

@@ -15,7 +15,27 @@ test('DSH approvals follow the agent settings, wait for the owner and pre-approv
   const daemon = await privateDaemon(t, { label: 'approvals', patch: offlinePatch(plugin), env: { DSH_APPROVAL_TEST_KEY: `dummy-approval-key-${uuid()}` } });
   const { api, history, send, idle, state } = daemon;
   const { profile } = await api('/v2/profiles', { name: 'DSH Approval Offline', kind: 'dsh', options: { dsh: { model: 'offline', apiKeyEnv: 'DSH_APPROVAL_TEST_KEY' } } });
-  const agent = await daemon.createAgent('dsh-approver', profile.id, { sandboxMode: 'workspace-write', approvalPolicy: 'on-request' });
+  await api('/v2/settings', { newThreadDefaults: { agent: { sandbox: 'danger-full-access', approvalPolicy: 'never' } } }, { method: 'PATCH' });
+  const inherited = await daemon.createAgent('dsh-inherited', profile.id);
+  const inheritedDefaults = (await state(inherited)).runtimeDefaults;
+  assert.equal(inheritedDefaults.sandboxMode, 'danger-full-access');
+  assert.equal(inheritedDefaults.approvalPolicy, 'never');
+  const custom = await api('/v2/human/agents', {
+    requestId: uuid(), name: 'dsh-custom-model', cwd: daemon.cwd, profile: profile.id, start: false,
+    launch: { model: 'offline-pro', reasoningEffort: 'low' },
+  });
+  assert.equal(custom.session.runtimeDefaults.model, 'offline-pro');
+  assert.equal(custom.session.runtimeDefaults.reasoningEffort, 'low');
+  assert.equal(custom.session.launchBinding.model, 'offline-pro');
+  assert.equal(custom.session.launchBinding.reasoningEffort, 'low');
+  const created = await api('/v2/human/agents', {
+    requestId: uuid(), name: 'dsh-approver', cwd: daemon.cwd, profile: profile.id, start: false,
+    launch: { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
+  });
+  assert.equal(created.session.runtimeDefaults.sandboxMode, 'workspace-write');
+  assert.equal(created.session.runtimeDefaults.approvalPolicy, 'on-request');
+  const agent = { id: created.cutexSessionId, name: 'dsh-approver', facade: created.session.native.threadId, path: `/v2/sessions/${encodeURIComponent(created.cutexSessionId)}` };
+  daemon.agents.push(agent);
   await daemon.online(agent);
   const outside = join(daemon.home, 'outside');
   mkdirSync(outside);

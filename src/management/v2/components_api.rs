@@ -26,6 +26,8 @@ use crate::upgrade::layout::Layout;
 use crate::upgrade::stage::UpgradeError;
 use crate::upgrade::state::OperationLock;
 
+mod runtime_setup;
+
 pub const PATH: &str = "/v2/components";
 
 /// The last operation this daemon started (kept until the next one).
@@ -42,6 +44,7 @@ pub enum Action {
     Remove,
     Check,
     Configure,
+    Detect,
 }
 
 impl Action {
@@ -51,6 +54,7 @@ impl Action {
             Action::Remove => "remove",
             Action::Check => "check",
             Action::Configure => "configure",
+            Action::Detect => "detect",
         }
     }
 }
@@ -222,6 +226,21 @@ fn on_step(step: &str) {
     set_operation(op);
 }
 
+fn on_download(downloaded: u64, total: u64) {
+    let changed = OPERATION.lock().ok().and_then(|mut slot| {
+        let op = slot.as_mut()?;
+        if op["state"] != "running" || op["action"] != "install" || op["step"] != "download"
+            || (op["downloadedBytes"] == downloaded && op["totalBytes"] == total) { return None; }
+        op["downloadedBytes"] = json!(downloaded);
+        op["totalBytes"] = json!(total);
+        Some(op.clone())
+    });
+    if let Some(op) = changed {
+        components::publish(components::event_params(op["name"].as_str().unwrap_or_default(),
+            "operation", &json!("installing"), Some(&op)));
+    }
+}
+
 /// Dry run (synchronous refusals), take `upgrade.lock`, then run on a thread.
 pub fn start(layout: Option<Layout>, name: &str, action: Action) -> anyhow::Result<Value> {
     start_version(layout, name, action, None)
@@ -242,22 +261,27 @@ fn start_request(
     version: Option<String>,
     configure: Option<components::external_runtime::ConfigureRequest>,
 ) -> anyhow::Result<Value> {
+    start_request_with_index(layout, name, action, version, configure, None)
+}
+
+fn start_request_with_index(
+    layout: Option<Layout>,
+    name: &str,
+    action: Action,
+    version: Option<String>,
+    configure: Option<components::external_runtime::ConfigureRequest>,
+    public: Option<components::index::public_runtime::Snapshot>,
+) -> anyhow::Result<Value> {
     let keys = crate::upgrade::keys::trusted_keys();
     let exec = components::real_exec(name);
     match action {
         Action::Install => {
-            components::install(
-                layout.as_ref(),
-                &keys,
-                name,
-                &InstallRequest {
-                    dry_run: true,
-                    version: version.clone(),
-                    ..Default::default()
-                },
-                &exec,
-                Lock::Held,
-            )?;
+            let request = InstallRequest { dry_run: true, version: version.clone(), ..Default::default() };
+            if let Some(snapshot) = &public {
+                components::install_public(layout.as_ref(), &keys, name, &request, &exec, snapshot)?;
+            } else {
+                components::install(layout.as_ref(), &keys, name, &request, &exec, Lock::Held)?;
+            }
         }
         Action::Remove => {
             components::remove(layout.as_ref(), &keys, name, false, true, &exec, Lock::Held)?;
@@ -282,37 +306,53 @@ fn start_request(
                 )
             })?;
         }
+        Action::Detect => runtime_setup::validate_detection(layout.as_ref(), &keys, name)?,
     }
     let layout = layout.expect("the dry run refuses unmanaged hosts");
     let Some(lock) = OperationLock::try_acquire(&layout)? else {
+        if public.is_some() {
+            if let Some(active) = operation().filter(|op| {
+                op["state"] == "running" && op["source"] == "publicRuntimeSetup"
+                    && op["name"] == name && op["version"] == json!(version) && op["action"] == action.as_str()
+            }) {
+                return Ok(active);
+            }
+        }
         return Err(crate::upgrade::stage::blocked(
             "run_in_progress",
             "a backend upgrade or another component operation is running",
         ));
     };
     let id = format!("cop-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let op = json!({ "id": id, "name": name, "action": action.as_str(), "state": "running", "step": null, "error": null, "startedAt": now() });
+    let mut op = json!({ "id": id, "name": name, "action": action.as_str(), "state": "running", "step": null, "error": null, "startedAt": now() });
+    if public.is_some() {
+        op["version"] = json!(version);
+        op["source"] = json!("publicRuntimeSetup");
+    }
+    if action == Action::Install && public.is_some() {
+        op["downloadedBytes"] = Value::Null;
+        op["totalBytes"] = Value::Null;
+    }
     set_operation(op.clone());
+    let starting = op.clone();
     let thread_name = name.to_string();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("cutex-component-op".into())
         .spawn(move || {
             let _lock = lock;
             let keys = crate::upgrade::keys::trusted_keys();
             let exec = components::real_exec(&thread_name);
             components::set_progress_hook(Some(on_step));
+            if action == Action::Install && public.is_some() { components::set_download_progress_hook(Some(on_download)); }
             let result = match action {
-                Action::Install => components::install(
-                    Some(&layout),
-                    &keys,
-                    &thread_name,
-                    &InstallRequest {
-                        version,
-                        ..Default::default()
-                    },
-                    &exec,
-                    Lock::Held,
-                ),
+                Action::Install => {
+                    let request = InstallRequest { version, ..Default::default() };
+                    if let Some(snapshot) = &public {
+                        components::install_public(Some(&layout), &keys, &thread_name, &request, &exec, snapshot)
+                    } else {
+                        components::install(Some(&layout), &keys, &thread_name, &request, &exec, Lock::Held)
+                    }
+                }
                 Action::Remove => components::remove(
                     Some(&layout),
                     &keys,
@@ -325,8 +365,13 @@ fn start_request(
                 Action::Check | Action::Configure => {
                     external_action(&layout, &keys, &thread_name, configure)
                 }
+                Action::Detect => {
+                    on_step("detect");
+                    runtime_setup::detect(&layout, &keys, &thread_name, public.as_ref())
+                }
             };
             components::set_progress_hook(None);
+            components::set_download_progress_hook(None);
             let mut done = operation().filter(|o| o["id"] == op["id"]).unwrap_or(op);
             done["finishedAt"] = json!(now());
             match result {
@@ -346,8 +391,17 @@ fn start_request(
                 }
             }
             set_operation(done);
-        })?;
-    Ok(operation().unwrap_or(Value::Null))
+        });
+    if let Err(error) = thread {
+        let mut failed = starting;
+        failed["state"] = json!("failed");
+        failed["error"] = json!(error.to_string());
+        failed["errorCode"] = json!("component_failed");
+        failed["finishedAt"] = json!(now());
+        set_operation(failed);
+        return Err(error.into());
+    }
+    Ok(starting)
 }
 
 fn external_action(
@@ -449,6 +503,9 @@ pub fn announce_startup(layout: &Layout) {
 
 pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Result<()> {
     let path = request.path.split('?').next().unwrap_or(&request.path);
+    if runtime_setup::is_path(path) {
+        return runtime_setup::handle(stream, request, path);
+    }
     let route = match parse_route(&request.method, path) {
         Ok(route) => route,
         Err(true) => {
@@ -515,7 +572,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
             let version = match action {
                 Action::Install => install_version(&request.body),
                 Action::Remove | Action::Check => empty_body(&request.body).map(|_| None),
-                Action::Configure => Ok(None),
+                Action::Configure | Action::Detect => Ok(None),
             };
             let version = match version {
                 Ok(v) => v,

@@ -33,6 +33,15 @@ use super::native_requests::BeginRequest;
 use super::repository::EventRepository;
 use super::user_input::UserInputExecutionError;
 
+thread_local! {
+    static PERMISSION_FALLBACK: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn note_permission_fallback(note: &'static str) {
+    PERMISSION_FALLBACK.with(|slot| slot.set(Some(note)));
+}
+
 /// Idempotency namespace; requestIds are scoped to this route.
 pub const HUMAN_AGENT_IDEMPOTENCY_SCOPE: &str = "cutex/human/agents";
 pub const HUMAN_AGENT_NAME_MAX_CHARS: usize = 128;
@@ -65,6 +74,8 @@ pub struct HumanCreateAgentRequest {
         deserialize_with = "crate::session::metadata::deserialize_optional_session_cwd"
     )]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<super::managed_worktrees::WorktreeOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// r265 (`profile-runtime-variants`): a runtime variant of the profile;
@@ -123,6 +134,9 @@ impl HumanCreateAgentRequest {
         }
         if let Some(launch) = &self.launch {
             launch.validate().map_err(|message| validation_error(&message))?;
+        }
+        if let Some(worktree) = &self.worktree {
+            worktree.validate()?;
         }
         Ok(())
     }
@@ -186,6 +200,7 @@ pub(super) fn handle_create(
             noun: "create-agent",
             request_id: &payload.request_id,
             canonical: &canonical,
+            managed_worktree: payload.worktree.is_some(),
         },
         || (context.create_human_agent)(&principal, &payload),
     )
@@ -197,6 +212,7 @@ pub(super) struct IdempotentCreate<'a> {
     pub noun: &'static str,
     pub request_id: &'a str,
     pub canonical: &'a Value,
+    pub managed_worktree: bool,
 }
 
 /// Shared requestId idempotency + response contract for Human create routes:
@@ -209,9 +225,27 @@ pub(super) fn run_idempotent_create(
     create: IdempotentCreate<'_>,
     execute: impl FnOnce() -> Result<String, UserInputExecutionError>,
 ) -> anyhow::Result<()> {
-    let IdempotentCreate { scope, noun, request_id, canonical } = create;
+    let IdempotentCreate { scope, noun, request_id, canonical, managed_worktree } = create;
+    let worktree_guard = if managed_worktree {
+        match super::managed_worktrees::reserve_request(scope, request_id) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => return super::server::write_v2_error(
+                stream, 202, "Accepted", "request_in_progress",
+                "a request with this ID is still in progress", true,
+                json!({ "requestId": request_id, "retryAfterMs": 1000 }),
+            ),
+            Err(error) => return super::server::write_v2_error(
+                stream, 503, "Service Unavailable", "worktree_create_failed",
+                "the worktree reservation is unavailable", true,
+                json!({ "requestId": request_id, "diagnostic": error.to_string() }),
+            ),
+        }
+    } else {
+        None
+    };
     let idempotency = request_idempotency_repository()?;
-    let claim = match idempotency.begin(scope, request_id, canonical) {
+    let recover = worktree_guard.as_ref().is_some_and(|guard| guard.safe_to_recover);
+    let claim = match idempotency.begin_recoverable(scope, request_id, canonical, recover) {
         Ok(BeginRequest::Forward(claim)) => claim,
         Ok(BeginRequest::InProgress) => {
             return super::server::write_v2_error(
@@ -264,6 +298,7 @@ pub(super) fn run_idempotent_create(
             )
         }
     };
+    PERMISSION_FALLBACK.with(|note| note.take());
     crate::launch::stock::clear_effort_fallback();
     super::profile_auto_pick::clear_thread_pick();
     let result = execute();
@@ -271,6 +306,7 @@ pub(super) fn run_idempotent_create(
     let profile_pick = super::profile_auto_pick::take_thread_pick();
     // Design 028 (b): the profile default effort was not offered by the model.
     let effort_fallback = crate::launch::stock::take_effort_fallback();
+    let permission_fallback = PERMISSION_FALLBACK.with(|note| note.take());
     match result {
         Ok(cutex_session_id) => {
             let registry = (context.load_registry)()?;
@@ -289,8 +325,14 @@ pub(super) fn run_idempotent_create(
                 "cutexSessionId": cutex_session_id,
                 "session": session,
             });
+            if managed_worktree {
+                response["worktreeWarning"] = json!(super::managed_worktrees::CHECKOUT_WARNING);
+            }
             if let Some(pick) = profile_pick {
                 response["profilePick"] = serde_json::to_value(pick)?;
+            }
+            if let Some(note) = permission_fallback {
+                response["permissionFallback"] = json!(note);
             }
             if let Some(fallback) = effort_fallback {
                 response["effortFallback"] = json!({

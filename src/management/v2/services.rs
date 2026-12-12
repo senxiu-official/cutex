@@ -57,6 +57,7 @@ use crate::services::store::ServicesResult;
 use crate::services::store::SettingsPatch;
 use crate::services::store::UpdateRequest;
 use crate::services::supervisor::Supervisor;
+use crate::services::usage;
 
 pub const SERVICES_CHANGED_EVENT: &str = "cutex/services/changed";
 /// Host-scoped events (not about one agent) use this pseudo session id.
@@ -78,6 +79,7 @@ const MAX_LOG_TAIL: usize = 5000;
 pub enum Action {
     Start,
     Stop,
+    Touch,
     Restart,
     Open,
     Archive,
@@ -110,6 +112,7 @@ pub fn parse_path(path: &str) -> Option<Route> {
         (Some("eligible-owners"), None, _) => Route::EligibleOwners(slug),
         (Some("start"), None, _) => Route::Action(slug, Action::Start),
         (Some("stop"), None, _) => Route::Action(slug, Action::Stop),
+        (Some("touch"), None, _) => Route::Action(slug, Action::Touch),
         (Some("restart"), None, _) => Route::Action(slug, Action::Restart),
         (Some("open"), None, _) => Route::Action(slug, Action::Open),
         (Some("archive"), None, _) => Route::Action(slug, Action::Archive),
@@ -341,7 +344,7 @@ impl ServicesContext {
     ) -> std::collections::BTreeMap<String, crate::services::health::RuntimeSnapshot> {
         match &self.supervisor {
             Some(supervisor) => supervisor.snapshots(),
-            None => self.store.load_state(),
+            None => self.store.load_view_state(),
         }
     }
 
@@ -353,13 +356,16 @@ impl ServicesContext {
             }
         }
         let record = self.store.get(slug)?;
-        let mut view = service_view(&record, self.store.load_state().get(slug));
+        let mut view = service_view(&record, self.store.load_view_state().get(slug));
         let traffic = crate::services::traffic::snapshot_for(&record);
+        let activity = usage::load_snapshot(&self.store);
+        usage::augment(&mut view, &record, usage::last(&activity.activity, &record), traffic.last_traffic_at.as_deref());
         crate::services::lifecycle::for_store(&self.store).augment_view(
             &record,
             &self.store.load()?.settings,
             traffic.last_traffic_at.as_deref(),
             traffic.active_connections,
+            activity.current,
             &mut view,
         );
         Ok(view)
@@ -543,17 +549,46 @@ pub fn route_json(
             let registry = context.store.load()?;
             let mut services = list_views(&registry, &context.snapshots(), &filter);
             let life = crate::services::lifecycle::for_store(&context.store);
+            let activity = context.supervisor.as_ref().map_or_else(|| usage::load_snapshot(&context.store), |supervisor| supervisor.read_activity());
+            let owner = crate::management::users::current_principal().is_none_or(|principal| principal.is_owner());
+            let directory = owner.then(crate::memory::load_agent_management_directory).and_then(Result::ok);
+            let directors = owner.then(crate::director_address::project_directors).and_then(Result::ok);
+            let assistants = owner.then(crate::personal_assistants::resource_access::service_managers).unwrap_or_default();
+            let mut registrant_projects = std::collections::BTreeMap::new();
             for view in &mut services {
                 if let Some(record) = view["slug"]
                     .as_str()
                     .and_then(|slug| registry.services.get(slug))
                 {
                     let traffic = crate::services::traffic::snapshot_for(record);
+                    usage::augment(view, record, usage::last(&activity.activity, record), traffic.last_traffic_at.as_deref());
+                    if owner {
+                        let project = record.project_id.as_ref();
+                        let director = project.and_then(|project| directors.as_ref()?.get(project));
+                        let admins = project.filter(|project| directory.as_ref().is_some_and(|directory| {
+                            crate::agent_management::ProjectId::new(project.as_str()).ok()
+                                .is_some_and(|id| crate::memory::project_is_known(directory, &id))
+                        })).and_then(|project| assistants.get(project));
+                        let registrant_may_manage = record.owner_cutex_session_id.as_deref().is_some_and(|registrant| {
+                            record.owner_scope.is_session() || project.is_some_and(|project| {
+                                let projects = registrant_projects.entry(registrant).or_insert_with(|| {
+                                    directory.as_ref().map(|directory| crate::asks::directory::Directory::director_projects(directory, registrant)).unwrap_or_default()
+                                });
+                                projects.len() == 1 && &projects[0] == project
+                            })
+                        });
+                        view["youMayManage"] = json!(true);
+                        view["managementAccess"] = json!({"registrantCutexSessionId":record.owner_cutex_session_id,
+                            "registrantMayManage":registrant_may_manage, "ownerMayManage":true,
+                            "directorCutexSessionId":director.map(|entry| &entry.0),
+                            "personalAssistantIds":admins.map_or(&[][..], Vec::as_slice)});
+                    }
                     life.augment_view(
                         record,
                         &registry.settings,
                         traffic.last_traffic_at.as_deref(),
                         traffic.active_connections,
+                        activity.current,
                         view,
                     );
                 }
@@ -576,6 +611,7 @@ pub fn route_json(
                 (context.owner_check)(owner)?;
             }
             let (record, _) = context.store.register(request, &Caller::Owner)?;
+            usage::record(&context.store, &record, chrono::Utc::now(), "register")?;
             context.sync();
             Ok((201, json!({ "service": context.view(&record.slug)? })))
         }
@@ -600,11 +636,10 @@ pub fn route_json(
             }
             let request: Body = parse_body(body)?;
             let life = crate::services::lifecycle::for_store(&context.store);
-            let lease = context.store.mutate(|registry| {
-                if !registry.services.contains_key(slug) {
-                    return Err(ServicesError::not_found(slug));
-                }
-                life.lease_keyed(
+            let now = chrono::Utc::now();
+            let (record, lease) = context.store.mutate(|registry| {
+                let record = registry.services.get(slug).ok_or_else(|| ServicesError::not_found(slug))?;
+                let lease = life.lease_keyed(
                     slug,
                     id.as_deref(),
                     request.holder.as_deref(),
@@ -614,27 +649,38 @@ pub fn route_json(
                             client_lease_id,
                         }
                     }),
-                    chrono::Utc::now(),
-                )
+                    now,
+                )?;
+                Ok((record.clone(), lease))
             })?;
+            usage::record(&context.store, &record, now, "lease")?;
             Ok((if id.is_some() { 200 } else { 201 }, json!(lease)))
         }
-        ("DELETE", Route::Lease(slug, Some(id))) => Ok((
-            200,
-            json!({"released":crate::services::lifecycle::for_store(&context.store).release(slug,id,chrono::Utc::now())}),
-        )),
+        ("DELETE", Route::Lease(slug, Some(id))) => {
+            let life = crate::services::lifecycle::for_store(&context.store);
+            let now = chrono::Utc::now();
+            let released = life.release(slug, id, now);
+            if released && life.facts(slug, now).1 == Some(now) {
+                if let Ok(record) = context.store.get(slug) {
+                    usage::record(&context.store, &record, now, "lease")?;
+                }
+            }
+            Ok((200, json!({"released":released})))
+        }
         ("PATCH", Route::Item(slug)) => {
             let request: UpdateRequest = parse_body(body)?;
             if let Some(Some(owner)) = request.owner_cutex_session_id.as_ref() {
                 (context.owner_check)(owner)?;
             }
-            context.store.update(slug, request, &Caller::Owner)?;
+            let record = context.store.update(slug, request, &Caller::Owner)?;
+            usage::record(&context.store, &record, chrono::Utc::now(), "update")?;
             context.sync();
             Ok((200, json!({ "service": context.view(slug)? })))
         }
         ("DELETE", Route::Item(slug)) => {
             let request: ActionBody = parse_body(body)?;
-            context.store.remove_with_reason(slug, &Caller::Owner, request.reason.as_deref())?;
+            let removed = context.store.remove_with_reason(slug, &Caller::Owner, request.reason.as_deref())?;
+            usage::retire(&context.store, &removed);
             context.sync();
             Ok((200, json!({ "slug": slug, "removed": true })))
         }
@@ -676,6 +722,13 @@ pub fn route_json(
                     json!({ "service": context.supervisor()?.restart_service_with_reason(slug, reason)? })
                 }
                 Action::Open => context.supervisor()?.open_service_with_reason(slug, reason)?,
+                Action::Touch => {
+                    let record = context.store.authorize_touch(slug, &Caller::Owner, reason)?;
+                    usage::record(&context.store, &record, chrono::Utc::now(), "touch")?;
+                    let view = context.view(slug)?;
+                    json!({"slug":slug,"lastUsedAt":view["lastUsedAt"],"lastUseKind":view["lastUseKind"],
+                        "idleStopAt":view["idleStopAt"],"idleReclaimAt":view["idleReclaimAt"]})
+                }
             };
             Ok((200, value))
         }
@@ -827,6 +880,59 @@ mod tests {
         assert!(store.get("manual").unwrap().stopped);
         drop(context);
         assert!(root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn management_views_and_agent_list_report_unreadable_usage_ledger() {
+        let root = std::env::temp_dir().join(format!("cutex-usage-status-{}", uuid::Uuid::new_v4()));
+        let store = ServiceStore::new(&root, "fixture").with_port_probe(|_| true);
+        let session = "cutex.00000000-0000-0000-0000-000000000028";
+        store.register(serde_json::from_value(json!({
+            "slug": "preview", "runtime": "managed", "command": "unused",
+            "lifetime": "persistent", "ownerCutexSessionId": session
+        })).unwrap(), &Caller::Owner).unwrap();
+        std::fs::write(root.join("activity.sqlite"), b"invalid SQLite ledger").unwrap();
+        let context = ServicesContext { store: store.clone(), supervisor: None, owner_check: |_| Ok(()),
+            caller: "root".into(), load_runtime_status: |_| Ok(None) };
+        let (_, item) = route_json(&context, "GET", "/v2/services/preview", &Route::Item("preview".into()), b"").unwrap();
+        let (_, list) = route_json(&context, "GET", "/v2/services", &Route::Collection, b"").unwrap();
+        let caller = Caller::Agent { cutex_session_id: session.into(), project_id: None };
+        let agent = crate::services::agent_api::handle_with(&store, &caller, br#"{"op":"list","args":{}}"#);
+        for view in [&item["service"], &list["services"][0], &agent["services"][0]] {
+            assert_eq!(view["idleBlockedReason"], usage::UNREADABLE);
+            assert!(view["idleStopAt"].is_null());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn touch_is_shared_with_mcp_and_preserves_manual_stop() {
+        let root = std::env::temp_dir().join(format!("cutex-touch-{}", uuid::Uuid::new_v4()));
+        let store = ServiceStore::new(&root, "fixture").with_port_probe(|_| true);
+        let context = ServicesContext { store: store.clone(), supervisor: None, owner_check: |_| Ok(()),
+            caller: "root".into(), load_runtime_status: |_| Ok(None) };
+        let session = "cutex.00000000-0000-0000-0000-000000000028";
+        let owner_args = serde_json::to_vec(&json!({"slug":"preview","runtime":"managed","command":"unused",
+            "lifetime":"persistent","ownerCutexSessionId":session})).unwrap();
+        let collection = Route::Collection;
+        let (status, _) = route_json(&context, "POST", "/v2/services", &collection, &owner_args).unwrap();
+        assert_eq!(status, 201);
+        store.set_stopped("preview", true).unwrap();
+        let path = "/v2/services/preview/touch";
+        let route = parse_path(path).unwrap();
+        let (_, touch) = route_json(&context, "POST", path, &route, b"{}").unwrap();
+        assert_eq!(touch["lastUseKind"], "touch");
+        assert!(touch["idleStopAt"].is_null());
+        assert!(store.get("preview").unwrap().stopped);
+        let caller = Caller::Agent {cutex_session_id: session.into(), project_id: None};
+        let list = crate::services::agent_api::handle_with(&store, &caller, br#"{"op":"list","args":{}}"#);
+        assert_eq!(list["services"][0]["lastUsedAt"], touch["lastUsedAt"]);
+        let renewed = crate::services::agent_api::handle_with(&store, &caller,
+            br#"{"op":"touch","args":{"slug":"preview"}}"#);
+        assert_eq!(renewed["lastUseKind"], "touch");
+        assert!(renewed["idleStopAt"].is_null());
+        assert!(store.get("preview").unwrap().stopped);
         std::fs::remove_dir_all(root).unwrap();
     }
 

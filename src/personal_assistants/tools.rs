@@ -239,8 +239,8 @@ fn project_operation_schema() -> Value {
     let nullable_text = json!({"type":["string","null"]});
     let director = object(json!({"name":nullable_text,"profile":nullable_text,"model":nullable_text,"reasoning":nullable_text}), &[]);
     let setup = object(
-        json!({"workspace":workspace,"director":director,"firstTask":text}),
-        &["workspace","firstTask"],
+        json!({"workspace":workspace,"director":director,"firstTask":text,"noDirector":{"type":"boolean"}}),
+        &["workspace"],
     );
     let helper = object(
         json!({"name":text,"cwd":text,"profile":text,"runtime_backend":text,"model":text,"reasoning":text,
@@ -255,9 +255,9 @@ fn project_operation_schema() -> Value {
     let helper_target_required = &["cutexSessionId","expectedSessionRevision","expectedRuntimeGeneration"];
     json!({
         "type":"object",
-        "description":"Use snake_case display_name and badge_label in presentation. In createProject, setup is optional. Use workspace.kind new with directoryName under the allowed project root, or existing with an absolute path. Supply firstTask with setup. Set setup.director.name to choose a formal name. The default uses the project display name (or project ID if empty) followed by Director. Conflicting names get a numeric suffix. Director profile, model and reasoning are also optional overrides.",
+        "description":"Use snake_case display_name and badge_label in presentation. For createProject, provide setup with a workspace. A Director is created by default and firstTask is optional. If the owner requests a project without a Director, set setup.noDirector to true and omit director and firstTask. Use workspace.kind new with directoryName under the allowed project root, or existing with an absolute path. Set setup.director.name to choose a formal name. The default uses the project display name (or project ID if empty) followed by Director. Conflicting names get a numeric suffix. Director profile, model and reasoning are optional overrides.",
         "oneOf":[
-            variant("createProject",json!({"presentation":presentation,"setup":{"anyOf":[setup,{"type":"null"}]}}),&["presentation"]),
+            variant("createProject",json!({"presentation":presentation,"setup":setup}),&["presentation","setup"]),
             variant("presentation",json!({"expectedPresentationRevision":rev,"presentation":presentation}),&["expectedPresentationRevision","presentation"]),
             variant("archive",json!({}),&[]),
             variant("restore",json!({}),&[]),
@@ -312,8 +312,12 @@ mod argument_tests {
         request["operation"]["presentation"]["color"] = json!("#d4ae00");
         assert!(validator.is_valid(&request));
         assert!(project_request(&request).is_ok());
-        request["operation"].as_object_mut().unwrap().remove("setup");
+        request["operation"]["setup"] = json!({"workspace":{"kind":"new","directoryName":"research"},"noDirector":true});
+        request["projectRef"]["instanceId"] = json!(crate::management::instance::instance_id());
         assert!(validator.is_valid(&request));
+        assert!(project_request(&request).unwrap().validate().is_ok());
+        request["operation"].as_object_mut().unwrap().remove("setup");
+        assert!(!validator.is_valid(&request));
         assert!(project_request(&request).is_ok());
     }
 
@@ -344,9 +348,9 @@ mod argument_tests {
     fn project_manage_refuses_missing_nested_fields_with_the_serde_path() {
         let mut request = create_project_example();
         request["operation"]["setup"]["director"]["model"] = json!("synthetic-value-marker");
-        request["operation"]["setup"].as_object_mut().unwrap().remove("firstTask");
+        request["operation"]["setup"].as_object_mut().unwrap().remove("workspace");
         assert_detail(project_request(&request).unwrap_err(),
-            "operation.setup.firstTask: missing field", "synthetic-value-marker");
+            "operation.setup.workspace: missing field", "synthetic-value-marker");
     }
 
     #[test]
@@ -443,12 +447,15 @@ pub fn definitions() -> Vec<Value> {
                         "expectedRuntimeGeneration":field("expectedRuntimeGeneration")}
                 }});
             }
-        } else if spec.name == "pa_project_read" {
-            schema["anyOf"]=json!([{"required":["projectRef"]},{"required":["projectId"]},{"required":["query"]}]);
-        } else if spec.optional.contains(&"projectRef") {
-            schema["anyOf"]=json!([{"required":["projectRef"]},{"required":["projectId"]}]);
         }
-        json!({"name":spec.name,"description":spec.description,"inputSchema":schema})
+        let routing = if spec.name == "pa_project_read" {
+            " Provide exactly one of projectRef, projectId, or query."
+        } else if spec.optional.contains(&"projectRef") {
+            " Provide exactly one of projectRef or projectId."
+        } else {
+            ""
+        };
+        json!({"name":spec.name,"description":format!("{}{routing}", spec.description),"inputSchema":schema})
     }).chain(super::conversation_tools::definitions()).chain([super::project_activity::definition()]).collect()
 }
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -692,6 +699,11 @@ fn director_item(row: inbox::DirectorInboxItem) -> Result<Value> {
 }
 
 pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Value> {
+    // DirectorRequest currently carries no authenticated local delegation ref.
+    // An arbitrary sourceRef on a PA message cannot authorize a binding.
+    if name=="director_request_respond" && (args.get("agenda").is_some() || args.get("expectedBindingRevision").is_some()) {
+        return Err(fault("agenda_link_unverified"));
+    }
     require(!super::conversation_tools::NAMES.contains(&name), "current_agent_required")?;
     require(!matches!(name, "pa_project_manage" | "pa_project_action_status" | super::director_runtime::NAME
         | super::project_admin::roles::NAME
@@ -875,7 +887,7 @@ pub fn call(store: &Store, caller: &str, name: &str, args: &Value) -> Result<Val
             };
             let reference = scoped_project(&row, args)?;
             let mut result =
-                host::with_directory(|dir| host::directory_project_view(dir, &reference.project_id))?;
+                host::read_directory(|dir| host::directory_project_view(dir, &reference.project_id))?;
             result["projectRef"] = json!(reference);
             result["role"]=json!(super::phase1::role(&row,&reference.project_id));
             Ok(result)

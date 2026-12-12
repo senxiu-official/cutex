@@ -314,6 +314,8 @@ mod tests {
             seq,
             name: "n".into(),
             description: "d".into(),
+            reason: None,
+            initiated: None,
             phases: vec![],
             author: Author::Agent { cutex_session_id: "cutex.a".into(), name: None },
             project_id: None,

@@ -1,5 +1,6 @@
 //! Model discovery imports bounded catalog metadata. Instructions and tool behavior
 //! are never imported from the response.
+use crate::platform::lock_accounting::checked_operation;
 use crate::config::proxy_outbound::OutboundProxy;
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -7,9 +8,72 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Native Codex 0.154.0 models-manager/prompt.md (Apache-2.0), upstream
-// 6b9826e3aa83b1a5947db50f4332cb9c65f1b340. Same default instructions used
-// by native for unknown models, not instructions supplied by a provider.
+// 6b9826e3aa83b1a5947db50f4332cb9c65f1b340. The neutral derivative changes
+// only identity and attribution wording. See native_model_prompt.NOTICE.
 const NATIVE_MODEL_INSTRUCTIONS: &str = include_str!("native_model_prompt_0_154_0.md");
+const NEUTRAL_MODEL_INSTRUCTIONS: &str = include_str!("native_model_prompt_neutral.md");
+
+fn openai_model_id(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    let slug = id.rsplit('/').next().unwrap_or(&id);
+    id.starts_with("openai/") || slug.starts_with("gpt-") || slug.starts_with("chatgpt-")
+        || slug.starts_with("codex-") || slug == "codex"
+        || ["o1", "o3", "o4"].into_iter().any(|prefix| slug == prefix
+            || slug.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('-')))
+}
+
+pub(super) fn official_openai_endpoint(url: &str) -> bool {
+    url::Url::parse(url).ok()
+        .is_some_and(|url| url.scheme() == "https" && url.host_str() == Some("api.openai.com"))
+}
+
+fn neutral_instructions(text: &str) -> Option<String> {
+    if text.trim_end() == NATIVE_MODEL_INSTRUCTIONS.trim_end()
+        || (text.starts_with("You are a coding agent running in the Codex CLI,")
+            && text.replace("\r\n", "\n").trim_end() == NATIVE_MODEL_INSTRUCTIONS.replace("\r\n", "\n").trim_end())
+    {
+        return Some(NEUTRAL_MODEL_INSTRUCTIONS.to_owned());
+    }
+    // Match the exact older vendored preset. An owner's own instructions
+    // may mention model brands, and those are never edited here.
+    static DEEPSEEK_ORIGINAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let old = DEEPSEEK_ORIGINAL.get_or_init(|| {
+        let catalog: Value = serde_json::from_str(super::preset_spec::DEEPSEEK_MODELS_JSON)
+            .expect("valid bundled DeepSeek catalog");
+        catalog["models"][0]["base_instructions"].as_str().expect("bundled instructions").to_owned()
+    });
+    (text == old).then(|| text.replace("You are Codex, an agent based on GPT-5.", "You are a coding agent.")
+        .replace("As Codex, you are", "You are"))
+}
+
+fn neutralize_row(row: &mut Value) -> bool {
+    let id = row["request_model"].as_str().or_else(|| row["slug"].as_str());
+    if id.is_none_or(openai_model_id) {
+        return false;
+    }
+    let mut changed = false;
+    for field in ["/base_instructions", "/model_messages/instructions_template"] {
+        if let Some(value) = row.pointer_mut(field) {
+            if let Some(text) = value.as_str().and_then(neutral_instructions) {
+                *value = json!(text);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Replace only Cutex's own previously shipped instructions in catalog copies.
+pub(super) fn neutralize_legacy_catalog(catalog: &mut Value) -> bool {
+    let Some(rows) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for row in rows {
+        changed |= neutralize_row(row);
+    }
+    changed
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelCatalog {
@@ -308,8 +372,8 @@ pub fn fetch(base: &str, key: &str, proxy: &OutboundProxy) -> anyhow::Result<Mod
     let coding_plan = crate::profiles::providers::preset_models_url(base).is_some();
     ensure!(!key.is_empty() && !key.chars().any(char::is_control), "invalid API credential");
     let agent = provider_agent_with(std::time::Duration::from_secs(20), proxy, true)?;
-    let mut response = agent.get(url.as_str()).header("Authorization", &format!("Bearer {key}"))
-        .header("Accept", "application/json").call()
+    let mut response = checked_operation!(Http, agent.get(url.as_str()).header("Authorization", &format!("Bearer {key}"))
+        .header("Accept", "application/json").call())
         .map_err(|error| {
             if let Some(message) = crate::config::proxy_outbound::proxy_error_message(&error) {
                 return anyhow::anyhow!("model discovery connection failed ({message}); cached models retained");
@@ -401,6 +465,7 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
         }
     }
     ids.extend(extras.difference(&discovered).copied());
+    let openai_source = official_openai_endpoint(&catalog.source_url);
     let rows = ids.into_iter().map(|id| {
         if let Some(old) = existing.and_then(|v| v["models"].as_array())
             .and_then(|rows| rows.iter().find(|row| row["slug"].as_str() == Some(id))) {
@@ -412,6 +477,9 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
                 apply_discovered_metadata(&mut row, catalog.metadata.get(id), &pinned, tracked);
             }
             apply_known_model_metadata_overlays(&mut row);
+            if !openai_source {
+                neutralize_row(&mut row);
+            }
             // r290 P13: refreshed unpinned fields update catalog defaults, not owner originals.
             if row.get("context_settings").is_some() {
                 let values=super::model_context::settings_values(&row);
@@ -424,7 +492,7 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
             }
             return row;
         }
-        let mut row = template_row(id);
+        let mut row = template_row_with_instructions(id, openai_source || openai_model_id(id));
         if discovered.contains(id) {
             apply_discovered_metadata(&mut row, catalog.metadata.get(id), &[], true);
         }
@@ -437,10 +505,15 @@ pub fn preset_refreshed(catalog: &ModelCatalog, existing: Option<&Value>, select
 /// Native's template row for a model without known metadata: native tool
 /// forms and default instructions, unspecified context and reasoning.
 pub(crate) fn template_row(id: &str) -> Value {
+    template_row_with_instructions(id, openai_model_id(id))
+}
+
+fn template_row_with_instructions(id: &str, openai: bool) -> Value {
+    let instructions = if openai { NATIVE_MODEL_INSTRUCTIONS } else { NEUTRAL_MODEL_INSTRUCTIONS };
     json!({"slug":id,"display_name":id,"description":null,
         "default_reasoning_level":null,"supported_reasoning_levels":[],
         "shell_type":"unified_exec","visibility":"list","supported_in_api":true,
-        "priority":0,"availability_nux":null,"upgrade":null,"model_messages":{"instructions_template":NATIVE_MODEL_INSTRUCTIONS},
+        "priority":0,"availability_nux":null,"upgrade":null,"model_messages":{"instructions_template":instructions},
         "support_verbosity":false,"default_verbosity":null,"apply_patch_tool_type":"freeform",
         "truncation_policy":{"mode":"tokens","limit":10000},"context_window":null,
         "experimental_supported_tools":[]})
@@ -474,7 +547,7 @@ fn apply_known_model_metadata_overlays(row: &mut Value) -> bool {
         row.get("slug").and_then(Value::as_str),
         Some("glm-5.3-flash" | "glm-5.3-flashx")
     );
-    if !image_capable {
+    if !image_capable || row["input_modalities"] == json!([]) {
         return changed;
     }
     // Deliberate overwrite (not fill-only): stale cached text-only rows.
@@ -489,6 +562,51 @@ fn apply_known_model_metadata_overlays(row: &mut Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovered_and_known_models_use_neutral_instructions_unless_openai() {
+        let catalog = ModelCatalog {
+            models: ["deepseek/deepseek-reasoner", "glm-5.3", "moonshotai/kimi-k2.7-code",
+                "custom-model", "openai/gpt-5.5", "gpt-6-astra"].map(str::to_owned).to_vec(),
+            source_url: "https://openrouter.ai/api/v1/models".into(),
+            ..Default::default()
+        };
+        let preset = preset(&catalog, None, None);
+        let rows = preset["models"].as_array().unwrap();
+        for row in &rows[..4] {
+            assert_eq!(row["model_messages"]["instructions_template"], NEUTRAL_MODEL_INSTRUCTIONS);
+            assert_eq!(row["apply_patch_tool_type"], "freeform");
+        }
+        for row in &rows[4..] {
+            assert_eq!(row["model_messages"]["instructions_template"], NATIVE_MODEL_INSTRUCTIONS);
+        }
+        assert_eq!(template_row("glm-5.3")["model_messages"]["instructions_template"], NEUTRAL_MODEL_INSTRUCTIONS);
+        let source = ModelCatalog {
+            models: vec!["new-model".into()], source_url: "https://api.openai.com/v1/models".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::preset(&source, None, None)["models"][0]["model_messages"]["instructions_template"],
+            NATIVE_MODEL_INSTRUCTIONS);
+    }
+
+    #[test]
+    fn old_generated_prompts_change_but_owner_text_model_aliases_and_tools_are_preserved() {
+        let original = NATIVE_MODEL_INSTRUCTIONS;
+        let mut catalog = json!({"models":[
+            {"slug":"relay-custom","base_instructions":original,"model_messages":{"instructions_template":original},"shell_type":"unified_exec"},
+            {"slug":"owner","base_instructions":"You are a custom Codex agent."},
+            {"slug":"alias","request_model":"openai/gpt-5.5","base_instructions":original},
+            {"slug":"gpt-alias","request_model":"deepseek/real-model","base_instructions":original},
+        ]});
+        assert!(neutralize_legacy_catalog(&mut catalog));
+        assert!(!neutralize_legacy_catalog(&mut catalog));
+        assert_eq!(catalog["models"][0]["base_instructions"], NEUTRAL_MODEL_INSTRUCTIONS);
+        assert_eq!(catalog["models"][0]["model_messages"]["instructions_template"], NEUTRAL_MODEL_INSTRUCTIONS);
+        assert_eq!(catalog["models"][0]["shell_type"], "unified_exec");
+        assert_eq!(catalog["models"][1]["base_instructions"], "You are a custom Codex agent.");
+        assert_eq!(catalog["models"][2]["base_instructions"], original);
+        assert_eq!(catalog["models"][3]["base_instructions"], NEUTRAL_MODEL_INSTRUCTIONS);
+    }
     #[test]
     fn discovery_preserves_prefix_deduplicates_and_ignores_remote_instructions() {
         assert_eq!(models_url("https://example.com/api/v1/").unwrap().as_str(), "https://example.com/api/v1/models");
@@ -698,6 +816,23 @@ mod tests {
         }
         crate::profiles::model_variants::validate_bindings(rows).unwrap();
     }
+    #[test]
+    fn discovery_does_not_persist_default_modalities_or_replace_explicit_empty() {
+        let catalog = ModelCatalog {
+            models: vec!["vendor/example".into(), "glm-5.3-flash".into()],
+            ..Default::default()
+        };
+        let existing = json!({"models":[{"slug":"glm-5.3-flash","input_modalities":[]}]});
+        let first = preset(&catalog, Some(&existing), None);
+        assert!(first["models"][0].get("input_modalities").is_none());
+        assert_eq!(first["models"][1]["input_modalities"], json!([]));
+        let mut updated = catalog;
+        updated.metadata.insert("vendor/example".into(), DiscoveredModel { image: Some(false), ..Default::default() });
+        let refreshed = preset(&updated, Some(&first), None);
+        assert_eq!(refreshed["models"][0]["input_modalities"], json!(["text"]));
+        assert_eq!(refreshed["models"][1]["input_modalities"], json!([]));
+    }
+
     #[test]
     fn openrouter_metadata_fills_new_and_unset_rows_only() {
         // Shape of https://openrouter.ai/docs/api-reference/models/get-models.

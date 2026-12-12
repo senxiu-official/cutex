@@ -368,6 +368,49 @@ fn insert_peer(store: &Store, label: &str, pending: bool) -> (String, String) {
 }
 
 #[test]
+fn local_owner_can_set_and_clear_the_relay_without_repairing() {
+    let _home_lock = crate::config::paths::test_home_env_lock();
+    let _instance = PrivateInstance::new();
+    let store = Store::open().unwrap();
+    let (id, inbound) = insert_peer(&store, "active", false);
+    let management_token = ClientTokenStore::open_default()
+        .unwrap()
+        .issue("peer-relay-http")
+        .unwrap();
+    let original = store.get(&id).unwrap();
+    let path = format!("/v2/peers/{id}");
+    let set = json!({"relayUrl":"http://127.0.0.1:32470"});
+    let (paired, _) = ClientTokenStore::open_default()
+        .unwrap()
+        .issue_device("owner-phone", "Phone", "android")
+        .unwrap();
+    crate::management::users::UserStore::open_default()
+        .unwrap()
+        .bind_token(&paired.token_id, Some("owner"), "pairing-code")
+        .unwrap();
+    let (status, reply) = exchange(false, "PATCH", &path, Some(&paired.token), None, &set);
+    assert_eq!((status, error_code(&reply)), (403, Some("owner_local_only")));
+    let (status, reply) = exchange(true, "PATCH", &path, Some(&management_token.token), None, &set);
+    assert_eq!((status, error_code(&reply)), (403, Some("loopback_only")));
+    let (status, reply) = exchange(false, "PATCH", &path, Some(ROOT), None,
+        &json!({"relayUrl":"http://localhost:32470"}));
+    assert_eq!((status, error_code(&reply)), (400, Some("peer_url_insecure")));
+    let (status, reply) = exchange(false, "PATCH", &path, Some(ROOT), None, &set);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["peer"]["relayUrl"], set["relayUrl"]);
+    let peer = store.authenticate(&inbound, &id).unwrap();
+    assert_eq!(peer.urls, original.urls);
+    assert_eq!(peer.created_at, original.created_at);
+    assert_eq!(peer.allow_loopback, original.allow_loopback);
+    assert_eq!(peer.policy_revision, original.policy_revision);
+    assert_eq!(peer.grant_revision(), original.grant_revision());
+    let (status, reply) = exchange(false, "PATCH", &path, Some(ROOT), None, &json!({"relayUrl":null}));
+    assert_eq!(status, 200, "{reply}");
+    assert!(reply["peer"].get("relayUrl").is_none());
+    assert_eq!(store.get(&id).unwrap().relay_url, None);
+}
+
+#[test]
 fn management_and_peer_routes_enforce_the_http_credential_matrix() {
     let _home_lock = crate::config::paths::test_home_env_lock();
     let _instance = PrivateInstance::new();

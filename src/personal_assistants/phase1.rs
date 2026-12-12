@@ -253,7 +253,9 @@ impl Store {
             "scopeRules",
             &(id, revision, rules),
             |tx| {
+                let before = Self::read(tx, id)?;
                 let reply = super::self_local::scope_roles_in(tx, id, revision, rules)?;
+                super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &before, &Self::read(tx, id)?, crate::agent_bus::operation_notices::Actor::Owner)?;
                 Ok((id.into(), reply, json!({"rules":rules})))
             },
         )

@@ -4,6 +4,7 @@
 //! shell (including ordinary page switches). It deliberately never inspects
 //! Codex provider storage. Request generations fence superseded replies.
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -215,7 +216,7 @@ impl RecentCatalog {
 
 fn catalog_worker(commands: Receiver<CatalogCommand>, replies: Sender<(u64, CatalogReply)>) {
     let mut client = CatalogClient::spawn_local();
-    while let Ok(command) = commands.recv() {
+    while let Ok(command) = checked_operation!(ThreadWait, commands.recv()) {
         let (request, cursor, retry) = match command {
             CatalogCommand::CloseNative { request, id } => {
                 let result = cutex::catalog::native_archive::close_and_restore(&id, None)

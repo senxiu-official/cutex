@@ -485,14 +485,14 @@ fn bounded_bus_all_optional_fields_match_full_mode_rows_in_both_directions() {
         "body":"full body","deliveryKind":"note",
         "sender":{"id":"sender","name":"Sender","runtime":"codex"},
         "recipient":{"id":"recipient","name":"Recipient","runtime":"claude"},
-        "narrowerCapabilities":true,"replyOnly":true,"wakeDowngraded":true,"senderTurnId":"sender-turn",
+        "narrowerCapabilities":true,"replyOnly":true,"wakeDowngraded":true,"wakeDowngradedReason":"loop_guard","senderTurnId":"sender-turn",
         "contextTurnId":"recipient-turn","deliveredAt":"2026-11-16T00:01:00Z","queuedAt":"2026-11-16T00:00:00Z",
         "settlement":settlement
     }).as_object().unwrap().clone());
     let expected_sent = json!({"messageId":"rich","toCutexSessionId":"recipient",
         "recipient":{"id":"recipient","name":"Recipient","runtime":"claude"},"deliveryMode":"passive",
         "deliveryKind":"note","body":"full body","state":"failed","sentAt":"2026-11-16T00:00:00Z",
-        "contextTurnId":"recipient-turn","deliveredAt":"2026-11-16T00:01:00Z","wakeDowngraded":true,"senderTurnId":"sender-turn",
+        "contextTurnId":"recipient-turn","deliveredAt":"2026-11-16T00:01:00Z","wakeDowngraded":true,"wakeDowngradedReason":"loop_guard","senderTurnId":"sender-turn",
         "error":{"code":"send_failed","message":"full failure reason","details":{"retryable":false}},"settlement":settlement});
     let store = store(vec![rich]);
     let window = Window::from_native(

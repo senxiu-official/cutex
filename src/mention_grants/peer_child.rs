@@ -469,8 +469,8 @@ fn source_ticket(
 }
 
 fn as_ask(e: anyhow::Error) -> crate::asks::store::AskError {
-    let (_, code) = peer::failure(&e);
-    crate::asks::store::AskError::new(code, code)
+    let failure = peer::failure(&e);
+    crate::asks::store::AskError::new(failure.code, failure.code).with(json!({"cause":failure.cause}))
 }
 
 fn participant_call(host: &str, path: &str, ticket: &Ticket) -> Result<Value> {
@@ -486,14 +486,7 @@ fn participant_call(host: &str, path: &str, ticket: &Ticket) -> Result<Value> {
         "POST",
         path,
         Some(&serde_json::to_value(ticket)?),
-    )
-    .map_err(|error| {
-        anyhow::anyhow!(if error.is_transport() {
-            "peerUnavailable".to_string()
-        } else {
-            error.code.to_string()
-        })
-    })?;
+    )?;
     ensure!(
         result["digest"] == ticket.digest()? && result["childId"] == ticket.child_id,
         "peerPolicyDenied"

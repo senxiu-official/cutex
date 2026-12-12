@@ -1,5 +1,6 @@
 //! Change hints select warm work; startup/overflow/hourly reconciliation repairs
 //! lost filesystem events. Hints never advance a billing or file checkpoint.
+use crate::platform::lock_accounting::checked_operation;
 use super::{SourceKind, SourceSpec};
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::{
@@ -223,6 +224,6 @@ pub(super) fn wait_for_hint(root: &Path, spec: &SourceSpec, path: &Path) {
             Instant::now() < until,
             "filesystem watcher did not report private fixture change"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(5)));
     }
 }

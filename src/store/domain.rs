@@ -43,6 +43,16 @@ sqlite_domain!(
 );
 sqlite_domain!(SESSIONS, "sessions", "cutex-sessions.sqlite3", "session rows and receipts");
 sqlite_domain!(
+    OPERATION_NOTICES,
+    "operation-notices",
+    "runtime/operation-notices/outbox.sqlite3",
+    "operation notice imports, batches and delivery receipts"
+);
+sqlite_domain!(SERVICE_ACTIVITY, "service-activity", "services/activity.sqlite",
+    "last use by service registration");
+sqlite_domain!(FILE_TRANSFERS, "file-transfers", "runtime/file-transfers/v1/index.sqlite3",
+    "file upload, attachment, download and deletion authority");
+sqlite_domain!(
     INPUT_LEDGER,
     "input-ledger",
     "runtime/management-v2/input-ledger.sqlite3",
@@ -121,6 +131,7 @@ sqlite_domain!(ARCHIVE, "archive", "archive/index-v1.sqlite3", "archive index");
 sqlite_domain!(SUMMARY, "summary", "summary/summary.sqlite3", "summary journal and projections");
 sqlite_domain!(NOTES, "notes", "notes/notes.sqlite3", "notes, pins and nonces");
 sqlite_domain!(OWNER_PINS, "owner-pins", "runtime/owner-pins/owner-pins.sqlite3", "备忘: pins agents put up for the owner, and their action receipts");
+sqlite_domain!(PROJECT_AGENDAS, "project-agendas", "runtime/project-agendas/agendas.sqlite3", "project agenda settings, directions, references and event history");
 sqlite_domain!(
     NOTIFY_STATES,
     "notify-states",
@@ -198,6 +209,9 @@ pub static DOMAINS: &[&TxDomain] = &[
     &APPROVALS,
     &MANAGEMENT_STATE,
     &SESSIONS,
+    &OPERATION_NOTICES,
+    &SERVICE_ACTIVITY,
+    &FILE_TRANSFERS,
     &INPUT_LEDGER,
     &INPUT_DISPOSITIONS,
     &SUBMITTED_INPUT_INDEX,
@@ -217,6 +231,7 @@ pub static DOMAINS: &[&TxDomain] = &[
     &SUMMARY,
     &NOTES,
     &OWNER_PINS,
+    &PROJECT_AGENDAS,
     &NOTIFY_STATES,
     &NOTIFY_OUTBOUND,
     &SERVICE_NOTIFICATIONS,

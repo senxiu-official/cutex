@@ -218,8 +218,7 @@ fn claim(store: &Store, now: i64) -> Result<Option<Work>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id: Option<String> = tx
         .query_row(
-            "SELECT assistant FROM pa_calendar_subscriptions
-        WHERE next_sync<=?1 ORDER BY next_sync, assistant LIMIT 1",
+            "SELECT assistant FROM pa_calendar_subscriptions WHERE next_sync<=?1 ORDER BY next_sync, assistant LIMIT 1",
             [now],
             |row| row.get(0),
         )

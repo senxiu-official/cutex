@@ -257,6 +257,9 @@ pub fn check_layout(dir: &Path) -> anyhow::Result<()> {
     );
     if dir.join("external-runtime.json").exists() {
         super::external_runtime::load_contract(dir, NAME, &meta.version)?;
+        if super::adapter_round(&meta.version, "dsh-r").is_some_and(|round| round >= 7) {
+            ensure!(dir.join("src/toolPermissions.mjs").is_file(), "DSH component lacks its tool permissions module");
+        }
         return Ok(());
     }
     package(
@@ -335,6 +338,9 @@ fn selected_is(dir: &Path) -> bool {
 fn verify_payload(dir: &Path) -> anyhow::Result<()> {
     check_layout(dir)?;
     let receipt = super::read_receipt(dir).context("DSH component has no receipt")?;
+    if super::adapter_round(&receipt.version, "dsh-r").is_some_and(|round| round >= 7) {
+        ensure!(receipt.files.contains_key("src/toolPermissions.mjs"), "DSH receipt lacks its tool permissions module");
+    }
     for file in payload_files(dir) {
         ensure!(receipt.files.contains_key(*file), "DSH receipt lacks {file}");
     }
@@ -358,6 +364,14 @@ pub(crate) fn copy_adapter_source(source: &Path, dest: &Path, name: &str, files:
         copy_file(&source.join(file), &dest.join(file))?;
     }
     copy_tree(&source.join("src"), &dest.join("src"))?;
+    if name == NAME && super::adapter_round(&meta.version, "dsh-r").is_some_and(|round| round >= 7) {
+        let shim = dest.join("src/toolPermissions.mjs");
+        if std::fs::read_to_string(&shim)?.contains("export * from '../../kimi-runtime/src/toolPermissions.mjs';") {
+            let shared = source.parent().context("DSH component has no source parent")?
+                .join("kimi-runtime/src/toolPermissions.mjs");
+            copy_file(&shared, &shim)?;
+        }
+    }
     for file in files { ensure!(dest.join(file).is_file(), "adapter lacks {file}"); }
     Ok(())
 }
@@ -587,17 +601,7 @@ impl Handler for DshRuntime {
         self.pins_checked(layout).unwrap_or_default()
     }
     fn pins_checked(&self, layout: &Layout) -> anyhow::Result<BTreeMap<String, usize>> {
-        let store = crate::session::store::load_cutex_session_store_shared()
-            .context("cannot read durable DSH session pins; refusing to prune")?;
-        let root = super::components_dir(layout).join(NAME);
-        // Archived sessions can be restored with their original deployment.
-        // Collect every durable binding, without a health or archive filter.
-        let sessions = store.sessions.values().filter_map(|s| s.dsh_session.as_ref());
-        let mut saved = Vec::new();
-        for session in sessions {
-            saved.push(serde_json::to_value(session).context("cannot decode durable DSH session pin")?);
-        }
-        Ok(pins_for(&root, saved))
+        Ok(component_pins(layout, NAME)?.total)
     }
     fn restart_gate(&self, _layout: &Layout) -> Result<(), String> {
         Ok(())
@@ -642,30 +646,68 @@ pub fn pins_for(root: &Path, sessions: impl IntoIterator<Item = Value>) -> BTree
     let mut pins = BTreeMap::new();
     for session in sessions {
         let deployment = session.get("deployment").unwrap_or(&session);
-        // Adapter-only deployments pin their component through the adapter,
-        // while install_root points outside cutex's component directories.
-        if let Some(adapter) = deployment["adapter"].as_str().map(PathBuf::from) {
-            if let Some(version) = adapter.parent().and_then(Path::parent) {
-                if version.parent().is_some_and(|p| same_path(p, root)) {
-                    if let Some(label) = version.file_name().and_then(|n| n.to_str()) {
-                        *pins.entry(label.into()).or_insert(0) += 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        let Some(install) = deployment["install_root"].as_str() else {
-            continue;
-        };
-        let install = PathBuf::from(install);
-        let Some(version) = install.parent() else { continue };
-        if version.parent().is_some_and(|p| same_path(p, root)) && install.file_name().is_some_and(|s| s == "runtime") {
-            if let Some(label) = version.file_name().and_then(|n| n.to_str()) {
-                *pins.entry(label.into()).or_insert(0) += 1;
-            }
+        if let Some(version) = pinned_version(
+            root, deployment["adapter"].as_str().map(Path::new),
+            deployment["install_root"].as_str().map(Path::new),
+        ) {
+            *pins.entry(version.into()).or_insert(0) += 1;
         }
     }
     pins
+}
+
+fn pinned_version<'a>(root: &Path, adapter: Option<&'a Path>, install: Option<&'a Path>) -> Option<&'a str> {
+    let label = |dir: &'a Path| {
+        dir.parent().filter(|parent| same_path(parent, root))?;
+        dir.file_name()?.to_str()
+    };
+    // Adapter-only deployments can have an install root outside the component.
+    adapter.and_then(Path::parent).and_then(Path::parent).and_then(label)
+        .or_else(|| install.filter(|path| path.file_name().is_some_and(|name| name == "runtime"))
+            .and_then(Path::parent).and_then(label))
+}
+
+#[derive(Default)]
+pub(super) struct ComponentPins {
+    pub(super) total: BTreeMap<String, usize>,
+    pub(super) active: BTreeMap<String, usize>,
+    pub(super) archived: BTreeMap<String, usize>,
+}
+
+pub(super) fn component_pins(layout: &Layout, name: &str) -> anyhow::Result<ComponentPins> {
+    let references = crate::session::store::runtime_references_at(&crate::session::store::cutex_sessions_path()?)
+        .context("cannot read durable component runtime pins; refusing to prune")?;
+    let repins = crate::management::v2::acp_runtime_repin::referenced_adapters()?;
+    Ok(count_component_pins(&super::components_dir(layout).join(name), name, references, repins))
+}
+
+fn count_component_pins(
+    root: &Path,
+    name: &str,
+    references: crate::session::store::RuntimeReferenceSnapshot,
+    repins: Vec<PathBuf>,
+) -> ComponentPins {
+    let mut counts = ComponentPins::default();
+    for record in references.into_values() {
+        let Some(session) = record.dsh_session else { continue };
+        let version = if name == crate::runtime::antigravity::COMPONENT {
+            (session.flavor == crate::runtime::dsh::AcpFlavor::Antigravity)
+                .then_some(session.deployment_version.as_str())
+        } else {
+            pinned_version(root, Some(&session.adapter), Some(&session.install_root))
+        };
+        if let Some(version) = version {
+            let agents = if record.archived { &mut counts.archived } else { &mut counts.active };
+            *agents.entry(version.into()).or_default() += 1;
+            *counts.total.entry(version.into()).or_default() += 1;
+        }
+    }
+    for adapter in repins {
+        if let Some(version) = pinned_version(root, Some(&adapter), None) {
+            *counts.total.entry(version.into()).or_default() += 1;
+        }
+    }
+    counts
 }
 
 fn copy_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {

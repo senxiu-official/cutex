@@ -1,17 +1,9 @@
 # Backend upgrade (capability `backend-upgrade`)
 
-> **0.2.7 upgrade boundary.** Upgrading cutex 0.2.6 to 0.2.7 crosses a one-way data migration. Older backends cannot read staged images, attachment records, appearance fields, or personal assistant roles written by 0.2.7. The managed updater blocks rollback across this boundary. Keep a complete, consistent offline backup from before the upgrade and retain the upgrade backup. To return to 0.2.6, restore the pre-upgrade data together with the matching 0.2.6 binaries.
+> **0.2.6 upgrade boundary:** after 0.2.6 starts, rollback to 0.2.5 is unsupported. Keep a complete, consistent offline backup from before upgrading and the upgrade-run backup. The old 0.2.5 managed backup excludes personal-assistant and schedule stores; preserve consistent snapshots separately for data created by 0.2.6. Older rollback instructions below describe earlier release boundaries.
 >
-> **0.2.7 升级边界。** cutex 从 0.2.6 升至 0.2.7 会跨过单向数据迁移。旧版无法读取 0.2.7 写入的图片暂存、附件记录、外观字段或个人助理角色。托管更新器会阻止跨越这条边界的回退。升级前请保留完整且一致的离线备份，并保留升级备份。如需退回 0.2.6，请一并恢复升级前的数据和对应的 0.2.6 程序。
+> **0.2.6 升级边界：**0.2.6 启动后，不支持退回 0.2.5。请保留升级前完整且一致的离线备份和升级程序备份；旧版备份不含个人助理与任务日程存储，0.2.6 新增数据须另留这两份存储的一致快照。下文旧版回退步骤仅描述更早的版本边界。
 
-<details>
-<summary>Older upgrade boundary / 较早版本的升级边界</summary>
-
-> **0.2.6 upgrade boundary:** after 0.2.6 starts, rollback to 0.2.5 is unsupported. Keep a complete, consistent offline backup from before upgrading and the upgrade-run backup. The old 0.2.5 managed backup excludes personal-assistant and schedule stores; preserve consistent snapshots separately for data created by 0.2.6.
->
-> **0.2.6 升级边界：**0.2.6 启动后，不支持退回 0.2.5。请保留升级前完整且一致的离线备份和升级程序备份；旧版备份不含个人助理与任务日程存储，0.2.6 新增数据须另留这两份存储的一致快照。
-
-</details>
 
 How a cutex installed from a signed release updates itself: `cutex upgrade …` on the host,
 or the desktop's backend-update page (Settings → Backend). Code: `src/upgrade/`,

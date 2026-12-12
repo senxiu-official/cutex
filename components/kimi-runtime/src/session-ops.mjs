@@ -186,7 +186,12 @@ export function forkCopy(config) {
       return value;
     };
     writeTimeline(config.targetDatabase, { source: store, sessionId: newId, cwd: config.cwd, turnIds: kept, offsets, usage: false,
-      rewrite: event => ({ method: event.method, params: swap(event.params) }) });
+      rewrite: event => {
+        const params = swap(event.params);
+        if (params?.item?.type === 'userMessage') delete params.item.clientId;
+        for (const item of params?.turn?.items ?? []) if (item.type === 'userMessage') delete item.clientId;
+        return { method: event.method, params };
+      } });
     return { forkedThroughTurnId: through, nativeSessionId: newId, throughSeq: null, events: kept.length, historyBytes: Buffer.byteLength(text) };
   } finally { store.close(); }
 }

@@ -66,6 +66,9 @@ pub fn verify_payload(adapter: &Path) -> anyhow::Result<()> {
     for file in SHARED {
         super::verify_file(dir, &format!("src/shared/{file}"))?;
     }
+    if super::adapter_round(&receipt.version, "antigravity-r").is_some_and(|round| round >= 5) {
+        super::verify_file(dir, "src/shared/toolPermissions.mjs")?;
+    }
     Ok(())
 }
 
@@ -131,6 +134,7 @@ impl Handler for AntigravityRuntime {
         for file in SHARED {
             super::dsh_runtime::copy_file(&shared.join(file), &dest.join("src/shared").join(file))?;
         }
+        super::dsh_runtime::copy_file(&shared.join("toolPermissions.mjs"), &dest.join("src/shared/toolPermissions.mjs"))?;
         Ok(())
     }
 
@@ -192,20 +196,8 @@ impl Handler for AntigravityRuntime {
         self.pins_checked(layout).unwrap_or_default()
     }
 
-    fn pins_checked(&self, _: &Layout) -> anyhow::Result<BTreeMap<String, usize>> {
-        let path = crate::session::store::cutex_sessions_path()?;
-        // The reference projection includes retired sessions with durable pins.
-        let references = crate::session::store::runtime_references_at(&path)
-            .context("cannot read durable Antigravity pins; refusing to prune")?;
-        let mut result = BTreeMap::new();
-        for session in references.into_values().filter_map(|row| row.dsh_session) {
-            if session.flavor == crate::runtime::dsh::AcpFlavor::Antigravity {
-                *result
-                    .entry(session.deployment_version.clone())
-                    .or_default() += 1;
-            }
-        }
-        Ok(result)
+    fn pins_checked(&self, layout: &Layout) -> anyhow::Result<BTreeMap<String, usize>> {
+        Ok(super::dsh_runtime::component_pins(layout, agy::COMPONENT)?.total)
     }
 
     fn restart_gate(&self, _: &Layout) -> Result<(), String> {

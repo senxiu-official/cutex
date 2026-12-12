@@ -186,7 +186,11 @@ pub(crate) fn serve(
             artifact_id,
             version,
             ..
-        } => artifact_page(artifact_id, *version, req.cursor)?,
+        } => {
+            let reader = if t.target.host_id == local { t.target.session_id.clone() }
+                else { format!("remote:{}:{}", t.target.host_id, t.target.session_id) };
+            artifact_page(artifact_id, *version, req.cursor, &reader)?
+        },
     };
     Ok(json!({"digest":req.digest()?,"useId":req.use_id,"page":page}))
 }

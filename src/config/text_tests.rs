@@ -19,6 +19,27 @@ fn temp_dir() -> TempDir {
     TempDir(path)
 }
 
+#[test]
+fn codex_config_rebases_after_an_external_mcp_removal() {
+    let dir = temp_dir();
+    let path = dir.0.join("config.toml");
+    let old = "model = 'old'\n[mcp_servers.fixture]\ncommand = 'fixture'\n";
+    let removed = "model = 'old'\n";
+    write_optional_text(&path, Some(old)).unwrap();
+    let attempts = std::cell::Cell::new(0);
+    update_codex_config(&path, "test", |current| {
+        let current = current.unwrap();
+        attempts.set(attempts.get() + 1);
+        if attempts.get() == 1 {
+            write_optional_text(&path, Some(removed))?;
+        }
+        Ok(Some(current.replace("'old'", "'new'")))
+    }).unwrap();
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "model = 'new'\n");
+    assert!(leftovers(&dir.0).is_empty());
+}
+
 #[cfg(windows)]
 #[test]
 fn private_atomic_text_accepts_long_unprefixed_windows_paths() {

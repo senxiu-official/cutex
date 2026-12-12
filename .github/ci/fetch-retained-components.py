@@ -7,12 +7,7 @@ import subprocess
 import sys
 
 
-PACKAGES = [
-    ("job-service", "0.1.3", ("linux-x64",), "92777d49ef530717663595c6ffb7a4cdb104b8fb",
-     "e763caa91b471f67fd033afa798483e333311fec052300f62eff41a6377afb35", 732138,
-     ("4efc59f5795f71832ea7d9ddd89fd260a13aa5fbc75ab0aadf9f921dd3162b13",)),
-
-]
+PACKAGES = []
 
 
 def sha256(path):

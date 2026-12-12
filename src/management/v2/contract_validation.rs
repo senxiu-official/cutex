@@ -91,7 +91,7 @@ mod tests {
         assert!(!super::CUTEX_METHOD_SCHEMA.contains('\r'));
         assert_eq!(
             super::cutex_method_schema_sha256(),
-            "821a31e02dbe3ed13de92d5728e547fd0bca401960384e913424f95fd9c10249"
+            "a68d7889a8b93d187d0b1076d596f25c3f8c8f5ba48be02743ad9e205c1b7643"
         );
     }
 

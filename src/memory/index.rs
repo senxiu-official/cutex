@@ -14,7 +14,7 @@ const HEADER_BYTES: usize = 4096;
 const VOCABULARY: &str = "_areas.json";
 const VOCABULARY_BYTES: usize = 32 * 1024;
 const ORDER: &str = ".memory-index-v2.json";
-const BACKUP: &str = ".memory-index-v2-original.md";
+pub(super) const BACKUP: &str = ".memory-index-v2-original.md";
 pub(crate) fn is_index_companion(name: &str) -> bool {
     matches!(name, HEADER | VOCABULARY | ORDER)
 }

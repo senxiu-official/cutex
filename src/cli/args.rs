@@ -49,6 +49,7 @@ pub enum CommandKind {
         json: bool,
     },
     /// Schedule, list or cancel durable one-shot Agent messages
+    #[command(visible_alias = "alarms")]
     Alarm {
         #[command(subcommand)]
         command: AlarmCommand,
@@ -326,6 +327,22 @@ pub enum CommandKind {
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
+    },
+
+    /// Preview or remove this managed local installation
+    Uninstall {
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, requires = "apply")]
+        remove_data: bool,
+        #[arg(long, requires = "apply")]
+        expect_plan: Option<String>,
+        #[arg(long, value_name = "OPERATION_ID", conflicts_with_all = ["dry_run", "apply", "remove_data", "expect_plan"])]
+        resume: Option<uuid::Uuid>,
     },
 
     /// List and message cutex-launched agents
@@ -1231,6 +1248,9 @@ pub enum ManagementCommand {
         /// Device scope of the paired device: full (default), chat or read
         #[arg(long, value_parser = ["full", "chat", "read"])]
         scope: Option<String>,
+        /// Include configured Tailscale pairing addresses
+        #[arg(long)]
+        include_tailnet: bool,
         /// Local Management API port
         #[arg(long)]
         port: Option<u16>,
@@ -1742,6 +1762,14 @@ pub enum PeerCommand {
         label: Option<String>,
     },
     List,
+    /// Set or clear the first-choice loopback relay for an existing peer.
+    Relay {
+        peer_id: String,
+        #[arg(long, required_unless_present = "clear")]
+        url: Option<String>,
+        #[arg(long, conflicts_with = "url")]
+        clear: bool,
+    },
     Remove {
         peer_id: String,
     },
@@ -2071,6 +2099,18 @@ pub enum AlarmCommand {
     Cancel {
         id: String,
     },
+    /// Preview or retire old queued alarms without a durable Agent Bus record
+    RetireLost {
+        /// Commit the retirement; the default is a dry run
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Explicitly request a dry run
+        #[arg(long)]
+        dry_run: bool,
+        /// Restrict the preview or retirement to alarms scheduled before this RFC 3339 time
+        #[arg(long)]
+        before: Option<chrono::DateTime<chrono::Utc>>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2359,6 +2399,12 @@ pub enum StorageCommand {
     RosterExport {
         /// Confirm that management, agent-bus and runtime services are stopped
         #[arg(long = "daemon-stopped")]
+        daemon_stopped: bool,
+    },
+    /// Remove undelivered artifact notes before rollback to a release without artifact notices
+    ArtifactNoticeRollback {
+        /// Confirm that management, Agent Bus and runtime services are stopped
+        #[arg(long)]
         daemon_stopped: bool,
     },
     /// Export r257 SQLite stores for a pre-r257 binary after services stop

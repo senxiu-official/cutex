@@ -57,6 +57,7 @@ fn request(
     path: &str,
     timeout: Duration,
 ) -> anyhow::Result<(u16, serde_json::Value)> {
+    cutex::platform::lock_accounting::check_slow_operation(cutex::platform::lock_accounting::SlowOperation::Http);
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout + Duration::from_secs(15)))
         .max_redirects(0)

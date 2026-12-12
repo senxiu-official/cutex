@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { isToolName, planSteps, toolName, toolResultItem, toolStartItem } from './toolItems.mjs';
+import { ANTIGRAVITY_TOOL_IDENTITY, isToolName, planSteps, toolName, toolResultItem, toolStartItem } from './toolItems.mjs';
+import { policyDeniedItem } from './toolPermissions.mjs';
 
 /**
  * Kimi's ACP stream of one turn as Codex v2 thread events. Kimi streams
@@ -10,9 +11,11 @@ import { isToolName, planSteps, toolName, toolResultItem, toolStartItem } from '
  * items, live clients see the stream.
  */
 export class TurnProjection {
-  constructor({ threadId, turnId, cwd }) {
+  constructor({ threadId, turnId, cwd, antigravity = false, antigravityCutexMcp = false }) {
     this.base = { threadId, turnId };
     this.cwd = cwd;
+    this.antigravity = antigravity;
+    this.antigravityCutexMcp = antigravityCutexMcp;
     this.open = null;
     this.count = 0;
     this.tools = new Map();
@@ -30,7 +33,7 @@ export class TurnProjection {
   }
 
   /** One ACP `session/update`; returns the events it produces. */
-  update(update) {
+  update(update, policyDenial) {
     const out = [];
     const kind = update?.sessionUpdate;
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
@@ -60,6 +63,13 @@ export class TurnProjection {
       if (isToolName(update.title) && !call.name) call.name = update.title;
       if (update.title) call.title = update.title;
       if (update.kind) call.kind = update.kind;
+      if (this.antigravityCutexMcp) {
+        const identity = call.acpIdentity ??= {};
+        for (const key of ANTIGRAVITY_TOOL_IDENTITY) {
+          if (!Object.hasOwn(update, key)) continue;
+          identity[key] = !Object.hasOwn(identity, key) || identity[key] === update[key] ? update[key] : null;
+        }
+      }
       if (update.rawInput !== undefined) call.rawInput = update.rawInput;
       if (Array.isArray(update.content) && update.status !== 'completed' && update.status !== 'failed') {
         call.startContent = update.content;
@@ -70,16 +80,16 @@ export class TurnProjection {
         }
       }
       if (call.done) return out;
-      const name = toolName(call);
+      const name = toolName(call, this.antigravityCutexMcp);
       if (update.status === 'completed' || update.status === 'failed') {
         call.done = true;
-        const item = toolResultItem(name, call.rawInput, id, { isError: update.status === 'failed', content: update.content, rawOutput: update.rawOutput, startContent: call.startContent, cwd: this.cwd });
+        const item = policyDeniedItem(toolResultItem(name, call.rawInput, id, { isError: update.status === 'failed', content: update.content, rawOutput: update.rawOutput, startContent: call.startContent, cwd: this.cwd, antigravity: this.antigravity }), policyDenial);
         if (item) { this.items.set(id, item); out.push({ store: true, method: 'item/completed', params: { ...this.base, item } }); }
         return out;
       }
       // Arguments still streaming: nothing to show until Kimi knows them.
       if (call.rawInput === undefined) return out;
-      const item = toolStartItem(name, call.rawInput, id, { cwd: this.cwd, content: call.startContent });
+      const item = toolStartItem(name, call.rawInput, id, { cwd: this.cwd, content: call.startContent, antigravity: this.antigravity });
       if (!item) return out;
       this.items.set(id, item);
       out.push({ store: !call.started, method: call.started ? 'item/updated' : 'item/started', params: { ...this.base, item } });

@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -287,14 +288,14 @@ impl EventReceiver {
     }
 
     fn recv(&self) -> Result<AppServerEvent, mpsc::RecvError> {
-        self.receiver.recv().map(QueuedEvent::receive)
+        checked_operation!(ThreadWait, self.receiver.recv()).map(QueuedEvent::receive)
     }
     fn recv_timeout(&self, timeout: Duration) -> Result<AppServerEvent, RecvTimeoutError> {
-        self.receiver.recv_timeout(timeout).map(QueuedEvent::receive)
+        checked_operation!(ThreadWait, self.receiver.recv_timeout(timeout)).map(QueuedEvent::receive)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AppServerEndpoint {
     #[cfg(unix)]
     UnixSocket { socket_path: PathBuf },
@@ -302,6 +303,17 @@ pub enum AppServerEndpoint {
         url: String,
         bearer_token: Option<String>,
     },
+}
+
+impl std::fmt::Debug for AppServerEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::UnixSocket { socket_path } => f.debug_struct("UnixSocket").field("socket_path", socket_path).finish(),
+            Self::LoopbackWebSocket { url, bearer_token } => f.debug_struct("LoopbackWebSocket")
+                .field("url", url).field("authenticated", &bearer_token.is_some()).finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -445,12 +457,27 @@ pub fn with_rpc_deadline<T>(deadline: Instant, run: impl FnOnce() -> T) -> T {
 
 #[derive(Clone)]
 pub struct AppServerHandle {
-    request_hook: Arc<std::sync::OnceLock<Arc<dyn RequestHook>>>,
+    request_hook: Arc<RequestHooks>,
     initialize_response: Arc<std::sync::OnceLock<Value>>,
     command_tx: SyncSender<ActorCommand>,
     next_id: Arc<AtomicU64>,
+    history_activity: Arc<AtomicU64>,
     default_timeout: Duration,
     disconnect_reason: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Clone)]
+pub struct AppServerConnectionIdentity(std::sync::Weak<AtomicU64>);
+
+impl PartialEq for AppServerConnectionIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+struct ResponseObserver {
+    callback: Box<dyn FnOnce(&RpcResponse) + Send>,
+    retain_after_timeout: Option<Duration>,
 }
 
 /// Optional controller middleware, shared by clones of a bound connection.
@@ -462,13 +489,27 @@ pub trait RequestHook: Send + Sync {
     fn observe(&self, _handle: &AppServerHandle, _event: &AppServerEvent) {}
 }
 
+#[derive(Default)]
+struct RequestHooks {
+    memory: std::sync::OnceLock<Arc<dyn RequestHook>>,
+    agendas: std::sync::OnceLock<Arc<dyn RequestHook>>,
+}
+impl RequestHooks {
+    fn iter(&self)->impl Iterator<Item=&Arc<dyn RequestHook>> {
+        self.memory.get().into_iter().chain(self.agendas.get())
+    }
+}
+
 impl AppServerHandle {
     pub fn install_request_hook(&self, hook: Arc<dyn RequestHook>) {
-        let _ = self.request_hook.set(hook);
+        let _ = self.request_hook.memory.set(hook);
+    }
+    pub(crate) fn install_agenda_hook(&self,hook:Arc<dyn RequestHook>){
+        let _=self.request_hook.agendas.set(hook);
     }
     /// Called by the owning event consumer, not by the socket actor.
     pub fn observe_request_hook(&self, event: &AppServerEvent) {
-        if let Some(hook) = self.request_hook.get() { hook.observe(self, event); }
+        for hook in self.request_hook.iter(){hook.observe(self,event);}
     }
     /// Install a cheap, memory-only lifecycle observer on the transport actor.
     /// Receives item/started, item/completed, thread/started, claude/task/updated
@@ -494,6 +535,19 @@ impl AppServerHandle {
     /// generation is still a different connection.
     pub fn same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.next_id, &other.next_id)
+    }
+
+    pub fn connection_identity(&self) -> AppServerConnectionIdentity {
+        AppServerConnectionIdentity(Arc::downgrade(&self.next_id))
+    }
+
+    /// Snapshot of Native writes and notifications on this connection.
+    pub fn history_activity(&self) -> u64 {
+        self.history_activity.load(Ordering::Acquire)
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        self.default_timeout
     }
 
     /// Observe the exact response before later notifications are delivered.
@@ -569,6 +623,20 @@ impl AppServerHandle {
         self.request_raw_message_with_timeout(message, self.default_timeout)
     }
 
+    /// Keep an observer after the caller deadline for at most the given grace
+    /// period. Captured resources are dropped on expiry, refusal or disconnect.
+    pub fn request_raw_message_with_late_observer(
+        &self,
+        message: Value,
+        grace: Duration,
+        observer: Box<dyn FnOnce(&RpcResponse) + Send>,
+    ) -> Result<Value, AppServerClientError> {
+        self.request_rpc_with_observer(message, self.default_timeout, Some(ResponseObserver {
+            callback: observer,
+            retain_after_timeout: Some(grace),
+        })).map(|response| response.raw)
+    }
+
     pub fn request_raw_message_with_timeout(
         &self,
         message: Value,
@@ -614,11 +682,22 @@ impl AppServerHandle {
         timeout: Duration,
         response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
     ) -> Result<RpcResponse, AppServerClientError> {
-        let hook = self.request_hook.get();
+        self.request_rpc_with_observer(message, timeout, response_observer.map(|callback| ResponseObserver {
+            callback,
+            retain_after_timeout: None,
+        }))
+    }
+
+    fn request_rpc_with_observer(
+        &self,
+        message: Value,
+        timeout: Duration,
+        response_observer: Option<ResponseObserver>,
+    ) -> Result<RpcResponse, AppServerClientError> {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-        if let Some(hook) = hook { hook.before(self, &message); }
+        for hook in self.request_hook.iter(){hook.before(self,&message);}
         let result = self.request_rpc_message_unhooked(message, timeout, response_observer);
-        if let Some(hook) = hook { hook.after(self, &method, &result); }
+        for hook in self.request_hook.iter(){hook.after(self,&method,&result);}
         result
     }
 
@@ -626,7 +705,7 @@ impl AppServerHandle {
         &self,
         message: Value,
         timeout: Duration,
-        response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
+        response_observer: Option<ResponseObserver>,
     ) -> Result<RpcResponse, AppServerClientError> {
         if timeout.is_zero() {
             return Err(AppServerClientError::InvalidOptions(
@@ -647,7 +726,7 @@ impl AppServerHandle {
         message: Value,
         deadline: Instant,
         wait_until: Instant,
-        response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
+        response_observer: Option<ResponseObserver>,
     ) -> Result<RpcResponse, AppServerClientError> {
         let (deadline, wait_until) = RPC_DEADLINE.with(|scope| {
             scope.get().map_or((deadline, wait_until), |limit| {
@@ -673,8 +752,8 @@ impl AppServerHandle {
             response_tx,
             response_observer,
         })?;
-        response_rx
-            .recv_timeout(wait_until.saturating_duration_since(Instant::now()))
+        checked_operation!(ThreadWait, response_rx
+            .recv_timeout(wait_until.saturating_duration_since(Instant::now())))
             .map_err(|error| match error {
                 RecvTimeoutError::Timeout => AppServerClientError::Timeout {
                     method: method.clone(),
@@ -725,8 +804,8 @@ impl AppServerHandle {
             message,
             response_tx,
         })?;
-        response_rx
-            .recv_timeout(self.default_timeout + ACTOR_POLL_INTERVAL + ACTOR_POLL_INTERVAL)
+        checked_operation!(ThreadWait, response_rx
+            .recv_timeout(self.default_timeout + ACTOR_POLL_INTERVAL + ACTOR_POLL_INTERVAL))
             .map_err(|error| match error {
                 RecvTimeoutError::Timeout => AppServerClientError::Timeout {
                     method: "native server-request response write".to_string(),
@@ -799,7 +878,7 @@ impl ControlEventDrain {
         let _ = self.stop.try_send(());
         // The worker owns the receiver. Drop it before shutting down the actor:
         // an actor blocked on event send cannot process a shutdown command.
-        let _ = self.worker.join();
+        let _ = checked_operation!(ThreadWait, self.worker.join());
     }
 }
 
@@ -850,12 +929,15 @@ impl AppServerClient {
         event_tx.notification_filter = notification_filter;
         let disconnect_reason = Arc::new(Mutex::new(None));
         let actor_disconnect_reason = disconnect_reason.clone();
-        let actor = thread::spawn(move || run_actor(socket, command_rx, event_tx, actor_disconnect_reason, MAX_PENDING_REQUESTS));
+        let history_activity = Arc::<AtomicU64>::default();
+        let actor_activity = history_activity.clone();
+        let actor = thread::spawn(move || run_actor(socket, command_rx, event_tx, actor_disconnect_reason, actor_activity, MAX_PENDING_REQUESTS));
         let handle = AppServerHandle {
             initialize_response: Default::default(),
             request_hook: Default::default(),
             command_tx,
             next_id: Arc::new(AtomicU64::new(1)),
+            history_activity,
             default_timeout: options.request_timeout,
             disconnect_reason,
         };
@@ -921,7 +1003,7 @@ impl AppServerClient {
                     Ok(()) | Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => {}
                 }
-                match receiver.recv_timeout(ACTOR_POLL_INTERVAL) {
+                match checked_operation!(ThreadWait, receiver.recv_timeout(ACTOR_POLL_INTERVAL)) {
                     Ok(AppServerEvent::Disconnected { .. })
                     | Err(RecvTimeoutError::Disconnected) => break,
                     Ok(_) | Err(RecvTimeoutError::Timeout) => {}
@@ -941,7 +1023,7 @@ impl AppServerClient {
     }
 
     pub fn recv_event(&self) -> Result<AppServerEvent, AppServerClientError> {
-        self.event_receiver()?.recv().map_err(|_| {
+        checked_operation!(ThreadWait, self.event_receiver()?.recv()).map_err(|_| {
             AppServerClientError::Disconnected("app-server event stream closed".to_string())
         })
     }
@@ -950,7 +1032,7 @@ impl AppServerClient {
         &self,
         timeout: Duration,
     ) -> Result<Option<AppServerEvent>, AppServerClientError> {
-        match self.event_receiver()?.recv_timeout(timeout) {
+        match checked_operation!(ThreadWait, self.event_receiver()?.recv_timeout(timeout)) {
             Ok(event) => Ok(Some(event)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(AppServerClientError::Disconnected(
@@ -974,7 +1056,7 @@ impl Drop for AppServerClient {
         #[cfg(feature = "stock-launch-test-hook")]
         super::private_restart_phase("client.drop.actor_join.begin");
         if let Some(actor) = self.actor.take() {
-            let _ = actor.join();
+            let _ = checked_operation!(ThreadWait, actor.join());
         }
         #[cfg(feature = "stock-launch-test-hook")]
         super::private_restart_phase("client.drop.end");
@@ -987,6 +1069,7 @@ pub(crate) fn saturated_event_client_for_test() -> (AppServerClient, Receiver<()
     let handle = AppServerHandle {
         command_tx,
         next_id: Arc::new(AtomicU64::new(1)),
+        history_activity: Default::default(),
         default_timeout: Duration::from_secs(1),
         disconnect_reason: Arc::new(Mutex::new(None)),
         initialize_response: Default::default(),
@@ -1031,7 +1114,7 @@ enum ActorCommand {
         message: Value,
         deadline: Instant,
         response_tx: SyncSender<Result<RpcResponse, AppServerClientError>>,
-        response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
+        response_observer: Option<ResponseObserver>,
     },
     Send(Value),
     Write {
@@ -1045,7 +1128,7 @@ struct PendingRequest {
     method: String,
     deadline: Instant,
     response_tx: SyncSender<Result<RpcResponse, AppServerClientError>>,
-    response_observer: Option<Box<dyn FnOnce(&RpcResponse) + Send>>,
+    response_observer: Option<ResponseObserver>,
     timed_out: bool,
 }
 
@@ -1299,7 +1382,7 @@ fn connect_stream(
             let addresses = loopback_websocket_addresses(url)?;
             let mut last_error = None;
             for address in addresses {
-                match TcpStream::connect_timeout(&address, timeout) {
+                match checked_operation!(Http, TcpStream::connect_timeout(&address, timeout)) {
                     Ok(stream) => {
                         return Ok((
                             ConnectionStream::tcp(stream),
@@ -1375,6 +1458,7 @@ fn run_actor(
     command_rx: Receiver<ActorCommand>,
     event_tx: EventSender,
     connection_failure: Arc<Mutex<Option<String>>>,
+    history_activity: Arc<AtomicU64>,
     max_pending_requests: usize,
 ) {
     let mut pending = HashMap::<RpcRequestIdKey, PendingRequest>::new();
@@ -1423,6 +1507,11 @@ fn run_actor(
                         let _ = response_tx.try_send(Err(AppServerClientError::Backpressure("pending requests")));
                         continue;
                     }
+                    // Reads used to build or inspect history are not writes.
+                    // Unfamiliar methods invalidate conservatively.
+                    if !matches!(method.as_str(), "thread/read" | "thread/turns/list" | "thread/items/list") {
+                        history_activity.fetch_add(1, Ordering::AcqRel);
+                    }
                     pending.insert(
                         request_id,
                         PendingRequest {
@@ -1438,6 +1527,7 @@ fn run_actor(
                     }
                 }
                 Ok(ActorCommand::Send(message)) => {
+                    history_activity.fetch_add(1, Ordering::AcqRel);
                     if let Err(error) = send_json(&mut socket, &message) {
                         break 'actor error.to_string();
                     }
@@ -1445,16 +1535,19 @@ fn run_actor(
                 Ok(ActorCommand::Write {
                     message,
                     response_tx,
-                }) => match send_json(&mut socket, &message) {
-                    Ok(()) => {
-                        let _ = response_tx.try_send(Ok(()));
+                }) => {
+                    history_activity.fetch_add(1, Ordering::AcqRel);
+                    match send_json(&mut socket, &message) {
+                        Ok(()) => {
+                            let _ = response_tx.try_send(Ok(()));
+                        }
+                        Err(error) => {
+                            let reason = error.to_string();
+                            let _ = response_tx.try_send(Err(error));
+                            break 'actor reason;
+                        }
                     }
-                    Err(error) => {
-                        let reason = error.to_string();
-                        let _ = response_tx.try_send(Err(error));
-                        break 'actor reason;
-                    }
-                },
+                }
                 Ok(ActorCommand::Shutdown) => break 'actor "client shutdown".to_string(),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -1526,11 +1619,12 @@ fn run_actor(
                             continue;
                         };
                         if let Some(observer) = pending_request.response_observer.take() {
-                            observer(&response);
+                            (observer.callback)(&response);
                         }
                         let _ = pending_request.response_tx.try_send(Ok(response));
                     }
                     Ok(InboundMessage::Notification(notification)) => {
+                        history_activity.fetch_add(1, Ordering::AcqRel);
                         if event_tx.notification_filter.is_some_and(|method| method != notification.method) {
                             continue;
                         }
@@ -1597,7 +1691,7 @@ fn run_actor(
             Err(error) => break 'actor error.to_string(),
         };
         if pending.values().all(|request| request.timed_out) && !socket_activity {
-            match command_rx.recv_timeout(ACTOR_POLL_INTERVAL) {
+            match checked_operation!(ThreadWait, command_rx.recv_timeout(ACTOR_POLL_INTERVAL)) {
                 Ok(command) => queued_command = Some(command),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -1638,6 +1732,16 @@ fn send_json(
 
 fn expire_pending_requests(pending: &mut HashMap<RpcRequestIdKey, PendingRequest>) {
     let now = Instant::now();
+    pending.retain(|_, request| {
+        let expired = request.timed_out
+            && request.response_observer.as_ref()
+                .and_then(|observer| observer.retain_after_timeout)
+                .is_some_and(|grace| now.saturating_duration_since(request.deadline) >= grace);
+        if expired {
+            eprintln!("app-server {} late response observer expired", request.method);
+        }
+        !expired
+    });
     let expired = pending
         .iter()
         .filter_map(|(id, request)| {
@@ -1708,9 +1812,11 @@ mod tests {
         let (event_tx, event_rx) = event_channel(4, Arc::new(EventQueueMetrics::default()));
         let disconnect_reason = Arc::new(Mutex::new(None));
         let actor_reason = disconnect_reason.clone();
-        let actor = thread::spawn(move || run_actor(socket, command_rx, event_tx, actor_reason, 2));
+        let history_activity = Arc::<AtomicU64>::default();
+        let actor_activity = history_activity.clone();
+        let actor = thread::spawn(move || run_actor(socket, command_rx, event_tx, actor_reason, actor_activity, 2));
         let handle = AppServerHandle { command_tx, request_hook:Default::default(), initialize_response:Default::default(),
-            next_id:Arc::new(AtomicU64::new(1)), default_timeout:Duration::from_secs(1), disconnect_reason };
+            next_id:Arc::new(AtomicU64::new(1)), history_activity, default_timeout:Duration::from_secs(1), disconnect_reason };
         let (observed_tx, observed_rx) = mpsc::sync_channel(2);
         for id in 1..=2 {
             let observed = observed_tx.clone();
@@ -2037,6 +2143,7 @@ mod tests {
         let mut client = AppServerClient {
             handle: AppServerHandle {
                 command_tx, next_id: Arc::new(AtomicU64::new(1)),
+                history_activity: Default::default(),
                 default_timeout: Duration::from_secs(1),
                 disconnect_reason: Arc::new(Mutex::new(None)),
                 initialize_response: Default::default(),
@@ -2069,6 +2176,7 @@ mod tests {
         let mut client = AppServerClient {
             handle: AppServerHandle {
                 command_tx, next_id: Arc::new(AtomicU64::new(1)),
+                history_activity: Default::default(),
                 default_timeout: Duration::from_secs(1),
                 disconnect_reason: Arc::new(Mutex::new(None)),
                 initialize_response: Default::default(),
@@ -2494,6 +2602,7 @@ mod tests {
         let handle = AppServerHandle {
             command_tx,
             next_id: Arc::new(AtomicU64::new(u64::MAX)),
+            history_activity: Default::default(),
             default_timeout: Duration::from_secs(1),
             disconnect_reason: Arc::new(Mutex::new(None)),
             initialize_response: Default::default(),
@@ -2517,6 +2626,7 @@ mod tests {
         let handle = AppServerHandle {
             command_tx,
             next_id: Arc::new(AtomicU64::new(1)),
+            history_activity: Default::default(),
             default_timeout: Duration::from_secs(30),
             disconnect_reason: Arc::new(Mutex::new(None)),
             initialize_response: Default::default(),
@@ -2536,6 +2646,7 @@ mod tests {
         let handle = AppServerHandle {
             command_tx,
             next_id: Arc::new(AtomicU64::new(1)),
+            history_activity: Default::default(),
             default_timeout: Duration::from_secs(30),
             disconnect_reason: Arc::new(Mutex::new(None)),
             initialize_response: Default::default(),

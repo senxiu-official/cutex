@@ -18,8 +18,9 @@
 //! would have used: longest-prefix / namespaced match, else cutex's template
 //! row with the native fallback's context window). The reviewer then reviews
 //! with the agent's own model, which the provider serves. Profiles with a
-//! catalog (discovered or hand-written) and the built-in OpenAI provider are
-//! left alone. Generic: no provider, base URL or model is special-cased.
+//! catalog keep their review routing. Their launch catalog is copied only
+//! when it contains previously shipped instructions for a non-OpenAI model.
+//! The built-in OpenAI provider is left alone.
 //!
 //! The file is content-addressed (`reviewer-models-<sha256>.json` in the
 //! profile directory, never rewritten).
@@ -63,7 +64,9 @@ pub fn catalog(bundled: &[Value], model: &str) -> Value {
         row["auto_review_model_override"] = json!(model);
         rows.push(row);
     }
-    json!({ "models": rows })
+    let mut catalog = json!({ "models": rows });
+    super::model_discovery::neutralize_legacy_catalog(&mut catalog);
+    catalog
 }
 
 /// Write `catalog` into `dir` (content-addressed) and return its path.
@@ -80,12 +83,24 @@ pub fn write(dir: &Path, catalog: &Value) -> anyhow::Result<PathBuf> {
 }
 
 /// The catalog file for a launch of `projection` with `model`, or `None` when
-/// the profile does not need one. `bundled` is called only then.
+/// the profile does not need one. The source's verified bytes are never rewritten.
 pub fn for_launch(
     projection: &Projection,
     model: &str,
     bundled: impl FnOnce() -> anyhow::Result<Vec<Value>>,
 ) -> anyhow::Result<Option<PathBuf>> {
+    if projection.route == Route::ApiKey && !projection.api.as_ref().is_some_and(|api|
+        super::model_discovery::official_openai_endpoint(&api.provider.base_url))
+    {
+        if let Some(source) = &projection.catalog {
+            let mut catalog = crate::launch::selected_profile::read_verified_catalog(source)?;
+            if super::model_discovery::neutralize_legacy_catalog(&mut catalog) {
+                let dir = projection.auth.path.parent().context("profile directory missing")?;
+                return write(dir, &catalog).map(Some);
+            }
+            return Ok(None);
+        }
+    }
     if !applies(projection) {
         return Ok(None);
     }
@@ -115,7 +130,7 @@ pub fn launch_args(
         },
         Ok(None) => Vec::new(),
         Err(error) => {
-            eprintln!("cutex-reviewer-catalog: launch keeps the bundled catalog: {error:#}");
+            eprintln!("cutex-reviewer-catalog: launch keeps its original catalog: {error:#}");
             Vec::new()
         }
     }
@@ -221,6 +236,40 @@ mod tests {
         assert!(name.starts_with(FILE_PREFIX) && name.ends_with(".json"));
         let read: Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
         assert_eq!(read, catalog);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launch_copy_updates_legacy_prompt_without_rewriting_the_reviewed_source() {
+        use crate::launch::selected_profile::{AuthCustody, Settings, Version};
+        use crate::launch::stock::VerifiedFile;
+        let dir = std::env::temp_dir().join(format!("legacy-prompt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let path = dir.join("models.json");
+        let original = include_str!("native_model_prompt_0_154_0.md");
+        let bytes = serde_json::to_vec(&json!({
+            "models": [{"slug":"custom","context_window":400_000,"base_instructions":original},
+                       {"slug":"openai/gpt-5.5","base_instructions":original}]
+        })).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let source = VerifiedFile { sha256: crate::agent_management::file_sha256(&path).unwrap(), path };
+        let mut projection = Projection {
+            version: Version, route: Route::ApiKey,
+            auth: AuthCustody { path: dir.join("auth.json"), parent_device: 0, parent_inode: 0, owner: 0,
+                account: None, api_file: None, windows_parent_file_id: None, windows_api_file_id: None },
+            api: None, settings: Settings::default(), catalog: Some(source.clone()),
+            requires_job: false, status: None,
+        };
+        let copy = for_launch(&projection, "custom", || panic!("already has a catalog")).unwrap().unwrap();
+        assert_ne!(copy, source.path);
+        let catalog: Value = serde_json::from_slice(&std::fs::read(copy).unwrap()).unwrap();
+        assert_eq!(row(&catalog, "custom")["base_instructions"], include_str!("native_model_prompt_neutral.md"));
+        assert_eq!(row(&catalog, "custom")["context_window"], 400_000);
+        assert_eq!(row(&catalog, "openai/gpt-5.5")["base_instructions"], original);
+        assert_eq!(std::fs::read(&source.path).unwrap(), bytes);
+        projection.route = Route::ChatgptFile;
+        assert!(for_launch(&projection, "custom", || panic!("official launch")).unwrap().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,4 +1,5 @@
 //! Coalesced resident-worker discovery with a wall-clock bound even without a request budget.
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -115,7 +116,7 @@ fn run_in(
                 }
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(5)));
         }
     }
 }

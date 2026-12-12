@@ -273,12 +273,13 @@ fn sent_row(row: &StoredAgentBusMessage) -> anyhow::Result<Value> {
         if let Some(at) = &meta.delivered_at {
             value["deliveredAt"] = json!(at);
         }
-        if meta.facts.wake_downgraded {
-            value["wakeDowngraded"] = json!(true);
-        }
         if let Some(turn) = &meta.facts.sender_turn_id {
             value["senderTurnId"] = json!(turn);
         }
+    }
+    if fields.get("wakeDowngraded").and_then(Value::as_bool) == Some(true) {
+        value["wakeDowngraded"] = json!(true);
+        value["wakeDowngradedReason"] = json!(crate::agent_bus::model::WAKE_DOWNGRADE_LOOP_GUARD);
     }
     if let Some(error) = &row.snapshot.error {
         value["error"] = error.clone();
@@ -298,6 +299,19 @@ fn received_row(row: &StoredAgentBusMessage) -> anyhow::Result<Value> {
     if row.snapshot.from_cutex_session_id.is_some() || peer.is_some() {
         let object = value.as_object_mut().expect("snapshot is an object");
         object.extend(stored_agent_fields(row));
+        let reason = if peer.is_some() {
+            row.canonical_envelope.as_ref().and_then(|envelope| envelope.control_payload.as_ref())
+                .and_then(|facts| facts["wakeDowngraded"].as_str())
+                .filter(|reason| *reason == crate::agent_bus::model::WAKE_DOWNGRADE_RATE_LIMITED)
+        } else {
+            (object.get("wakeDowngraded").and_then(Value::as_bool) == Some(true))
+                .then_some(crate::agent_bus::model::WAKE_DOWNGRADE_LOOP_GUARD)
+        };
+        // History is a read projection. Persisted events keep the legacy
+        // flag and remote identity so older daemons can validate cold replay.
+        if let Some(reason) = reason {
+            object.insert("wakeDowngradedReason".into(), json!(reason));
+        }
         object.extend(peer.unwrap_or_default());
         object.insert("queuedAt".into(), json!(sent_at(row)));
         if let Some(meta) = &row.meta {

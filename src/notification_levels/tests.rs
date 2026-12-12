@@ -572,6 +572,48 @@ fn settings_route_accepts_notification_levels() {
 // ---------------------------------------------------------------- presets behaviour
 
 #[test]
+fn completion_recommendation_preserves_explicit_rules_and_other_events() {
+    let event = "turn.owner.completed";
+    let owner = OwnerNotifySettings::default();
+    let defaults = evaluator(&NotificationLevelSettings::default(), &owner);
+    assert_eq!(defaults.decide(&[event], Scope::default()).actions, ["mark"]);
+    assert_eq!(defaults.decide(&["ownerNotify.info"], Scope::default()).actions, Vec::<String>::new());
+    assert_eq!(defaults.decide(&["ownerNotify.attention"], Scope::default()).actions, ["mark", "desktop"]);
+    assert_eq!(defaults.decide(&[event, "turn.owner.failed"], Scope::default()).level, Level::NeedsYou);
+
+    let registry = Registry::builtin();
+    let explicit = patched(json!({"events": {"levels": {"turn.owner.completed": "inform"}}}));
+    let saved = serde_json::to_value(explicit).unwrap();
+    assert_eq!(saved["eventLevels"][event], "inform");
+    let reloaded: NotificationLevelSettings = serde_json::from_value(saved).unwrap();
+    assert_eq!(view(&registry, &reloaded, &owner)["effective"]["eventPreset"], "custom");
+    assert_eq!(evaluator(&reloaded, &owner).decide(&[event], Scope::default()).actions, ["mark", "desktop"]);
+    for patch in [json!({"events": {"levels": {"turn.owner.completed": null}}}), json!({"events": {"preset": "default"}})] {
+        let reset = reloaded.patched(&patch, &registry, &owner).unwrap();
+        assert_eq!(evaluator(&reset, &owner).decide(&[event], Scope::default()).actions, ["mark"]);
+    }
+
+    let modified: NotificationLevelSettings = serde_json::from_value(json!({
+        "methods": {"inform": {"desktop": true, "mark": false, "sound": true}},
+    })).unwrap();
+    assert_eq!(evaluator(&modified, &owner).decide(&[event], Scope::default()).actions, ["desktop", "sound"]);
+    let modified = patched(json!({"methods": {"cells": {"inform": {"sound": true}}}}));
+    assert_eq!(evaluator(&modified, &owner).decide(&[event], Scope::default()).actions, ["mark", "sound"]);
+    let raised = patched(json!({"events": {"levels": {"turn.owner.completed": "urgent"}}}));
+    assert!(evaluator(&raised, &owner).decide(&[event], Scope::default()).has("bigAlert"));
+    let all = patched(json!({"methods": {"preset": "all"}}));
+    assert!(evaluator(&all, &owner).decide(&[event], Scope::default()).has("desktop"));
+    let quiet = patched(json!({"methods": {"preset": "quiet"}}));
+    assert_eq!(evaluator(&quiet, &owner).decide(&[event], Scope::default()).actions, ["mark"]);
+
+    let muted = patched(json!({"projectOverrides": {"proj": "mute"}}));
+    let scope = Scope { project: Some(Some("proj")), ..Scope::default() };
+    let decision = evaluator(&muted, &owner).decide(&[event], scope);
+    assert_eq!(decision.level, Level::Record);
+    assert!(decision.muted && decision.actions.is_empty());
+}
+
+#[test]
 fn recommended_presets_change_owner_notify_as_designed() {
     let owner = OwnerNotifySettings::default();
     let settings = patched(json!({"events": {"preset": "default"}, "methods": {"preset": "default"}}));

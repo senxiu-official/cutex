@@ -49,6 +49,7 @@ pub(crate) mod resource_access;
 pub(crate) mod self_local;
 pub mod phase1;
 pub mod project_scope;
+pub(crate) mod project_tasks;
 pub mod project_rules;
 pub mod project_activity;
 pub(crate) mod project_lookup;
@@ -76,6 +77,7 @@ pub const CAPABILITY: &str = "personal-assistants-local-v1";
 pub(crate) const CROSS_HOST_SCOPE_FEATURE: &str = "personal-assistants-cross-host-scope-v1";
 pub(crate) const CROSS_HOST_SCOPE_AVAILABLE: bool = true;
 pub const CHANGED_EVENT: &str = "cutex/personalAssistant/changed";
+pub use crate::chat_bubbles::Selection as ChatBubbleSelection;
 
 pub fn capabilities() -> serde_json::Value {
     serde_json::json!({"localDirectorRequests":true,"agenda":true,"requiresHandoffConfirmation":true,
@@ -442,6 +444,7 @@ pub(crate) fn error_message(code: &'static str) -> &'static str {
         "reset_credits_unsupported" => "This provider account does not support consuming reset credits.",
         "project_workspace_changed" => "The selected project directory changed. Review its current location and choose it again.",
         "project_workspace_already_exists" => "The proposed new project directory is already in use.",
+        "project_workspace_root_required" => "Choose a workspace directory for the project.",
         "project_workspace_outside_allowed_roots" => "Choose an existing project workspace under an owner-authorized directory.",
         "project_creation_approval_changed" => "The project creation approval no longer matches that proposal or decision.",
         "project_creation_director_changed" => "The Director's launch settings changed. Review the current Profile, model and reasoning before approval.",
@@ -478,6 +481,9 @@ pub(crate) fn error_message(code: &'static str) -> &'static str {
 }
 
 pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
+    if let Some(error) = error.downcast_ref::<crate::chat_bubbles::BubbleError>() {
+        return (error.status, error.code);
+    }
     if let Some(e) = error.downcast_ref::<crate::peers::Error>() {
         return match e.code.as_str() {
             "destination_scope_unconfirmed" => (409, "destination_scope_unconfirmed"),
@@ -586,6 +592,7 @@ pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
         | "owner_settlement_stale"
         | "self_action_has_no_effect_to_settle"
         | "assistant_name_collision"
+        | "name_is_profile"
         | "project_scope_rules_required"
         | "project_rules_upgrade_required"
         | "project_rules_preview_required"
@@ -634,3 +641,4 @@ pub fn error_status(error: &anyhow::Error) -> (u16, &'static str) {
     };
     (status, code)
 }
+mod operation_notices;

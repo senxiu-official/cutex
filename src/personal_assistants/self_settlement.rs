@@ -1067,7 +1067,7 @@ mod tests {
                             project_id: ProjectId::new(project)?,
                             expected_authority_epoch: Some(0),
                             expected_project_revision: Some(1),
-                            operation: HumanManagementProjectMutationKind::Archive,
+                            operation: HumanManagementProjectMutationKind::Archive { archive_members: false },
                         },
                     )?;
                     Ok(())

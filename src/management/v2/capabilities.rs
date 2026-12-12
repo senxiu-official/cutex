@@ -4,6 +4,7 @@ use serde_json::json;
 use serde_json::Value;
 
 pub(super) const PROJECT_COLOR_HEX: (&str, &str) = ("project-color-hex", "projectColorHex");
+pub(super) const PROJECT_WORKSPACE_ROOT: (&str, &str) = ("project-workspace-root", "projectWorkspaceRoot");
 
 /// Additive Management features beyond the frozen v2 baseline. Clients
 /// feature-detect on these strings (and the boolean `features` map).
@@ -12,6 +13,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     (super::service_notification_receivers::FEATURE, "serviceNotificationReceiversV1"),
     (super::project_table::FEATURE, "projectTableSummaryV1"),
     (super::project_batch::FEATURE, "projectLifecycleBatchV1"),
+    ("project-permanent-delete-v1", "projectPermanentDeleteV1"),
     // r290 P6
     ("project-board-summary-v1","projectBoardSummaryV1"),
     ("delegation-steps-v1","delegationStepsV1"),
@@ -97,8 +99,14 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("claude-runtime-diagnostics-v1", "claudeRuntimeDiagnosticsV1"),
     // Project workspace_root (set_workspace_root mutation, summaries).
     ("project-workspace-root", "projectWorkspaceRoot"),
+    ("storage-default-directories-v1", "storageDefaultDirectoriesV1"),
+    ("storage-temp-root-recovery-v1", "storageTempRootRecoveryV1"),
+    ("storage-directory-root-recovery-v1", "storageDirectoryRootRecoveryV1"),
+    ("storage-workspace-migrations-v1", "storageWorkspaceMigrationsV1"),
     // POST /v2/human/agents.
     ("human-create-agent", "humanCreateAgent"),
+    ("managed-worktrees-create-v1", "managedWorktreesCreateV1"),
+    ("managed-worktrees-ownership-v1", "managedWorktreesOwnershipV1"),
     ("quick-chat-promote-v1", "quickChatPromoteV1"),
     // POST /v2/human/sessions (quick chats: owned sessions, scratch cwd) and the
     // optional `launch` overrides object on POST /v2/human/{agents,sessions}.
@@ -238,6 +246,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Owner PATCH /v2/services/{slug} {remoteAccess: bool}; list/view field.
     ("services-remote-access-v1", "servicesRemoteAccessV1"),
     ("service-idle-presets-v1", "serviceIdlePresetsV1"),
+    (crate::services::usage::CAPABILITY, "serviceUseRenewalV1"),
     ("services-workers-v1", "servicesWorkersV1"),
     // Owner Management GET /v2/services/{slug}/eligible-owners: all known
     // non-archived sessions, including hidden, unnamed and offline sessions.
@@ -599,6 +608,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Shared presentation icon; omission keeps it, explicit null clears it.
     ("project-icon", "projectIcon"),
     PROJECT_COLOR_HEX,
+    PROJECT_WORKSPACE_ROOT,
     // ?compact=1 on bootstrap / history: tool item strings > 2 KB cut, item
     // gets truncated: true (full text = same request without compact).
     ("compact-history", "compactHistory"),
@@ -650,9 +660,10 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("owner-messages", "ownerMessages"),
     ("owner-ask-disposition-v1", "ownerAskDispositionV1"),
     ("owner-notify-direct-v1", "ownerNotifyDirectV1"),
+    ("owner-notify-agent-allowlist", "ownerNotifyAgentAllowlist"),
     ("agent-bus-owner-end-followup-v1", "agentBusOwnerEndFollowupV1"),
     // 备忘 (cutex-desktop .claude/reports/owner-pins-design-20261110.md):
-    // agent tools owner_pin / owner_pins (same audience as owner_notify);
+    // agent tools owner_pin / owner_pins (ownerNotify global audience only);
     // GET /v2/owner-pins?state=open|all&agentId=&limit=, PATCH
     // /v2/owner-pins/{id} {state, expectedRevision?}, DELETE
     // /v2/owner-pins/{id}; host event cutex/ownerPin/changed {pin} |
@@ -742,6 +753,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // {displayCurrency, exchangeRates, exchangeRateAutoFetch}; manual
     // entries may set currency; reports carry currency + pricing.exchangeRates.
     ("usage-currency", "usageCurrency"),
+    ("usage-price-periods", "usagePricePeriods"),
     // Extra usage sources (usage/external.rs, docs/usage-pricing.md §Extra
     // usage sources): token usage of Claude Code / Codex runs outside cutex.
     // GET|POST /v2/usage/sources, GET|PATCH|DELETE /v2/usage/sources/{id}
@@ -780,6 +792,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // assign_director {cutex_session_id}, clear_director; project summaries /
     // workspaces omit director_cutex_session_id / director when there is none
     // (docs/agent-management-provider.md §Projects without a Director).
+    ("project-archive-members", "projectArchiveMembers"),
     ("project-optional-director", "projectOptionalDirector"),
     // r219 removed the legacy Task Service (docs/r219-removals.md): no
     // session-tasks / task-detail; /v2/task-service/*, /v2/tasks/{id},
@@ -806,6 +819,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // idle recipient still gets a turn at once; Claude runtimes keep waiting
     // for the turn end. Read per delivery (no restart).
     ("wake-busy-wait", "wakeBusyWait"),
+    ("agent-wake-chain-limit-v1", "agentWakeChainLimitV1"),
     ("owner-rotation", "ownerRotation"), // /v2/director-rotations (owner_rotation_api.rs), mutation rotate_director, event cutex/ownerRotation/updated
     (crate::agent_names::RENAME_FEATURE, "formalAgentNameRenameV1"),
     (crate::agent_names::FEATURE, "agentNameResolutionV1"),
@@ -825,7 +839,9 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Whole-library source/latest-publisher filters and stable sorted pages.
     ("artifact-library", "artifactLibrary"),
     ("artifact-audience", "artifactAudience"),
+    ("artifact-version-notices", "artifactVersionNotices"),
     ("artifact-raw-download", "artifactRawDownload"),
+    ("file-transfer-binary-v1", "fileTransferBinaryV1"),
     // MCP artifact_publish {show: true}: after the publish, host event
     // cutex/artifact/showRequested {artifactId, version, ref, scope, name,
     // kind, mediaType, cutexSessionId, displayName, hostId, newVersion,
@@ -883,6 +899,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // cutex/workflow/run/changed, cutex/workflow/step/changed,
     // cutex/workflow/log; settings block `workflows` in config.json.
     ("workflows", "workflows"),
+    ("workflow-agent-proposal-v1", "workflowAgentProposalV1"),
     // Runs survive a daemon restart (live steps re-attach; otherwise
     // stopped(interrupted)) and resume from a finished run's journal
     // (resume_from_run_id / POST …/{id}/resume).
@@ -896,6 +913,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // ({dismissed}); restore = cutex/runtime/online; schema export
     // runtime-restore.
     ("runtime-restore-candidates", "runtimeRestoreCandidates"),
+    ("runtime-auto-online-on-boot", "runtimeAutoOnlineOnBoot"),
     // r233: Claude quota auto-continue (quota_continue.rs): a Claude turn
     // that failed on an exhausted usage limit gets one owner-origin
     // continuation at the limit's reset (+ 30-119 s jitter), per agent,
@@ -960,6 +978,9 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // avatarEtag in /v2/users items, /v2/capabilities user and actingUser.
     // Stored in runtime/users/profiles-v1.json + avatars/ (never config.json).
     ("users-self-profile", "usersSelfProfile"),
+    ("chat-bubbles-v1", "chatBubbles"),
+    (crate::project_agendas::FEATURE, "projectAgendas"),
+    ("chat-bubble-colors-v1", "chatBubbleColors"),
     // Person identity (P2): GET /v2/identity/challenge + POST
     // /v2/identity/claim (Ed25519 over a one-use 30 s nonce; any
     // authenticated principal, own credential only; a known key auto-binds a
@@ -1141,6 +1162,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     ("project-badge-wide", "projectBadgeWide"),
     ("host-storage", "hostStorage"),
     ("storage-cleanup", "storageCleanup"),
+    ("archived-workspace-stats", "archivedWorkspaceStats"),
     // r236: browser_open (a page in the agent login pool) needs no owner
     // approval for an agent whose session runs with full access (native
     // sandbox danger-full-access + approval never, the desktop's 完全访问;
@@ -1188,6 +1210,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // component state is only in GET /v2/components.
     ("components", "components"),
     ("component-index-v1", "componentIndexV1"),
+    ("runtime-setup-v1", "runtimeSetupV1"),
+    ("runtime-setup-onboarding-v1", "runtimeSetupOnboardingV1"),
     ("external-runtime-root-v1", "externalRuntimeRootV1"),
     ("component-dsh-adapter-v1", "componentDshAdapterV1"),
     ("component-kimi-adapter-v1", "componentKimiAdapterV1"),
@@ -1197,6 +1221,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // a file in the way is workspace_root_not_directory, any other failure
     // workspace_root_create_failed.
     ("project-create-workspace-root", "projectCreateWorkspaceRoot"),
+    ("project-workspace-required", "projectWorkspaceRequired"),
     // DELETE /v2/profiles/{p}: profile_in_use counts only this host's
     // sessions (records of another host name that host's profiles); with
     // ?archived=detach archived references no longer refuse: their stored
@@ -1213,6 +1238,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // {serviceTier} on a model whose model/list serviceTiers offer it.
     ("session-fast-mode", "sessionFastMode"),
     ("project-member-settings-v1", "projectMemberSettingsV1"),
+    ("project-member-scope-v1", "projectMemberScopeV1"),
     ("session-member-settings-history-v1", "sessionMemberSettingsHistoryV1"),
     // 2026-10-15: new agents default to the composer's auto mode
     // (workspace-write + on-request + network on) when the agent new-thread
@@ -1333,6 +1359,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // whether it now sits at the edge in the requested direction (e.g. the
     // bottom for `down`). The desktop sends it only when advertised.
     ("browser-scroll-outcome", "browserScrollOutcome"),
+    ("browser-action-batch-v1", "browserActionBatchV1"),
+    ("browser-action-batch-readback-v1", "browserActionBatchReadbackV1"),
     // 2026-10-16: Kimi Code membership plan. Quota reader `kimi_code_plan`
     // (quota-config `presetOptions`): GET <profile base URL>/usages on the
     // Kimi Code API (api.kimi.com / api.kimi.ai `/coding/v1`, Bearer key),
@@ -1434,6 +1462,10 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // Claude runtime does not offer answer 400 unsupported_launch_option.
     // Profiles (Claude) list the offered modes as `claudeLaunchPermissionModes`.
     ("claude-launch-permission-mode", "claudeLaunchPermissionMode"),
+    // Owner agent creation resolves saved sandbox/approval defaults for every
+    // runtime. DSH and Antigravity accept explicit sandbox/approval overrides.
+    // Successful runtime-specific fallbacks are reported as permissionFallback.
+    ("runtime-create-permissions-v1", "runtimeCreatePermissionsV1"),
     // 2026-10-17: owner-only import of Claude Code skills into the host's
     // shared ~/.cutex/claude-skills (management/v2/claude_skills_import.rs).
     // GET /v2/claude/skills/import[?source=<abs dir>] -> {source,
@@ -1522,6 +1554,8 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
     // changed), claude_runtime_changed, claude_runtime_not_installed,
     // unsupported_runtime, remote_session. Schema export `claude-runtime`.
     ("claude-runtime-repin", "claudeRuntimeRepin"),
+    ("acp-runtime-repin", "acpRuntimeRepin"),
+    ("acp-approval-authority-v1", "acpApprovalAuthorityV1"),
     // 2026-10-18: the repin offer without a per-agent request. Claude session
     // resources carry runtime.claudeRuntime {release, pendingRelease | null}
     // (absent on other sessions; in single sessions, list items and archived
@@ -1737,6 +1771,7 @@ pub const MANAGEMENT_FEATURES: &[(&str, &str)] = &[
 
 pub fn capabilities_resource() -> Value {
     let mut value = capabilities_with_jobs(super::human_jobs::cached_capabilities());
+    value["fileTransfer"] = super::file_data::advertised_limits();
     if crate::asks::store::AskStore::open_default().is_ok_and(|store| store.short_id_lookup_ready()) {
         value["features"]["asksShortIdLookupV1"] = Value::Bool(true);
         if let Some(list) = value["featureList"].as_array_mut() {
@@ -1781,6 +1816,7 @@ fn add_input_ledger_feature(value: &mut Value, enabled: bool) {
         list.push(Value::String("input-disposal-v1".into()));
         list.push(Value::String(super::input_ledger::CAPABILITY.into()));
         list.push(Value::String(super::input_ledger::OWNER_INPUT_NEXTUP_CAPABILITY.into()));
+        list.push(Value::String(super::input_ledger_wake::CAPABILITY.into()));
         list.push(Value::String(super::input_ledger::OWNER_CARRIES_CAPABILITY.into()));
         list.push(Value::String(super::input_interrupt_send::MANY_FEATURE.into()));
         list.push(Value::String(super::input_ledger::OWNER_IDLE_BUSY_TIMELINE_CAPABILITY.into()));
@@ -1885,6 +1921,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workflow_agent_proposal_advertises_approval_details() {
+        let value = capabilities_with_optional_dsh(super::super::human_jobs::JobCapabilities::default(), false);
+        assert_eq!(value["features"]["workflowAgentProposalV1"], true);
+        assert!(value["featureList"].as_array().unwrap().iter().any(|feature| feature == "workflow-agent-proposal-v1"));
+    }
+
+    #[test]
     fn input_ledger_v1_is_last_and_only_while_the_switch_is_on() {
         let base = capabilities_with_optional_dsh(super::super::human_jobs::JobCapabilities::default(), true);
         let mut off = base.clone();
@@ -1896,7 +1939,7 @@ mod tests {
         add_kimi_runtime_feature(&mut on);
         add_input_ledger_feature(&mut on, true);
         let list = on["featureList"].as_array().unwrap();
-        assert_eq!(&list[list.len() - 5..], [json!("input-ledger-v1"), json!("owner-input-nextup-v1"), json!("owner-carries-v1"), json!("interrupt-send-many-v1"), json!("owner-idle-busy-timeline-v1")]);
+        assert_eq!(&list[list.len() - 6..], [json!("input-ledger-v1"), json!("owner-input-nextup-v1"), json!("input-skip-wait-v1"), json!("owner-carries-v1"), json!("interrupt-send-many-v1"), json!("owner-idle-busy-timeline-v1")]);
         assert_eq!(on["features"]["inputLedgerV1"], true);
         assert_eq!(on["features"]["ownerInputNextupV1"], true);
         assert_eq!(on["features"]["ownerCarriesV1"], true);
@@ -1912,6 +1955,20 @@ mod tests {
             assert_eq!(value["features"].get("dshRuntime"), installed.then_some(&Value::Bool(true)));
             assert!(value["featureList"].as_array().unwrap().iter().any(|feature| feature == "components"));
             assert_eq!(value["features"]["liveTextDeltas"], true);
+        }
+    }
+
+    #[test]
+    fn runtime_create_permissions_v1_matches_manifest_and_host_capabilities() {
+        let name = "runtime-create-permissions-v1";
+        assert!(crate::components::index::capabilities().contains(name));
+        for installed in [false, true] {
+            let snapshot = capabilities_with_optional_dsh(Default::default(), installed);
+            assert_eq!(snapshot["features"]["runtimeCreatePermissionsV1"], true);
+            assert_eq!(
+                snapshot["featureList"].as_array().unwrap().iter().filter(|flag| *flag == name).count(),
+                1,
+            );
         }
     }
 

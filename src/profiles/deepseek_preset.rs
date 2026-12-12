@@ -65,6 +65,13 @@ mod tests {
             .filter_map(|model| model.get("slug").and_then(serde_json::Value::as_str))
             .collect::<Vec<_>>();
         assert_eq!(slugs, ["deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash"]);
+        for row in models {
+            let text = row["base_instructions"].as_str().unwrap();
+            assert!(text.starts_with("You are a coding agent. You and the user share one workspace"));
+            assert!(!text.contains("As Codex"));
+            assert!(!text.contains("GPT-5"));
+            assert_eq!(row["model_messages"]["instructions_template"], text);
+        }
     }
 
     #[test]
@@ -99,6 +106,7 @@ mod tests {
         assert!(!provider.contains_key("stream_max_retries"));
         assert!(!provider.contains_key("stream_idle_timeout_ms"));
         assert!(!provider.contains_key("websocket_connect_timeout_ms"));
+        assert!(!provider.contains_key("capabilities"));
     }
 
     #[test]
@@ -112,6 +120,9 @@ service_tier = "fast"
 experimental_bearer_token = "must-not-survive"
 future_provider_key = "keep"
 request_max_retries = 12
+
+[model_providers.deepseek.capabilities]
+request_body_max_bytes = 42000000
 "#,
         )
         .expect("config should parse")
@@ -141,5 +152,7 @@ request_max_retries = 12
             Some(12)
         );
         assert!(!provider.contains_key("experimental_bearer_token"));
+        assert_eq!(provider["capabilities"]["request_body_max_bytes"].as_integer(), Some(42_000_000));
+        assert!(provider["capabilities"].get("inline_image_max_bytes").is_none());
     }
 }

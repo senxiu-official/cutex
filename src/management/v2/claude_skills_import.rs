@@ -24,6 +24,7 @@
 //! reads it). The copy is staged inside the target root and renamed into
 //! place.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashSet;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -273,7 +274,7 @@ fn scan(source: &Path, dir: &Path) -> Result<Scan, Refusal> {
         if depth > MAX_DEPTH {
             return Err(Refusal::TooDeep);
         }
-        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&current)) else { continue };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
@@ -348,7 +349,7 @@ pub fn list(source: &Path, target: &Path) -> Result<Value, ImportError> {
     let mut skills = Vec::new();
     let mut truncated = false;
     if let Some(real) = &real {
-        let mut names: Vec<String> = std::fs::read_dir(real)
+        let mut names: Vec<String> = checked_operation!(DirectoryScan, std::fs::read_dir(real))
             .context("source unreadable")?
             .take(MAX_SCANNED)
             .flatten()
@@ -491,7 +492,7 @@ fn copy_into(target: &Path, name: &str, found: &Scan) -> anyhow::Result<()> {
 /// Removes a directory tree without following links (only inside our staging root).
 fn remove_tree(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(meta) if meta.is_dir() => checked_operation!(BulkDelete, std::fs::remove_dir_all(path)),
         Ok(_) => std::fs::remove_file(path),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),

@@ -6,7 +6,6 @@ use anyhow::Context;
 use toml::value::Table;
 
 use crate::config::text::read_optional_text;
-use crate::config::text::write_optional_text;
 use crate::profiles::inspect::account_model_provider;
 use crate::profiles::inspect::default_provider_api_base;
 use crate::profiles::model::CliKind;
@@ -123,9 +122,17 @@ pub fn merge_and_write_config_toml(
     profile_config_toml: Option<&str>,
     exclude_tool_proxy_envs: bool,
 ) -> anyhow::Result<()> {
-    let existing = read_optional_text(path)?;
+    crate::config::text::update_codex_config(path, "profile_materialization", |existing| {
+        merge_profile_configuration(existing, profile_config_toml, exclude_tool_proxy_envs)
+    })
+}
+
+fn merge_profile_configuration(
+    existing: Option<&str>,
+    profile_config_toml: Option<&str>,
+    exclude_tool_proxy_envs: bool,
+) -> anyhow::Result<Option<String>> {
     let mut merged = existing
-        .as_deref()
         .map(parse_toml_table)
         .transpose()?
         .unwrap_or_default();
@@ -175,10 +182,10 @@ pub fn merge_and_write_config_toml(
     reconcile_tool_proxy_env_excludes(&mut merged, exclude_tool_proxy_envs)?;
 
     if merged.is_empty() {
-        return write_optional_text(path, None);
+        return Ok(None);
     }
 
-    write_optional_text(path, Some(&toml::to_string_pretty(&merged)?))
+    Ok(Some(toml::to_string_pretty(&merged)?))
 }
 
 pub fn parse_toml_table(contents: &str) -> anyhow::Result<Table> {

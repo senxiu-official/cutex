@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "levels": [
     {"id": "urgent", "title": {"en": "Urgent", "zh-CN": "紧急"},
      "description": {"en": "The owner must know right away.", "zh-CN": "必须马上知道"}},
@@ -42,6 +42,7 @@
        "record":   {"needsYou": false, "mark": false, "desktop": false, "phone": false, "sound": false, "bigAlert": false}
      }},
     {"id": "default", "title": {"en": "Recommended", "zh-CN": "推荐"},
+     "eventMethods": {"turn.owner.completed": {"desktop": false}},
      "matrix": {
        "urgent":   {"needsYou": true,  "mark": true,  "desktop": true,  "phone": true,  "sound": true,  "bigAlert": true},
        "needsYou": {"needsYou": true,  "mark": true,  "desktop": true,  "phone": true,  "sound": false, "bigAlert": false},

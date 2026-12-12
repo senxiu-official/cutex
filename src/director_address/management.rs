@@ -913,6 +913,11 @@ impl ManagementHook {
     }
 
     pub fn recover(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
+        self.recover_state(snapshot)?;
+        self.dispatch_handovers(snapshot)
+    }
+
+    fn recover_state(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
         let mut failure = None;
         self.store
             .update(&mut |ext| match recover(ext, snapshot) {
@@ -923,14 +928,18 @@ impl ManagementHook {
                 }
             })
             .map_err(store_error)?;
-        failure.map_or(Ok(()), Err)?;
-        self.dispatch_handovers(snapshot)
+        failure.map_or(Ok(()), Err)
     }
 
     /// Runs the core handover for every finalized, still-current Director
     /// change not yet dispatched, OUTSIDE the management lock, then records
     /// it. A failure leaves it for the next finalize / recovery.
     pub(crate) fn dispatch_handovers(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
+        self.dispatch_recovery_events()?;
+        self.dispatch_handover_work(snapshot)
+    }
+
+    fn dispatch_handover_work(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
         let ext = self.store.read().map_err(store_error)?;
         // Still the seat holder this change installed (compared by session,
         // so a later same-Director epoch refresh does not strand it).
@@ -961,26 +970,6 @@ impl ManagementHook {
                     && later.old_director.is_some()
             })
         };
-        for t in ext.transitions.values().filter(|t| {
-            t.state == TransitionState::Finalized && !t.event_emitted && is_director_change(t)
-        }) {
-            if let Err(error) = (self.event)(t) {
-                eprintln!("director-address event for {} deferred: {error:#}", t.change_id);
-                continue;
-            }
-            let id = t.change_id.clone();
-            self.store
-                .update(&mut |ext| {
-                    Ok(match ext.transitions.get_mut(&id) {
-                        Some(record) if !record.event_emitted => {
-                            record.event_emitted = true;
-                            true
-                        }
-                        _ => false,
-                    })
-                })
-                .map_err(store_error)?;
-        }
         for t in due {
             // §6.4: the policy decides who may act. Only a change with a
             // trustworthy old AND new Director goes to the successor's review
@@ -1031,13 +1020,53 @@ impl ManagementHook {
         }
         Ok(())
     }
+
+    fn dispatch_recovery_events(&self) -> Result<(), AgentManagementError> {
+        let ext = self.store.read().map_err(store_error)?;
+        for t in ext.transitions.values().filter(|t| {
+            t.state == TransitionState::Finalized && !t.event_emitted && is_director_change(t)
+        }) {
+            if let Err(error) = (self.event)(t) {
+                eprintln!("director-address event for {} deferred: {error:#}", t.change_id);
+                continue;
+            }
+            self.store.update(&mut |ext| {
+                Ok(match ext.transitions.get_mut(&t.change_id) {
+                    Some(record) if !record.event_emitted => {
+                        record.event_emitted = true;
+                        true
+                    }
+                    _ => false,
+                })
+            }).map_err(store_error)?;
+        }
+        Ok(())
+    }
 }
 
 impl AuthorityTransitionHook for ManagementHook {
     fn recovery_uses_directory(&self) -> bool {true}
 
     fn recover(&self, snapshot: &AgentManagementSnapshot) -> Result<(), AgentManagementError> {
-        ManagementHook::recover(self, snapshot)
+        self.recover_state(snapshot)?;
+        self.dispatch_handover_work(snapshot)
+    }
+
+    fn recovery_pending(&self, snapshot: &AgentManagementSnapshot) -> Result<bool, AgentManagementError> {
+        let ext = self.store.read().map_err(store_error)?;
+        Ok(ext.transitions.values().any(|t| {
+            t.state == TransitionState::Prepared || t.state == TransitionState::Finalized
+                && !t.handover_dispatched
+                && ((t.handover != HandoverPolicy::None && is_director_change(t)) || is_seating(t))
+        }) || snapshot.projects.iter().any(|(project, authority)| {
+            let accounted = ext.accounted_epochs.get(project).copied();
+            accounted.map_or(true, |epoch| epoch < authority.authority_epoch)
+                && !ext.transitions.values().any(|t| &t.project_id == project && t.new_epoch == authority.authority_epoch)
+        }))
+    }
+
+    fn finish_recovery(&self) -> Result<(), AgentManagementError> {
+        self.dispatch_recovery_events()
     }
 
     /// Fail closed: without a durable intent the authority never moves. A
@@ -1084,7 +1113,9 @@ impl AuthorityTransitionHook for ManagementHook {
             })
             .map_err(store_error)?;
         failure.map_or(Ok(()), Err)?;
-        self.dispatch_handovers(snapshot)
+        // The roster caller still holds authority. The event remains pending
+        // until post-commit publication or the periodic recovery worker.
+        self.dispatch_handover_work(snapshot)
     }
 
     fn finalize(
@@ -1103,7 +1134,7 @@ impl AuthorityTransitionHook for ManagementHook {
             })
             .map_err(store_error)?;
         failure.map_or(Ok(()), Err)?;
-        self.dispatch_handovers(snapshot)
+        self.dispatch_handover_work(snapshot)
     }
 }
 
@@ -2009,6 +2040,7 @@ pub(crate) mod tests {
             authorized_director_session: sid(director),
             expected_authorized_director_session: expected.map(|e| sid(e.0)),
             expected_authority_epoch: expected.map(|e| e.1),
+            workspace_root: expected.is_none().then(|| std::env::temp_dir().to_string_lossy().into_owned()),
         })
     }
 
@@ -2436,6 +2468,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn owner_rotation_publishes_through_real_journal_outside_authority() {
+        use crate::management::control_plane::HumanManagementProjectMutationKind as K;
+        use crate::management::v2::integration_events::append_project_director_changed_at;
+        use crate::management::v2::repository::{EventRepository, ReplayQuery};
+
+        let root = provider_root("owner-event-journal");
+        let journal = Arc::new(EventRepository::open(
+            root.join("events"),
+            crate::platform::host::current_host_name(),
+        ).unwrap());
+        let sink = Arc::clone(&journal);
+        let (store, mut hook, _) = recording_hook(&root);
+        Arc::get_mut(&mut hook).unwrap().event = Arc::new(move |transition| {
+            append_project_director_changed_at(
+                &sink,
+                event_owner(transition).as_str(),
+                &transition.change_id,
+                director_changed_params(transition),
+            )
+        });
+        let provider = owner_provider(&root, hook);
+        run_owner(&provider, &owner_mutation("create", None, K::CreateProject {
+            presentation: crate::agent_management::ProjectPresentationInput {
+                display_name: "P1".into(),
+                badge_label: "P".into(),
+                color: crate::agent_management::ProjectPaletteColor::Green,
+                icon: None,
+            },
+            workspace_root: None,
+            director_cutex_session_id: Some(sid("a")),
+            create_workspace_root: false,
+        })).unwrap();
+        let rotate = owner_mutation("rotate", Some(1), K::RotateDirector {
+            successor_cutex_session_id: sid("b"),
+        });
+        run_owner(&provider, &rotate).unwrap();
+        run_owner(&provider, &rotate).unwrap();
+        provider.recover_authority_hook().unwrap();
+
+        let id = change_id(&pid("p1"), &aid("rotate"));
+        assert!(store.read().unwrap().transitions[&id].event_emitted);
+        let metadata = journal.stream_metadata().unwrap();
+        let page = journal.page(ReplayQuery {
+            stream_id: Some(metadata.stream_id),
+            after: None,
+            limit: 10,
+            cutex_session_id: Some("cutex.b".into()),
+        }).unwrap();
+        assert_eq!(page.events.len(), 1);
+        let event = page.events[0].cutex.as_ref().unwrap();
+        assert_eq!(event.method, DIRECTOR_CHANGED_METHOD);
+        assert_eq!(event.params["changeId"], id);
+    }
+
+    #[test]
     fn owner_rotate_and_clear_go_through_the_hook_with_notices_events_and_owner_only_scope() {
         use crate::management::control_plane::HumanManagementProjectMutationKind as K;
         let root = provider_root("owner");
@@ -2448,7 +2535,7 @@ pub(crate) mod tests {
                 color: crate::agent_management::ProjectPaletteColor::Green,
                 icon: None,
             },
-            workspace_root: None,
+            workspace_root: Some(std::env::temp_dir().to_string_lossy().into_owned()),
             director_cutex_session_id: Some(sid("a")),
             create_workspace_root: false,
         }))
@@ -2487,13 +2574,13 @@ pub(crate) mod tests {
             vec![
                 // initial seating: owner-only scope (no stamped work: a no-op)
                 "owner-scope p1 None->Some(\"cutex.a\")".to_string(),
-                "event Some(\"cutex.a\")->Some(\"cutex.b\") cleared=false".into(),
                 "handover p1 cutex.a->cutex.b trusted=false".into(),
-                "event Some(\"cutex.b\")->None cleared=true".into(),
+                "event Some(\"cutex.a\")->Some(\"cutex.b\") cleared=false".into(),
                 "owner-scope p1 Some(\"cutex.b\")->None".into(),
+                "event Some(\"cutex.b\")->None cleared=true".into(),
                 // assignment after the clear retargets the clear's owner rows
-                "event None->Some(\"cutex.c\") cleared=false".into(),
                 "owner-scope p1 None->Some(\"cutex.c\")".into(),
+                "event None->Some(\"cutex.c\") cleared=false".into(),
             ]
         );
         // a refused owner mutation prepares nothing durable
@@ -2514,7 +2601,7 @@ pub(crate) mod tests {
                 color: crate::agent_management::ProjectPaletteColor::Green,
                 icon: None,
             },
-            workspace_root: None,
+            workspace_root: Some(std::env::temp_dir().to_string_lossy().into_owned()),
             director_cutex_session_id: Some(sid("a")),
             create_workspace_root: false,
         }))

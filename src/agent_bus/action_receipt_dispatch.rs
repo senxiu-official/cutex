@@ -32,15 +32,16 @@ pub fn create(
     } else { (payload,None) };
     if let Some(refusal) = launch_policy(&invocation,&payload) { return Ok(refusal); }
     let delegated = sparse.as_ref().and_then(|s| crate::agent_management::delegated_task(s,&payload)).map(str::to_owned);
+    let title = sparse.as_ref().and_then(|s| s.operation.delegation_title()).map(str::to_owned);
     // r276: the task outlives a create whose runtime start fails, so finishing
     // the create later (exact retry, member_runtime online) still delivers it.
     if let Some(task) = &delegated {
         let store = crate::agent_management::AgentManagementStore::open_default()?;
         crate::asks::create_task::remember_pending(&store,payload.action_id.as_str(),crate::asks::create_task::PendingTask {
-            caller:invocation.caller_cutex_session.as_str().to_owned(),task:task.clone(),facade,
+            caller:invocation.caller_cutex_session.as_str().to_owned(),task:task.clone(),title:title.clone(),facade,
             recorded_at:chrono::Utc::now().to_rfc3339()})?;
     }
-    finish(state,invocation,payload,sparse_digest,delegated,handlers,facade)
+    finish(state,invocation,payload,sparse_digest,delegated,title,handlers,facade)
 }
 
 /// Runs the admitted create and attaches its task (shared by the tool call
@@ -49,7 +50,7 @@ pub fn create(
 fn finish(
     state: &Arc<Mutex<AgentBusState>>, invocation: AgentManagementInvocation,
     payload: AgentManagementRequest, sparse_digest: Option<crate::role_revision::Sha256>,
-    delegated: Option<String>, handlers: AgentBusRequestHandlers, facade: u32,
+    delegated: Option<String>, title: Option<String>, handlers: AgentBusRequestHandlers, facade: u32,
 ) -> anyhow::Result<Value> {
     let requested_name = match &payload.operation {
         crate::agent_management::AgentOperation::Create { spec, .. } => Some(spec.name.clone()),
@@ -60,7 +61,7 @@ fn finish(
     let action_id = payload.action_id.clone();
     let mut response = (handlers.agent_management)(state,invocation,payload)?;
     if let Some(task) = &delegated {
-        crate::asks::create_task::attach(&mut response,caller.as_str(),task,action_id.as_str(),facade);
+        crate::asks::create_task::attach(&mut response,caller.as_str(),task,title.as_deref(),action_id.as_str(),facade);
     }
     if delegated.is_some() {
         let settled = crate::agent_management::AgentManagementStore::open_default()
@@ -104,8 +105,9 @@ pub fn resume_unfinished_create(
         return Some(json!({"action_id":action_id,"status":"not_resumed","code":refusal["outcome"]["code"].clone()}));
     }
     let facade = pending.as_ref().map_or(crate::asks::tools::FACADE_DELEGATIONS, |task| task.facade);
+    let (task, title) = pending.map_or((None, None), |pending| (Some(pending.task), pending.title));
     let result = finish(state, invocation.clone(), request, Some(sparse.sparse_sha256.clone()),
-        pending.map(|task| task.task), handlers, facade);
+        task, title, handlers, facade);
     let query = super::Query { action_id: action_id.clone(), tool: "agent_create".into() };
     Some(match result {
         Ok(response) => {
@@ -151,7 +153,7 @@ pub fn delegate(caller: &str, body: &[u8], facade: u32) -> anyhow::Result<Value>
     let ctx = crate::asks::tools::ToolContext { store:&store,world:&world,caller,now:clock(),
         send:&send,wake_chain:&wake,clock:&clock,sleep:&sleep,
         wait:crate::agent_bus::tool_policy::delegation_wait_enabled(caller),facade };
-    Ok(crate::asks::tools::handle(&ctx,body))
+    Ok(crate::asks::tools::handle_unprojected(&ctx,body))
 }
 
 #[cfg(test)]
@@ -223,7 +225,7 @@ mod tests {
     fn resume_handlers() -> AgentBusRequestHandlers {
         AgentBusRequestHandlers {
             personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
-            pa_read_accepts_images: |_,_,_| false,
+            pa_read_image_capability: |_,_,_| crate::app_server::external_input::ImageCapability::RuntimeUnsupported,
             personal_assistant_runtime_status: |_| Ok(None),
             personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
             plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
@@ -269,7 +271,7 @@ mod tests {
             Ok((state, (), true))
         }).unwrap();
         crate::asks::create_task::remember_pending(&store, id, crate::asks::create_task::PendingTask {
-            caller: CALLER.into(), task: "Map the repo".into(), facade: 2, recorded_at: "2026-11-04T05:35:25Z".into() }).unwrap();
+            caller: CALLER.into(), task: "Map the repo".into(), title: None, facade: 2, recorded_at: "2026-11-04T05:35:25Z".into() }).unwrap();
         let state = Arc::new(Mutex::new(AgentBusState::default()));
         let invocation = AgentManagementInvocation {
             caller_cutex_session: crate::role_revision::CutexSessionId::new(CALLER).unwrap(),
@@ -308,7 +310,7 @@ mod tests {
         use crate::asks::create_task::{pending_task, remember_pending, settle_pending, PendingTask};
         let root = std::env::temp_dir().join(format!("pending-task-{}", uuid::Uuid::new_v4()));
         let store = crate::agent_management::AgentManagementStore::open(&root).unwrap();
-        let task = |text: &str| PendingTask { caller: CALLER.into(), task: text.into(), facade: 2, recorded_at: "2026-11-04T05:35:25Z".into() };
+        let task = |text: &str| PendingTask { caller: CALLER.into(), task: text.into(), title: None, facade: 2, recorded_at: "2026-11-04T05:35:25Z".into() };
         remember_pending(&store, "s5", task("Map the repo")).unwrap();
         remember_pending(&store, "s5", task("a changed retry")).unwrap();
         remember_pending(&store, "s7", task("Other")).unwrap();

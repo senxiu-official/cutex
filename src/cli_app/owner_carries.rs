@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use cutex::agent_bus::model::AgentBusMessage;
 use cutex::app_server::external_input::size::ReceiverLimit;
-use cutex::app_server::external_input::Envelope;
+use cutex::app_server::external_input::{Envelope, ExternalInputClient, ImageCapability};
 use cutex::asks::store::AskStore;
 use cutex::launch::stock::ExternalInputBinding;
 use cutex::management::v2::agent_bus_state::{AgentBusMessageMeta, AgentBusMessageRepository};
@@ -77,58 +77,7 @@ fn owns_reservation(record: &il::InputRecord, owner: &str) -> bool {
         && record.details.get("carriedByOwner").and_then(Value::as_str) == Some(owner)
 }
 
-pub(crate) fn canonical_policy(
-    session: &str,
-    record: &cutex::session::model::CutexSessionRecord,
-    generation: u64,
-) -> Result<cutex::launch::stock::CanonicalBytePolicy> {
-    use cutex::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
-
-    if record.claude_session.is_some() {
-        // Claude measures raw text only; Off still enforces the common
-        // 65,536-byte transport cap in the renderer and envelope validator.
-        return Ok(cutex::launch::stock::CanonicalBytePolicy::Off(
-            cutex::launch::stock::OffPolicy::Off,
-        ));
-    }
-    let Some(contract) = record.explicit_launch.as_ref() else {
-        // Legacy debug fixtures use the native default and have no stock
-        // launch receipt. Capable production stock runtimes carry one.
-        return Ok(Default::default());
-    };
-    let runtime = record
-        .app_server_runtime
-        .as_ref()
-        .context("owner ingress runtime missing")?;
-    cutex::session::store::with_cutex_session_store(|store| {
-        let mut ready =
-            store
-                .explicit_launch_receipts
-                .values()
-                .filter_map(|receipt| match receipt {
-                    ExplicitLaunchActionReceipt::Runtime(receipt)
-                        if receipt.stage == StockRuntimeStage::Ready
-                            && receipt.review.subject.cutex_session_id.as_str() == session
-                            && receipt.review.contract == *contract
-                            && receipt.expected_generation == generation
-                            && receipt.binding.as_ref() == Some(runtime)
-                            && record.current_runtime_agent_id.as_deref()
-                                == Some(receipt.runtime_agent_id.as_str()) =>
-                    {
-                        Some(receipt)
-                    }
-                    _ => None,
-                });
-        let receipt = ready
-            .next()
-            .context("owner ingress Ready receipt missing")?;
-        anyhow::ensure!(
-            ready.next().is_none(),
-            "owner ingress Ready receipt ambiguous"
-        );
-        Ok(receipt.review.receiver_canonical_byte_limit.clone())
-    })?
-}
+pub(crate) use cutex::app_server::external_input::size::canonical_policy;
 
 impl OwnerCarries {
     /// Source reservations survive runtime replacement and capability changes.
@@ -244,12 +193,13 @@ impl OwnerCarries {
             let supports_images=std::cell::OnceCell::new();
             let resolve_images=||*supports_images.get_or_init(||{
                 if record.claude_session.is_some(){
-                    super::asks_claude::adapter_capabilities(session,generation).is_some_and(|c|c["externalInputImagesV1"]==true)
+                    ImageCapability::from_adapter_initialize(super::asks_claude::adapter_capabilities(session, generation).as_ref())
                 } else {
                     let model=super::asks_runtime::image_model_for_occurrence(session,thread,generation);
-                    let Ok(path)=cutex::session::store::cutex_sessions_path() else{return false};
-                    cutex::app_server::external_input::ExternalInputClient::connect_rpc_only(&path,session,generation)
-                        .is_ok_and(|client|client.model_accepts_images(model.as_deref()))
+                    let Ok(path) = cutex::session::store::cutex_sessions_path() else { return ImageCapability::Unknown };
+                    ExternalInputClient::connect_rpc_only(&path, session, generation)
+                        .map(|client| client.image_capability(model.as_deref()))
+                        .unwrap_or(ImageCapability::Unknown)
                 }
             });
             if let Some(ids) = cutex::management::v2::agent_bus_wake::selected_note_ids(il::default_ledger()?, session, owner)? {
@@ -271,7 +221,7 @@ impl OwnerCarries {
                 }
                 let mut bytes = 0usize;
                 bundle.envelopes = bus.reserve_note_carries(session, owner, thread, generation, &authorized, |message, meta| {
-                    let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta,None,supports_images.get().copied().unwrap_or(false))?;
+                    let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta,None,supports_images.get().copied().unwrap_or(ImageCapability::Unknown))?;
                     bytes = bytes.saturating_add(serde_json::to_vec(&envelope)?.len());
                     anyhow::ensure!(bytes <= 1024 * 1024, "selected notes exceed owner transport budget");
                     Ok(envelope)
@@ -290,6 +240,7 @@ impl OwnerCarries {
                 cutex::config::documents::current(),
                 Utc::now(),
                 ordered_start,
+                super::asks_runtime::supports_delegation_source(session, generation),
             )? {
                 bundle.had_results = true;
                 anyhow::ensure!(
@@ -338,7 +289,7 @@ impl OwnerCarries {
                 let meta = metadata
                     .get(&message.id)
                     .context("message arrived after owner carry capture")?;
-                let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta.as_ref(),None,supports_images.get().copied().unwrap_or(false))?;
+                let envelope = cutex::app_server::bus_bridge::owner_carry_envelope_for_runtime(message,&binding,meta.as_ref(),None,supports_images.get().copied().unwrap_or(ImageCapability::Unknown))?;
                 let size = serde_json::to_vec(&envelope)?.len();
                 anyhow::ensure!(
                     bytes.saturating_add(size) <= 1024 * 1024,

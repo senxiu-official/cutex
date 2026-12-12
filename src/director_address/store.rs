@@ -148,13 +148,13 @@ impl Store {
             Err(e) => return Err(unavailable(e)),
         };
         let stamp = Stamp::of(&path);
-        let mut cache = CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(unavailable)?;
-        if let Some((old, state)) = cache.get(&path) {
-            if Some(old) == stamp.as_ref() {
-                return Ok(state.clone());
+        let cache = CACHE.get_or_init(Default::default);
+        {
+            let cache = cache.lock().map_err(unavailable)?;
+            if let Some((old, state)) = cache.get(&path) {
+                if Some(old) == stamp.as_ref() {
+                    return Ok(state.clone());
+                }
             }
         }
         let state: OwnershipState =
@@ -164,10 +164,32 @@ impl Store {
         }
         let state = Arc::new(state);
         if let Some(stamp) = stamp.filter(|old| Stamp::of(&path).as_ref() == Some(old)) {
+            let mut cache = cache.lock().map_err(unavailable)?;
+            // Keep the canonical Arc when another reader decoded this same
+            // version. Archive CAS uses its identity along with the file stamp.
+            if let Some((cached, current)) = cache.get(&path) {
+                if cached == &stamp {
+                    return Ok(current.clone());
+                }
+            }
             cache.insert(path, (stamp, state.clone()));
         }
         Ok(state)
     }
+    /// Revalidate a plan's immutable snapshot without decoding a changed
+    /// ownership file or blocking behind a reader refreshing the cache.
+    pub(crate) fn snapshot_is_current(&self, expected: &Arc<OwnershipState>) -> bool {
+        let path = self.path();
+        let Some(stamp) = Stamp::of(&path) else {
+            return expected.revision == 0
+                && fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        };
+        let Ok(cache) = CACHE.get_or_init(Default::default).try_lock() else {
+            return false;
+        };
+        cache.get(&path).is_some_and(|(cached, state)| *cached == stamp && Arc::ptr_eq(state, expected))
+    }
+
     pub fn update<T>(
         &self,
         update: impl FnOnce(&mut OwnershipState) -> Result<T, AskError>,

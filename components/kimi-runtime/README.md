@@ -1,6 +1,7 @@
-# Optional Kimi Code adapter — kimi-r5
+# Optional Kimi Code adapter — kimi-r14
 
-The signed adapter archive uses cutex's `external-runtime-root-v1` interface and a separately installed upstream CLI. The detailed guide is maintained in this
+This source-only layout requires the r269 `external-runtime-root-v1` interface.
+The bundled-r2 installer cannot use it. The detailed guide is maintained in this
 repository, outside the immutable adapter archive; componentGuideUrl links here.
 
 ## What ships
@@ -37,7 +38,7 @@ Install Node24.21.0 first. Use a versioned prefix owned by the daemon's account:
 ```sh
 prefix="$HOME/.local/share/cutex-external/kimi/2.3.3"
 npm install --prefix "$prefix" @moonshot-ai/kimi-code@2.3.3 ws@8.22.0
-# cutex 0.2.1 interface; configure paths on the target daemon host.
+# r269 interface; configure paths on the target daemon host.
 cutex component configure kimi-runtime --external-root "$prefix" --node "$(command -v node)" --rg "$(command -v rg)"
 ```
 
@@ -63,7 +64,7 @@ Install Node24.21.0 first. Use the account that runs the daemon:
 ```powershell
 $prefix = Join-Path $env:LOCALAPPDATA 'cutex-external/kimi/2.3.3'
 npm install --prefix $prefix '@moonshot-ai/kimi-code@2.3.3' 'ws@8.22.0'
-# cutex 0.2.1 interface; use the actual Node executable, not a node.cmd shim.
+# r269 interface; use the actual Node executable, not a node.cmd shim.
 cutex component configure kimi-runtime --external-root $prefix --node (Get-Command node.exe).Source --rg (Get-Command rg.exe).Source
 ```
 
@@ -85,7 +86,7 @@ host, not the desktop machine.
 
 ## Missing prerequisites and existing sessions
 
-The cutex 0.2.1 daemon contract exposes needsUser details for missing/invalid
+The r269 daemon contract exposes needsUser details for missing/invalid
 prefix, wrong vendor/catalog/ws version and missing/unsupported Node, plus missing rg and a missing/unloadable node-pty binding. Show
 expected/actual versions, the target host, paths and actionable install/retry
 steps. The desktop must provide configuration and detection actions; a static
@@ -103,13 +104,13 @@ updating an adapter does not delete profiles, histories or pinned versions.
 From a clean committed checkout with Python3.11+ and Git (no Node/npm needed):
 
 ```sh
-bash components/kimi-runtime/build.sh linux-x64 kimi-r5 /tmp/adapter-out
+bash components/kimi-runtime/build.sh linux-x64 kimi-r14 /tmp/adapter-out
 ```
 
 PowerShell7:
 
 ```powershell
-./components/kimi-runtime/build.ps1 windows-x64 kimi-r5 <out-dir>
+./components/kimi-runtime/build.ps1 windows-x64 kimi-r14 <out-dir>
 ```
 
 Public CI passes `PYTHON` explicitly and uses the same three-argument build

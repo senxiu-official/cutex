@@ -1,8 +1,10 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fs, io,
     net::TcpStream,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{ensure, Context};
@@ -20,11 +22,74 @@ use super::{
     archive_records::{self as records, Location, Record, Side, STATE},
     archive_transfer as transfer, storage_cleanup_fs as files,
 };
+use crate::runtime::reference_guard::{self, RuntimeReferenceBusy};
 
 const RUN: &str = "/v2/storage/archive-migrations";
 const JOB_BUDGET: usize = 100;
 const PREVIEW_LIFETIME_SECONDS: i64 = 600;
 const FINISHED_HISTORY: usize = 100;
+const DEFERRED_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const SCHEDULE_TICK: Duration = Duration::from_secs(60);
+const MAX_IDLE_BACKOFF: Duration = Duration::from_secs(300);
+const SCHEDULE_INTERVAL: i64 = 3 * 24 * 60 * 60;
+const SCHEDULE_FILE: &str = "runtime/archive-migration/schedule-v1.json";
+pub(super) const LOCATION_FULL: &str = "archive_location_full";
+type RuntimeStatus = crate::management::server::ManagementRuntimeStatusLoader;
+static IDLE_LOADER: OnceLock<RuntimeStatus> = OnceLock::new();
+static HOST_IDLE_BACKOFF: Mutex<IdleBackoff> = Mutex::new(IdleBackoff {
+    retry_at: None,
+    delay: SCHEDULE_TICK,
+});
+
+struct IdleBackoff {
+    retry_at: Option<Instant>,
+    delay: Duration,
+}
+
+impl IdleBackoff {
+    fn probe(&mut self, now: Instant, read: impl FnOnce() -> anyhow::Result<bool>) -> bool {
+        if self.retry_at.is_some_and(|next| now < next) {
+            return false;
+        }
+        match read() {
+            Ok(true) => {
+                self.retry_at = None;
+                self.delay = SCHEDULE_TICK;
+                true
+            }
+            Ok(false) => {
+                self.retry_at = now.checked_add(SCHEDULE_TICK);
+                self.delay = SCHEDULE_TICK;
+                false
+            }
+            Err(error) => {
+                eprintln!(
+                    "archive idle state unavailable, next attempt in {:?}: {error:#}",
+                    self.delay
+                );
+                self.retry_at = now.checked_add(self.delay);
+                self.delay = (self.delay * 2).min(MAX_IDLE_BACKOFF);
+                false
+            }
+        }
+    }
+}
+
+fn idle_with_backoff(home: &Path) -> bool {
+    HOST_IDLE_BACKOFF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .probe(Instant::now(), || host_idle(home))
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Schedule {
+    selection: Option<chrono::DateTime<chrono::Utc>>,
+    last_batch_at: Option<i64>,
+    next_at: i64,
+    state: String,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +110,39 @@ struct Item {
     result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason_code: Option<String>,
+}
+
+#[derive(Debug)]
+pub(super) struct ArchiveLocationFull;
+
+impl std::fmt::Display for ArchiveLocationFull {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("archive location is full")
+    }
+}
+impl std::error::Error for ArchiveLocationFull {}
+
+fn check_space(available: u64, required: u64) -> anyhow::Result<()> {
+    if available < required.saturating_add(64 * 1024 * 1024) {
+        return Err(ArchiveLocationFull.into());
+    }
+    Ok(())
+}
+
+pub(super) fn archive_write_error(error: anyhow::Error) -> anyhow::Error {
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            )
+        })
+    }) {
+        return error.context(ArchiveLocationFull);
+    }
+    error
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -60,6 +158,8 @@ struct Job {
     items: Vec<Item>,
     #[serde(default)]
     active: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scheduled: bool,
 }
 
 #[derive(Deserialize)]
@@ -118,11 +218,12 @@ fn automatic_item(job: &Job) -> Option<&Item> {
 }
 
 fn visit_jobs(home: &Path, mut visit: impl FnMut(Job) -> anyhow::Result<()>) -> anyhow::Result<()> {
-    let entries = match fs::read_dir(home.join(STATE).join("jobs")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
+    let entries =
+        match checked_operation!(DirectoryScan, fs::read_dir(home.join(STATE).join("jobs"))) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
     for entry in entries {
         let name = entry?.file_name();
         let Some(id) = name
@@ -166,7 +267,7 @@ fn prune_jobs(home: &Path) -> anyhow::Result<()> {
             if retained.len() > FINISHED_HISTORY {
                 let (_, id) = retained.pop_first().expect("history exceeded cap");
                 let expired = load_job(home, id)?;
-                if let Some(item) = automatic_item(&expired) {
+                if let Some(item) = automatic_item(&expired).filter(|item| item.error.is_none()) {
                     // A crashed retirement hook is replayed on startup.
                     // Remember the revision before dropping its job receipt.
                     records::remember_auto_revision(home, &item.session_id, item.revision)?;
@@ -249,6 +350,7 @@ fn prepare_items(home: &Path, preview: &Value) -> anyhow::Result<Vec<Item>> {
             bytes: entry["bytes"].as_u64().context("preview size missing")?,
             result: None,
             error: None,
+            reason_code: None,
         });
     }
     Ok(items)
@@ -261,6 +363,12 @@ pub(super) fn preview(home: &Path, request: PreviewRequest) -> anyhow::Result<Va
         location.verify()?;
         let items = prepare_items(home, &view)?;
         if !items.is_empty() {
+            check_space(
+                fs2::available_space(&location.path)?,
+                items
+                    .iter()
+                    .fold(0u64, |bytes, item| bytes.saturating_add(item.bytes)),
+            )?;
             let job = Job {
                 id: Uuid::new_v4(),
                 state: State::Preview,
@@ -269,6 +377,7 @@ pub(super) fn preview(home: &Path, request: PreviewRequest) -> anyhow::Result<Va
                 finished_at: None,
                 items,
                 active: None,
+                scheduled: false,
             };
             save_job(home, &job)?;
             view["previewId"] = json!(job.id.to_string());
@@ -306,6 +415,13 @@ fn start(home: &Path, request: StartRequest) -> anyhow::Result<Job> {
                 configured_location(home)?.as_ref() == Some(&job.location),
                 "archive location changed since preview"
             );
+            job.location.verify()?;
+            check_space(
+                fs2::available_space(&job.location.path)?,
+                job.items
+                    .iter()
+                    .fold(0u64, |bytes, item| bytes.saturating_add(item.bytes)),
+            )?;
             queue(home, &mut job)?;
         }
         State::Queued => spawn(home.to_owned())?,
@@ -320,6 +436,7 @@ fn start(home: &Path, request: StartRequest) -> anyhow::Result<Job> {
             for item in &mut job.items {
                 if item.error.take().is_some() {
                     item.result = None;
+                    item.reason_code = None;
                 }
             }
             queue(home, &mut job)?;
@@ -368,11 +485,26 @@ pub(super) fn handle(
         Ok((status, reason, value)) => write_json_response(stream, status, reason, &value),
         Err(error) => {
             let missing = error.to_string().contains("not found");
+            let full = error.is::<ArchiveLocationFull>();
             super::server::write_v2_error(
                 stream,
-                if missing { 404 } else { 409 },
-                if missing { "Not Found" } else { "Conflict" },
-                if missing {
+                if full {
+                    507
+                } else if missing {
+                    404
+                } else {
+                    409
+                },
+                if full {
+                    "Insufficient Storage"
+                } else if missing {
+                    "Not Found"
+                } else {
+                    "Conflict"
+                },
+                if full {
+                    LOCATION_FULL
+                } else if missing {
                     "archive_migration_not_found"
                 } else {
                     "archive_migration_conflict"
@@ -394,7 +526,7 @@ fn progress(job: &Job) -> Value {
         "items": job.items.iter().enumerate().map(|(index, item)| json!({
             "sessionId": item.session_id, "relativePath": item.relative_path, "bytes": item.bytes,
             "status": item.result.as_deref().unwrap_or(if job.active == Some(index) {"running"}else{"pending"}),
-            "error": item.error,
+            "error": item.error, "reasonCode":item.reason_code,
         })).collect::<Vec<_>>()
     })
 }
@@ -413,43 +545,199 @@ fn spawn(home: PathBuf) -> anyhow::Result<()> {
     let worker = std::thread::Builder::new()
         .name("archive-migration".into())
         .spawn(move || loop {
-            if let Err(error) = drain(&home) {
+            let deferred = drain(&home).unwrap_or_else(|error| {
                 eprintln!("archive migration worker: {error:#}");
-            }
+                false
+            });
             let mut state = WORKER
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if *state == Some(true) {
                 *state = Some(false);
-            } else {
+            } else if !deferred {
                 *state = None;
                 break;
+            }
+            drop(state);
+            if deferred {
+                // Poll admission without reopening and hashing every retained
+                // rollout while the same runtime operation still owns a claim.
+                loop {
+                    checked_operation!(RetrySleep, std::thread::sleep(DEFERRED_RETRY));
+                    if !matches!(reference_guard::try_exclusive(), Ok(None)) {
+                        break;
+                    }
+                }
             }
         });
     worker?;
     *state = Some(false);
     Ok(())
 }
-pub(crate) fn resume_default() -> anyhow::Result<()> {
+pub(crate) fn resume_default(load_runtime_status: RuntimeStatus) -> anyhow::Result<()> {
     let home = crate::config::paths::config_dir()?;
+    if IDLE_LOADER.set(load_runtime_status).is_err() {
+        return Ok(());
+    }
     prune_best_effort(&home);
     if home.join(STATE).join("queue").is_dir() {
         spawn(home.clone())?;
     }
-    let location = super::archive_location::read(&home)?;
-    if let Some(since) = location.selected_at.filter(|_| location.path.is_some()) {
-        std::thread::Builder::new()
-            .name("archive-migration-reconcile".into())
-            .spawn(move || {
-                if let Err(error) = reconcile(&home, since) {
-                    eprintln!("automatic archive recovery: {error:#}");
+    std::thread::Builder::new()
+        .name("archive-schedule".into())
+        .spawn(move || {
+            if let Err(error) = super::archive_keeper::refresh(&home) {
+                eprintln!("keeper archive import deferred: {error:#}");
+            }
+            loop {
+                if let Err(error) = schedule_tick(&home, chrono::Utc::now().timestamp(), || {
+                    Ok(idle_with_backoff(&home))
+                }) {
+                    eprintln!("archive schedule deferred: {error:#}");
                 }
-            })?;
+                std::thread::sleep(SCHEDULE_TICK);
+                // Queued scheduled jobs can be waiting for idle even when the
+                // next three-day batch is far in the future.
+                if super::archive_location::read(&home).is_ok_and(|config| config.automatic())
+                    && home.join(STATE).join("queue").is_dir()
+                {
+                    if let Err(error) = spawn(home.clone()) {
+                        eprintln!("archive worker wake deferred: {error:#}");
+                    }
+                }
+            }
+        })?;
+    Ok(())
+}
+
+pub(super) fn storage_view(home: &Path) -> anyhow::Result<Value> {
+    let config = super::archive_location::read(home)?;
+    let target = config.path.as_ref();
+    let available = target.as_ref().is_some_and(|path| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_dir() && !super::archive_location::linked(&metadata))
+    });
+    let schedule: Schedule = records::read(&home.join(SCHEDULE_FILE))?.unwrap_or_default();
+    let (keeper_receipts, keeper_bytes) = super::archive_keeper::stats(home)?;
+    Ok(json!({
+        "location": target,
+        "targetAvailable": available,
+        "automatic": config.automatic(),
+        "intervalDays": 3,
+        "state": if !config.automatic() { "disabled" } else if schedule.state.is_empty() { "scheduled" } else { &schedule.state },
+        "nextAt": if config.automatic() && schedule.next_at != 0 { Some(schedule.next_at) } else { None },
+        "lastBatchAt": schedule.last_batch_at,
+        "keeperReceipts": keeper_receipts,
+        "archivedBytes": records::archived_bytes(home)?.saturating_add(keeper_bytes),
+    }))
+}
+
+fn schedule_tick(
+    home: &Path,
+    now: i64,
+    idle: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    let config = super::archive_location::read(home)?;
+    if !config.automatic() {
+        return Ok(());
+    }
+    let _schedule = records::lock(&home.join(STATE).join("schedule.lock"))?;
+    let path = home.join(SCHEDULE_FILE);
+    let mut schedule: Schedule = records::read(&path)?.unwrap_or_default();
+    let previous = schedule.clone();
+    if schedule.next_at == 0 || schedule.selection != config.selected_at {
+        schedule.selection = config.selected_at;
+        schedule.next_at = config
+            .selected_at
+            .map_or(now, |at| at.timestamp())
+            .saturating_add(SCHEDULE_INTERVAL);
+    }
+    schedule.state = "scheduled".into();
+    if now >= schedule.next_at {
+        match configured_location(home).and_then(|location| {
+            let location = location.context("archive location missing")?;
+            location.verify()?;
+            Ok(location)
+        }) {
+            Err(_) => schedule.state = "locationUnavailable".into(),
+            Ok(location) if idle().unwrap_or(false) => {
+                if let Err(error) = super::archive_keeper::refresh(home) {
+                    eprintln!("keeper archive import deferred: {error:#}");
+                }
+                reconcile(home, &location)?;
+                schedule.last_batch_at = Some(now);
+                schedule.next_at = now.saturating_add(SCHEDULE_INTERVAL);
+            }
+            Ok(_) => schedule.state = "waitingForIdle".into(),
+        }
+    }
+    if schedule != previous {
+        records::write(&path, &schedule)?;
     }
     Ok(())
 }
 
-fn reconcile(home: &Path, since: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+fn host_idle(home: &Path) -> anyhow::Result<bool> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        ensure!(
+            unsafe { GetLastInputInfo(&mut info) } != 0,
+            "interactive idle state unavailable"
+        );
+        if unsafe { GetTickCount() }.wrapping_sub(info.dwTime) < 10 * 60 * 1000 {
+            return Ok(false);
+        }
+    }
+    let load = IDLE_LOADER
+        .get()
+        .context("runtime idle state unavailable")?;
+    let path = home.join("cutex-sessions.json");
+    let host = crate::platform::host::current_host_name();
+    let mut after = None;
+    loop {
+        let Some(page) = crate::session::store::session_page_at(
+            &path,
+            false,
+            after.as_deref(),
+            crate::store::keyed::PageBudget {
+                max_rows: 64,
+                max_bytes: 1024 * 1024,
+            },
+        )?
+        else {
+            return Ok(true);
+        };
+        ensure!(
+            !page.oversize_first,
+            "archive idle inspection exceeded page budget"
+        );
+        for row in page.rows {
+            if !crate::runtime::lifecycle::cutex_session_host_is_local(&row.host_id, &host) {
+                continue;
+            }
+            if row.app_server_launch_claim_id.is_some()
+                || match load(&row.cutex_session_id)? {
+                    Some(status) => status.active_turn_id.is_some(),
+                    None => crate::session::archive::record_has_runtime_claim(&row),
+                }
+            {
+                return Ok(false);
+            }
+        }
+        after = page.next;
+        if after.is_none() {
+            return Ok(true);
+        }
+    }
+}
+
+fn reconcile(home: &Path, location: &Location) -> anyhow::Result<()> {
     let path = home.join("cutex-sessions.json");
     let mut after = None;
     loop {
@@ -465,17 +753,17 @@ fn reconcile(home: &Path, since: chrono::DateTime<chrono::Utc>) -> anyhow::Resul
         else {
             break;
         };
-        ensure!(
-            !page.oversize_first,
-            "archive recovery row exceeds page budget"
-        );
-        for row in page.rows {
-            let retired_at = row
-                .retired_at
-                .as_deref()
-                .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok());
-            if retired_at.is_some_and(|at| at >= since) {
-                after_archive(&row.cutex_session_id, row.durable_revision());
+        for (index, row) in page.rows.into_iter().enumerate() {
+            if index == 0 && page.oversize_first {
+                eprintln!(
+                    "archive scheduling skipped oversized session {}",
+                    row.cutex_session_id
+                );
+            } else if let Err(error) = enqueue_automatic(home, location, &row) {
+                eprintln!(
+                    "archive scheduling deferred for {}: {error:#}",
+                    row.cutex_session_id
+                );
             }
         }
         after = page.next;
@@ -485,69 +773,89 @@ fn reconcile(home: &Path, since: chrono::DateTime<chrono::Utc>) -> anyhow::Resul
     }
     Ok(())
 }
-pub fn after_archive(session_id: &str, revision: u64) {
-    let result = (|| -> anyhow::Result<()> {
-        let home = crate::config::paths::config_dir()?;
-        let session = load_agent(&home, session_id)?;
-        if !session.is_retired()
-            || session.durable_revision() != revision
-            || !crate::runtime::lifecycle::cutex_session_host_is_local(
-                &session.host_id,
-                &crate::platform::host::current_host_name(),
-            )
-            || session
-                .explicit_launch
-                .as_ref()
-                .is_none_or(|contract| contract.version != 4)
-            || records::record(&home, session_id)?.is_some_and(|record| record.side != Side::Native)
-        {
-            return Ok(());
-        }
-        // A deterministic request key makes retries of the same retirement inert.
-        let id = auto_id(session_id, revision);
-        let _requests = request_lock(&home)?;
-        let Some(location) = configured_location(&home)? else {
-            return Ok(());
-        };
-        if job_path(&home, id).exists()
-            || records::auto_revision(&home, session_id)?.is_some_and(|saved| saved >= revision)
-        {
-            return Ok(());
-        }
-        let item = Item {
-            session_id: session_id.into(),
-            revision,
-            relative_path: PathBuf::new(),
-            bytes: 0,
-            result: None,
-            error: None,
-        };
-        let mut job = Job {
-            id,
-            state: State::Queued,
-            location,
-            created_at: chrono::Utc::now().timestamp(),
-            finished_at: None,
-            items: vec![item],
-            active: None,
-        };
-        queue(&home, &mut job)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        eprintln!("automatic archive migration: {error:#}");
+fn enqueue_automatic(
+    home: &Path,
+    location: &Location,
+    session: &CutexSessionRecord,
+) -> anyhow::Result<()> {
+    let session_id = &session.cutex_session_id;
+    let revision = session.durable_revision();
+    if !session.is_retired()
+        || !crate::runtime::lifecycle::cutex_session_host_is_local(
+            &session.host_id,
+            &crate::platform::host::current_host_name(),
+        )
+        || session
+            .explicit_launch
+            .as_ref()
+            .is_none_or(|contract| contract.version != 4)
+        || records::record(home, session_id)?.is_some_and(|record| record.side != Side::Native)
+    {
+        return Ok(());
     }
+    // A deterministic request key makes retries of the same retirement inert.
+    let id = auto_id(session_id, revision);
+    let _requests = request_lock(home)?;
+    if job_path(home, id).exists() {
+        let _job = records::lock(&job_lock_path(home, id))?;
+        let mut job = load_job(home, id)?;
+        if job.state == State::Finished
+            && job.scheduled
+            && job.location == *location
+            && job.items.iter().any(|item| item.error.is_some())
+        {
+            for item in &mut job.items {
+                if item.error.take().is_some() {
+                    item.result = None;
+                    item.reason_code = None;
+                    item.relative_path.clear();
+                }
+            }
+            queue(home, &mut job)?;
+        }
+        return Ok(());
+    }
+    if records::auto_revision(home, session_id)?.is_some_and(|saved| saved >= revision) {
+        return Ok(());
+    }
+    let item = Item {
+        session_id: session_id.clone(),
+        revision,
+        relative_path: PathBuf::new(),
+        bytes: 0,
+        result: None,
+        error: None,
+        reason_code: None,
+    };
+    let mut job = Job {
+        id,
+        state: State::Queued,
+        location: location.clone(),
+        created_at: chrono::Utc::now().timestamp(),
+        finished_at: None,
+        items: vec![item],
+        active: None,
+        scheduled: true,
+    };
+    queue(home, &mut job)
 }
 
-fn drain(home: &Path) -> anyhow::Result<()> {
+fn drain(home: &Path) -> anyhow::Result<bool> {
+    drain_with_idle(home, || idle_with_backoff(home))
+}
+
+fn drain_with_idle(home: &Path, read_idle: impl FnOnce() -> bool) -> anyhow::Result<bool> {
     // Serialize each job with retries and other worker processes. Wait for
     // the shard so contention on an unrelated job cannot strand this key.
     let directory = home.join(STATE).join("queue");
-    let entries = match fs::read_dir(directory) {
+    let entries = match checked_operation!(DirectoryScan, fs::read_dir(directory)) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
+    let mut deferred = false;
+    let mut read_idle = Some(read_idle);
+    let mut idle = false;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -567,23 +875,47 @@ fn drain(home: &Path) -> anyhow::Result<()> {
                 if job.items[index].result.is_some() {
                     continue;
                 }
+                if job.scheduled {
+                    if !super::archive_location::read(home)?.automatic() {
+                        break;
+                    }
+                    if let Some(read) = read_idle.take() {
+                        idle = read();
+                    }
+                    if !idle {
+                        break;
+                    }
+                }
                 job.active = Some(index);
                 save_job(home, &job)?;
                 let item = &mut job.items[index];
-                match process_item(home, job.id, &job.location, item) {
+                let result = process_item(home, job.id, &job.location, item);
+                let busy = result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<RuntimeReferenceBusy>());
+                match result {
                     Ok(()) if item.result.is_none() => item.result = Some("moved".into()),
                     Ok(()) => {}
+                    Err(_) if busy => deferred = true,
                     Err(error) => {
                         item.result = Some("failed".into());
+                        item.reason_code = error
+                            .is::<ArchiveLocationFull>()
+                            .then(|| LOCATION_FULL.into());
                         item.error = Some(format!("{error:#}"));
                     }
                 }
                 job.active = None;
                 save_job(home, &job)?;
+                if busy {
+                    break;
+                }
             }
-            job.state = State::Finished;
-            job.finished_at = Some(chrono::Utc::now().timestamp());
-            save_job(home, &job)?;
+            if job.items.iter().all(|item| item.result.is_some()) {
+                job.state = State::Finished;
+                job.finished_at = Some(chrono::Utc::now().timestamp());
+                save_job(home, &job)?;
+            }
         }
         if job.state == State::Finished {
             match fs::remove_file(entry.path()) {
@@ -594,7 +926,7 @@ fn drain(home: &Path) -> anyhow::Result<()> {
         }
     }
     prune_best_effort(home);
-    Ok(())
+    Ok(deferred)
 }
 
 fn process_item(
@@ -678,17 +1010,20 @@ fn migrate(home: &Path, job: Uuid, location: &Location, item: &Item) -> anyhow::
                 entry
             }
             None => {
+                check_space(fs2::available_space(&location.path)?, manifest.bytes)?;
                 let staged = transfer::stage(
                     &source_home,
                     &item.relative_path,
                     &location.path,
                     &temporary,
                     &manifest,
-                )?;
+                )
+                .map_err(archive_write_error)?;
                 #[cfg(test)]
                 tests::checkpoint("stage");
                 location.verify()?;
-                transfer::publish(&location.path, &temporary, &destination, &manifest, &staged)?
+                transfer::publish(&location.path, &temporary, &destination, &manifest, &staged)
+                    .map_err(archive_write_error)?
             }
         };
     #[cfg(test)]
@@ -707,6 +1042,10 @@ fn migrate(home: &Path, job: Uuid, location: &Location, item: &Item) -> anyhow::
         side: Side::Archive,
     };
     if let Err(error) = cutover(home, &record, &value, true) {
+        if error.is::<RuntimeReferenceBusy>() {
+            // The next pass verifies and reuses this copy before switching authority.
+            return Err(error);
+        }
         if let Err(cleanup) = remove_unreferenced_copy(home, &value) {
             eprintln!(
                 "archive migration orphan cleanup for {}: {cleanup:#}",
@@ -745,7 +1084,7 @@ fn cutover(
 ) -> anyhow::Result<()> {
     // Open the reference lock before capturing directory metadata. Its first
     // creation would otherwise invalidate the runtime directory observation.
-    drop(crate::runtime::reference_guard::acquire_shared()?);
+    reference_guard::ensure_lock_file()?;
     let (evidence, rollout) = super::storage_cleanup_homes::prepare_archive_cutover(home, record)?;
     ensure!(
         rollout.relative_path == value.manifest.relative_path
@@ -755,7 +1094,7 @@ fn cutover(
     // Close warm history before acquiring the host reference fence. The reader
     // opener must use a try lock, so it cannot deadlock with this session lock.
     let _reader = super::history::fence_offline_reader(&value.session_id);
-    let _references = crate::runtime::reference_guard::acquire_exclusive()?;
+    let _references = reference_guard::try_exclusive()?.ok_or(RuntimeReferenceBusy)?;
     let _lifecycle = crate::session::lifecycle_gate::try_lock_for_cleanup()?;
     evidence.verify(home)?;
     verify_cutover(home, record, value)?;
@@ -890,6 +1229,7 @@ mod tests {
                 bundle_sha256: crate::role_revision::sha256_bytes(b"synthetic"),
             });
             session.archive_state = crate::session::model::CutexSessionArchiveState::Retired;
+            session.retired_at = Some("2026-12-01T00:00:00Z".into());
             let session_db = home.join("cutex-sessions.json");
             crate::session::store::with_locked_session_rows(&session_db, |rows| {
                 rows.insert_session(SESSION, session);
@@ -909,6 +1249,7 @@ mod tests {
                 created_at: chrono::Utc::now().timestamp(),
                 finished_at: None,
                 active: None,
+                scheduled: false,
                 items: vec![Item {
                     session_id: SESSION.into(),
                     revision: row.durable_revision(),
@@ -916,6 +1257,7 @@ mod tests {
                     bytes: original.metadata().unwrap().len(),
                     result: None,
                     error: None,
+                    reason_code: None,
                 }],
             };
             records::write(&queue_path(&home, job.id), &job.id.to_string()).unwrap();
@@ -930,6 +1272,148 @@ mod tests {
             crate::session::store::close_session_store(&self.0.join("home/cutex-sessions.json"));
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn archive_schedule_waits_three_days_for_idle_and_a_reconnected_target() {
+        let fixture = Fixture::new();
+        let home = fixture.0.join("home");
+        fs::create_dir(&home).unwrap();
+        let archive =
+            super::super::archive_location::validate(&home, &fixture.0.join("archive"), true)
+                .unwrap();
+        let selected = chrono::DateTime::from_timestamp(100, 0).unwrap();
+        records::write(
+            &home.join("archive-location-v1.json"),
+            &json!({
+                "path":archive,"binding":files::archive_directory_identity(&archive).unwrap(),
+                "selected_at":selected,"automatic":true,
+            }),
+        )
+        .unwrap();
+        let due = 100 + SCHEDULE_INTERVAL;
+        schedule_tick(&home, due - 1, || panic!("too early for an idle probe")).unwrap();
+        assert_eq!(storage_view(&home).unwrap()["nextAt"], due);
+        schedule_tick(&home, due, || Ok(false)).unwrap();
+        assert_eq!(storage_view(&home).unwrap()["state"], "waitingForIdle");
+        let disconnected = fixture.0.join("disconnected");
+        fs::rename(&archive, &disconnected).unwrap();
+        schedule_tick(&home, due + 1, || panic!("target is missing")).unwrap();
+        assert_eq!(storage_view(&home).unwrap()["state"], "locationUnavailable");
+        assert_eq!(storage_view(&home).unwrap()["nextAt"], due);
+        fs::rename(&disconnected, &archive).unwrap();
+        schedule_tick(&home, due + 2, || Ok(true)).unwrap();
+        assert_eq!(storage_view(&home).unwrap()["lastBatchAt"], due + 2);
+        assert_eq!(
+            storage_view(&home).unwrap()["nextAt"],
+            due + 2 + SCHEDULE_INTERVAL
+        );
+    }
+
+    #[test]
+    fn archive_worker_defers_idle_checks_until_the_tick_and_backs_off_failures() {
+        let now = Instant::now();
+        let mut gate = IdleBackoff {
+            retry_at: None,
+            delay: SCHEDULE_TICK,
+        };
+        assert!(!gate.probe(now, || Ok(false)));
+        assert!(!gate.probe(now + DEFERRED_RETRY, || panic!(
+            "busy host was polled early"
+        )));
+        assert!(!gate.probe(now + SCHEDULE_TICK, || anyhow::bail!(
+            "interactive desktop unavailable"
+        )));
+        assert!(!gate.probe(now + SCHEDULE_TICK * 2, || anyhow::bail!(
+            "interactive desktop still unavailable"
+        )));
+        assert!(!gate.probe(now + SCHEDULE_TICK * 3, || panic!(
+            "failure backoff was ignored"
+        )));
+        assert!(gate.probe(now + SCHEDULE_TICK * 4, || Ok(true)));
+
+        let fixture = Fixture::new();
+        let (mut job, original) = fixture.prepare();
+        let home = fixture.0.join("home");
+        records::write(
+            &home.join("archive-location-v1.json"),
+            &json!({
+                "path":job.location.path,"binding":job.location.identity,"automatic":true,
+            }),
+        )
+        .unwrap();
+        job.scheduled = true;
+        save_job(&home, &job).unwrap();
+        job.id = Uuid::new_v4();
+        save_job(&home, &job).unwrap();
+        records::write(&queue_path(&home, job.id), &job.id.to_string()).unwrap();
+        let mut probes = 0;
+        assert!(!drain_with_idle(&home, || {
+            probes += 1;
+            false
+        })
+        .unwrap());
+        assert_eq!(probes, 1);
+        assert!(original.exists());
+        assert_eq!(load_job(&home, job.id).unwrap().state, State::Queued);
+    }
+
+    #[test]
+    fn archive_first_explicit_batch_includes_earlier_retirements() {
+        let fixture = Fixture::new();
+        let (manual, _) = fixture.prepare();
+        let home = fixture.0.join("home");
+        fs::remove_file(queue_path(&home, manual.id)).unwrap();
+        let selected = "2026-12-07T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let due = selected.timestamp() + SCHEDULE_INTERVAL;
+        let automatic_job = auto_id(SESSION, manual.items[0].revision);
+        let config = |enabled| {
+            json!({
+                "path":manual.location.path,"binding":manual.location.identity,"selected_at":selected,"automatic":enabled,
+            })
+        };
+        records::write(
+            &home.join("archive-location-v1.json"),
+            &config(None::<bool>),
+        )
+        .unwrap();
+        schedule_tick(&home, due, || {
+            panic!("legacy selection must not probe idle")
+        })
+        .unwrap();
+        assert!(!job_path(&home, automatic_job).exists());
+        records::write(&home.join("archive-location-v1.json"), &config(Some(true))).unwrap();
+        schedule_tick(&home, due, || Ok(true)).unwrap();
+        let job = load_job(&home, automatic_job).unwrap();
+        assert!(job.scheduled);
+        assert_eq!(job.items[0].session_id, SESSION);
+    }
+
+    #[test]
+    fn archive_full_reason_is_stable_for_preflight_and_late_writes() {
+        let preflight = check_space(64 * 1024 * 1024, 1).unwrap_err();
+        assert!(preflight.is::<ArchiveLocationFull>());
+        let late = anyhow::Error::new(io::Error::from(io::ErrorKind::StorageFull))
+            .context("archive write failed");
+        assert!(!late.is::<ArchiveLocationFull>());
+        let late = archive_write_error(late);
+        assert!(late.is::<ArchiveLocationFull>());
+        assert!(
+            !archive_write_error(anyhow::anyhow!("another archive write failed"))
+                .is::<ArchiveLocationFull>()
+        );
+        let fixture = Fixture::new();
+        let (mut job, _) = fixture.prepare();
+        let item = &mut job.items[0];
+        item.reason_code = Some(LOCATION_FULL.into());
+        item.result = Some("failed".into());
+        item.error = Some(late.to_string());
+        assert_eq!(
+            progress(&job)["items"][0]["reasonCode"],
+            "archive_location_full"
+        );
     }
 
     #[test]
@@ -949,6 +1433,42 @@ mod tests {
             .path
             .join(records::archive_path(job.id, SESSION, "rollout.jsonl"))
             .exists());
+    }
+
+    #[test]
+    fn archive_drain_defers_while_acp_starts_and_reuses_the_copy_after_release() {
+        let _test_home = crate::config::paths::test_home_env_lock();
+        let fixture = Fixture::new();
+        let (job, original) = fixture.prepare();
+        let home = fixture.0.join("home");
+        let claim = reference_guard::reserve_test_acp_reference().unwrap();
+        let deferred = std::thread::scope(|scope| scope.spawn(|| drain(&home)).join().unwrap());
+        assert!(deferred.unwrap());
+
+        let pending = load_job(&home, job.id).unwrap();
+        assert_eq!(pending.state, State::Queued);
+        assert!(pending.active.is_none() && pending.finished_at.is_none());
+        assert!(pending.items[0].result.is_none() && pending.items[0].error.is_none());
+        assert!(queue_path(&home, job.id).is_file());
+        assert!(records::record(&home, SESSION).unwrap().is_none());
+        let destination =
+            job.location
+                .path
+                .join(records::archive_path(job.id, SESSION, "rollout.jsonl"));
+        let copied = fs::read(&destination).unwrap();
+        assert_eq!(copied, fs::read(&original).unwrap());
+
+        drop(claim);
+        assert!(!drain(&home).unwrap());
+        let finished = load_job(&home, job.id).unwrap();
+        assert_eq!(finished.state, State::Finished);
+        assert_eq!(finished.items[0].result.as_deref(), Some("moved"));
+        assert_eq!(
+            storage_view(&home).unwrap()["archivedBytes"],
+            finished.items[0].bytes
+        );
+        assert!(!queue_path(&home, job.id).exists() && !original.exists());
+        assert_eq!(fs::read(destination).unwrap(), copied);
     }
 
     #[test]

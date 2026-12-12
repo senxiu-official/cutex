@@ -4,7 +4,7 @@ The open adapter owns RPC, FIFO inbox and host tool execution. The unmodified
 selected official runtime owns inference/authentication/native context. Local history
 is an audit projection, never replayed as a native Claude transcript.
 
-Public SDK API target: claude-agent-sdk 0.2.188. No credentials are extracted.
+Public SDK API target: claude-agent-sdk 0.2.190. No credentials are extracted.
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ from .tool_gate import ENDED as GATE_ENDED, EXPIRED as GATE_EXPIRED, HOOK_TIMEOU
 # Largest single message read from Claude Code (SDK `max_buffer_size`; its default is 1 MiB).
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
-SDK_TARGET = '0.2.188'
+SDK_TARGET = '0.2.190'
 SERVER_NAME = 'cutex'
 CALL_FIELD = '_cutex_invocation'
 # Tools a subagent may use in plan mode (besides MCP tools).
@@ -151,6 +151,23 @@ def history_signature_rejected(texts) -> bool:
     # Native error diagnostics only, bounded and never echoed: provider text may contain secrets.
     pattern = r'(?:thinking|redacted_thinking|reasoning).{0,100}signature|signature.{0,100}(?:thinking|reasoning)|encrypted.{0,80}(?:reasoning|content|decrypt)'
     return any(isinstance(text, str) and re.search(pattern, text[:8192], re.I | re.S) for text in texts)
+
+
+class AutoModeUnchecked(ProviderError):
+    codex_error_info = 'other'
+    additional_details = '{"diagnosticCode":"auto_mode_unchecked"}'
+
+    def __init__(self):
+        super().__init__('Claude Code stopped the turn because its automatic permission check could not verify one or more '
+                         'actions. The unchecked actions did not run. The failed input is not retried automatically.')
+
+    @staticmethod
+    def reported(errors):
+        # Claude Code 2.1.337 puts the tag in ResultMessage.errors. The
+        # intervening text may include tool arguments, so never forward it.
+        return any(isinstance(text, str)
+                   and text.startswith('Auto mode could not check some actions Claude tried, so they did not run:')
+                   and text.endswith('[auto_mode_unchecked]') for text in errors)
 
 
 class SdkResponseError(ProviderError):
@@ -1057,6 +1074,7 @@ class SubscriptionEngine(Engine):
         self.driver = driver
         self.open_tools: dict[str, dict[str, dict]] = {}
         self.queue_backoffs: dict[str, asyncio.Event] = {}
+        self.tool_held_queues: set[str] = set()
         from .checkpoint_recovery import install
         install(store)
         self.checkpoints = {}
@@ -1229,16 +1247,15 @@ class SubscriptionEngine(Engine):
         row = self.store.db.execute('SELECT effort FROM thread_efforts WHERE thread_id=?', (tid,)).fetchone()
         return row[0] if row else self.settings.effort
 
-    async def set_model_effort(self, tid: str, model: str, effort, fast: bool | None = None, *, live: bool = False) -> None:
-        """`live` (a CLI that takes these on the running child, live_settings): applied to the running
-        child, also while a turn runs. Otherwise a model change alone goes live and an effort / fast mode
-        change (or a model change that changes auto-compaction) replaces the idle child."""
+    async def set_model_effort(self, tid: str, model: str, effort, fast: bool | None = None, *,
+                               live: bool = False, defer_coupled: bool = False) -> str | None:
+        """Apply or defer settings on live CLIs; older CLIs need an idle
+        replacement for effort, fast mode, or a change in model compaction."""
         if fast is not None and fast == self.thread_fast(tid):
             fast = None
         owner = self.driver.owners.get(tid) if getattr(self.driver, 'persistent', False) else None
         if live and owner is not None and not owner.task.done():
-            await owner.set_model_effort(model, effort, fast, live=True)
-            return
+            return await owner.set_model_effort(model, effort, fast, live=True, defer_coupled=defer_coupled)
         if effort == self.thread_effort(tid) and fast is None and not self.compaction.differs(self.store.thread(tid)['model'], model):
             await self.set_model(tid, model)
             return
@@ -1339,7 +1356,7 @@ class SubscriptionEngine(Engine):
     def model_status(self, tid: str) -> dict:
         """Read stored evidence without starting a client or resolving an alias."""
         owner = self.driver.owners.get(tid) if getattr(self.driver, 'persistent', False) else None
-        return self.model_observations.status(tid, owner)
+        return self.model_observations.status(tid, owner, effort=self.thread_effort(tid))
 
     async def observe_model(self, tid: str, turn_id: str, message: Any) -> None:
         owner = self.driver.owners.get(tid) if getattr(self.driver, 'persistent', False) else None
@@ -1359,8 +1376,10 @@ class SubscriptionEngine(Engine):
         origin = field(message, 'origin')
         if origin is not None and (not isinstance(origin, dict) or origin.get('kind') != 'human'):
             return
+        pending = owner.pending_model_effort
+        requested = pending.prior_model if pending else self.store.thread(tid)['model']
         if self.model_observations.record(tid, turn_id, field(message, 'model'),
-                requested_model=self.store.thread(tid)['model'], connection_id=owner.connection_id,
+                requested_model=requested, connection_id=owner.connection_id,
                 connection_generation=owner.native_connection_generation, selection_id=owner.model_selection_id):
             await self.emit(tid, 'claude/model/observed', self.model_status(tid))
 
@@ -1399,6 +1418,7 @@ class SubscriptionEngine(Engine):
     async def close_runtime(self, tid: str) -> dict:
         self.store.thread(tid)
         self.offline_threads.add(tid)
+        self.tool_held_queues.discard(tid)
         if tid in self.queue_backoffs:
             self.queue_backoffs[tid].set()
         if not getattr(self.driver, 'persistent', False):
@@ -1426,6 +1446,15 @@ class SubscriptionEngine(Engine):
         if tid not in self.offline_threads:
             super().wake(tid)
 
+    async def resume_after_tool_gate(self, tid: str) -> None:
+        # Only rearm a worker that actually encountered the closed gate.
+        # The temporary close/open on observer attach must not drain old inboxes.
+        if not self.tool_gate.closed(tid) and tid in self.tool_held_queues:
+            self.tool_held_queues.remove(tid)
+            if self.store.pending(tid):
+                self.wake(tid)
+        await self.restore_retained_probe(tid)
+
     async def _worker(self, tid: str) -> None:
         try:
             while not self.closing and tid not in self.offline_threads:
@@ -1438,6 +1467,10 @@ class SubscriptionEngine(Engine):
                     finally:
                         self.queue_backoffs.pop(tid, None)
                 if self.closing or tid in self.offline_threads:
+                    break
+                if self.tool_gate.closed(tid):
+                    if self.store.pending(tid):
+                        self.tool_held_queues.add(tid)
                     break
                 record = self.store.claim(tid)
                 if record is None: break
@@ -1782,7 +1815,10 @@ class SubscriptionEngine(Engine):
                     def safe_reason(value):
                         return value if isinstance(value, str) and len(value) <= 80 and value.replace('_', '').isalnum() and value.isascii() else 'unknown'
                     reason = f"subtype={safe_reason(subtype)}, terminal={safe_reason(terminal)}"
-                    if history_signature_rejected(field(message, 'errors', []) or []):
+                    errors = field(message, 'errors') or []
+                    if AutoModeUnchecked.reported(errors):
+                        terminal_failure = AutoModeUnchecked()
+                    elif history_signature_rejected(errors):
                         terminal_failure = terminal_failure or HISTORY_SIGNATURE_REJECTION
                     else:
                         terminal_failure = terminal_failure or f'Official runtime ended unsuccessfully ({reason}). You may submit a new instruction; the failed input is not automatically retried.'
@@ -1994,7 +2030,7 @@ class SubscriptionEngine(Engine):
             if transient_attempt and isinstance(terminal_failure, SdkResponseError):
                 terminal_failure.args = (f'{terminal_failure} Silent transient retries used: {transient_attempt}/2.',)
             if terminal_failure:
-                raise terminal_failure if isinstance(terminal_failure, SdkResponseError) else ProviderError(terminal_failure)
+                raise terminal_failure if isinstance(terminal_failure, ProviderError) else ProviderError(terminal_failure)
             if not got_result:
                 raise ProviderError('Official SDK stream ended without a terminal result; outcome uncertain, no replay.')
         except (asyncio.CancelledError, TurnInterrupted):
@@ -2007,8 +2043,9 @@ class SubscriptionEngine(Engine):
             fallback = (f'{api_error_subject(account)} turn failed ({type(exc).__name__}). Check the API account configuration.'
                         if account else f'Subscription turn failed ({type(exc).__name__}). Inspect official login/seat access; no API fallback.')
             msg = str(exc) if isinstance(exc, (RpcError, ProviderError)) else fallback
-            error = {'message': msg, 'codexErrorInfo': exc.codex_error_info if isinstance(exc, SdkResponseError) else ({'httpConnectionFailed': {'httpStatusCode': None}} if getattr(exc, 'transport_failure', False) else 'other'),
-                     'additionalDetails': exc.additional_details if isinstance(exc, SdkResponseError) else
+            classified = isinstance(exc, (SdkResponseError, AutoModeUnchecked))
+            error = {'message': msg, 'codexErrorInfo': exc.codex_error_info if classified else ({'httpConnectionFailed': {'httpStatusCode': None}} if getattr(exc, 'transport_failure', False) else 'other'),
+                     'additionalDetails': exc.additional_details if classified else
                      ('attachmentUnavailable' if isinstance(exc, AttachmentUnavailable) else None)}
         finally:
             from .queue_recovery import plan, held_plan, QueueRetryHeld, owner_stamp
@@ -2070,6 +2107,8 @@ class SubscriptionEngine(Engine):
                 self.store.defer_silent_input(tid, turn_id, recovery, continuation=bool(record.get('retry_continuation') or got_result), error=error, receipt=receipt, dispatch='terminal-empty' if got_result else 'not-submitted')
             else:
                 self.store.finish(tid, turn_id, state, error, queue_recovery=recovery)
+                if getattr(owner, 'pending_model_effort', None):
+                    await owner.model_effort_after_completion(turn_id)
             await self._flush_task_usage(tid, turn_id)
             if uncertain and not defer_input:
                 self.store.db.execute("UPDATE inputs SET state='uncertain' WHERE turn_id=?", (turn_id,))

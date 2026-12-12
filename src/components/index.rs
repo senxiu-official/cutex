@@ -14,6 +14,8 @@ use crate::upgrade::minisign::{verify_text, PublicKey};
 use crate::upgrade::source::Source;
 use crate::upgrade::stage::upgrade_error;
 
+pub(crate) mod public_runtime;
+
 pub const CAPABILITY: &str = "component-index-v1";
 pub const UPDATED_EVENT: &str = "cutex/components/indexUpdated";
 const MAX_INDEX: usize = 4 * 1024 * 1024;
@@ -1037,10 +1039,11 @@ pub fn fetch_resolved(
         .join("archives")
         .join(format!("{}.tar.gz", offer.artifact.sha256));
     let signature_path = archive.with_extension("gz.minisig");
+    super::progress("download");
     if !archive.is_file() {
         resolved
             .source
-            .download(&offer.tag, &asset.name, &archive, asset.size, &asset.sha256)?;
+            .download_with_progress(&offer.tag, &asset.name, &archive, asset.size, &asset.sha256, super::download_progress)?;
     }
     ensure!(
         std::fs::metadata(&archive)?.len() == asset.size
@@ -1057,6 +1060,7 @@ pub fn fetch_resolved(
         )?
     };
     let verified = crate::upgrade::minisign::verify_file(keys, &archive, &signature)?;
+    super::download_progress(asset.size, asset.size);
     crate::config::atomic::write_bytes_atomic(&signature_path, signature.as_bytes())?;
     let target = super::version_dir(layout, &handler.metadata().name, &offer.version);
     super::repair_incomplete(handler, &target, false)?;
@@ -1073,6 +1077,7 @@ pub fn fetch_resolved(
         return Ok(target);
     }
     let staging = super::staging_dir(layout, &handler.metadata().name);
+    super::progress("unpack");
     let files = staging.join("files");
     let result = (|| -> anyhow::Result<()> {
         crate::upgrade::archive::unpack_tar_gz_file(&archive, &files)?;

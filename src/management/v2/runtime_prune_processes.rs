@@ -1,4 +1,5 @@
 //! Process references are inspected only; pruning never terminates a process.
+use crate::platform::lock_accounting::checked_operation;
 use anyhow::ensure;
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -161,7 +162,7 @@ fn directory_names(
 ) -> anyhow::Result<()> {
     #[cfg(windows)]
     names_cache::visit(0)?;
-    for entry in std::fs::read_dir(path)? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(path))? {
         let entry = entry?;
         #[cfg(windows)]
         names_cache::visit(entry.file_name().len().saturating_mul(2))?;
@@ -325,7 +326,7 @@ pub fn inspect_processes(targets: &[PathBuf]) -> anyhow::Result<ProcessInspectio
     }
     #[cfg(target_os = "linux")]
     {
-        for entry in std::fs::read_dir("/proc")? {
+        for entry in checked_operation!(DirectoryScan, std::fs::read_dir("/proc"))? {
             super::runtime_prune_inventory::budget::check()?;
             let path = entry?.path();
             if path.file_name().is_some_and(|n| n.to_string_lossy().bytes().all(|b| b.is_ascii_digit())) {
@@ -578,24 +579,24 @@ fn bounded_output(
     let deadline = Instant::now() + duration;
     let status = loop {
         if Instant::now() >= deadline || super::runtime_prune_inventory::budget::check().is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
+            let _ = checked_operation!(ThreadWait, reader.join());
             anyhow::bail!("process inventory deadline exceeded");
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(10))),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
+                let _ = checked_operation!(ProcessStop, child.kill());
+                let _ = checked_operation!(ProcessWait, child.wait());
+                let _ = checked_operation!(ThreadWait, reader.join());
                 return Err(error.into());
             }
         }
     };
-    let stdout = reader
-        .join()
+    let stdout = checked_operation!(ThreadWait, reader
+        .join())
         .map_err(|_| anyhow::anyhow!("process inventory reader failed"))??;
     ensure!(
         stdout.len() <= 16 * 1024 * 1024,
