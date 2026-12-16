@@ -239,8 +239,8 @@
     },
     {
       "path": ".github/workflows/upgrade-e2e.yml",
-      "sha256": "7ac438fdfd96d53c8dd2568735a00c0748e1d8cc2c1504dc03c1269e414d46c5",
-      "size": 28205
+      "sha256": "12960dbb51b4aa16b078ceaa845051cce08a2e92cbe352f3f34155b1e000aecc",
+      "size": 20637
     },
     {
       "path": ".gitignore",
