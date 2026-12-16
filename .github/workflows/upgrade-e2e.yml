@@ -510,6 +510,30 @@ jobs:
           [ -S "/run/user/$uid/bus" ]
           echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+      - name: Check out the published desktop smoke harness
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: senxiu-official/cutex-desktop
+          ref: f73f35b37cb59e699ecfe9719011f40a53642bd3
+          persist-credentials: false
+          path: desktop-client
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
+        with:
+          node-version: '24.21.0'
+      - name: Download the unchanged desktop from its public release
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            desktop=cutex-desktop-0.2.12-windows-x64.zip
+          else
+            desktop=cutex-desktop-0.2.12-linux-x64.tar.gz
+            sudo apt-get update -q
+            sudo apt-get install -y -q xvfb dbus-x11 libnss3 libgtk-3-0 libasound2 libgbm1
+          fi
+          mkdir "$RUNNER_TEMP/desktop-assets"
+          for file in "$desktop" "$desktop.minisig" SHA256SUMS SHA256SUMS.minisig; do
+            curl -fsSL --retry 3 --max-time 360 "https://github.com/senxiu-official/cutex-desktop/releases/download/v0.2.12/$file" -o "$RUNNER_TEMP/desktop-assets/$file"
+          done
       - name: Actual signed managed-install apply and verification
         env:
           FROM_RELEASE: ${{ inputs.from_release }}
@@ -533,6 +557,7 @@ jobs:
         with:
           name: formal-upgrade-${{ matrix.platform }}-${{ github.run_id }}
           path: |
+            ${{ runner.temp }}/formal upgrade/desktop/logs/result.json
             ${{ runner.temp }}/formal upgrade/formal-result.json
             ${{ runner.temp }}/formal upgrade/formal-old-baseline.json
             ${{ runner.temp }}/formal upgrade/logs/

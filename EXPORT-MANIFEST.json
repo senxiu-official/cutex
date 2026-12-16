@@ -204,8 +204,8 @@
     },
     {
       "path": ".github/ci/upgrade-e2e.py",
-      "sha256": "04357ffb62662b70fa15c29ad8a446d5f4f2e29cc475030b8416e558035495e8",
-      "size": 129021
+      "sha256": "1a7193099d5643fe09a0b0675054040cdce42b3b341b97ea6ea18f97ad95b193",
+      "size": 140757
     },
     {
       "path": ".github/ci/upgrade-manifest.py",
@@ -239,8 +239,8 @@
     },
     {
       "path": ".github/workflows/upgrade-e2e.yml",
-      "sha256": "7ac438fdfd96d53c8dd2568735a00c0748e1d8cc2c1504dc03c1269e414d46c5",
-      "size": 28205
+      "sha256": "226883b2c892d0fa4be7682f3568891293bf11e0cdb77fdae37dbe0f52119d1b",
+      "size": 29467
     },
     {
       "path": ".gitignore",

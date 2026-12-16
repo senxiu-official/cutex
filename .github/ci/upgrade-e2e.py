@@ -1597,8 +1597,8 @@ def formal_old_matches(actual, expected, defaults=None) -> bool:
     return actual == expected
 
 
-def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, bytes]) -> dict:
-    """Read and validate the persisted 0.2.1 baseline, without trusting arbitrary changes.
+def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, bytes], from_release: str) -> dict:
+    """Read and validate the persisted old release baseline.
 
     The missing target can reconcile the pending seed exactly once: pendingReview/rev1
     -> failed/rev2/closed(completed). No attempt or answer is created. All other seed
@@ -1640,6 +1640,13 @@ def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, byt
         require(valid_time and pending.get("updatedAt") == closed_at, "invalid old reconciliation timestamps")
         expected_pending.update(execution="failed", revision=original["revision"] + 1,
                                 closed="completed", closedAt=closed_at, updatedAt=closed_at)
+        if from_release in {"0.2.6", "0.2.7", "0.2.8", "0.2.9"}:
+            cause = {"reason": "recipient_not_found", "actor": {"kind": "system", "component": "scheduler"}}
+            expected_pending["terminalCause"] = cause
+            expected_pending["terminalNotices"] = [{
+                **cause, "refId": "terminal@2", "revision": 2, "at": closed_at,
+                "attempt": None, "execution": "failed", "closed": "completed",
+            }]
     revision = baseline.get("revision")
     # Original signed 0.2.1 reaches seed+3 during startup reconciliation and
     # notice publication. The exact five retained collections are checked below;
@@ -1654,8 +1661,10 @@ def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, byt
         for key, expected in fixture[collection].items():
             if collection == "asks" and key == "ask-formal-pending":
                 expected = expected_pending
-            require(formal_old_matches(actual_rows[key], expected, _FORMAL_OLD_DEFAULTS.get(collection)),
-                    f"invalid old baseline {collection}/{key}: immutable content or lifecycle changed")
+            actual = actual_rows[key]
+            if not formal_old_matches(actual, expected, _FORMAL_OLD_DEFAULTS.get(collection)):
+                raise ValueError(f"invalid old baseline {collection}/{key}: immutable content or lifecycle changed; "
+                                 f"actual seeded fixture row: {json.dumps(actual, ensure_ascii=True, sort_keys=True)}")
     for name, expected in blobs.items():
         require((state_dir / "runtime/asks/artifacts" / name).read_bytes() == expected,
                 "old baseline answer artifact bytes changed")
@@ -1665,7 +1674,7 @@ def capture_formal_baseline(state_dir: Path, fixture: dict, blobs: dict[str, byt
 def wait_formal_baseline(host: "FormalHost", fixture: dict, blobs: dict[str, bytes]) -> dict:
     deadline = time.monotonic() + 30
     while True:
-        baseline = capture_formal_baseline(host.home / ".cutex", fixture, blobs)
+        baseline = capture_formal_baseline(host.home / ".cutex", fixture, blobs, host.args.from_release)
         if baseline["asks"]["ask-formal-pending"]["execution"] == "failed":
             return baseline
         require(time.monotonic() < deadline, "old missing-target reconciliation did not settle before upgrade")
@@ -1972,6 +1981,95 @@ def execute_formal_failure(host: FormalHost, docs: dict, baseline: dict, blobs: 
             "automaticSwitchBack": False, "rollbackAttempted": fault == "before-swap"}
 
 
+def verify_public_runtimes(host, prior=False):
+    import time
+    endpoint = "/v2/components/runtime-setup"
+    def action(kind, body):
+        status, accepted = http(host.port, host.token, "POST", endpoint + "/" + kind, body, timeout=60)
+        require(status == 202, f"runtime setup {kind} refused ({status}): {str(accepted)[:300]}")
+        uid = accepted["operation"]["id"]
+        field = "indexOperation" if kind in ("refresh","index/check") else "operation"
+        deadline = time.monotonic() + 480
+        while time.monotonic() < deadline:
+            status, listing = http(host.port, host.token, "GET", endpoint, timeout=60)
+            require(status == 200 and (kind=="index/check" or listing.get("managed")), "missing managed runtime catalog")
+            op = listing.get(field) or {}
+            require(op.get("id") == uid, "runtime operation changed")
+            if op.get("state") != "running":
+                return op, listing
+            time.sleep(1)
+        raise TimeoutError("runtime setup did not finish")
+    host.command("upgrade", "config", "--clear-source")
+    endpoint = "/v2/components"
+    op, listing = action("index/check", {})
+    print("Desktop index operation:", op["state"], op.get("errorCode"), str(op.get("error"))[:350], flush=True)
+    if prior:
+        require(op["state"] == "failed" and "private-r269" in str(op["error"]) and "public-stable" in str(op["error"]),
+                f"expected original channel mismatch: {op.get('error')}")
+        return {"reproduced": True, "code": op.get("errorCode"), "error":op["error"]}
+    require(op["state"]=="done", f"desktop index refresh failed: {op.get('error')}")
+    endpoint = "/v2/components/runtime-setup"
+    op, listing = action("refresh", {})
+    require(op["state"] == "done" and listing["index"]["status"] == "ready", f"public feed: {op.get('error')}")
+    require(listing["index"]["sequence"] == 5 and listing["index"]["channel"] == "private-r269", "unexpected signed feed")
+    verified = {}
+    for name, version in (("antigravity-runtime", "antigravity-r10"), ("dsh-runtime", "dsh-r10")):
+        entry = next(item for item in listing["components"] if item["name"] == name)
+        require(entry["recommendedVersion"] == version and entry["installable"], f"no public offer for {name}")
+        op, listing = action("install", {"name":name, "version":version})
+        require(op["state"] == "done", f"{name} failed: {op.get('error')}")
+        entry = next(item for item in listing["components"] if item["name"] == name)
+        release = next(item for item in entry["versions"] if item["version"] == version)
+        require(entry["installed"] and entry["selectedVersion"] == version and release["installed"]
+                and release["signatureStatus"] == "indexVerified", f"{name} selection differs")
+        folder = host.base / "components" / name / version
+        receipt = json.loads((folder / "receipt.json").read_bytes())
+        require(receipt["name"] == name and receipt["version"] == version and receipt["files"], "invalid component receipt")
+        for rel, digest in receipt["files"].items():
+            path = (folder / rel).resolve(strict=True)
+            require(path.is_relative_to(folder.resolve()) and ce.sha256(path) == digest, f"{name} file hash differs")
+        verified[name] = dict(version=version, archiveSha256=receipt["archiveSha256"], files=len(receipt["files"]),
+                              selectionSource=receipt.get("selectionSource"))
+    return {"desktopIndexCheck":"done", "index": listing["index"], "installed": verified}
+
+
+def verify_desktop_client(host):
+    import subprocess
+    root = Path(os.environ["GITHUB_WORKSPACE"])
+    desktop = root / "desktop-client"
+    source = (desktop / ".github/ci/candidate-runtime-smoke.mjs").read_text(encoding="utf-8")
+    marker = "  result.candidatePackage = result.fromPackage; delete result.fromPackage;"
+    endpoint = "CUTEX_MANAGEMENT_URL: 'http://127.0.0.1:9'"
+    require(all(source.count(item) == 1 for item in [marker, endpoint, "CUTEX_DESKTOP_HOME: dirs.home"]), "client harness changed")
+    probe = """
+  const probe = async () => {
+    const caps = await cutex.api.capabilities();
+    const setup = await cutex.api.runtimeSetup();
+    if (caps?.cutexBuild?.commit !== process.env.BACKEND_COMMIT || setup?.index?.status !== 'ready') return null;
+    const versions = Object.fromEntries(setup.components.map(c => [c.name, c.selectedVersion]));
+    if (versions['antigravity-runtime'] !== 'antigravity-r10' || versions['dsh-runtime'] !== 'dsh-r10') return null;
+    return { backend:caps.cutexBuild.commit, installed:versions, sequence:setup.index.sequence };
+  };
+  result.compatibility = await until('signed backend runtime selections', () => evaluate('(' + probe.toString() + ')()'));
+""".replace("process.env.BACKEND_COMMIT", json.dumps(host.args.expected_commit))
+    fixture = host.work / "desktop-readback.mjs"
+    fixture.write_text(source.replace(marker, probe + marker).replace(endpoint, "CUTEX_MANAGEMENT_URL: process.env.COMPAT_URL")
+                       .replace("CUTEX_DESKTOP_HOME: dirs.home", "CUTEX_DESKTOP_HOME: process.env.COMPAT_HOME"), encoding="utf-8")
+    assets = str(Path(os.environ["RUNNER_TEMP"]) / "desktop-assets")
+    work = host.work / "desktop"
+    env = dict(os.environ, GITHUB_WORKSPACE=str(desktop), FROM_VERSION="0.2.12", TO_VERSION="0.2.12",
+               TO_COMMIT="f73f35b37cb59e699ecfe9719011f40a53642bd3", COMPAT_HOME=str(host.home),
+               COMPAT_URL=f"http://127.0.0.1:{host.port}", PUBLIC_UPDATE_WORK=str(work),
+               CANDIDATE_BUILD_ASSETS=assets, CANDIDATE_SIGNED_ASSETS=assets)
+    command = ["node", str(fixture)]
+    if not WINDOWS:
+        command = ["xvfb-run", "-a", "dbus-run-session", "--", *command]
+    subprocess.run(command, env=env, check=True, timeout=240)
+    result = json.loads((work / "logs/result.json").read_bytes())
+    require(result["ok"] and result["compatibility"]["backend"] == host.args.expected_commit, "desktop connection failed")
+    return result["compatibility"]
+
+
 def execute_formal_upgrade(host: FormalHost, docs: dict, fixture: dict, blobs: dict[str, bytes], *, fault: str | None = None) -> dict:
     old, target = docs[host.args.from_release], docs[host.args.to_release]
     old_dir, target_dir = host.work / "old-release", host.work / "target-reference"
@@ -1988,6 +2086,8 @@ def execute_formal_upgrade(host: FormalHost, docs: dict, fixture: dict, blobs: d
     host.install_attempted = True
     host.command("service", "install", "--channel", "release", "--base", str(host.base), exe=old_dir / f"cutex{EXE}")
     old_ready = host.wait_ready(host.args.from_release)
+    prior_issue = verify_public_runtimes(host, prior=True)
+    host.command("upgrade", "config", "--source", str(docs["mirror"]))
     require(old_ready is not None and (old_ready.get("cutexBuild") or {}).get("profile") == "release"
             and (old_ready.get("cutexBuild") or {}).get("commit") == old["manifest"]["cutex"]["commit"],
             "original production release did not start as a release build")
@@ -2049,7 +2149,9 @@ def execute_formal_upgrade(host: FormalHost, docs: dict, fixture: dict, blobs: d
     selection = verify_formal_selection(host, target_doc)
     require(all(ce.sha256(host.installed_cli.parent / name) == digest for name, digest in target_hashes.items()),
             "running install bytes differ from formal signed target")
-    return {"evidence": "formal-signed-managed-upgrade", "from": host.args.from_release, "to": host.args.to_release, "commit": host.args.expected_commit,
+    public = verify_public_runtimes(host)
+    desktop = verify_desktop_client(host)
+    return {"oldIndexFailure":prior_issue, "publicComponents":public, "desktop":desktop, "evidence": "formal-signed-managed-upgrade", "from": host.args.from_release, "to": host.args.to_release, "commit": host.args.expected_commit,
             "selectionAfterRestart": selection, "nativeVersion": selection["nativeVersion"], "runId": run.get("runId"), "phase": run["phase"], "class": run["class"],
             "stateAfterApply": first_state, "stateAfterRestart": restarted_state, "upgradeExecuted": True,
             "productionServices": True, "backupVerifiedFiles": len(backup_manifest["files"]), "testTrustOverrides": False, "rollbackAttempted": False}
@@ -2092,6 +2194,84 @@ def execute_formal_cases(args: argparse.Namespace, docs: dict) -> dict:
     return result
 
 
+def job_upgrade_check(args, docs):
+    """Read the same two terminal jobs through the old and candidate signed Linux services."""
+    import tempfile
+    key = args.public_key
+    with tempfile.TemporaryDirectory(prefix="job-upgrade-") as temp:
+        root = Path(temp)
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        stream = dict(retainedBytes=0, observedBytes=0, truncated=False)
+        jobs, actions = {}, {}
+        for number, status in enumerate(("exited", "failed"), 1):
+            jid = f"job_{number:032x}"
+            action = f"action-{number}"
+            actions[action] = jid
+            jobs[jid] = dict(schema="cutex/job-service-core/v1", jobId=jid, revision=3,
+                requestSha256=hashlib.sha256(action.encode()).hexdigest(),
+                request=dict(actionId=action, argumentCount=1, cwd=str(root), environmentNames=[],
+                    subscriberCutexSessionId="cutex.11111111-1111-4111-8111-111111111111"),
+                state=status, createdAtEpochSecs=10, updatedAtEpochSecs=12, exitCode=number-1,
+                stdout=stream, stderr=stream, outputReference="job-output:"+jid)
+        db = state / "state.json"
+        db.write_text(json.dumps(dict(version=3, jobs=jobs, actionIndex=actions, outbox={})))
+        for name in ("api", "grant"):
+            stub = root / name
+            stub.write_bytes((name.encode() + b"-fixture-only").ljust(40, b"."))
+            stub.chmod(0o600)
+        baseline = None
+        for label, version in [(args.from_release, "0.1.3"), (args.to_release, "0.1.5")]:
+            component = docs[label]["manifest"]["components"]["job-service"]
+            require(component["version"] == version, "incorrect Job Service version")
+            artifact = component["artifacts"]["linux-x64"]
+            fname = f"component-job-service-{version}-linux-x64.tar.gz"
+            require(artifact["name"] == fname and artifact["tag"] == "component-job-service-"+version, "unexpected job asset")
+            archive = docs["mirror"] / artifact["tag"] / fname
+            if version == "0.1.3":
+                archive.parent.mkdir(exist_ok=True)
+                for suffix in ("", ".minisig"):
+                    url = "https://github.com/senxiu-official/cutex/releases/download/"+artifact["tag"]+"/"+fname+suffix
+                    subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", str(archive)+suffix], check=True)
+            verify_minisign(archive, key)
+            verify_formal_artifact(archive, artifact)
+            binary = root / ("service-"+version)
+            with tarfile.open(archive) as tf:
+                item = tf.getmember("cutex-job-service")
+                require(item.isfile(), "missing service binary")
+                binary.write_bytes(tf.extractfile(item).read())
+            binary.chmod(0o700)
+            endpoint = root / ("job-"+version+".sock")
+            proc = subprocess.Popen([binary, "serve", state, endpoint, root/"api", root/"grant", "/usr/bin/true"])
+            try:
+                for _ in range(150):
+                    if endpoint.exists() or proc.poll() is not None:
+                        break
+                    time.sleep(.1)
+                actual = {}
+                for jid, job in jobs.items():
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                        sock.settimeout(10)
+                        sock.connect(str(endpoint))
+                        req = dict(token=(root/"api").read_bytes().hex(), method="humanQuery", params=dict(jobId=jid))
+                        sock.sendall(json.dumps(req).encode()+b"\n")
+                        response = json.loads(sock.makefile("rb").readline())
+                        require(response["ok"], "job query failed")
+                        result = response["result"]
+                        actual[jid] = {k:result[k] for k in ("jobId","revision","requestSha256","state","exitCode","outputReference")}
+                        require(all(job[k]==v for k,v in actual[jid].items()), "retained job changed")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=15)
+            require(json.loads(db.read_bytes())["actionIndex"] == actions, "job action mapping changed")
+            if baseline is not None:
+                require(actual == baseline, "Job Service upgrade lost a terminal job")
+            baseline = actual
+        return {"from":"0.1.3", "to":"0.1.5", "verifiedTerminalJobs":len(baseline), "actionIndexPreserved":True}
+
+
+
 def formal_assets(argv: list[str]) -> int:
     """Actual formal signed 0.2.1 -> 0.2.2 managed upgrade, fresh hosted runner only.
 
@@ -2127,6 +2307,8 @@ def formal_assets(argv: list[str]) -> int:
     host = None
     try:
         docs = prepare_formal_mirror(args, args.work)
+        if PLATFORM == "linux-x64" and (args.from_release, args.to_release) == ("0.2.8", "0.2.9"):
+            result["jobUpgrade"] = job_upgrade_check(args, docs)
         if args.one_way_failure_cases:
             result.update(execute_formal_cases(args, docs))
         else:
