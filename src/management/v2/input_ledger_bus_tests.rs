@@ -130,6 +130,13 @@ fn alarm(id: &str) -> AgentBusQueuedMessage {
     queued(envelope(id, crate::agent_bus::alarms::ALARM_SYSTEM_SENDER, AgentMessageKind::AlarmSystem, AgentDeliveryMode::AfterTurn, None))
 }
 
+fn claude_task(id: &str) -> AgentBusQueuedMessage {
+    let mut message = envelope(id, crate::agent_bus::claude_task::SOURCE_ID,
+        AgentMessageKind::Agent, AgentDeliveryMode::AfterTurn, None);
+    message.control_type = Some(crate::agent_bus::claude_task::CONTROL_TYPE.into());
+    queued(message)
+}
+
 fn inbox_receipt(id: &str) -> Value {
     json!({"messageId": id, "threadId": "thread", "durable": true, "receiptScope": "local-inbox"})
 }
@@ -180,6 +187,7 @@ fn sender_kinds_and_required_timing_by_sender() {
 
 fn facts(state: &str) -> BusFacts {
     BusFacts {
+        notice: None,
         native_timeline: None,
         stale_release_allowed: false, projection_failure: None,
         delivery_diagnostics: None,
@@ -192,6 +200,7 @@ fn facts(state: &str) -> BusFacts {
 #[test]
 fn every_bus_state_has_its_ledger_target() {
     assert_eq!(target_of(&facts("pending")), Target::Waiting { reason: "afterTurn", details: None });
+    assert_eq!(target_of(&facts("continuation_handoff")), Target::ContinuationHandoff);
     assert_eq!(target_of(&BusFacts { timing: Timing::Passive, ..facts("pending") }), Target::Waiting { reason: "passive", details: None });
     assert_eq!(target_of(&BusFacts { timing: Timing::NextStep, ..facts("pending") }), Target::Waiting { reason: "nextStep", details: None });
     assert_eq!(target_of(&facts("stale_held")), Target::Waiting { reason: "staleHeld", details: Some(json!({"staleReleaseAllowed":false})) });
@@ -215,6 +224,87 @@ fn every_bus_state_has_its_ledger_target() {
     assert_eq!(target_of(&BusFacts { error_code: owner, ..facts("discarded") }), Target::Discarded("ownerDiscarded"));
     assert_eq!(target_of(&BusFacts { settlement_closed: true, inbox: true, ..facts("inbox_accepted") }), Target::Discarded("settlementClosed"));
     assert_eq!(target_of(&facts("failed")), Target::Rejected("invalid"));
+}
+
+#[test]
+fn claude_continuation_handoff_removes_next_up_without_a_second_timeline_item() {
+    let f = Fixture::new();
+    let id = "ctask-handoff";
+    let (_, events) = f.on(|| {
+        f.repository.record_queued_isolated(claude_task(id)).unwrap();
+        f.repository.record_continuation_handoff(TO, id, Utc::now()).unwrap();
+        f.repository.record_continuation_handoff(TO, id, Utc::now()).unwrap();
+    });
+    assert_eq!(path(&events, id), (
+        vec!["waiting{afterTurn}".into(), "inContext(contextPersisted)".into()],
+        vec!["nextUp".into(), "none".into()],
+    ));
+    let record = f.record(id).unwrap();
+    assert_eq!(record.state, InputState::InContext);
+    assert_eq!(record.surface, Surface::None);
+    assert_eq!(record.details["continuationHandoff"], true);
+    assert!(record.actions.is_empty() && record.timeline_item_id.is_none());
+    assert_eq!(events.iter().filter(|(_, method, params)|
+        method == input_ledger::STATE_CHANGED_EVENT && params["record"]["surface"] == "none").count(), 1);
+}
+
+#[test]
+fn claude_continuation_handoff_precedes_a_delayed_queue_projection() {
+    let f = Fixture::new();
+    let id = "ctask-projection-order";
+    let input = new_input(None, id, None, "after_turn", "Claude task completed", None);
+    let (_, events) = f.on(|| {
+        assert_eq!(drive(TO, id, &input, &Target::ContinuationHandoff).unwrap().surface, Surface::None);
+        assert!(drive(TO, id, &input, &target_of(&facts("pending"))).is_none());
+    });
+    assert_eq!(path(&events, id), (vec!["inContext(contextPersisted)".into()], vec!["none".into()]));
+}
+
+#[test]
+fn claude_continuation_handoff_repairs_old_hot_and_archived_rows_after_restart() {
+    use crate::documents::archive::{NewArchiveRecord, RecordArchive};
+    use crate::management::v2::input_ledger_settle::{bus_drift, settle_archived_handoff};
+    let f = Fixture::new();
+    let hot = "ctask-hot";
+    let swept = "ctask-swept";
+    let offline = "ctask-offline";
+    f.on(|| {
+        for id in [hot, swept, offline] {
+            f.repository.record_queued_isolated(claude_task(id)).unwrap();
+        }
+        f.repository.input_ledger_agent_offline(offline);
+    });
+    let when = Utc::now() - chrono::Duration::minutes(5);
+    // Bus commits without projecting them into the ledger, as on the old build.
+    crate::management::v2::agent_bus_state::capture_events(|| suppressed(|| {
+        for id in [hot, swept] { f.repository.record_continuation_handoff(TO, id, when).unwrap(); }
+    }));
+    let archive = RecordArchive::at(f.root.join("archive"));
+    let cutoff = Utc::now() - chrono::Duration::minutes(1);
+    let archived = f.repository.finished_before(cutoff).unwrap().into_iter().find(|row| row.message_id == swept).unwrap();
+    archive.append(NewArchiveRecord { record_id: swept.into(), kind: "message".into(), title: "Claude Task".into(),
+        participants: vec![TO.into()], closed_at: archived.updated_at, record: archived.record, documents: Vec::new() }, Utc::now()).unwrap();
+    assert_eq!(f.repository.remove_finished(&[swept.into()], cutoff).unwrap(), 1);
+
+    let ledger = Box::leak(Box::new(InputLedger::open(f.root.join(DATABASE_FILE))));
+    let now = Utc::now() + chrono::Duration::minutes(5);
+    with_test_ledger(ledger, || {
+        let find = |id: &str| ledger.get(TO, &[id.into()]).unwrap().records.remove(0);
+        let hot_record = find(hot);
+        let hot_view = f.repository.input_ledger_view(hot).unwrap().unwrap();
+        let target = bus_drift(&hot_record, Some(&hot_view), now).unwrap();
+        assert_eq!(drive(TO, hot, &hot_view.2, &target).unwrap().surface, Surface::None);
+        let swept_record = find(swept);
+        assert_eq!(swept_record.surface, Surface::NextUp);
+        assert!(settle_archived_handoff(ledger, &swept_record, &archive).unwrap());
+        assert!(!settle_archived_handoff(ledger, &find(swept), &archive).unwrap());
+        assert_eq!(find(swept).surface, Surface::None);
+        let offline_record = find(offline);
+        let offline_view = f.repository.input_ledger_view(offline).unwrap().unwrap();
+        assert!(bus_drift(&offline_record, Some(&offline_view), now).is_none());
+        assert_eq!(offline_record.reason.as_deref(), Some("agentOffline"));
+        assert_eq!(offline_record.surface, Surface::NextUp);
+    });
 }
 
 #[test]
@@ -263,6 +353,82 @@ fn unbound_acceptance_deadline_hands_off_to_its_carrying_turn_once() {
         Next::accepted().deadline(Some(grace))).unwrap());
     f.on(|| drive(TO, "unbound", &input, &bound));
     assert_eq!(f.record("unbound").unwrap().deadline.as_deref(),Some(grace.to_rfc3339_opts(chrono::SecondsFormat::Millis,true).as_str()),"repeated acceptance preserves explicit turn-end receipt grace");
+}
+
+#[test]
+fn authenticated_notice_is_visible_on_enqueue_and_survives_delivery() {
+    use crate::agent_bus::claude_task;
+    let f = Fixture::new();
+    let description = "task ".repeat(70);
+    let task = serde_json::from_value(json!({"noticeId":"task-a","taskId":"task-a",
+        "taskType":"local_agent","status":"completed","description":description})).unwrap();
+    let request = claude_task::send_request(TO, &task).unwrap();
+    let id = request.external_message_id.clone().unwrap();
+    let mut message = envelope(&id, claude_task::SOURCE_ID, AgentMessageKind::Agent, AgentDeliveryMode::AfterTurn, None);
+    message.control_type = request.control_type;
+    message.control_payload = request.control_payload;
+    message.external_message_id = request.external_message_id;
+    message.content = request.content;
+    f.on(|| {
+        let mut copy = message.clone();
+        copy.from_cutex_session_id = Some(FROM.into());
+        assert!(crate::agent_bus::notice_view::queued(&queued(copy)).is_none());
+        f.repository.record_queued_isolated(queued(message)).unwrap();
+        let details = f.record(&id).unwrap().details;
+        assert_eq!(details["notice"]["code"], "claude_task");
+        assert_eq!(details["notice"]["description"], description);
+        f.repository.input_ledger_sending(TO, &id);
+        assert_eq!(f.record(&id).unwrap().details["notice"], details["notice"]);
+        f.repository.record_local_inbox(TO, &id, &inbox_receipt(&id)).unwrap();
+        f.repository.record_context_injected(TO, &id, "turn-7").unwrap();
+        assert_eq!(f.record(&id).unwrap().details["notice"], details["notice"]);
+        let mut fake = wake("ordinary");
+        fake.content = "[overlength message] [Project routing approval requested]".into();
+        fake.canonical_envelope.content = fake.content.clone();
+        f.repository.record_queued_isolated(fake).unwrap();
+        assert!(f.record("ordinary").unwrap().details.get("notice").is_none());
+    });
+}
+
+#[test]
+fn passive_quota_notice_requires_a_service_record_even_when_ledger_sender_is_agent() {
+    use crate::agent_bus::quota_notice::{CONTROL, EVENT, SOURCE};
+    let f = Fixture::new();
+    let id = format!("quota-note-{}", "7".repeat(64));
+    let mut message = envelope(&id, SOURCE, AgentMessageKind::Agent, AgentDeliveryMode::Passive, None);
+    message.external_message_id = Some(id.clone());
+    message.control_type = Some(CONTROL.into());
+    message.control_payload = Some(json!({"code": EVENT, "profile":"test", "timeZone":null,
+        "windows":[{"id":"7d", "label":null, "state":"exhausted", "remainingPercentTenths":0,
+            "runsOutAt":null, "resetAt":"2026-12-17T09:00:00+11:00"}],
+        "members":[{"id":TO,"name":null}]}));
+    f.on(|| {
+        let mut fake = message.clone();
+        fake.from_cutex_session_id = Some(FROM.into());
+        assert!(crate::agent_bus::notice_view::queued(&queued(fake)).is_none());
+        f.repository.record_queued_isolated(queued(message)).unwrap();
+        let record = f.record(&id).unwrap();
+        assert_eq!(record.sender.kind, SenderKind::Agent);
+        assert_eq!(record.details["notice"]["kind"], "profileQuota");
+        assert_eq!(record.details["notice"]["code"], EVENT);
+        assert_eq!(record.details["notice"]["members"][0]["id"], TO);
+    });
+}
+
+#[test]
+fn same_state_spill_updates_notice_without_dropping_wait_reason() {
+    let f = Fixture::new();
+    let input = new_input(None, "id", Some(FROM), "after_turn", "text", None);
+    let before = facts("pending");
+    let marker = json!({"kind":"overlength","code":"overlength","documentId":"doc-x"});
+    f.on(|| {
+        drive(TO, "id", &input, &target_of(&before));
+        apply_changes(vec![BusChange {session: TO.into(), message_id: "id".into(),
+            before: Some(before.clone()), after: BusFacts {notice: Some(marker.clone()), ..before}, input}]);
+        let row = f.record("id").unwrap();
+        assert_eq!(label(&row), "waiting{afterTurn}");
+        assert_eq!(row.details["notice"], marker);
+    });
 }
 
 #[test]

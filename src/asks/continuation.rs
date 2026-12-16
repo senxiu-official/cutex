@@ -17,6 +17,7 @@ pub mod approval;
 
 pub const STALL_WAKES: u32 = 8;
 pub const MIN_WAKE_SECONDS: u32 = 60;
+const EMPTY_WAKE_DELAYS: [u32; 5] = [60, 120, 240, 480, 900];
 pub const MAX_WAKE_SECONDS: u32 = 86_400;
 pub const MAX_CHILDREN: usize = 64;
 pub const MAX_NOTE_CHARS: usize = 16_000;
@@ -330,6 +331,30 @@ pub struct DeclareRequest {
     pub expected_revision: Option<u64>,
     pub note: String,
     pub wake: Option<WakeCondition>,
+}
+
+impl DeclareRequest {
+    fn argument_issue(&self) -> Option<String> {
+        if self.action_id.trim().is_empty() {
+            return Some("Use a nonempty action_id.".into());
+        }
+        if self.note.trim().is_empty() || self.note.chars().count() > MAX_NOTE_CHARS {
+            return Some(format!("Set continuation.note to a nonempty note of at most {MAX_NOTE_CHARS} characters."));
+        }
+        match &self.wake {
+            Some(WakeCondition::After { delay_seconds })
+                if !(MIN_WAKE_SECONDS..=MAX_WAKE_SECONDS).contains(delay_seconds) =>
+            {
+                Some(format!("Set continuation.wake.delaySeconds to a value from {MIN_WAKE_SECONDS} to {MAX_WAKE_SECONDS}."))
+            }
+            Some(WakeCondition::Children { children, .. }) if children.is_empty() || children.len() > MAX_CHILDREN =>
+                Some(format!("List between 1 and {MAX_CHILDREN} children in continuation.wake.children.")),
+            Some(WakeCondition::Children { children, .. }) if children.iter().enumerate()
+                .any(|(index, child)| child.id.trim().is_empty() || children[..index].contains(child)) =>
+                Some("Give each child a nonempty ID and list each child once in continuation.wake.children.".into()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,10 +683,7 @@ impl ContinuationData {
         if let Some(replay) = self.replay(actor, &request.action_id, &action)? {
             return Ok(replay);
         }
-        if request.action_id.trim().is_empty()
-            || request.note.trim().is_empty()
-            || request.note.chars().count() > MAX_NOTE_CHARS
-        {
+        if request.argument_issue().is_some() {
             return Err(Error::InvalidArguments);
         }
         if request.expected_attempt_id != context.attempt_id {
@@ -756,21 +778,9 @@ impl ContinuationData {
         support: ConditionSupport,
     ) -> Result<(), Error> {
         match condition {
-            None => Ok(()),
-            Some(WakeCondition::After { delay_seconds })
-                if (MIN_WAKE_SECONDS..=MAX_WAKE_SECONDS).contains(delay_seconds) =>
-            {
-                Ok(())
-            }
-            Some(WakeCondition::After { .. }) => Err(Error::InvalidArguments),
+            None | Some(WakeCondition::After { .. }) => Ok(()),
             Some(WakeCondition::Children { children, .. }) => {
-                if children.is_empty() || children.len() > MAX_CHILDREN {
-                    return Err(Error::InvalidArguments);
-                }
-                for (index, child) in children.iter().enumerate() {
-                    if child.id.trim().is_empty() || children[..index].contains(child) {
-                        return Err(Error::InvalidArguments);
-                    }
+                for child in children {
                     if !match child.kind {
                         ChildKind::NativeAgent => support.native_children,
                         ChildKind::Delegation => support.delegation_children,
@@ -854,6 +864,11 @@ impl ContinuationData {
         record.empty_wakes = if progressed { 0 } else { record.empty_wakes.saturating_add(1) };
         if record.empty_wakes >= STALL_WAKES {
             self.pause(LimitReason::Stall, director);
+        } else if !progressed && !matches!(record.declaration.wake, Some(WakeCondition::Children { .. })) {
+            if let (Some(yielded), Some(next)) = (record.declaration.yielded_at, record.next_wake_at) {
+                let index = (record.empty_wakes as usize).min(EMPTY_WAKE_DELAYS.len() - 1);
+                record.next_wake_at = Some(next.max(yielded + Duration::seconds(i64::from(EMPTY_WAKE_DELAYS[index]))));
+            }
         }
     }
 

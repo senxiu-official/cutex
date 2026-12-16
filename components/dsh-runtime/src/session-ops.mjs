@@ -70,7 +70,11 @@ function keptTurnInputs(store, sessionId, targetSessionId, turnIds) {
   const kept = new Set(turnIds);
   return store.allTurnInputs().map(event => event.params)
     .filter(params => kept.has(params?.turnId))
-    .map(params => ({ ...params, threadId: targetSessionId, turnId: nativeTurnId(targetSessionId, nativeTurnOf(sessionId, params.turnId)) }));
+    .map(params => {
+      const copied = { ...params, threadId: targetSessionId, turnId: nativeTurnId(targetSessionId, nativeTurnOf(sessionId, params.turnId)) };
+      if (sessionId !== targetSessionId) delete copied.clientId;
+      return copied;
+    });
 }
 
 /**

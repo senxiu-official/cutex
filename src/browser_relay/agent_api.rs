@@ -55,6 +55,12 @@ impl Reply {
             retained: None,
         }
     }
+    fn dispatched(mut self, dispatched: bool) -> Self {
+        if dispatched {
+            Arc::make_mut(&mut self.value)["dispatched"] = json!(true);
+        }
+        self
+    }
     /// An MCP result (`{content, isError?}`) as is.
     pub(super) fn mcp(value: Value) -> Self {
         Self::success(value)
@@ -94,21 +100,27 @@ fn persisted_reply(metadata: &Value) -> Reply {
         .and_then(Value::as_str)
         .map(RelayError::provider)
         .unwrap_or(RelayError::new("request_result_not_retained"));
-    Reply::error(code, metadata["approvalId"].as_str())
+    Reply::error_with(code, metadata.get("details"), metadata["approvalId"].as_str())
+        .dispatched(metadata["dispatched"] == true)
 }
 fn complete(
     repo: &RequestIdempotencyRepository,
     claim: &RequestClaim,
     status: Status,
     code: Option<RelayError>,
-    approval: Option<&str>,
+    receipt: Option<&Receipt>,
 ) -> Result<()> {
     let mut metadata = json!({"status":status});
     if let Some(code) = code {
         metadata["error"] = json!({"code":code.code});
     }
-    if let Some(id) = approval {
-        metadata["approvalId"] = json!(id);
+    if let Some(receipt) = receipt.filter(|receipt| receipt.dispatched) {
+        metadata["dispatched"] = json!(true);
+        if let Some(detail) = &receipt.detail {
+            let bounded: serde_json::Map<_, _> = ["stage", "field", "rule", "reason"].into_iter()
+                .filter_map(|key| detail.get(key).map(|value| (key.to_string(), value.clone()))).collect();
+            if !bounded.is_empty() { metadata["details"] = Value::Object(bounded); }
+        }
     }
     repo.complete(
         claim,
@@ -154,7 +166,7 @@ fn settle_receipt(repo: &RequestIdempotencyRepository, receipt: &Receipt) -> Res
         repo.release_browser_refusal(claim)
             .map_err(|_| RelayError::new("browser_unavailable"))
     } else {
-        complete(repo, claim, receipt.status, receipt.code, None)
+        complete(repo, claim, receipt.status, receipt.code, Some(receipt))
     }
 }
 fn settle_admission(repo: &RequestIdempotencyRepository, claim: &RequestClaim, mut receipt: Receipt) -> Result<()> {
@@ -164,6 +176,36 @@ fn settle_admission(repo: &RequestIdempotencyRepository, claim: &RequestClaim, m
     receipt.claim = Some(claim.clone());
     settle_receipt(repo, &receipt)
 }
+fn list_tabs(state: &state::State, session: &str) -> Vec<Value> {
+    let mut leases: Vec<_> = state.leases.values()
+        .filter(|lease| lease.view.cutex_session_id == session && lease.view.state == "active")
+        .map(|lease| {
+            let mut tab = json!({"guestId":lease.view.target.guest_id,"title":lease.view.title,"url":safe_url(&lease.view.url)});
+            let device = state.devices.get(&lease.view.target.device_id)
+                .filter(|device| device.generation == lease.generation && device.sender.is_some());
+            let observed = device.and_then(|device| device.tab_observations.as_ref())
+                .and_then(|(time, tabs)| tabs.get(&lease.view.lease_id).map(|tab| (time, tab)));
+            let observation = observed.map(|(_, tab)| tab);
+            tab["committedUrl"] = json!(observation.and_then(|tab| tab.committed_url.as_ref()));
+            tab["pendingUrl"] = json!(observation.and_then(|tab| tab.pending_url.as_ref()));
+            tab["loading"] = json!(observation.map(|tab| tab.loading));
+            tab["pageGeneration"] = json!(observation.map(|tab| tab.page_generation));
+            tab["controller"] = observation.map_or(json!("unknown"), |tab| json!(tab.controller));
+            tab["availability"] = observation.map_or(json!("unknown"), |tab| json!(tab.availability));
+            tab["observationAgeMs"] = json!(observed.map(|(time, _)| time.elapsed().as_millis() as u64));
+            if let Some(observation) = observation {
+                tab["url"] = json!(observation.committed_url);
+                tab["title"] = json!(observation.title);
+            }
+            if let Some(identity) = &lease.identity {
+                tab["identity"] = json!(identity);
+            }
+            tab
+        }).collect();
+    leases.sort_by_key(|v| v["guestId"].as_str().unwrap_or_default().to_owned());
+    leases
+}
+
 pub fn submit(
     relay: &Arc<Relay>,
     request: &SimpleHttpRequest,
@@ -277,16 +319,7 @@ pub fn submit(
                 .state
                 .lock()
                 .map_err(|_| RelayError::new("browser_unavailable"))?;
-            let mut leases: Vec<_> = state.leases.values()
-                .filter(|lease| lease.view.cutex_session_id == agent.session && lease.view.state == "active")
-                .map(|lease| {
-                    let mut tab = json!({"guestId":lease.view.target.guest_id,"title":lease.view.title,"url":safe_url(&lease.view.url)});
-                    if let Some(identity) = &lease.identity {
-                        tab["identity"] = json!(identity);
-                    }
-                    tab
-                }).collect();
-            leases.sort_by_key(|v| v["guestId"].as_str().unwrap_or_default().to_owned());
+            let leases = list_tabs(&state, &agent.session);
             drop(state);
             let result = super::results::text_result(json!(leases));
             if serde_json::to_vec(&result).map_or(true, |v| v.len() > 64 * 1024) {
@@ -436,7 +469,7 @@ pub fn submit(
                 relay.cancel(&key, error.code)?;
                 let receipt = relay.receipt(&key)?;
                 let _ = settle_admission(repo, &claim, receipt.clone());
-                Ok(Reply::error(receipt.code.unwrap_or(error), None))
+                Ok(Reply::error_with(receipt.code.unwrap_or(error), receipt.detail.as_ref(), None).dispatched(receipt.dispatched))
             } else {
                 immediate_error(repo, &claim, error, None)
             }
@@ -477,10 +510,12 @@ fn claimed_result(lease: &LeaseView, approval_id: &str) -> Value {
     }))
 }
 fn normalize_operation(plan: &mut Plan) -> Result<()> {
-    for path in ["/url", "/urlHint", "/action/condition/url"] {
-        let Some(url) = plan.operation.pointer(path).and_then(Value::as_str) else {
-            continue;
-        };
+    let operation = &plan.operation;
+    let single = ["/url", "/urlHint", "/action/condition/url"]
+        .into_iter().filter_map(|path| operation.pointer(path));
+    let batch = operation["actions"].as_array().into_iter().flatten()
+        .filter_map(|action| action.pointer("/condition/url"));
+    for url in single.chain(batch).filter_map(Value::as_str) {
         let Some(rest) = url.strip_prefix("cutex:service/") else {
             continue;
         };
@@ -577,7 +612,7 @@ fn wait(
                     .unwrap_or(RelayError::new("request_result_not_retained")),
                 receipt.detail.as_ref(),
                 None,
-            ));
+            ).dispatched(receipt.dispatched));
         }
         // MCP uses one request/connection. A closed caller cancels only this
         // request; it never revokes the owner's underlying grant.
@@ -644,6 +679,79 @@ pub fn status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_heartbeat_projects_only_live_session_observations() {
+        use crate::browser_relay::state::{Binding, DesktopIdentity};
+        let relay = Arc::new(Relay::new());
+        let identity = DesktopIdentity { id: "root:test".into(), valid: Arc::new(|| true) };
+        let register = || relay.register(identity.clone(), Registration {
+            device_id: "d".into(), host_id: "local".into(), provider_id: "browser".into(),
+            executor: "inApp".into(), capabilities: vec![TAB_OBSERVATION_V1.into()],
+        }, 10_000, 30_000).unwrap();
+        let binding = |registration: &Value| {
+            (registration["connectionGeneration"].as_str().unwrap().to_string(),
+                registration["connectionKey"].as_str().unwrap().to_string())
+        };
+        let (generation, key) = binding(&register());
+        let first = Binding { identity: &identity, device_id: "d", generation: &generation, key: &key };
+        let first_stream = relay.attach(&first, None).unwrap();
+        let grant = |connection: &Binding<'_>, session: &str, guest: &str| {
+            let lease = relay.grant_checked(connection, GrantRequest {
+                device_id: "d".into(), guest_id: guest.into(), cutex_session_id: session.into(),
+                title: "Previous title".into(), url: "about:blank".into(), source: GrantSource::Owner {},
+            }, "Agent".into()).unwrap();
+            relay.activate(connection, &lease.lease_id).unwrap();
+            lease.lease_id
+        };
+        let first_id = grant(&first, "cutex.one", "a");
+        let second_id = grant(&first, "cutex.two", "b");
+        let sample = |id: &str| json!({"leaseId":id,"committedUrl":"https://user:secret@example.test/committed?secret=value",
+            "pendingUrl":format!("https://example.test/{}", "x".repeat(4096)), "title":"Current title","pageGeneration":2,
+            "loading":true,"controller":"agent","availability":"background"});
+        let publish = |connection: &Binding<'_>, bytes: &[u8]| {
+            let heartbeat: Heartbeat = parse(bytes).unwrap();
+            relay.heartbeat_observation(connection, Duration::from_secs(30), heartbeat.owner_activity, heartbeat.observations()).unwrap();
+        };
+        let list = |session| list_tabs(&relay.state.lock().unwrap(), session);
+        let mut invalid_generation = sample(&second_id);
+        invalid_generation["pageGeneration"] = json!(0);
+        let invalid_unicode = sample(&second_id).to_string().replace("Current title", r"\ud83d");
+        publish(&first, format!(r#"{{"ownerActivity":true,"tabs":[{},{invalid_generation},{invalid_unicode}]}}"#, sample(&first_id)).as_bytes());
+        let current = list("cutex.one");
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0]["guestId"], "a");
+        assert_eq!(current[0]["url"], "https://example.test/committed");
+        assert_eq!(current[0]["committedUrl"], current[0]["url"]);
+        assert_eq!(current[0]["pendingUrl"], Value::Null);
+        assert_eq!(current[0]["pageGeneration"], 2);
+        assert_eq!(list("cutex.two")[0]["observationAgeMs"], Value::Null);
+        assert!(relay.state.lock().unwrap().devices["d"].owner_activity.is_some());
+
+        let paused = json!({"leaseId":first_id,"committedUrl":null,"pendingUrl":null,"title":"","pageGeneration":2,
+            "loading":false,"controller":"owner","availability":"paused"});
+        publish(&first, json!({"tabs":[paused]}).to_string().as_bytes());
+        let current = list("cutex.one");
+        assert_eq!(current[0]["url"], Value::Null);
+        assert_eq!(current[0]["title"], "");
+        assert_eq!(current[0]["availability"], "paused");
+        relay.owner_revoke(&first, &first_id).unwrap();
+        assert!(list("cutex.one").is_empty());
+        assert!(relay.state.lock().unwrap().devices["d"].tab_observations.as_ref().unwrap().1.is_empty());
+
+        publish(&first, json!({"tabs":[sample(&second_id)]}).to_string().as_bytes());
+        assert_eq!(list("cutex.two")[0]["title"], "Current title");
+        drop(first_stream);
+        let (generation, key) = binding(&register());
+        let replacement = Binding { identity: &identity, device_id: "d", generation: &generation, key: &key };
+        let _replacement_stream = relay.attach(&replacement, None).unwrap();
+        grant(&replacement, "cutex.two", "b");
+        publish(&replacement, json!({"tabs":[sample(&second_id)]}).to_string().as_bytes());
+        let current = list("cutex.two");
+        assert_eq!(current[0]["title"], "Previous title");
+        assert_eq!(current[0]["observationAgeMs"], Value::Null);
+    }
+
     #[test]
     fn browser_duplicate_waiter_disconnect_does_not_cancel_original_dispatched_write() {
         use super::super::state::{Binding, DesktopIdentity};
@@ -722,6 +830,7 @@ mod tests {
                     generation: binding.generation.into(),
                     lease_id: Some(lease.lease_id),
                     operation,
+                    open_visibility_ignored: false,
                 },
                 title: "Navigate".into(),
                 deadline: Instant::now() + COMMAND_TIMEOUT,
@@ -922,6 +1031,7 @@ mod tests {
             generation: "g".into(),
             lease_id: None,
             operation: json!({"kind":"tabs.open","url":"cutex:service/web/path?q=1"}),
+            open_visibility_ignored: false,
         };
         normalize_operation(&mut plan).unwrap();
         assert_eq!(plan.operation["url"], "cutex:service/web/path?q=1");
@@ -945,7 +1055,7 @@ mod tests {
             "title":"Wait for service", "guestId":"g", "action":{"kind":"wait","condition":{"kind":"url","url":"cutex:service/web/path?q=1"}}
         }) };
         input.validate().unwrap();
-        let mut plan = Plan { target: Target { host_id: "ssh-alias".into(), device_id: "d".into(), guest_id: Some("g".into()) }, generation: "generation".into(), lease_id: Some("lease".into()), operation: json!({"kind":"tab.act","action":input.arguments["action"]}) };
+        let mut plan = Plan { target: Target { host_id: "ssh-alias".into(), device_id: "d".into(), guest_id: Some("g".into()) }, generation: "generation".into(), lease_id: Some("lease".into()), operation: json!({"kind":"tab.act","action":input.arguments["action"]}), open_visibility_ignored: false };
         normalize_operation(&mut plan).unwrap();
         assert_eq!(plan.operation["action"]["condition"]["url"], "cutex:service/web/path?q=1");
         plan.operation["action"]["condition"]["url"] = json!("cutex:service/evil@host/path");

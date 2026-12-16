@@ -1,13 +1,15 @@
 //! Generation-fenced evidence for an explicitly requested runtime stop.
 //!
 //! Observers in different processes see the same receipt. A pending receipt is
-//! valid only while its operation holds the OS file lock; process death cannot
-//! leave an agent permanently "closing". Completion means the stop operation
+//! valid only while its exact writer process lives. The file lock serializes
+//! claim publication. Completion means the stop operation
 //! proved the process stopped, never merely that a socket reset occurred.
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
+use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,11 +18,77 @@ use sha2::{Digest, Sha256};
 #[serde(rename_all = "camelCase")]
 pub enum StopState { Closing, Offline, Failed }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Receipt {
     session: String,
     generation: u64,
     state: StopState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<Owner>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Owner {
+    pid: u32,
+    started_at: DateTime<Utc>,
+    nonce: uuid::Uuid,
+}
+
+impl Owner {
+    fn current() -> anyhow::Result<Self> {
+        let pid = std::process::id();
+        Ok(Self {
+            pid,
+            started_at: crate::platform::process::process_started_at(pid)?,
+            nonce: uuid::Uuid::new_v4(),
+        })
+    }
+
+    fn is_live(&self) -> anyhow::Result<bool> {
+        use crate::platform::process::{process_is_running, process_started_at};
+        if !process_is_running(self.pid) {
+            return Ok(false);
+        }
+        match process_started_at(self.pid) {
+            Ok(started_at) => Ok(started_at == self.started_at),
+            Err(_) if !process_is_running(self.pid) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn read_receipt(path: &Path, session: &str) -> anyhow::Result<Option<Receipt>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let max_bytes = session.len().saturating_mul(6).saturating_add(1024);
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= max_bytes, "runtime stop receipt is too large");
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn publish_receipt(path: &Path, observed: Option<&Receipt>, receipt: &Receipt, wait_for_lock: bool) -> anyhow::Result<()> {
+    let prepared = path.with_extension(format!("{}.pending", uuid::Uuid::new_v4()));
+    crate::config::atomic::write_private_pretty_json_atomic(&prepared, receipt, "runtime stop")?;
+    let published = (|| -> anyhow::Result<()> {
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(path.with_extension("lock"))?;
+        if wait_for_lock {
+            FileExt::lock_exclusive(&lock)?;
+        } else {
+            lock.try_lock_exclusive().context("runtime stop already in progress")?;
+        }
+        // Legacy writers retain this same lock until completion.
+        ensure!(read_receipt(path, &receipt.session)?.as_ref() == observed, "runtime stop receipt changed");
+        fs::rename(&prepared, path).context("publish runtime stop")
+    })();
+    if published.is_err() {
+        let _ = fs::remove_file(prepared);
+    }
+    published
 }
 
 pub(crate) fn path(session: &str, generation: u64) -> anyhow::Result<PathBuf> {
@@ -31,8 +99,6 @@ pub(crate) fn path(session: &str, generation: u64) -> anyhow::Result<PathBuf> {
 pub struct RequestedStop {
     path: PathBuf,
     receipt: Receipt,
-    // Keep the lock through the final atomic write, including error unwinding.
-    _lock: File,
     finished: bool,
 }
 
@@ -51,30 +117,41 @@ impl RequestedStop {
     }
 
     fn begin_at(path: PathBuf, session: &str, generation: u64) -> anyhow::Result<Self> {
-        anyhow::ensure!(generation > 0, "runtime stop requires a proven generation");
+        ensure!(generation > 0, "runtime stop requires a proven generation");
         crate::profiles::materialize::create_private_dir_all(path.parent().context("stop receipt parent")?)?;
-        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(path.with_extension("lock"))?;
-        lock.try_lock_exclusive().context("runtime stop already in progress")?;
-        let receipt = Receipt { session: session.into(), generation, state: StopState::Closing };
-        crate::config::atomic::write_private_pretty_json_atomic(&path, &receipt, "runtime stop")?;
-        Ok(Self { path, receipt, _lock: lock, finished: false })
+        let observed = read_receipt(&path, session)?;
+        if let Some(owner) = observed.as_ref()
+            .filter(|receipt| receipt.state == StopState::Closing)
+            .and_then(|receipt| receipt.owner.as_ref())
+        {
+            ensure!(!owner.is_live()?, "runtime stop already in progress");
+        }
+        let receipt = Receipt { session: session.into(), generation, state: StopState::Closing, owner: Some(Owner::current()?) };
+        publish_receipt(&path, observed.as_ref(), &receipt, false)?;
+        Ok(Self { path, receipt, finished: false })
     }
 
     pub fn finish(mut self, stopped: bool) -> anyhow::Result<()> {
-        self.receipt.state = if stopped { StopState::Offline } else { StopState::Failed };
-        crate::config::atomic::write_private_pretty_json_atomic(&self.path, &self.receipt, "runtime stop")?;
+        self.publish_terminal(if stopped { StopState::Offline } else { StopState::Failed })?;
         self.finished = true;
         Ok(())
+    }
+
+    fn publish_terminal(&self, state: StopState) -> anyhow::Result<()> {
+        let terminal = Receipt {
+            session: self.receipt.session.clone(),
+            generation: self.receipt.generation,
+            state,
+            owner: None,
+        };
+        publish_receipt(&self.path, Some(&self.receipt), &terminal, true)
     }
 }
 
 impl Drop for RequestedStop {
     fn drop(&mut self) {
         if !self.finished {
-            self.receipt.state = StopState::Failed;
-            let _ = crate::config::atomic::write_private_pretty_json_atomic(
-                &self.path, &self.receipt, "failed runtime stop");
+            let _ = self.publish_terminal(StopState::Failed);
         }
     }
 }
@@ -84,25 +161,28 @@ pub fn state(session: &str, generation: u64) -> Option<StopState> {
 }
 
 pub(crate) fn state_at(path: &Path, session: &str, generation: u64) -> Option<StopState> {
-    let receipt: Receipt = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    if receipt.session != session || receipt.generation != generation || generation == 0 {
-        return None;
-    }
+    let read = || read_receipt(path, session).ok().flatten().filter(|receipt|
+        receipt.session == session && receipt.generation == generation && generation != 0);
+    let receipt = read()?;
     if receipt.state != StopState::Closing { return Some(receipt.state); }
-    // Do not create files on the observation path. An unlocked pending receipt
-    // means its writer died; uncertainty remains an error, never an offline.
-    let lock = OpenOptions::new().read(true).write(true).open(path.with_extension("lock")).ok()?;
-    match lock.try_lock_exclusive() {
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Some(StopState::Closing),
-        Ok(()) => {
-            // Completion can race the first read. Reread under the lock so a
-            // late disconnect cannot follow a successful offline with error.
-            let latest: Receipt = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-            (latest.session == session && latest.generation == generation
-                && latest.state != StopState::Closing).then_some(latest.state)
+    if let Some(owner) = &receipt.owner {
+        if owner.is_live().ok()? {
+            return Some(StopState::Closing);
         }
-        _ => None,
+    } else {
+        // Old receipts used the existence of their writer's OS lock as proof.
+        // Do not create a lock file on the observation path.
+        let lock = OpenOptions::new().read(true).write(true).open(path.with_extension("lock")).ok()?;
+        match lock.try_lock_exclusive() {
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                return Some(StopState::Closing),
+            Ok(()) => drop(lock),
+            _ => return None,
+        }
     }
+    // A terminal write may have raced the first read and the liveness check.
+    let latest = read()?;
+    (latest.state != StopState::Closing).then_some(latest.state)
 }
 
 #[cfg(test)]
@@ -135,10 +215,31 @@ mod tests {
         drop(RequestedStop::begin_at(path.clone(), "agent", 2).unwrap());
         assert_eq!(state_at(&path, "agent", 2), Some(StopState::Failed));
         // Model a process exiting without Drop: the OS releases its file lock.
-        let receipt = Receipt { session: "agent".into(), generation: 2, state: StopState::Closing };
+        let receipt = Receipt { session: "agent".into(), generation: 2, state: StopState::Closing, owner: None };
         crate::config::atomic::write_private_pretty_json_atomic(&path, &receipt, "fixture").unwrap();
         assert_eq!(state_at(&path, "agent", 2), None);
         assert_eq!(state_at(&path, "agent", 0), None);
+    }
+
+    #[test]
+    fn reused_stop_owner_pid_does_not_keep_a_pending_receipt() {
+        let path = receipt_path();
+        let old = Receipt {
+            session: "agent".into(),
+            generation: 9,
+            state: StopState::Closing,
+            owner: Some(Owner {
+                pid: std::process::id(),
+                started_at: DateTime::from_timestamp(0, 0).unwrap(),
+                nonce: uuid::Uuid::new_v4(),
+            }),
+        };
+        crate::config::atomic::write_private_pretty_json_atomic(&path, &old, "fixture").unwrap();
+        assert_eq!(state_at(&path, "agent", 9), None);
+        let stop = RequestedStop::begin_at(path.clone(), "agent", 9).unwrap();
+        assert_eq!(state_at(&path, "agent", 9), Some(StopState::Closing));
+        stop.finish(true).unwrap();
+        assert_eq!(state_at(&path, "agent", 9), Some(StopState::Offline));
     }
 
     #[test]
@@ -187,8 +288,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(state_at(&path, "child", 9), Some(StopState::Closing));
+        let lock = OpenOptions::new().read(true).write(true).open(path.with_extension("lock")).unwrap();
+        lock.try_lock_exclusive().unwrap();
+        drop(lock);
+        assert!(RequestedStop::begin_at(path.clone(), "child", 9).is_err());
         std::fs::write(path.with_extension("exit"), b"exit").unwrap();
         assert_eq!(child.0.wait().unwrap().code(), Some(23));
         assert_eq!(state_at(&path, "child", 9), None);
+        RequestedStop::begin_at(path.clone(), "child", 9).unwrap().finish(true).unwrap();
+        assert_eq!(state_at(&path, "child", 9), Some(StopState::Offline));
     }
 }

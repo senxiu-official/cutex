@@ -181,6 +181,7 @@ pub fn create_step_ask(
     let body = crate::asks::tools::ask_body(store, text, Vec::new(), &[target.cutex_session_id.clone()], now)
         .map_err(|e| run_error(e.code, e.detail.clone()))?;
     let new = crate::asks::store::NewAsk {
+        owner_project: None,
         ask_id: None,
         action_id: action_id.to_string(),
         requester: Requester::Owner,

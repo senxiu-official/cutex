@@ -540,12 +540,17 @@ pub struct CodezConfig {
         skip_serializing_if = "crate::config::agent_security::AgentSecurityConfig::is_default"
     )]
     pub agent_security: crate::config::agent_security::AgentSecurityConfig,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operation_link_facts: Vec<serde_json::Value>,
     /// Uploaded session attachments (size cap, retention).
     #[serde(
         default,
         skip_serializing_if = "crate::config::attachments::AttachmentSettings::is_default"
     )]
     pub attachments: crate::config::attachments::AttachmentSettings,
+    #[serde(default, skip_serializing_if = "crate::management::v2::file_data::Limits::is_default")]
+    pub file_transfer_limits: crate::management::v2::file_data::Limits,
     /// Input overflow → documents (render margin, quota, retention).
     #[serde(default, skip_serializing_if = "crate::config::documents::DocumentSettings::is_default")]
     pub documents: crate::config::documents::DocumentSettings,
@@ -671,7 +676,9 @@ impl Default for CodezConfig {
             private_job_presentation: None,
             management_api_token: None,
             agent_security: Default::default(),
+            operation_link_facts: Vec::new(),
             attachments: Default::default(),
+            file_transfer_limits: Default::default(),
             documents: Default::default(),
             usage: Default::default(),
             management_listen: None,

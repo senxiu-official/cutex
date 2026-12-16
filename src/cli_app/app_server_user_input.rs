@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::time::Duration;
@@ -40,6 +41,7 @@ pub(crate) use interrupt_send::interrupt_send_many_v2;
 
 const INTERRUPT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const OWNER_LANE_WAIT: Duration = Duration::from_millis(150);
 /// How long a `sending` / `unknown` delivery holds back a resend while the
 /// native thread is idle and does not show the input (C-010): a native
 /// request that timed out may still be processed shortly after. Past this,
@@ -70,27 +72,53 @@ pub(crate) fn submit_v2_with_image_settings(
     command: UserInputSubmitCommand,
     image_settings: ImageInputSettings,
 ) -> Result<UserInputSubmitExecution, UserInputExecutionError> {
+    use cutex::management::v2::session_coordination::ReservationError;
     cutex::management::v2::input_disposal::check(&command.cutex_session_id,[command.params.client_user_message_id.as_str()])
         .map_err(|error|execution_error("route","input_disposed",error,false,false))?;
     let mut trace = ControlTrace::new(TimingPath::InputSubmit);
     trace.stage(TimingStage::LockWait);
     let session_lock = session_input_lock(&command.cutex_session_id)
         .map_err(|error| execution_error("route", "internal_error", error, true, false))?;
-    let _session_guard = session_lock.lock().map_err(|_| {
-        execution_error_message(
-            "route",
-            "internal_error",
-            "app-server session input lock was poisoned",
-            true,
-            false,
-        )
-    })?;
+    // The held worker owns the exact lane across this call and catches a
+    // panic before releasing it. A nested guard would poison the same lane
+    // while unwinding back to the worker's recovery boundary.
+    let _session_guard = if super::owner_admission::on_worker_thread() && session_lock.held_by_current_thread() {
+        None
+    } else {
+        let _pending = cutex::management::v2::owner_held::pending_admission(&command.cutex_session_id);
+        match session_lock.lock_with_timeout(OWNER_LANE_WAIT) {
+            Ok(guard) => Some(guard),
+            Err(ReservationError::WouldBlock) => {
+                super::management_archive::api::ensure_input_allowed(&command.cutex_session_id)
+                    .map_err(|error| execution_error("route", "archive_blocks_input", error, false, false))?;
+                trace.stage(TimingStage::StoreWrite);
+                let result = if cutex::management::v2::owner_held::allow_held() || command.params.interrupt_send.is_some() {
+                    super::owner_admission::hold(&command)
+                } else {
+                    user_input_repository()
+                        .map_err(queue_persistence_error)
+                        .and_then(|repository| host_busy(repository, &command, None, false))
+                };
+                trace.status(if result.is_ok() { 200 } else { 500 });
+                return result;
+            }
+            Err(error) => return Err(execution_error("route", "internal_error", error, true, false)),
+        }
+    };
     super::management_archive::api::ensure_input_allowed(&command.cutex_session_id)
         .map_err(|error| execution_error("route", "archive_blocks_input", error, false, false))?;
     trace.stage(TimingStage::StoreRead);
     let repository = user_input_repository().map_err(|error| {
         execution_error("route", "event_persistence_unavailable", error, true, false)
     })?;
+    if cutex::management::v2::workspace_migrations::blocks_admission(&command.cutex_session_id)
+        .map_err(queue_persistence_error)?
+    {
+        if cutex::management::v2::owner_held::allow_held() || command.params.interrupt_send.is_some() {
+            return super::owner_admission::hold(&command);
+        }
+        return host_busy(repository, &command, None, false);
+    }
     trace.stage(TimingStage::Dispatch);
     if command.params.interrupt_send.is_some() {
         return interrupt_send::submit_many_v2(&command, repository);
@@ -102,6 +130,7 @@ pub(crate) fn submit_v2_with_image_settings(
         return held;
     }
     let held_command = command.clone();
+    let retry_message = command.params.client_user_message_id.clone();
     let result = submit_v2_with_repository_and_image_settings(
         command,
         repository,
@@ -109,7 +138,7 @@ pub(crate) fn submit_v2_with_image_settings(
         runtime_active_turn,
         |session, thread| timed_input(TimingPath::InputHistory, TimingStage::ContextRead,
             || super::active_turn::active_turn_id(session, thread)),
-        read_thread,
+        |session, thread| read_retry_thread(repository, session, thread, &retry_message),
         send_user_input_native_request,
         |cutex_session_id: &str, stop_before: Option<&str>| {
             // The session input lock is already held (see above).
@@ -118,7 +147,7 @@ pub(crate) fn submit_v2_with_image_settings(
                 false,
                 repository,
                 stop_before,
-                read_thread,
+                |session, thread, message| read_retry_thread(repository, session, thread, message),
                 read_active_turn_bounded,
                 send_user_input_native_request,
                 append_input_event,
@@ -501,7 +530,22 @@ fn submit_v2_with_repository_and_image_settings(
             ));
         }
         ClientIdentityDecision::New => true,
-        ClientIdentityDecision::Existing => false,
+        ClientIdentityDecision::Existing => {
+            // HTTP registered the identity with its provenance at ingress.
+            // Another submit, or an earlier held attempt, may have queued
+            // or sent it before this call acquired the session lane.
+            let still_unsent = || -> anyhow::Result<bool> {
+                let session = &command.cutex_session_id;
+                let message = &command.params.client_user_message_id;
+                Ok(repository.delivery(session, message)?.is_none()
+                    && !repository.list(session)?.1.iter().any(|row| &row.client_user_message_id == message)
+                    && !super::owner_carries::OwnerCarries::has_reservation(session, message)?)
+            };
+            command.has_fresh_registration_proof()
+                && !image_steering::contains_images(&command.params.input)
+                && command.params.join_delegation.is_none()
+                && still_unsent().unwrap_or(false)
+        }
     };
 
     if new_identity {
@@ -579,7 +623,7 @@ fn submit_v2_with_repository_and_image_settings(
             &command.cutex_session_id,
             &command.params.client_user_message_id,
             &command.thread_id,
-            thread.as_ref(),
+            thread.as_ref().filter(|thread| thread["cutexBoundedRetryEvidence"] != true),
             Utc::now(),
             UNRESOLVED_DELIVERY_GRACE,
             image_steering::contains_images(&command.params.input),
@@ -911,13 +955,14 @@ fn queue_on_idle(
         .pause_state(session)
         .map_err(queue_persistence_error)?
         .is_some();
-    let (_, waiting) = timed_input(TimingPath::InputQueue, TimingStage::StoreRead,
-        || repository.list(session)).map_err(queue_persistence_error)?;
+    let waiting = timed_input(TimingPath::InputQueue, TimingStage::StoreRead,
+        || repository.next_flushable(session, false)).map_err(queue_persistence_error)?;
     // A fresh owner instruction and already arrived results belong to the same
     // turn. Preserve paused/numbered FIFO work; only unnumbered results ride
     // along as authenticated native context instead of starting their own turn.
-    if !paused && waiting.is_empty() && is_claude_session(session)
-        && repository.admission(session).map_err(queue_persistence_error)?.items.is_empty()
+    if !paused && waiting.is_none() && is_claude_session(session)
+        && repository.numbered_admission(session).map_err(queue_persistence_error)?.items.iter()
+            .all(|item| item.kind == "owner" && item.state == "held")
         && !session_manager(session).status(session).ok().flatten()
             .is_some_and(|status| super::owner_carries::OwnerCarries::supported(session, status.runtime_generation))
     {
@@ -927,7 +972,7 @@ fn queue_on_idle(
             eprintln!("owner result staging for {session}: {error:#}");
         }
     }
-    let owner_head = (!paused).then(|| waiting.first()).flatten().map(|item| item.queue_id.as_str());
+    let owner_head = waiting.as_ref().filter(|_| !paused).map(|(_, _, item)| item.queue_id.as_str());
     use cutex::management::v2::user_input::OwnerStart;
     // The wire says `delegationLease` for every "a delegation goes first";
     // the input ledger tells a lease, an Event lease and a ride-along apart.
@@ -949,7 +994,7 @@ fn queue_on_idle(
         }
         return Ok(Some(queued_because(enqueue_submit(repository, command, None)?, reason)));
     }
-    if paused || waiting.is_empty() {
+    if paused || waiting.is_none() {
         return Ok(None);
     }
     let execution = queued_because(enqueue_submit(repository, command, None)?, "ownerQueueAhead");
@@ -967,6 +1012,9 @@ fn queue_on_idle(
 }
 
 fn queue_persistence_error(error: anyhow::Error) -> UserInputExecutionError {
+    if let Some(conflict) = cutex::management::v2::owner_images::input_error("queue", &error) {
+        return conflict;
+    }
     if cutex::asks::pause_admission::is_deferred(&error) {
         return cutex::management::v2::server::admission_busy_user_input_error("queue", error);
     }
@@ -1215,7 +1263,7 @@ fn send_recorded(
     let reserved = timed_input(TimingPath::InputQueue, TimingStage::StoreWrite, ||
         cutex::asks::pause_admission::try_with_state(&repository.ask_store(), |state,_| {
             if cutex::asks::agent_pause::is_paused(state,session) {None}
-            else {Some(repository.set_delivery(session, client_id, None, Some(sending.clone())))}
+            else {Some(repository.try_reserve_delivery(session, client_id, None, sending.clone()))}
         }))
         .map_err(|error| {
             execution_error("route", "event_persistence_unavailable", error, true, false)
@@ -1223,7 +1271,10 @@ fn send_recorded(
     let reserved=match reserved {
         cutex::asks::pause_admission::Admission::Deferred=>return Err(cutex::management::v2::queue_order::steer_unavailable("admissionBusy")),
         cutex::asks::pause_admission::Admission::Ready(None)=>return Err(cutex::management::v2::queue_order::steer_unavailable("agentPaused")),
-        cutex::asks::pause_admission::Admission::Ready(Some(result))=>result.map_err(queue_persistence_error)?,
+        cutex::asks::pause_admission::Admission::Ready(Some(result))=>match result.map_err(queue_persistence_error)? {
+            Some(reserved) => reserved,
+            None => return Err(cutex::management::v2::queue_order::steer_unavailable("admissionBusy")),
+        },
     };
     if !reserved {
         let current = repository.delivery(session, client_id).ok().flatten();
@@ -1293,7 +1344,13 @@ fn send_recorded(
             // Best effort: if this write fails, `sending` stays and is
             // resolved like `unknown`.
             if let Err(record_error) =
-                timed_input(TimingPath::InputQueue, TimingStage::StoreWrite, || repository.set_delivery(session, client_id, Some(&sending), next))
+                timed_input(TimingPath::InputQueue, TimingStage::StoreWrite, || {
+                    if method == "turn/start" && bounded_queue_failure(&error) {
+                        repository.fail_queued_delivery(session, client_id, &sending, deterministic_queue_failure(&error))
+                    } else {
+                        repository.set_delivery(session, client_id, Some(&sending), next)
+                    }
+                })
             {
                 eprintln!(
                     "\x1b[33mwarning:\x1b[0m {session}: could not record the delivery of {client_id}: {record_error:#}"
@@ -1380,7 +1437,7 @@ fn send_user_input_native_request_bound(
     if owner_batch && !generation.is_some_and(|generation|session_manager(session).owner_input_batch_supported(session,generation)) {
         return Err(execution_error_message("native_request","interrupt_send_many_unsupported","runtime lacks ownerInputBatch:1; nothing sent",false,false));
     }
-    let carries = if !owner_batch && matches!(method, "turn/start" | "turn/steer") && owner_reopens_gate(command)
+    let mut carries = if !owner_batch && matches!(method, "turn/start" | "turn/steer") && owner_reopens_gate(command)
         && generation.is_some_and(|generation| super::owner_carries::OwnerCarries::supported(session, generation))
         && !super::owner_carries::OwnerCarries::goes_alone(session, &command.params.client_user_message_id)
             .map_err(|error| execution_error("native_request", "owner_carry_reservation_failed", error, true, false))? {
@@ -1402,6 +1459,21 @@ fn send_user_input_native_request_bound(
                 execution_error("native_request", if unknown { "request_outcome_unknown" } else { "owner_carry_reservation_failed" }, error, !unknown, unknown)
             })?)
     } else { None };
+    if let Some(bundle) = &carries {
+        match bundle.review_holds_unsent() {
+            Ok(true) => {
+                bundle.release_unsent();
+                // The owner's input did not belong to the retired carrier.
+                // All its other sources can enter again under a fresh batch.
+                carries = None;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                bundle.release_unsent();
+                return Err(execution_error("native_request", "incoming_review_unavailable", error, true, false));
+            }
+        }
+    }
     if let Some(carries) = &carries { carries.attach(&mut params); }
     if let Some(carries)=&carries {carries.check_dispositions()
         .map_err(|error|execution_error("native_request","input_disposed",error,false,false))?;}
@@ -1761,6 +1833,9 @@ pub(crate) fn flush_queued_if_idle(cutex_session_id: &str) -> anyhow::Result<boo
 }
 
 pub(crate) fn flush_queued_if_idle_for_occurrence(cutex_session_id: &str, generation: u64, thread: &str) -> anyhow::Result<bool> {
+    if cutex::management::v2::workspace_migrations::blocks_admission(cutex_session_id)? {
+        return Ok(false);
+    }
     if antigravity_verification_pending(cutex_session_id) { return Ok(false); }
     let lane = session_input_lock(cutex_session_id)?;
     let result = match lane.try_lock() {
@@ -1770,7 +1845,7 @@ pub(crate) fn flush_queued_if_idle_for_occurrence(cutex_session_id: &str, genera
             // not adopt the generation that happens to be current now.
             let matching = session_manager(cutex_session_id).status(cutex_session_id)?
                 .is_some_and(|status| status.connected && status.runtime_generation == generation && status.thread_id == thread);
-            if matching { flush_queued_in_reservation(cutex_session_id, false) } else { Ok(false) }
+            if matching { flush_automatic_in_reservation(cutex_session_id) } else { Ok(false) }
         }
         Err(cutex::management::v2::session_coordination::ReservationError::WouldBlock) => {
             // Native event/bridge workers are joined by disconnect. They may
@@ -1795,6 +1870,12 @@ pub(crate) fn flush_queued(cutex_session_id: &str, ignore_pause: bool) -> anyhow
 }
 
 fn flush_queued_in_reservation(cutex_session_id: &str, ignore_pause: bool) -> anyhow::Result<bool> {
+    if cutex::management::v2::workspace_migrations::blocks_admission(cutex_session_id)? {
+        return Ok(false);
+    }
+    let Some(_dispatch) = cutex::maintenance::reserve_background_for_recipient(cutex_session_id)? else {
+        return Ok(false);
+    };
     super::management_archive::api::ensure_input_allowed(cutex_session_id)?;
     let repository = user_input_repository()?;
     flush_queued_locked_with(
@@ -1802,11 +1883,18 @@ fn flush_queued_in_reservation(cutex_session_id: &str, ignore_pause: bool) -> an
         ignore_pause,
         repository,
         None,
-        read_thread,
+        |session, thread, message| read_retry_thread(repository, session, thread, message),
         read_active_turn_bounded,
         send_user_input_native_request,
         append_input_event,
     )
+}
+
+fn flush_automatic_in_reservation(cutex_session_id: &str) -> anyhow::Result<bool> {
+    if cutex::management::v2::workspace_migrations::defers_automatic_queue(cutex_session_id)? {
+        return Ok(false);
+    }
+    flush_queued_in_reservation(cutex_session_id, false)
 }
 
 /// `flush_queued` with the session input lock already held. `stop_before`:
@@ -1828,7 +1916,8 @@ fn flush_queued_locked(
     ) -> Result<UserInputSubmitExecution, UserInputExecutionError>,
     append_event: impl Fn(&str, EventCorrelation, &str, Value) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    flush_queued_locked_with(cutex_session_id, ignore_pause, repository, stop_before, &read_native_thread,
+    flush_queued_locked_with(cutex_session_id, ignore_pause, repository, stop_before,
+        |session, thread, _| read_native_thread(session, thread),
         |session, thread| Ok(active_turn_id_from_thread(&read_native_thread(session, thread)?)),
         send_native, append_event)
 }
@@ -1849,7 +1938,7 @@ fn flush_queued_locked_with(
     ignore_pause: bool,
     repository: &cutex::management::v2::user_input::UserInputRepository,
     stop_before: Option<&str>,
-    read_native_thread: impl Fn(&str, &str) -> anyhow::Result<Value>,
+    read_native_thread: impl Fn(&str, &str, &str) -> anyhow::Result<Value>,
     read_active_turn: impl Fn(&str, &str) -> anyhow::Result<Option<String>>,
     send_native: impl Fn(
         &UserInputSubmitCommand,
@@ -1884,10 +1973,18 @@ fn flush_queued_locked_with(
             return Ok(changed);
         }
         let delivery = repository.delivery(cutex_session_id, &queue_item.client_user_message_id)?;
+        let mut bounded = None;
         if delivery.is_some() && history.as_ref().is_none_or(|(read, _)| *read != thread_id) {
-            history = Some((thread_id.clone(), read_native_thread(cutex_session_id, &thread_id)?));
+            let observed = read_native_thread(cutex_session_id, &thread_id, &queue_item.client_user_message_id)?;
+            if observed["cutexBoundedRetryEvidence"] == true {
+                bounded = Some(observed);
+            } else {
+                history = Some((thread_id.clone(), observed));
+            }
         }
-        let thread = delivery.as_ref().and(history.as_ref()).map(|(_, thread)| thread);
+        let complete = delivery.as_ref().and(history.as_ref())
+            .filter(|(read, _)| *read == thread_id).map(|(_, thread)| thread);
+        let thread = bounded.as_ref().or(complete);
         // Visible in native history: native took it (a flush or steer whose
         // response was lost, or a crash after the native write): only the
         // queue item is left to remove, as before 02. No adapter in this
@@ -1909,7 +2006,7 @@ fn flush_queued_locked_with(
                 cutex_session_id,
                 &queue_item.client_user_message_id,
                 &thread_id,
-                thread,
+                complete,
                 Utc::now(),
                 UNRESOLVED_DELIVERY_GRACE,
                 true,
@@ -2025,6 +2122,18 @@ fn flush_queued_locked_with(
                 return Ok(changed);
             }
             Err(error) => {
+                use cutex::management::v2::user_input::QueueSendHold;
+                let hold = if bounded_queue_failure(&error) {
+                    repository.queue_send_hold(cutex_session_id, &queue_item.queue_id)?
+                } else {
+                    None
+                };
+                if matches!(hold, Some(QueueSendHold::Backoff(at)) if at > Utc::now()) {
+                    automatic_flush::observe_outcome("retryBackoff");
+                    ledger::native_refused(cutex_session_id, &queue_item.client_user_message_id, None);
+                    changed = true;
+                    continue;
+                }
                 automatic_flush::observe_outcome("submitFailed");
                 ledger::native_failed(cutex_session_id, &queue_item.client_user_message_id, &error);
                 append_event(
@@ -2053,6 +2162,10 @@ fn flush_queued_locked_with(
                         "failedAt": Utc::now().to_rfc3339(),
                     }),
                 )?;
+                if matches!(hold, Some(QueueSendHold::Failed)) {
+                    changed = true;
+                    continue;
+                }
                 anyhow::bail!("queued native user input failed: {}", error.message);
             }
         };
@@ -2094,6 +2207,15 @@ fn flush_queued_locked_with(
         )?;
         return Ok(true);
     }
+}
+
+fn bounded_queue_failure(error: &UserInputExecutionError) -> bool {
+    !error.outcome_unknown && !is_native_thread_busy(error)
+        && !(error.code == "steer_unavailable" && matches!(error.details["reason"].as_str(), Some("agentPaused" | "admissionBusy")))
+}
+
+fn deterministic_queue_failure(error: &UserInputExecutionError) -> bool {
+    matches!(error.code.as_str(), "attachment_message_conflict" | "invalid_input" | "read_notes_unsupported" | "input_disposed")
 }
 
 fn retry_deferred_queue_send(session: &str, error: &UserInputExecutionError) -> bool {
@@ -2235,6 +2357,63 @@ fn read_thread(cutex_session_id: &str, thread_id: &str) -> anyhow::Result<Value>
     result
 }
 
+/// Concurrent observations of the same input share one full-history request.
+/// Remove the flight after the RPC so a later revert or event is read afresh.
+fn read_retry_thread(
+    repository: &cutex::management::v2::user_input::UserInputRepository,
+    session: &str,
+    thread: &str,
+    message: &str,
+) -> anyhow::Result<Value> {
+    use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+    type Key = (String, String, u64, String);
+    type Flight = Arc<OnceLock<Result<Value, String>>>;
+    static FLIGHTS: LazyLock<Mutex<std::collections::HashMap<Key, Flight>>> = LazyLock::new(Default::default);
+    let manager = session_manager(session);
+    let Some(status) = manager.status(session)?.filter(|status| status.connected && status.thread_id == thread) else {
+        return read_thread(session, thread);
+    };
+    let key = (session.into(), thread.into(), status.runtime_generation, message.into());
+    let flight = FLIGHTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key.clone()).or_default().clone();
+    let result = flight.get_or_init(|| {
+        (|| -> anyhow::Result<Value> {
+            let delivery = repository.delivery(session, message)?;
+            if let Some(delivery) = delivery.as_ref().filter(|delivery| delivery.thread_id() == thread) {
+                if matches!(delivery, InputDelivery::Accepted { turn_id: None, .. }) {
+                    return Ok(json!({"cutexBoundedRetryEvidence":true}));
+                }
+                let unresolved = matches!(delivery, InputDelivery::Sending { .. } | InputDelivery::Unknown { .. });
+                if let Ok(handle) = manager.handle_for_generation(session, status.runtime_generation) {
+                    let page = timed_input(TimingPath::InputHistory, TimingStage::Dispatch, || handle.request(
+                        "thread/turns/list",
+                        json!({"threadId":thread,"limit":1,"sortDirection":"desc","itemsView":"full"}),
+                    ));
+                    if let Ok(page) = page {
+                        if let Some(turns) = page["data"].as_array() {
+                            let recent = json!({"thread":{"turns":turns},"cutexBoundedRetryEvidence":true});
+                            if client_message_turn_id(&recent, message).is_some()
+                                || unresolved && active_turn_id_from_thread(&recent).is_some()
+                                || matches!(delivery, InputDelivery::Accepted { turn_id: Some(id), .. } if thread_lists_turn(&recent, id))
+                            {
+                                return Ok(recent);
+                            }
+                        }
+                    }
+                }
+            }
+            read_thread(session, thread)
+        })().and_then(|result| {
+            anyhow::ensure!(manager.status(session)?.is_some_and(|status| status.connected
+                && status.thread_id == thread && status.runtime_generation == key.2), "native history binding changed");
+            Ok(result)
+        }).map_err(|error| format!("{error:#}"))
+    }).as_ref().map(Clone::clone).map_err(|error| anyhow::anyhow!("{error}"));
+    let mut flights = FLIGHTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if flights.get(&key).is_some_and(|current| Arc::ptr_eq(current, &flight)) { flights.remove(&key); }
+    result
+}
+
 fn active_turn_id_from_thread(response: &Value) -> Option<String> {
     response
         .pointer("/thread/turns")
@@ -2295,7 +2474,7 @@ fn wait_for_turn_to_stop(cutex_session_id: &str, turn_id: &str) -> anyhow::Resul
         if Instant::now() >= deadline {
             anyhow::bail!("timed out waiting for interrupted turn {turn_id} to stop");
         }
-        std::thread::sleep(INTERRUPT_POLL_INTERVAL);
+        checked_operation!(RetrySleep, std::thread::sleep(INTERRUPT_POLL_INTERVAL));
     }
 }
 
@@ -2728,6 +2907,51 @@ mod tests {
     }
 
     #[test]
+    fn ingress_registration_skips_history_only_while_input_has_no_prior_attempt() {
+        let name = "ingress_registration_skips_history_only_while_input_has_no_prior_attempt";
+        if test_runs_in_private_home(name) { return; }
+        for (proof, unresolved) in [(true, false), (false, false), (true, true)] {
+            let (root, repository) = queue_repository("ingress-registration");
+            let command = retry_command("cutex.ingress-registration", "request");
+            let session = &command.cutex_session_id;
+            let id = &command.params.client_user_message_id;
+            assert_eq!(repository.register_identity(session, &command.params).unwrap(), ClientIdentityDecision::New);
+            if unresolved {
+                let delivery = InputDelivery::Unknown {
+                    thread_id: command.thread_id.clone(),
+                    since: Utc::now().to_rfc3339(),
+                };
+                assert!(repository.set_delivery(session, id, None, Some(delivery)).unwrap());
+            }
+            let reads = std::cell::Cell::new(0);
+            let result = cutex::management::v2::user_input::with_owner_submit_registration(proof, command, |command| {
+                super::submit_v2_with_repository_and_image_settings(
+                    command, &repository, ImageInputSettings::default(),
+                    |_, _| Some(None),
+                    |_, _| panic!("the tracked turn is current"),
+                    |_, _| {
+                        reads.set(reads.get() + 1);
+                        idle_thread("", "")
+                    },
+                    |command, method, params, disposition| {
+                        assert!(!unresolved, "C-010 must retain the unresolved send");
+                        accepted("new-turn")(command, method, params, disposition)
+                    },
+                    no_flush,
+                )
+            });
+            assert_eq!(reads.get(), usize::from(!proof || unresolved));
+            if unresolved {
+                assert_eq!(result.unwrap_err().code, "user_input_in_progress");
+            } else {
+                assert!(result.unwrap().app_server_accepted);
+            }
+            drop(repository);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn tracked_turn_refusal_refreshes_summary_but_unknown_outcome_never_retries() {
         for unknown in [false, true] {
             let (root, repository) = queue_repository("summary-refusal");
@@ -2868,6 +3092,84 @@ mod tests {
                 expected_turn_id: None,
             },
         }
+    }
+
+    #[test]
+    fn slow_bus_pause_and_reopened_queue_preserve_native_input_order() {
+        const NAME: &str = "slow_bus_pause_and_reopened_queue_preserve_native_input_order";
+        const RESTART_ASK: &str = "CUTEX_R334_FIXTURE_RESTART_ASK";
+        if test_runs_in_private_home(NAME) { return; }
+        let session = "cutex.r334-admission-fixture";
+        let _owner_first = cutex::management::v2::input_ledger::pin_enabled(Some(true));
+        if let Ok(ask) = std::env::var(RESTART_ASK) {
+            check_restarted_queue(session, &ask);
+            return;
+        }
+        let store = cutex::asks::store::AskStore::open_default().unwrap();
+        let repository = store.queue_repository().unwrap();
+        let ask = admission_ask(&repository, session);
+        repository.admission(session).unwrap();
+        let path = cutex::config::paths::runtime_dir().unwrap()
+            .join("management-v2/agent-bus-message-state.lock");
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        let started = Instant::now();
+        let (mutated_tx, mutated_rx) = std::sync::mpsc::channel();
+        let (projected_tx, projected_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let queue = &repository;
+            scope.spawn(move || {
+                for id in ["first", "second"] {
+                    let mut input = queue_command(session, id);
+                    input.params.strategy = UserInputStrategy::Auto;
+                    queue.enqueue(session, &input.thread_id, &input.management_request_id, &input.params).unwrap();
+                }
+                cutex::asks::agent_pause::pause_in_store(&queue.ask_store(), session, "owner", None, Utc::now()).unwrap();
+                mutated_tx.send(started.elapsed()).unwrap();
+            });
+            scope.spawn(move || {
+                projected_tx.send(queue.admission(session)).unwrap();
+            });
+            let mutated = mutated_rx.recv_timeout(Duration::from_secs(2));
+            let projection_blocked = projected_rx.recv_timeout(Duration::from_millis(350)).is_err();
+            fs2::FileExt::unlock(&lock).unwrap();
+            let mutated = mutated.expect("numbered enqueue and pause must finish while Bus remains locked");
+            assert!(projection_blocked, "the full projection is the blocked control");
+            projected_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            eprintln!("admission lock fixture: numbered_queue_and_pause_ms={} bus_control_ms={}",
+                mutated.as_millis(), started.elapsed().as_millis());
+        });
+        let sending = InputDelivery::Sending { thread_id: "thread-q".into(), since: Utc::now().to_rfc3339() };
+        assert!(repository.set_delivery(session, "first", None, Some(sending)).unwrap());
+        drop(repository);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("cli_app::app_server_user_input::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(RESTART_ASK, ask)
+            .status().unwrap();
+        assert!(child.success(), "the restarted queue must reconcile the native receipt");
+    }
+
+    fn check_restarted_queue(session: &str, ask: &str) {
+        let reopened = cutex::asks::store::AskStore::open_default().unwrap().queue_repository().unwrap();
+        assert!(matches!(reopened.delivery(session, "first").unwrap(),
+            Some(InputDelivery::Sending { thread_id, .. }) if thread_id == "thread-q"));
+        let sent = std::cell::RefCell::new(Vec::new());
+        let events = std::cell::RefCell::new(Vec::new());
+        let history = |_: &str, _: &str| Ok(json!({"thread":{"turns":[
+            {"id":"turn-first","status":"completed","items":[{"type":"userMessage","clientId":"first"}]}
+        ]}}));
+        let flush = |read: fn(&str, &str) -> anyhow::Result<Value>| {
+            flush_queued_locked(session, false, &reopened, None, read, recording_sender(&sent), recording_events(&events))
+        };
+        assert!(!flush(idle_thread).unwrap());
+        assert!(sent.borrow().is_empty());
+        cutex::asks::agent_pause::resume_in_store(&reopened.ask_store(), session).unwrap();
+        assert!(!flush(idle_thread).unwrap(), "absence cannot release an unresolved queue send");
+        assert!(sent.borrow().is_empty());
+        assert!(flush(history).unwrap());
+        assert_eq!(*sent.borrow(), ["turn/start second"]);
+        assert!(reopened.list(session).unwrap().1.is_empty());
+        assert!(reopened.ask_store().snapshot().unwrap().asks[ask].attempts.is_empty());
     }
 
     #[test]
@@ -3168,6 +3470,196 @@ mod tests {
         let mut command = queue_command(session, client);
         command.params.strategy = UserInputStrategy::Auto;
         command
+    }
+
+    fn seed_triggering_bus_message(session: &str, bus_id: &str) {
+        use cutex::agent_bus::{delivery::AgentDeliveryMode, model::{AgentBusEnvelopeKind, AgentBusMessage, AgentMessageKind}};
+        use cutex::management::v2::agent_bus_state::{agent_bus_message_repository, AgentBusQueuedMessage};
+        let record = cutex::session::model::CutexSessionRecord::new(
+            session.into(), None, current_host_name(), std::env::temp_dir().display().to_string(), None,
+        ).unwrap();
+        cutex::session::store::with_locked_session_rows(&cutex::session::store::cutex_sessions_path().unwrap(), |rows| {
+            rows.insert_session(session, record);
+            rows.commit()?;
+            Ok(())
+        }).unwrap();
+        let now = Utc::now();
+        let content = "next Bus delivery";
+        agent_bus_message_repository().unwrap().record_queued(AgentBusQueuedMessage {
+            owner_cutex_session_id: session.into(),
+            message_id: bus_id.into(),
+            from_cutex_session_id: Some("cutex.sender".into()),
+            to_cutex_session_id: session.into(),
+            from_runtime_agent_id: Some("sender".into()),
+            to_runtime_agent_id: Some("recipient".into()),
+            delivery_mode: "after_turn".into(),
+            content: content.into(),
+            queued_at: now,
+            canonical_envelope: AgentBusMessage {
+                id: bus_id.into(),
+                kind: AgentBusEnvelopeKind::Message,
+                from: "sender".into(),
+                to: "recipient".into(),
+                from_cutex_session_id: Some("cutex.sender".into()),
+                to_cutex_session_id: Some(session.into()),
+                content: content.into(),
+                delivery_mode: AgentDeliveryMode::AfterTurn,
+                trigger_turn: true,
+                created_at_epoch_secs: now.timestamp() as u64,
+                sender_kind: AgentMessageKind::Agent,
+                display_source: None,
+                submit_mode: None,
+                control_type: None,
+                control_payload: None,
+                external_action_id: None,
+                external_message_id: None,
+            },
+            semantic_sha256: cutex::role_revision::sha256_bytes(content.as_bytes()).as_str().into(),
+        }).unwrap();
+    }
+
+    #[test]
+    fn slow_bridge_projection_does_not_block_owner_enqueue_pause_or_delegation() {
+        const NAME: &str = "slow_bridge_projection_does_not_block_owner_enqueue_pause_or_delegation";
+        if test_runs_in_private_home(NAME) { return; }
+        use cutex::asks::pause_admission::{self, Admission};
+        use cutex::management::v2::admission;
+        let _owner_first = cutex::management::v2::input_ledger::pin_enabled(Some(true));
+        let repository = user_input_repository().unwrap();
+        let store = repository.ask_store();
+
+        for legacy in [true, false] {
+            let session = if legacy { "cutex.bridge-legacy" } else { "cutex.bridge-prepared" };
+            let bus_id = if legacy { "legacy-bus" } else { "prepared-bus" };
+            seed_triggering_bus_message(session, bus_id);
+            assert!(admission::delivery_may_start(session, bus_id).unwrap());
+
+            let path = cutex::config::paths::runtime_dir().unwrap()
+                .join("management-v2/agent-bus-message-state.lock");
+            let lock = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (decision_tx, decision_rx) = std::sync::mpsc::channel();
+            let (mutation_tx, mutation_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let store = &store;
+                scope.spawn(move || {
+                    let decision = if legacy {
+                        // Control arm uses the former lock boundary.
+                        pause_admission::with_state_or(store, Ok(false), |state, _| {
+                            entered_tx.send(()).unwrap();
+                            let view = repository.admission_with_state(session, state)?;
+                            Ok(view.next_step.iter().any(|entry| entry.id == bus_id && entry.eligible))
+                        }).and_then(|decision| decision)
+                    } else {
+                        entered_tx.send(()).unwrap();
+                        admission::delivery_may_start(session, bus_id)
+                    };
+                    decision_tx.send(decision).unwrap();
+                });
+                let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+                let projection_blocked = decision_rx.recv_timeout(Duration::from_millis(100));
+                let authority = pause_admission::try_with_authority(|_| Ok(()));
+                let started = Instant::now();
+                scope.spawn(move || {
+                    let input = auto_command(session, "owner-ahead");
+                    let owner = repository.enqueue(session, &input.thread_id, &input.management_request_id, &input.params).unwrap();
+                    let pause = cutex::asks::agent_pause::pause_in_store(store, session, "owner", None, Utc::now()).unwrap();
+                    let ask = admission_ask(repository, session);
+                    mutation_tx.send((started.elapsed(), owner, pause, ask)).unwrap();
+                });
+                let during_hold = mutation_rx.recv_timeout(Duration::from_millis(350));
+                fs2::FileExt::unlock(&lock).unwrap();
+
+                entered.unwrap();
+                assert!(matches!(projection_blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+                assert_eq!(matches!(authority.unwrap(), Admission::Ready(())), !legacy);
+                let finished_during_hold = during_hold.is_ok();
+                let (elapsed, owner, _, ask) = during_hold.unwrap_or_else(|_| {
+                    mutation_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+                });
+                let admitted = decision_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                eprintln!("bridge admission fixture: legacy={legacy} mutations_ms={} elapsed_ms={}",
+                    elapsed.as_millis(), started.elapsed().as_millis());
+                assert_eq!(finished_during_hold, !legacy);
+                assert_eq!(admitted, legacy);
+                assert!(store.snapshot().unwrap().asks[&ask].attempts.is_empty());
+                assert!(!admission::delivery_may_start(session, bus_id).unwrap(), "pause still holds");
+                cutex::asks::agent_pause::resume_in_store(store, session).unwrap();
+                assert!(!admission::delivery_may_start(session, bus_id).unwrap(), "waiting owner stays first");
+                let QueueEnqueueDecision::Queued(owner) = owner else { panic!("owner was not queued"); };
+                repository.remove(session, &owner.queue_id, owner.revision).unwrap().unwrap();
+                assert!(admission::delivery_may_start(session, bus_id).unwrap(), "the queued delegation still yields to an eligible ride-along");
+            });
+        }
+    }
+
+    #[test]
+    fn timed_out_owner_input_precedes_the_next_bus_delivery() {
+        if test_runs_in_private_home("timed_out_owner_input_precedes_the_next_bus_delivery") { return; }
+        use cutex::management::v2::{admission, owner_held};
+        let session = "cutex.busy-recipient-lane";
+        let bus_id = "next-bus-message";
+        let now = Utc::now();
+        seed_triggering_bus_message(session, bus_id);
+        let lane = session_input_lock(session).unwrap();
+        assert!(admission::delivery_may_start(session, bus_id).unwrap());
+        let publishing = owner_held::pending_admission(session);
+        assert!(!admission::delivery_may_start(session, bus_id).unwrap());
+        drop(publishing);
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let first_bus_lane = lane.clone();
+        let holder = std::thread::spawn(move || {
+            let _reservation = first_bus_lane.reserve().unwrap();
+            ready.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        ready_rx.recv().unwrap();
+        let result = owner_held::with_allow_held(true, false, || {
+            submit_v2_with_image_settings(auto_command(session, "behind-native"), ImageInputSettings::default())
+        }).unwrap();
+        assert_eq!(result.disposition, UserInputDisposition::Held);
+        let original = owner_held::find(session, "behind-native").unwrap().unwrap();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+
+        let sent = Mutex::new(Vec::new());
+        let try_next_bus = || {
+            let _reservation = lane.try_lock().unwrap();
+            if admission::delivery_may_start(session, bus_id).unwrap() {
+                sent.lock().unwrap().push(bus_id.to_owned());
+            }
+        };
+        try_next_bus();
+        assert!(sent.lock().unwrap().is_empty());
+        let projection = user_input_repository().unwrap().admission(session).unwrap();
+        assert!(admission::owner_defers_delivery(session, &projection).unwrap());
+        let error = super::super::owner_admission::admit_one(&|_| {
+            assert!(owner_held::find(session, "behind-native").unwrap().unwrap().claimed);
+            panic!("injected held admission failure")
+        }).unwrap_err();
+        assert_eq!(error.to_string(), "held owner input admission panicked");
+        assert_eq!(owner_held::find(session, "behind-native").unwrap().unwrap(), original);
+        try_next_bus();
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(super::super::owner_admission::admit_one(&|command| {
+            assert!(user_input_repository().unwrap().owner_may_start(session, None).unwrap());
+            sent.lock().unwrap().push(command.params.client_user_message_id.clone());
+            Ok(started(&command))
+        }).unwrap());
+        try_next_bus();
+        assert_eq!(*sent.lock().unwrap(), ["behind-native", bus_id]);
+        assert!(!original.expired(Utc::now()), "Bus resumes before the original held deadline");
+
+        let expired = owner_held::HeldOwnerInput::new(
+            session, "expired", "expired-request", "thread-q", json!({}), false,
+            now - chrono::Duration::seconds(61),
+        );
+        owner_held::hold(expired).unwrap();
+        assert!(admission::delivery_may_start(session, bus_id).unwrap());
+        super::super::owner_admission::expire_held();
+        assert!(owner_held::find(session, "expired").unwrap().is_none());
     }
 
     /// r274 decision 1: the last pause check before native IO right after the
@@ -3782,6 +4274,132 @@ mod tests {
     }
 
     #[test]
+    fn expired_queue_retry_exits_after_reservation_write_fails() {
+        let session = "expired-queue-retry";
+        let (root, repository) = queue_repository(session);
+        let command = queue_command(session, "retry");
+        repository.enqueue(session, &command.thread_id, &command.management_request_id, &command.params).unwrap();
+        let sending = InputDelivery::Sending { thread_id: command.thread_id.clone(), since: Utc::now().to_rfc3339() };
+        assert!(repository.set_delivery(session, "retry", None, Some(sending.clone())).unwrap());
+        assert!(repository.fail_queued_delivery(session, "retry", &sending, false).unwrap());
+        let id = repository.list(session).unwrap().1[0].queue_id.clone();
+        let Some(cutex::management::v2::user_input::QueueSendHold::Backoff(deadline)) =
+            repository.queue_send_hold(session, &id).unwrap() else { panic!("missing initial backoff") };
+        let db = rusqlite::Connection::open(root.join("owner-input.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_reservation BEFORE UPDATE ON owner_identities
+            WHEN NEW.delivery = 'sending' BEGIN SELECT RAISE(ABORT, 'fixture: reservation write failed'); END;").unwrap();
+        drop(db);
+        if let Ok(remaining) = (deadline - Utc::now()).to_std() {
+            std::thread::sleep(remaining + Duration::from_millis(10));
+        }
+        let observations = std::cell::Cell::new(0);
+        let events = std::cell::Cell::new(0);
+        let error = flush_queued_locked_with(session, false, &repository, None,
+            |_, _, _| panic!("an unsent input needs no full history read"),
+            |_, _| {
+                observations.set(observations.get() + 1);
+                assert_eq!(observations.get(), 1, "the failed reservation must end this flush");
+                Ok(None)
+            }, never_sent, |_, _, method, payload| {
+                assert_eq!(method, "cutex/userInput/failed");
+                assert_eq!(payload["error"]["code"], "event_persistence_unavailable");
+                events.set(events.get() + 1);
+                Ok(())
+            }).unwrap_err();
+        assert!(error.to_string().contains("queued native user input failed"), "{error:#}");
+        assert_eq!((observations.get(), events.get()), (1, 1));
+        assert!(repository.delivery(session, "retry").unwrap().is_none());
+        assert_eq!(clients(&repository, session), ["retry"]);
+        drop(repository);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transient_adapter_errors_use_bounded_queue_retry_even_with_false_wire_retryable() {
+        let session = "transient-queue-failure";
+        let (root, repository) = queue_repository(session);
+        for id in ["temporary", "next"] {
+            let command = queue_command(session, id);
+            repository.enqueue(session, &command.thread_id, &command.management_request_id, &command.params).unwrap();
+        }
+        let error = native_user_input_failure(&json!({"code":-32603,"message":"adapter temporarily unavailable"}));
+        assert!(!error.retryable);
+        assert!(bounded_queue_failure(&error));
+        assert!(!deterministic_queue_failure(&error));
+        assert!(!bounded_queue_failure(&outcome_unknown_error()));
+        let calls = std::cell::RefCell::new(Vec::new());
+        assert!(flush_queued_locked(session, false, &repository, None, idle_thread,
+            |command, method, params, disposition| {
+                if command.params.client_user_message_id == "temporary" {
+                    calls.borrow_mut().push("turn/start temporary".into());
+                    return Err(native_user_input_failure(&json!({"code":-32603,"message":"adapter temporarily unavailable"})));
+                }
+                recording_sender(&calls)(command, method, params, disposition)
+            }, |_, _, method, _| {
+                assert_ne!(method, "cutex/userInput/failed");
+                Ok(())
+            }).unwrap());
+        assert_eq!(*calls.borrow(), ["turn/start temporary", "turn/start next"]);
+        assert_eq!(clients(&repository, session), ["temporary"]);
+        assert!(repository.next_queue_retry(session).unwrap().is_some());
+        drop(repository);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn permanent_queue_failure_only_attempts_once_and_leaves_other_inputs_eligible() {
+        use cutex::management::v2::input_ledger as il;
+        let _pin = il::pin_enabled(Some(true));
+        let session = "permanent-queue-failure";
+        let ledger = il::default_ledger().unwrap();
+        let (root, repository) = queue_repository(session);
+        for id in ["bad", "good"] {
+            let command = queue_command(session, id);
+            repository.enqueue(session, &command.thread_id, &command.management_request_id, &command.params).unwrap();
+        }
+        let sends = std::cell::RefCell::new(Vec::new());
+        let failures = std::cell::Cell::new(0);
+        let sender = |command: &UserInputSubmitCommand, method: &str, params: Value, disposition: UserInputDisposition| {
+            if command.params.client_user_message_id == "bad" {
+                sends.borrow_mut().push("turn/start bad".to_string());
+                return Err(execution_error_message("queue", "attachment_message_conflict", "fixture conflict", false, false));
+            }
+            let mut result = recording_sender(&sends)(command, method, params, disposition)?;
+            result.native_request_id = Some(json!("fixture-native-request"));
+            Ok(result)
+        };
+        let append = |_: &str, _: EventCorrelation, method: &str, event: Value| {
+            if method == "cutex/userInput/failed" {
+                assert_eq!(event["clientUserMessageId"], "bad");
+                assert_eq!(event["error"]["retryable"], false);
+                failures.set(failures.get() + 1);
+            }
+            Ok(())
+        };
+        assert!(flush_queued_locked(session, false, &repository, None, idle_thread, sender, append).unwrap());
+        assert_eq!(*sends.borrow(), ["turn/start bad", "turn/start good"]);
+        assert_eq!(clients(&repository, session), ["bad"]);
+        assert_eq!(repository.admission(session).unwrap().items[0].state, "held");
+        assert_eq!(repository.delivery(session, "bad").unwrap(), None);
+        let ledger_failure = || ledger.get(session, &["bad".into()]).unwrap().records.remove(0);
+        let failed_rev = ledger_failure().rev;
+        assert_eq!(ledger_failure().state, il::InputState::Failed);
+        drop(repository);
+
+        let repository = UserInputRepository::open(&root).unwrap();
+        for _ in 0..3 {
+            assert!(!flush_queued_locked(session, false, &repository, None, idle_thread, never_sent, append).unwrap());
+        }
+        assert_eq!(failures.get(), 1);
+        assert_eq!(ledger_failure().rev, failed_rev);
+        let failed = repository.list(session).unwrap().1.pop().unwrap();
+        repository.update(session, &failed.queue_id, failed.revision, vec![json!({"type":"text","text":"edited"})]).unwrap();
+        assert!(repository.next_flushable(session, false).unwrap().is_some());
+        drop(repository);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn queue_move_changes_the_next_native_flush_and_removal_revision() {
         let (root, repository) = queue_repository("queue-move-flush");
         let session = "queue-move-flush";
@@ -3840,7 +4458,8 @@ mod tests {
         use cutex::asks::model::{AskBody, AskOptions, Requester};
         repository.ask_store().with_state(|state| {
             state.create_ask(cutex::asks::store::NewAsk {
-                ask_id: None, action_id: "waiting-ask".into(), requester: Requester::Owner,
+                owner_project: None,
+                ask_id: None, action_id: format!("waiting-ask-{session}"), requester: Requester::Owner,
                 target_cutex_session_id: session.into(), target_name: None, project_id: None,
                 body: AskBody {
                     text: "waiting".into(), text_artifact: None, text_bytes: 7,
@@ -3940,7 +4559,7 @@ mod tests {
             }).unwrap();
             assert!(!repository.owner_may_start(&session, None).unwrap());
             let staged = std::cell::Cell::new(false);
-            assert!(cutex::asks::returns::stage_owner_results(&repository.ask_store(), &session, 1,
+            assert!(cutex::asks::returns::stage_owner_results(&repository.ask_store(), &session, 1, false,
                 Default::default(), Utc::now(), |submission| {
                     assert!(cutex::asks::returns::is_owner_note(&submission.message_id));
                     staged.set(true);
@@ -3984,7 +4603,7 @@ mod tests {
         let sent = std::cell::RefCell::new(Vec::new());
         let events = std::cell::RefCell::new(Vec::new());
         let pass = || flush_queued_locked_with(&session, false, &repository, None,
-            |s, t| { full.set(full.get() + 1); idle_thread(s, t) },
+            |s, t, _| { full.set(full.get() + 1); idle_thread(s, t) },
             |_, _| { newest.set(newest.get() + 1); Ok(None) },
             recording_sender(&sent), recording_events(&events)).unwrap();
         assert!(pass());
@@ -3999,7 +4618,7 @@ mod tests {
         let command = queue_command(&session, "q4");
         repository.enqueue(&session, &command.thread_id, &command.management_request_id, &command.params).unwrap();
         assert!(!flush_queued_locked_with(&session, false, &repository, None,
-            |_, _| panic!("no history for a never-sent item"), |_, _| Ok(Some("running".into())),
+            |_, _, _| panic!("no history for a never-sent item"), |_, _| Ok(Some("running".into())),
             recording_sender(&sent), recording_events(&events)).unwrap());
         assert_eq!(sent.borrow().len(), 2);
         drop(repository);
@@ -4251,7 +4870,7 @@ mod tests {
         store.with_state(|state| {
             state.leases.insert(session.into(), lease.clone());
             state.events.insert("old-event".into(), EventOutboxRecord {
-                automatic_batch_id: None,
+                delegation_source_v1: false, automatic_batch_id: None,
                 held_runtime_generation: None,
                 event_id: "old-event".into(), cutex_session_id: session.into(), delivery_ids: vec![],
                 native_message_id: "accepted-event".into(), event_artifact: None,
@@ -4883,7 +5502,7 @@ mod tests {
         command.params.strategy = UserInputStrategy::Auto;
         let now = Utc::now();
         let ask = repository.ask_store().with_state(|state| {
-            let new = NewAsk { ask_id: None, action_id: "fixture".into(),
+            let new = NewAsk { owner_project: None, ask_id: None, action_id: "fixture".into(),
                 requester: Requester::Agent { cutex_session_id: "cutex.requester".into(), name: None },
                 target_cutex_session_id: label.into(), target_name: None, project_id: None,
                 body: AskBody { text: "brief".into(), text_bytes: 5, text_sha256: "brief-hash".into(), text_artifact: None, attachments: vec![] },

@@ -4,6 +4,7 @@ use anyhow::Result;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub(crate) fn bound_sessions() -> Result<std::collections::HashSet<String>> {
     let mut sessions = std::collections::HashSet::new();
@@ -90,8 +91,7 @@ pub(super) fn submit(store: &Store, caller: &str, args: &Value) -> Result<Value>
         tx.execute("INSERT INTO pa_project_contact_requests(id,project,director,epoch,assistant,action,kind,text)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(director,action) DO NOTHING",
             params![id,project,caller,epoch,session,action,kind,text])?;
-        let receipt = tx.query_row("SELECT id,project,director,kind,text,reply FROM pa_project_contact_requests
-            WHERE director=?1 AND action=?2 AND epoch=?3 AND assistant=?4 AND project=?5 AND kind=?6 AND text=?7",
+        let receipt = tx.query_row("SELECT id,project,director,kind,text,reply FROM pa_project_contact_requests WHERE director=?1 AND action=?2 AND epoch=?3 AND assistant=?4 AND project=?5 AND kind=?6 AND text=?7",
             params![caller,action,epoch,session,project,kind,text], projected).optional()?
             .ok_or_else(||super::fault("idempotency_conflict"))?;
         tx.commit()?;
@@ -158,8 +158,7 @@ fn binding(
     recipient: bool,
 ) -> Result<Binding> {
     conn.query_row(
-        "SELECT project,director,epoch,assistant FROM pa_project_contact_requests
-        WHERE id=?1 AND CASE WHEN ?3 THEN assistant ELSE director END=?2",
+        "SELECT project,director,epoch,assistant FROM pa_project_contact_requests WHERE id=?1 AND CASE WHEN ?3 THEN assistant ELSE director END=?2",
         params![id, caller, recipient],
         Binding::from_row,
     )
@@ -176,8 +175,7 @@ pub(super) fn read_receipt(store: &Store, caller: &str, id: &str) -> Result<Valu
     let conn = store.connection()?;
     let b = binding(&conn, id, caller, false)?;
     let receipt = conn.query_row(
-        "SELECT id,project,director,kind,text,reply FROM pa_project_contact_requests
-        WHERE id=?1 AND director=?2",
+        "SELECT id,project,director,kind,text,reply FROM pa_project_contact_requests WHERE id=?1 AND director=?2",
         params![id, caller],
         projected,
     )?;
@@ -372,11 +370,235 @@ pub(crate) fn lookup(
     };
     super::host::read_directory(|roster| {
         let rows = for_director(roster, caller, project, &Default::default())?;
+        let session = contact_session_id(input);
         let mut matching = rows
             .into_iter()
-            .filter(|r| r.session_id == input || r.display_name.eq_ignore_ascii_case(input));
+            .filter(|r| match &session {
+                Some(id) => r.session_id == *id,
+                None => r.session_id == input || r.display_name.eq_ignore_ascii_case(input),
+            });
         let first = matching.next();
         super::require(matching.next().is_none(), "ambiguous_name")?;
         Ok(first)
     })
 }
+
+fn contact_session_id(input: &str) -> Option<String> {
+    let query = crate::short_ids::query(input);
+    if query.kind != Some(crate::short_ids::Kind::Session) || query.suffix_only || !query.valid_hex
+    {
+        return None;
+    }
+    let uuid = uuid::Uuid::parse_str(&query.hex).ok()?;
+    Some(format!("cutex.{uuid}"))
+}
+
+/// The local facts that determine which assistants can compete for this
+/// address. Matching precedes any peer calls so unrelated assistants' rules
+/// cannot slow a name miss. Keep denied matches as well as eligible ones.
+#[derive(Default, PartialEq, Eq)]
+struct LookupInputs {
+    seats: Vec<(String, u64)>,
+    assistants: Vec<Assistant>,
+}
+
+fn lookup_inputs(
+    conn: Option<&rusqlite::Connection>,
+    caller: &str,
+    input: &str,
+    scope: Option<&crate::agent_names::NameScope>,
+) -> Result<LookupInputs> {
+    let Some(conn) = conn else {
+        return Ok(LookupInputs::default());
+    };
+    let project = match scope {
+        Some(crate::agent_names::NameScope::Project { project_id }) => Some(project_id.as_str()),
+        Some(crate::agent_names::NameScope::Unassigned) => return Ok(LookupInputs::default()),
+        None => None,
+    };
+    let mut seats = super::host::read_directory(|roster| {
+        Ok(roster
+            .projects
+            .values()
+            .filter(|authority| authority.authorized_director_session.as_str() == caller)
+            .filter_map(|authority| {
+                let id = authority.project_id.as_str();
+                if project.is_some_and(|filter| filter != id) {
+                    return None;
+                }
+                let seat = super::host::seat(roster, id).ok()?;
+                Some((id.to_owned(), seat.epoch))
+            })
+            .collect::<Vec<_>>())
+    })?;
+    seats.sort_unstable();
+    if seats.is_empty() {
+        return Ok(LookupInputs::default());
+    }
+    let session = contact_session_id(input);
+    let target = session.as_deref().unwrap_or(input);
+    let mut statement = conn.prepare(
+        "SELECT body FROM pa_assistants WHERE session IS NOT NULL
+         AND (session=?1 OR (?2 AND json_extract(body,'$.config.name')=?1 COLLATE NOCASE)) ORDER BY id",
+    )?;
+    let rows = statement.query_map(params![target, session.is_none()], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut assistants = Vec::new();
+    for body in rows {
+        let row: Assistant = serde_json::from_str(&body?)?;
+        if row.session_id.as_deref() == Some(target)
+            || (session.is_none() && row.config.name.eq_ignore_ascii_case(input))
+        {
+            assistants.push(row);
+        }
+    }
+    Ok(LookupInputs { seats, assistants })
+}
+
+fn lookup_connection(reserve: bool) -> Result<Option<rusqlite::Connection>> {
+    if !Store::present()? {
+        return Ok(None);
+    }
+    let root = Store::default_root()?;
+    let conn = if reserve {
+        let conn = rusqlite::Connection::open_with_flags(
+            root.join(super::store::DB),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        // Some PA edits take only the PA writer. Reserve without waiting, so
+        // they cannot slip between validation and the pin or invert locks.
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        conn
+    } else {
+        Store::read_only(&root)?
+    };
+    Ok(Some(conn))
+}
+
+pub(crate) struct LookupEvidence {
+    inputs: LookupInputs,
+    scopes: BTreeMap<(String, String), super::project_rules::HomeWriteScope>,
+    versions: BTreeMap<String, (Option<String>, u64)>,
+}
+
+pub(crate) struct VerifiedContact {
+    pub contact: Option<Contact>,
+    // Drop/rollback releases the local writer after the pin attempt.
+    _snapshot: Option<rusqlite::Connection>,
+}
+
+impl LookupEvidence {
+    /// Peer folder reads happen here, with no roster/session fence and no PA
+    /// transaction alive. A failed matching lookup cannot prove uniqueness.
+    pub(crate) fn prepare(
+        caller: &str,
+        input: &str,
+        scope: Option<&crate::agent_names::NameScope>,
+    ) -> Result<Self> {
+        let inputs = lookup_inputs(lookup_connection(false)?.as_ref(), caller, input, scope)?;
+        let mut scopes = BTreeMap::new();
+        let mut versions = BTreeMap::new();
+        for row in inputs.assistants.iter().filter(|row| {
+            row.require_active().is_ok()
+                && row.grants.tier != Tier::Inbox
+                && uses_remote_folders(row)
+        }) {
+            for (project, _) in &inputs.seats {
+                let evidence = super::project_rules::HomeWriteScope::read(row, project)?
+                    .ok_or_else(|| super::fault("scope_changed"))?;
+                for (peer, version) in evidence.remote_versions() {
+                    super::require(
+                        versions.get(peer).is_none_or(|other| other == version),
+                        "catalog_changed",
+                    )?;
+                    versions.insert(peer.clone(), version.clone());
+                }
+                scopes.insert((row.id.clone(), project.clone()), evidence);
+            }
+        }
+        Ok(Self {
+            inputs,
+            scopes,
+            versions,
+        })
+    }
+
+    /// Recheck local authority, including negative candidates and pairing,
+    /// using only local snapshots. The peer evidence is not a delivery grant.
+    pub(crate) fn resolve(
+        &self,
+        caller: &str,
+        input: &str,
+        scope: Option<&crate::agent_names::NameScope>,
+    ) -> Result<VerifiedContact> {
+        // An empty candidate set can only validate a miss, which writes no pin.
+        let conn = lookup_connection(!self.inputs.assistants.is_empty())?;
+        let current = lookup_inputs(conn.as_ref(), caller, input, scope)?;
+        super::require(current == self.inputs, "scope_changed")?;
+        if !self.versions.is_empty() {
+            // snapshot() is a local atomic-file read, without the peers writer lock.
+            let peers = crate::peers::store::Store::open()?.snapshot()?;
+            for (id, (epoch, _)) in &self.versions {
+                super::require(
+                    peers.peers.get(id).is_some_and(|peer| {
+                        crate::peers::pa_scope::owner_pair_enabled(&peers, peer)
+                            && peer.owner_pair_epoch.as_ref() == epoch.as_ref()
+                    }),
+                    "scope_changed",
+                )?;
+            }
+        }
+        let mut matching = None;
+        for row in current
+            .assistants
+            .iter()
+            .filter(|row| row.require_active().is_ok() && row.grants.tier != Tier::Inbox)
+        {
+            for (project, _) in &current.seats {
+                let role = if let Some(evidence) =
+                    self.scopes.get(&(row.id.clone(), project.clone()))
+                {
+                    let conn = conn.as_ref().ok_or_else(|| super::fault("scope_changed"))?;
+                    match evidence.authorize(conn, row, project) {
+                        Ok((role, _)) => role,
+                        Err(error)
+                            if error.downcast_ref::<super::Fault>().is_some_and(|fault| {
+                                matches!(fault.0, "project_outside_scope" | "project_observe_only")
+                            }) =>
+                        {
+                            continue
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else if eligible(row, project) {
+                    phase1::role(row, project)
+                } else {
+                    continue;
+                };
+                super::require(matching.is_none(), "ambiguous_name")?;
+                matching = Some(Contact {
+                    project_id: project.clone(),
+                    session_id: row
+                        .session_id
+                        .clone()
+                        .ok_or_else(|| super::fault("scope_changed"))?,
+                    display_name: row.config.name.clone(),
+                    host_id: crate::peers::pair::host(),
+                    online: None,
+                    project_role: role,
+                    requestable_actions: vec!["sendRequest", "leaveNote"],
+                });
+            }
+        }
+        Ok(VerifiedContact {
+            contact: matching,
+            _snapshot: conn,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "project_contact_preflight_test.rs"]
+pub(crate) mod preflight_fixture;

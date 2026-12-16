@@ -147,7 +147,7 @@ fn claude_lifecycle_readiness_owner_stop_and_replacement_cannot_finish_old_wait(
 
 #[test]
 fn claude_create_readiness_wait_releases_authority_and_fences_replacement_on_reacquire() {
-    for mutation in 0..4 {
+    for mutation in 0..5 {
         let root = root(&format!("claude-ready-authority-{mutation}"));
         let provider = AgentManagementProvider::open(&root).unwrap();
         bind(&provider, "bind", "cutex.director", None);
@@ -188,7 +188,8 @@ fn claude_create_readiness_wait_releases_authority_and_fences_replacement_on_rea
                         Ok((state, (), true))
                     })
                     .unwrap(),
-                _ => lifecycle.state.lock().unwrap().readiness_pid = Some(101),
+                3 => lifecycle.state.lock().unwrap().readiness_pid = Some(101),
+                _ => { bind(&provider, "replace-director", "cutex.replacement", Some(("cutex.director", 1))); }
             }
             gate.open();
             let result = worker.join().unwrap();
@@ -199,7 +200,7 @@ fn claude_create_readiness_wait_releases_authority_and_fences_replacement_on_rea
             if mutation == 0 {
                 assert!(serde_json::to_string(&result)
                     .unwrap()
-                    .contains("claude_readiness_occurrence_changed"));
+                    .contains("runtime_readiness_occurrence_changed"));
             }
             assert_eq!(lifecycle.message_count(), 0);
         });

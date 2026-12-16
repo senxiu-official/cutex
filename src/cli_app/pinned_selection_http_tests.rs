@@ -172,3 +172,55 @@ fn pinned_selection_conflicts_through_owner_online_and_defaults_http() {
     assert_eq!(saved.runtime_generation, generation);
     assert!(saved.runtime_pid.is_none());
 }
+
+#[test]
+fn defaults_update_keeps_boot_opt_in_out_of_the_event() {
+    use cutex::management::v2::{
+        contract_validation::validate_cutex_event_message,
+        repository::{management_v2_repository, ReplayQuery},
+        session::runtime_defaults_resource,
+    };
+
+    let home = IsolatedTestHome::new_private("defaults-auto-online-http").unwrap();
+    let id = "cutex.defaults-auto-online-http";
+    let mut record = CutexSessionRecord::new(
+        id.into(),
+        None,
+        cutex::platform::host::current_host_name(),
+        home.root().to_string_lossy().into_owned(),
+        None,
+    )
+    .unwrap();
+    record.auto_online_on_boot = Some(true);
+    let revision = record.durable_revision();
+    with_locked_session_rows(&cutex_sessions_path().unwrap(), |rows| {
+        rows.insert_session(id, record);
+        rows.commit()?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (status, body) = request(
+        id,
+        "cutex/session/defaults/update",
+        json!({"expectedRevision": revision, "patch": {"memoryInjection": false}}),
+        "save-defaults-with-boot-opt-in",
+    );
+    assert_eq!(status, 200, "{body}");
+    let saved = shared_session_row(id).unwrap().unwrap();
+    assert_eq!(saved.auto_online_on_boot, Some(true));
+    assert_eq!(runtime_defaults_resource(&saved)["autoOnlineOnBoot"], true);
+    let replay = management_v2_repository()
+        .unwrap()
+        .page(ReplayQuery {
+            cutex_session_id: Some(id.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let event = replay.events.into_iter().filter_map(|event| event.cutex)
+        .find(|event| event.method == "cutex/session/defaultsUpdated")
+        .expect("durable defaults event");
+    assert_eq!(event.params["runtimeDefaults"]["memoryInjection"], false);
+    assert!(event.params["runtimeDefaults"].get("autoOnlineOnBoot").is_none());
+    validate_cutex_event_message(&json!({"method": event.method, "params": event.params})).unwrap();
+}

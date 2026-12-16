@@ -110,7 +110,9 @@ pub(super) fn connection(path: &Path) -> anyhow::Result<Connection> {
         "CREATE INDEX IF NOT EXISTS agent_bus_history_received ON hot_store_rows
          ({BUS_HISTORY_RECEIVER}) WHERE {BUS_MESSAGE_ROWS};
          CREATE INDEX IF NOT EXISTS agent_bus_history_sent ON hot_store_rows
-         ({BUS_HISTORY_SENDER}) WHERE {BUS_MESSAGE_ROWS};"
+         ({BUS_HISTORY_SENDER}) WHERE {BUS_MESSAGE_ROWS};
+         CREATE INDEX IF NOT EXISTS agent_bus_history_recent_received ON hot_store_rows
+         ({BUS_HISTORY_RECEIVER},{BUS_QUEUED_AT} DESC,row_key DESC) WHERE {BUS_MESSAGE_ROWS};"
     ))?;
     // Open presentation obligations by recipient and next attempt (058 C1).
     // Independent of the message state: an ACKed input keeps its display work.
@@ -121,6 +123,8 @@ pub(super) fn connection(path: &Path) -> anyhow::Result<Connection> {
     ))?;
     db.execute_batch(&format!("CREATE INDEX IF NOT EXISTS agent_bus_admission_candidates
         ON hot_store_rows(row_key) WHERE {ADMISSION_CANDIDATE};"))?;
+    db.execute_batch(&format!("CREATE INDEX IF NOT EXISTS agent_bus_admission_recipient
+        ON hot_store_rows({ADMISSION_RECIPIENT},row_key) WHERE {ADMISSION_CANDIDATE};"))?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS agent_bus_owner_carry ON hot_store_rows
         (json_extract(CAST(value_json AS TEXT),'$.snapshot.toCutexSessionId'),
          json_extract(CAST(value_json AS TEXT),'$.ownerCarry'),row_key)
@@ -239,7 +243,7 @@ pub(crate) fn presentation_due_rows(
     Ok(rows)
 }
 
-fn meta(connection: &Connection, store: &str) -> anyhow::Result<Option<(u64, bool)>> {
+pub(super) fn meta(connection: &Connection, store: &str) -> anyhow::Result<Option<(u64, bool)>> {
     connection
         .query_row(
             "SELECT format_version, generation, verified FROM hot_store_meta WHERE store = ?1",
@@ -290,6 +294,39 @@ pub(crate) const ADMISSION_CANDIDATE: &str = "store='agent_bus' AND collection='
     AND (json_extract(CAST(value_json AS TEXT),'$.snapshot.state') IN ('pending','inbox_accepted','stale_held')
          OR json_extract(CAST(value_json AS TEXT),'$.admissionStartedIdle')=1)
     AND json_extract(CAST(value_json AS TEXT),'$.settlement.closure') IS NULL";
+const ADMISSION_RECIPIENT: &str = "json_extract(CAST(value_json AS TEXT),'$.snapshot.toCutexSessionId')";
+
+/// One recipient's admission rows in the caller's verified WAL snapshot.
+/// An older database without the index goes through normal writer preparation.
+pub(super) fn recipient_admission_rows(db: &Connection, recipient: &str) -> anyhow::Result<Option<Rows>> {
+    let indexed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='agent_bus_admission_recipient')",
+        [], |row| row.get(0),
+    )?;
+    if !indexed { return Ok(None); }
+    let mut query = db.prepare_cached(&format!(
+        "SELECT row_key,value_json,
+            (SELECT discard.value_json FROM hot_store_rows AS discard WHERE discard.store='agent_bus'
+               AND discard.collection='live-discard'
+               AND discard.row_key=message.row_key)
+         FROM hot_store_rows AS message INDEXED BY agent_bus_admission_recipient
+         WHERE {ADMISSION_CANDIDATE} AND {ADMISSION_RECIPIENT}=?1
+           AND json_extract(CAST(value_json AS TEXT),'$.snapshot.state')
+               IN ('pending','inbox_accepted','stale_held')
+         ORDER BY row_key"
+    ))?;
+    let mut selected = query.query([recipient])?;
+    let mut rows = Rows::new();
+    while let Some(row) = selected.next()? {
+        let key: String = row.get(0)?;
+        if let Some(discard) = row.get::<_, Option<Vec<u8>>>(2)? {
+            rows.insert(("live-discard".into(), key.clone()), discard);
+        }
+        rows.insert(("message".into(), key), row.get(1)?);
+    }
+    note_bus_rows("agent_bus", rows.len(), rows.values().map(Vec::len).sum());
+    Ok(Some(rows))
+}
 
 /// Keyset page over scheduling candidates. At most the budget plus one
 /// probe is visited; no completed-history payload is decoded or retained.
@@ -564,6 +601,21 @@ pub(crate) fn commit_asks(
     Ok(position)
 }
 
+/// Open before taking the AskStore file lock. A busy WAL writer sends the
+/// caller back to preparation without waiting under that lock.
+pub(crate) fn open_selected_ask_writer(path: &Path) -> anyhow::Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    Ok(db)
+}
+
+pub(crate) fn apply_selected_ask_changes(
+    tx: &Connection, expected: u64, changes: &[RowChange],
+) -> anyhow::Result<()> {
+    commit_rows(tx, "asks", expected, changes).map(|_| ())
+}
+
 pub(super) fn commit_rows(tx: &Connection, store: &str, expected_generation: u64, changes: &[RowChange]) -> anyhow::Result<u64> {
     let current = meta(tx, store)?;
     match current {
@@ -657,7 +709,16 @@ pub(crate) fn verified_snapshot<T>(
         return Ok(None);
     }
     let mut db = read_connection(path)?;
-    if !table_exists(&db, "hot_store_meta")? {
+    verified_snapshot_on(&mut db, store, read)
+}
+
+/// Start a fresh WAL transaction on a caller-owned read-only connection.
+pub(super) fn verified_snapshot_on<T>(
+    db: &mut Connection,
+    store: &str,
+    read: impl FnOnce(&Connection, u64) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    if !table_exists(db, "hot_store_meta")? {
         return Ok(None);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -922,6 +983,28 @@ fn existing_index(db: &Connection, name: &str) -> anyhow::Result<bool> {
 const BUS_MESSAGE_ROWS: &str = "store='agent_bus' AND collection='message'";
 const BUS_HISTORY_RECEIVER: &str = "json_extract(CAST(value_json AS TEXT),'$.ownerCutexSessionId')";
 const BUS_HISTORY_SENDER: &str = "json_extract(CAST(value_json AS TEXT),'$.snapshot.fromCutexSessionId')";
+
+/// The most recent messages are enough to decide whether an artifact note
+/// can merge. A gap outside this window starts a separate range.
+pub(super) fn bus_recent_artifact_rows(db: &Connection, recipient: &str, topic: &str) -> anyhow::Result<Rows> {
+    let index = if existing_index(db, "agent_bus_history_recent_received")? {
+        " INDEXED BY agent_bus_history_recent_received"
+    } else { "" };
+    let query = format!(
+        "SELECT row_key,value_json FROM (
+             SELECT row_key,value_json FROM hot_store_rows{index}
+             WHERE {BUS_MESSAGE_ROWS} AND {BUS_HISTORY_RECEIVER}=?1
+             ORDER BY {BUS_QUEUED_AT} DESC,row_key DESC LIMIT 256
+         ) WHERE instr(CAST(value_json AS TEXT), ?2)>0"
+    );
+    let mut stmt = db.prepare(&query)?;
+    let rows = stmt.query_map(params![recipient, topic], |row| {
+        Ok((("message".into(), row.get(0)?), row.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+const BUS_QUEUED_AT: &str = "json_extract(CAST(value_json AS TEXT),'$.queuedAt')";
 
 /// Read both directions, or just the requested direction, in the caller's WAL snapshot.
 pub(super) fn bus_history_rows(

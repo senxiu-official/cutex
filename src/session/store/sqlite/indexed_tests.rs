@@ -229,6 +229,78 @@ fn quick_chat_promote_discovery_does_not_decode_sessions_or_completed_receipts()
 }
 
 #[test]
+fn registration_evidence_is_indexed_and_fences_related_membership() {
+    use crate::agent_bus::model::{AgentBusAgent, AgentRegistrationClass};
+    use crate::session::store::{update_receipt_row, update_session_row};
+    let f = fixture(128);
+    let raw = " native-1 ";
+    let agent = AgentBusAgent {
+        id: "stock.agent".into(),
+        name: "worker".into(),
+        base_name: None,
+        thread_name: None,
+        path_key: None,
+        session_id: Some(raw.into()),
+        cutex_session_id: None,
+        profile: "alpha".into(),
+        cwd: "/work".into(),
+        pid: 123,
+        host_id: Some("devbox".into()),
+        groups: Vec::new(),
+        registration_class: AgentRegistrationClass::Persistent,
+        last_seen_epoch_secs: 1,
+    };
+    for (i, native) in [(0, "native-1"), (1, raw)] {
+        update_session_row(&f.path, &format!("cutex.active-{i:04}"), |row| {
+            row.codex_session_id = Some(native.into());
+            Ok(())
+        }).unwrap().unwrap();
+    }
+    update_session_row(&f.path, "cutex.active-0003", |row| {
+        row.last_runtime_agent_id = Some(agent.id.clone());
+        Ok(())
+    }).unwrap().unwrap();
+    let receipt = super::super::tests::runtime_receipt;
+    update_receipt_row::<ExplicitLaunch>(&f.path, "registration-receipt",
+        Some(receipt("registration-receipt", "cutex.active-0002"))).unwrap();
+    let c = open_connection(&database_path(&f.path), false).unwrap();
+    // Valid JSON, but unrelated bodies would fail the typed decoder. Neither
+    // the read nor the commit fence may materialize the whole store.
+    c.execute("UPDATE sessions SET record_json='{}' WHERE key='cutex.active-0100'", []).unwrap();
+    c.execute("INSERT INTO receipts(map,key,rev,json) VALUES('explicit_launch','unrelated',1,'{}')", []).unwrap();
+    drop(c);
+    let observed = registration_evidence_at(&f.path, &agent).unwrap();
+    let keys: std::collections::BTreeSet<_> = observed.sessions.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["cutex.active-0000", "cutex.active-0001", "cutex.active-0002", "cutex.active-0003"].into());
+    assert_eq!(observed.explicit_launch_receipts.len(), 1);
+
+    update_session_row(&f.path, "cutex.active-0004", |row| {
+        row.note = Some("unrelated revision".into());
+        Ok(())
+    }).unwrap().unwrap();
+    let mut replacement = observed.sessions.get("cutex.active-0000").unwrap().clone();
+    replacement.note = Some("registered".into());
+    assert_eq!(commit_registration_evidence_at(&f.path, &agent, &observed,
+        vec![(replacement.cutex_session_id.clone(), replacement.clone())], || Ok(())).unwrap(), Some(()));
+    let fresh = registration_evidence_at(&f.path, &agent).unwrap();
+    assert_eq!(fresh.sessions.get(&replacement.cutex_session_id), Some(&replacement));
+    assert_eq!(commit_registration_evidence_at(&f.path, &agent, &observed, vec![],
+        || panic!("stale selected row must not publish")).unwrap(), None::<()>);
+
+    update_session_row(&f.path, "cutex.active-0004", |row| {
+        row.current_runtime_agent_id = Some(agent.id.clone());
+        Ok(())
+    }).unwrap().unwrap();
+    assert_eq!(commit_registration_evidence_at(&f.path, &agent, &fresh, vec![],
+        || panic!("new matching row must not publish")).unwrap(), None::<()>);
+    let fresh = registration_evidence_at(&f.path, &agent).unwrap();
+    update_receipt_row::<ExplicitLaunch>(&f.path, "new-registration-receipt",
+        Some(receipt("new-registration-receipt", "cutex.active-0005"))).unwrap();
+    assert_eq!(commit_registration_evidence_at(&f.path, &agent, &fresh, vec![],
+        || panic!("new matching receipt must not publish")).unwrap(), None::<()>);
+}
+
+#[test]
 fn runtime_reference_projection_pages_all_lifecycles_without_decoding_metadata_or_receipts() {
     let f = fixture_shape(600, 2);
     let expected = runtime_references_from_store(&load_cutex_session_store_from_path(&f.path).unwrap());
@@ -973,4 +1045,25 @@ fn row_and_byte_retention_expire_only_transport_and_request_resync() {
     };
     assert_eq!(reason, crate::store::ResyncReason::BelowRetention);
     drop(c);
+}
+#[test]
+fn prepared_launch_read_retries_busy_once_without_wait_or_timeout_leak() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.busy_timeout(BUSY_TIMEOUT).unwrap();
+    let attempts = std::cell::Cell::new(0);
+    let read_timeout = |db: &Connection| db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, i64>(0));
+    let value = retry_prepared_launch_read(&connection, |db| {
+        let attempt = attempts.get();
+        attempts.set(attempt + 1);
+        if attempt == 0 {
+            assert_eq!(read_timeout(db)?, 10000);
+            Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_RECOVERY), None))
+        } else {
+            assert_eq!(read_timeout(db)?, 0);
+            Ok(true)
+        }
+    }).unwrap();
+    assert!(value);
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(read_timeout(&connection).unwrap(), 10000);
 }

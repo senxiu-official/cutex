@@ -34,7 +34,7 @@ impl Facts for LibraryFacts {
                 let account = crate::profiles::lookup::find_account(&store, name)
                     .ok()
                     .flatten()
-                    .ok_or_else(|| RunError { code: "unknown_profile".into(), message: format!("profile \"{name}\" does not exist") })?;
+                    .ok_or_else(|| RunError { code: "unknown_profile".into(), message: format!("Account \"{name}\" does not exist") })?;
                 let runtime = match account.cli_kind {
                     crate::profiles::model::CliKind::Claude => "claude",
                     _ => "codex",

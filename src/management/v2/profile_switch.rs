@@ -13,6 +13,7 @@
 //! switch per session, a newer request replaces it). Emits
 //! `cutex/session/profileSwitched` or `cutex/session/profileSwitchFailed`.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -402,11 +403,12 @@ pub(super) fn dispatch(
         let (model, reasoning) = target_defaults(&to);
         let session_id = cutex_session_id.to_string();
         let request_id = request.request_id.clone();
+        let owner_caller = crate::management::users::caller_is_owner();
         let thread_id = session.pointer("/native/threadId").and_then(Value::as_str).map(str::to_string);
         let revision = session.get("revision").and_then(Value::as_u64).unwrap_or(1);
         std::thread::Builder::new()
             .name(format!("cutex-profile-switch-{session_id}"))
-            .spawn(move || run_after_turn(context, owner, session_id, request_id, from, to))
+            .spawn(move || run_after_turn(context, owner, session_id, request_id, from, to, owner_caller))
             .map_err(|e| invalid_user_input_error(&format!("could not schedule switch: {e}")))?;
         return Ok(json!({
             "cutexSessionId": cutex_session_id,
@@ -420,7 +422,8 @@ pub(super) fn dispatch(
             "reasoningEffort": reasoning,
         }));
     }
-    perform(event_repository, context, Some(&owner), cutex_session_id, session, &request.request_id, &from, &to)
+    perform(event_repository, context, Some(&owner), cutex_session_id, session, &request.request_id, &from, &to,
+        crate::management::users::caller_is_owner())
 }
 
 fn load_session(
@@ -444,6 +447,7 @@ fn run_after_turn(
     request_id: String,
     from: String,
     to: String,
+    owner_caller: bool,
 ) {
     let Ok(repository) = super::repository::management_v2_repository() else {
         eprintln!("profile switch {request_id}: event repository unavailable");
@@ -451,7 +455,7 @@ fn run_after_turn(
     };
     let started = Instant::now();
     let outcome = loop {
-        std::thread::sleep(AFTER_TURN_POLL);
+        checked_operation!(RetrySleep, std::thread::sleep(AFTER_TURN_POLL));
         let still_newest = pending()
             .lock()
             .map(|map| map.get(&session_id) == Some(&request_id))
@@ -487,6 +491,7 @@ fn run_after_turn(
                 &format!("{request_id}:afterTurn"),
                 &from,
                 &to,
+                owner_caller,
             ),
             Err(e) => Err(e),
         };
@@ -561,7 +566,7 @@ fn store_snapshot(cutex_session_id: &str) -> Result<(u64, u64, Option<String>), 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn perform(
+pub(super) fn perform(
     repository: &EventRepository,
     context: ManagementRequestContext,
     owner: Option<&HumanManagementPrincipal>,
@@ -570,6 +575,7 @@ fn perform(
     request_id: &str,
     from: &str,
     to: &str,
+    record_notice: bool,
 ) -> Result<Value, UserInputExecutionError> {
     let was_online = session.pointer("/runtime/status").and_then(Value::as_str) == Some("online");
     let (_, generation, thread_before) = store_snapshot(cutex_session_id)?;
@@ -594,10 +600,10 @@ fn perform(
     let (revision, _, _) = store_snapshot(cutex_session_id)?;
     let (model, reasoning) = target_defaults(to);
     let set = (context.mutate_session)(
-        cutex_session_id,
-        METHOD,
-        json!({ "expectedRevision": revision, "profile": to,
-                "model": model, "reasoningEffort": reasoning }),
+            cutex_session_id,
+            METHOD,
+            json!({ "expectedRevision": revision, "profile": to,
+                    "model": model, "reasoningEffort": reasoning }),
     )
     .and_then(|result| {
         let revision = result.get("revision").and_then(Value::as_u64).ok_or_else(|| {
@@ -696,6 +702,21 @@ fn perform(
         }),
     )
     .map_err(post_operation_persistence_error)?;
+    if record_notice && from != to {
+        use crate::agent_bus::operation_notices::{Change, Setting, SettingsSummary};
+        let change = if was_online { Change::LiveProfile } else { Change::NextLaunchProfile };
+        if let Some(fact) = super::server::management_member_operation_fact(cutex_session_id, request_id, change) {
+            let mut summary = SettingsSummary::default();
+            summary.change(Setting::Profile, Some(from), Some(to));
+            summary.change(Setting::Model, session.pointer("/runtime/threadSettings/model").and_then(Value::as_str)
+                .or_else(|| session.pointer("/runtimeDefaults/model").and_then(Value::as_str)), model.as_str());
+            summary.change(Setting::Effort, session.pointer("/runtime/threadSettings/effort").and_then(Value::as_str)
+                .or_else(|| session.pointer("/runtimeDefaults/reasoningEffort").and_then(Value::as_str)), reasoning.as_deref());
+            super::request_idempotency::request_idempotency_repository()
+                .and_then(|source| source.record_operation_notice(&fact.with_settings(summary)))
+                .map_err(post_operation_persistence_error)?;
+        }
+    }
     Ok(json!({
         "cutexSessionId": cutex_session_id,
         "status": "switched",

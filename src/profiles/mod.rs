@@ -1,6 +1,17 @@
 //! Account/profile store, auth metadata, login, and materialized Codex home
 //! files.
 
+#[derive(Debug)]
+pub struct ProfileModelUnset;
+
+impl std::fmt::Display for ProfileModelUnset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No default model could be determined for this profile. Choose a model.")
+    }
+}
+
+impl std::error::Error for ProfileModelUnset {}
+
 pub mod codex_profile;
 pub mod dsh;
 // File name `deepseek_preset.rs`: provider preset code, not a profile directory

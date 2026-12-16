@@ -514,10 +514,19 @@ pub struct CutexSessionRecord {
     /// Project-memory prompt injection and idle reminders at the next launch (default true).
     #[serde(default = "crate::session::model::default_memory_injection", rename = "memoryInjection", alias = "memory_injection", skip_serializing_if = "crate::session::model::is_memory_injection_default")]
     pub memory_injection: bool,
+    /// Owner preference. An unset value follows the agent's role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_online_on_boot: Option<bool>,
     /// Stable creation operation, captured before first publication. Names,
     /// titles and cwd must never substitute for this binding in recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_action: Option<String>,
+    /// Owner-selected temp root bound at creation. Absence is the legacy root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_temp_root_id: Option<String>,
+    /// Durable admission hold while this session's cwd is being migrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_migration_id: Option<uuid::Uuid>,
     /// Execution selection, never identity. Survives all runtime clearing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_launch: Option<crate::agent_management::ExplicitLaunchContract>,
@@ -684,6 +693,11 @@ pub struct CutexSessionRecord {
 }
 
 impl CutexSessionRecord {
+    pub fn effective_auto_online_on_boot(&self) -> bool {
+        self.auto_online_on_boot
+            .unwrap_or_else(|| crate::personal_assistants::host::is_assistant(self))
+    }
+
     /// Creation-only seed, before this new record's FIRST durable publication.
     /// A None seed leaves unknown provenance unchanged; retries may only repeat
     /// the exact captured actor. Do not call this to enrich a restored/imported
@@ -747,8 +761,11 @@ impl CutexSessionRecord {
             .transpose()?;
         Ok(Self {
             memory_injection: true,
+            auto_online_on_boot: None,
             explicit_launch: None,
             creation_action: crate::session::creation_identity::current_action(),
+            runtime_temp_root_id: crate::management::v2::storage_directories::creation_temp_root(),
+            workspace_migration_id: None,
             claude_session: None,
             claude_launch_selection_pending: false,
             dsh_session: None,

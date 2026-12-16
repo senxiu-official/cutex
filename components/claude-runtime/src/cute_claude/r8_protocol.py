@@ -1,4 +1,5 @@
 """Additional native v2 routes; SDK-only state stays behind the runtime owner."""
+from pathlib import Path
 from .errors import RpcError, require, text
 from .runtime_tasks import stop_outcome
 from .session_ops import SessionOperations
@@ -30,7 +31,7 @@ class R8Protocol:
             tid = text(params.get('threadId'), 'threadId', limit=256)
             if method.endswith('/fork'):
                 require(set(params) <= {'threadId', 'lastTurnId', 'beforeTurnId', 'excludeTurns', 'name',
-                                        'targetThreadId', 'targetStateDir', 'launchDefaults'}, 'unsupported fork fields')
+                                        'targetThreadId', 'targetStateDir', 'launchDefaults', 'targetCwd'}, 'unsupported fork fields')
                 require(type(params.get('excludeTurns', False)) is bool, 'excludeTurns must be a boolean')
                 require(method == 'claude/thread/fork' or not any(key in params for key in ('targetThreadId', 'targetStateDir')),
                         'cross-state export requires claude/thread/fork')
@@ -40,6 +41,11 @@ class R8Protocol:
                     require(type(launch) is dict and set(launch) == {'model', 'effort'}, 'launchDefaults must contain model and effort')
                     text(launch['model'], 'launchDefaults.model', limit=256)
                     require(launch['effort'] in (None, 'low', 'medium', 'high', 'xhigh', 'max'), 'invalid fork effort')
+                if 'targetCwd' in params:
+                    require(managed and method == 'claude/thread/fork' and params.get('targetStateDir'),
+                            'fork cwd requires a new Cutex-managed session')
+                    cwd = Path(text(params['targetCwd'], 'targetCwd', limit=32768))
+                    require(cwd.is_absolute() and cwd.is_dir(), 'targetCwd must be an existing absolute directory')
                 facts = await self.sessions.fork(tid, params)
                 if params.get('targetStateDir') is not None:
                     return facts, None

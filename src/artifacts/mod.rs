@@ -28,6 +28,9 @@ pub mod raw;
 pub mod show;
 pub mod store;
 pub mod tools;
+#[doc(hidden)]
+#[path = "store/version_notices.rs"]
+pub mod version_notices;
 
 use serde::{Deserialize, Serialize};
 
@@ -192,6 +195,8 @@ pub struct ArtifactVersion {
     pub producer: Producer,
     pub git: Option<GitInfo>,
     pub created_at: String,
+    #[serde(default)]
+    pub notified_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The source file's mtime when registered (milliseconds; external
     /// change detection). Not on the wire.
     #[serde(skip)]

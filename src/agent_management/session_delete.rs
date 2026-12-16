@@ -41,7 +41,7 @@ fn project_not_removed(state: &AgentManagementSnapshot, project: &ProjectId) -> 
 }
 
 /// Provider-store references (the Agent Management store is the only source).
-pub(super) fn store_references(
+pub(crate) fn store_references(
     state: &AgentManagementSnapshot,
     id: &CutexSessionId,
 ) -> SessionDeleteReferences {
@@ -123,6 +123,21 @@ impl AgentManagementProvider {
             let removed_membership = state.current_project_memberships.remove(id).is_some();
             let removed = removed_agent || removed_membership;
             Ok((state, removed, removed))
+        })?;
+        drop(_mutation);
+        drop(_execution);
+        if let Err(error) = crate::artifacts::version_notices::forget_reader(id.as_str()) {
+            eprintln!("session delete: artifact_reader_cleanup: {error:#}");
+        }
+        // Config writes are outside the authority locks. Keep the deletion
+        // marker until cleanup succeeds so the busy-path retry can finish it.
+        crate::config::owner_notify::forget_deleted_agent(id.as_str()).map_err(|error| {
+            if crate::config::store::is_config_busy(&error) {
+                AgentManagementError::HostBusy("hostBusy: deleted agent notification settings cleanup is waiting for the config writer".into())
+            } else {
+                eprintln!("session delete: notification settings cleanup failed for {}: {error:#}", id.as_str());
+                AgentManagementError::PersistenceUnavailable
+            }
         })?;
         // The row is gone: readers no longer need the deletion marker.
         if let Err(error) = super::pending_forget::clear(id.as_str()) {

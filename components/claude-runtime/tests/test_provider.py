@@ -9,6 +9,7 @@ import pytest
 
 from cute_claude.config import Settings
 from cute_claude.provider import AnthropicMessages, ProviderError
+from cute_claude.request_fingerprint import wire_json
 
 
 def wire(events):
@@ -28,7 +29,7 @@ def text_events():
         {'type': 'message_stop'}]
 
 
-async def run_provider(tmp_path, events, status=200):
+async def run_provider(tmp_path, events, status=200, *, observe_request=None):
     requests, deltas = [], []
     def handler(request):
         requests.append(request)
@@ -37,12 +38,16 @@ async def run_provider(tmp_path, events, status=200):
         cfg = Settings(tmp_path, tmp_path / 'state', mock=False, model='configured-model')
         provider = AnthropicMessages(cfg, 'test-api-key-not-a-real-secret', client)
         async def on_delta(index, text): deltas.append((index, text))
-        result = await provider.sample([{'role': 'user', 'content': [{'type': 'text', 'text': 'test'}]}], [], 'configured-model', on_delta)
+        result = await provider.sample(
+            [{'role': 'user', 'content': [{'type': 'text', 'text': '世界'}]}],
+            [], 'configured-model', on_delta, observe_request=observe_request,
+        )
         return result, requests, deltas
 
 
 async def test_real_http_request_builder_and_sse_cumulative_usage(tmp_path):
-    result, requests, deltas = await run_provider(tmp_path, text_events())
+    observed = []
+    result, requests, deltas = await run_provider(tmp_path, text_events(), observe_request=observed.append)
     assert result.content == [{'type': 'text', 'text': 'Hello 世界'}]
     assert result.usage['output_tokens'] == 5  # Not 1+2+5.
     assert result.usage['cache_read_input_tokens'] == 7
@@ -54,6 +59,7 @@ async def test_real_http_request_builder_and_sse_cumulative_usage(tmp_path):
     assert body['model'] == 'configured-model' and body['stream'] is True
     assert 'temperature' not in body and 'tools' not in body
     assert len(requests) == 1
+    assert len(observed) == 1 and wire_json(observed[0]) == requests[0].content
 
 
 async def test_tool_json_fragments_are_assembled(tmp_path):

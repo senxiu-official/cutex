@@ -218,6 +218,25 @@ impl AgentManagementStore {
         Ok((*self.snapshot_shared()?).clone())
     }
 
+    /// A deletion preview must not create the roster directory, chmod it, or
+    /// import a legacy database as an incidental effect of opening it.
+    pub(crate) fn project_delete_preview_snapshot() -> anyhow::Result<Arc<AgentManagementSnapshot>> {
+        let root = crate::config::paths::runtime_dir()?.join("agent-management/v1");
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => anyhow::bail!("invalid roster directory"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Arc::new(AgentManagementSnapshot::empty()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if sql_authoritative(&root)? {
+            return Ok(read_snapshot_shared(&root)?);
+        }
+        Ok(Arc::new(super::roster_sql::read_committed(&root)?
+            .unwrap_or_else(AgentManagementSnapshot::empty)))
+    }
+
     /// Immutable, committed snapshot; hot authority checks share the parsed
     /// generation instead of deep-cloning historical actions on every read.
     pub fn snapshot_shared(&self) -> Result<Arc<AgentManagementSnapshot>, AgentManagementError> {
@@ -231,14 +250,44 @@ impl AgentManagementStore {
         self.snapshot_view(true)
     }
 
+    /// A pre-opened, no-wait generation check for prepared directory work.
+    pub(crate) fn open_directory_revision_probe(&self) -> anyhow::Result<Option<rusqlite::Connection>> {
+        let path = super::roster_sql::database_path(&self.root);
+        if !path.try_exists()? { return Ok(None); }
+        let db = super::roster_sql::open_ro(&path)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(Some(db))
+    }
+
+    pub(crate) fn directory_revision_is_current(
+        &self, db: Option<&rusqlite::Connection>, revision: u64,
+    ) -> anyhow::Result<bool> {
+        match db {
+            Some(db) => Ok(super::roster_sql::meta(db)?.is_some_and(|meta| meta.verified && meta.store_revision == revision)),
+            None => Ok(revision == 0 && self.directory_storage_absent()?),
+        }
+    }
+
+    fn directory_storage_absent(&self) -> anyhow::Result<bool> {
+        Ok(!self.root.join(STORE_FILE).try_exists()?
+            && !super::roster_sql::database_path(&self.root).try_exists()?)
+    }
+
     /// Annotation during external-input freeze must never wait on a roster
     /// writer or run a migration while holding a delivery or repository lock.
     pub(crate) fn try_default_directory_for_sender_header() -> Option<Arc<AgentManagementSnapshot>> {
         let root = crate::config::paths::runtime_dir().ok()?.join("agent-management/v1");
-        Self::try_directory_for_sender_header(&root)
+        Self::try_committed_directory(&root)
     }
 
-    fn try_directory_for_sender_header(root: &Path) -> Option<Arc<AgentManagementSnapshot>> {
+    pub(crate) fn try_directory_snapshot_shared(&self) -> Option<Arc<AgentManagementSnapshot>> {
+        Self::try_committed_directory(&self.root).or_else(|| {
+            self.directory_storage_absent().ok().filter(|absent| *absent)
+                .map(|_| Arc::new(AgentManagementSnapshot::empty()))
+        })
+    }
+
+    fn try_committed_directory(root: &Path) -> Option<Arc<AgentManagementSnapshot>> {
         let mut options = OpenOptions::new();
         options.read(true).write(true);
         set_private_open_options(&mut options);
@@ -507,6 +556,16 @@ impl AgentManagementStore {
         )
             -> Result<(AgentManagementSnapshot, T, bool), AgentManagementError>,
     ) -> Result<T, AgentManagementError> {
+        self.with_operation_state(create, |state, _| operation(state))
+    }
+
+    pub(crate) fn with_operation_state<T>(
+        &self,
+        create: bool,
+        operation: impl FnOnce(AgentManagementSnapshot, &mut Vec<crate::agent_bus::operation_notices::Fact>)
+            -> Result<(AgentManagementSnapshot, T, bool), AgentManagementError>,
+    ) -> Result<T, AgentManagementError> {
+        let mut facts = Vec::new();
         let _process = self
             .process_lock
             .lock()
@@ -518,8 +577,9 @@ impl AgentManagementStore {
         let lock = match options.open(&lock_path) {
             Ok(lock) => lock,
             Err(error) if !create && error.kind() == io::ErrorKind::NotFound => {
-                let (state, value, write) = operation(AgentManagementSnapshot::empty())?;
+                let (state, value, write) = operation(AgentManagementSnapshot::empty(), &mut facts)?;
                 debug_assert!(!write);
+                debug_assert!(facts.is_empty());
                 let _ = state;
                 return Ok(value);
             }
@@ -530,7 +590,7 @@ impl AgentManagementStore {
         let base = read_snapshot_shared(&self.root)?;
         // O(collections): every map is persistent, the operation's edits copy
         // only their own paths and the commit diff skips shared subtrees.
-        let (mut state, value, write) = operation((*base).clone())?;
+        let (mut state, value, write) = operation((*base).clone(), &mut facts)?;
         if write {
             state.store_revision = state
                 .store_revision
@@ -540,45 +600,67 @@ impl AgentManagementStore {
             if !state.bootstrap_intents.ptr_eq(&base.bootstrap_intents) || state.schema != base.schema {
                 validate_snapshot(&state)?;
             }
-            write_snapshot(&self.root, &base, state)?;
+            write_snapshot(&self.root, &base, state, &facts)?;
         }
+        debug_assert!(write || facts.is_empty());
         Ok(value)
     }
 
     /// Update a receipt and its outbox row without opening unrelated roster
     /// collections. Both changes advance the roster revision together.
-    pub(crate) fn edit_extra_pair(
+    pub(crate) fn edit_extra_pair<T>(
         &self,
         receipt: &str,
         outbox: &str,
-        edit: impl FnOnce(&mut Option<serde_json::Value>, &mut Option<serde_json::Value>) -> Result<(), AgentManagementError>,
-    ) -> Result<(), AgentManagementError> {
+        edit: impl FnOnce(&mut Option<serde_json::Value>, &mut Option<serde_json::Value>) -> Result<T, AgentManagementError>,
+    ) -> Result<T, AgentManagementError> {
         if receipt == outbox { return Err(AgentManagementError::InvalidStore); }
+        self.edit_extra_rows(&[receipt, outbox], |rows| {
+            let (left, right) = rows.split_at_mut(1);
+            edit(&mut left[0], &mut right[0])
+        })
+    }
+
+    pub(crate) fn edit_extra<T>(
+        &self,
+        key: &str,
+        edit: impl FnOnce(&mut Option<serde_json::Value>) -> Result<T, AgentManagementError>,
+    ) -> Result<T, AgentManagementError> {
+        self.edit_extra_rows(&[key], |rows| edit(&mut rows[0]))
+    }
+
+    fn edit_extra_rows<T>(
+        &self,
+        keys: &[&str],
+        edit: impl FnOnce(&mut [Option<serde_json::Value>]) -> Result<T, AgentManagementError>,
+    ) -> Result<T, AgentManagementError> {
         let _lock = self.exclusive_store_lock().map_err(sql_error)?;
         ensure_imported(&self.root)?;
         let path = super::roster_sql::database_path(&self.root);
-        let (meta, mut first, mut second) = with_read_connection(&path, |db| {
+        let (meta, mut rows) = with_read_connection(&path, |db| {
             let meta = super::roster_sql::meta(db)?.context("roster metadata missing")?;
             let spec = super::roster_sql::spec_by_field("extra").context("roster extra field missing")?;
             let read = |key| -> anyhow::Result<Option<serde_json::Value>> {
                 super::roster_sql::get_body(db, spec, key)?.map(|raw| serde_json::from_slice(&raw).map_err(Into::into)).transpose()
             };
-            Ok((meta, read(receipt)?, read(outbox)?))
+            Ok((meta, keys.iter().map(|key| read(key)).collect::<anyhow::Result<Vec<_>>>()?))
         })?;
         let mut before = AgentManagementSnapshot::empty();
         let mut after = AgentManagementSnapshot::empty();
-        if let Some(value) = first.clone() { before.extra.insert(receipt.into(), value); }
-        if let Some(value) = second.clone() { before.extra.insert(outbox.into(), value); }
-        edit(&mut first, &mut second)?;
-        if let Some(value) = first { after.extra.insert(receipt.into(), value); }
-        if let Some(value) = second { after.extra.insert(outbox.into(), value); }
+        for (key, row) in keys.iter().zip(&rows) {
+            if let Some(value) = row { before.extra.insert((*key).into(), value.clone()); }
+        }
+        let result = edit(&mut rows)?;
+        for (key, row) in keys.iter().zip(rows) {
+            if let Some(value) = row { after.extra.insert((*key).into(), value); }
+        }
         let diff = super::roster_sql::diff(&before, &after).map_err(sql_error)?;
-        if diff.is_empty() { return Ok(()); }
+        if diff.is_empty() { return Ok(result); }
         let revision = meta.store_revision.checked_add(1).filter(|value| *value <= crate::role_revision::MAX_JSON_SAFE_INTEGER)
             .ok_or(AgentManagementError::Conflict("store_revision_overflow"))?;
         let schema = serde_json::from_value(serde_json::Value::String(meta.schema)).map_err(|_| AgentManagementError::InvalidStore)?;
         super::roster_sql::commit(&path, meta.store_revision, &schema, revision, &diff).map_err(sql_error)?;
-        Ok(())
+        Ok(result)
     }
 }
 
@@ -643,6 +725,7 @@ pub fn roster_stamp(v1_root: &Path) -> Option<RosterStamp> {
 /// `Arc`; after another writer's commit only the changed rows are decoded
 /// from the change log (058 S4). Project authority/state changes reload in
 /// full because `migrate_project_states` derives rows from both.
+#[derive(Clone)]
 struct CachedSnapshot {
     path: PathBuf,
     directory: bool,
@@ -658,12 +741,12 @@ struct CachedSnapshot {
 static SNAPSHOT_CACHE: Mutex<Vec<CachedSnapshot>> = Mutex::new(Vec::new());
 const SNAPSHOT_CACHE_ENTRIES: usize = 8;
 
-fn remember(cache: &mut Vec<CachedSnapshot>, entry: CachedSnapshot) {
-    cache.retain(|old| old.path != entry.path || old.directory != entry.directory);
-    if cache.len() >= SNAPSHOT_CACHE_ENTRIES {
-        cache.remove(0);
-    }
+fn remember(cache: &mut Vec<CachedSnapshot>, entry: CachedSnapshot) -> Option<CachedSnapshot> {
+    let evicted = cache.iter().position(|old| old.path == entry.path && old.directory == entry.directory)
+        .or_else(|| (cache.len() >= SNAPSHOT_CACHE_ENTRIES).then_some(0))
+        .map(|index| cache.remove(index));
     cache.push(entry);
+    evicted
 }
 static READ_CONNECTION: Mutex<Option<(PathBuf, rusqlite::Connection)>> = Mutex::new(None);
 
@@ -689,12 +772,18 @@ fn with_read_connection<T>(
         let db = super::roster_sql::open_ro(path).map_err(sql_error)?;
         return read(&db).map_err(sql_error);
     }
+    let pooled = READ_CONNECTION.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let db = match pooled {
+        Some((cached, db)) if cached == path => db,
+        _ => super::roster_sql::open_ro(path).map_err(sql_error)?,
+    };
+    let result = read(&db).map_err(sql_error);
+    // A cold or busy read must not serialize every other roster reader.
     let mut cached = READ_CONNECTION.lock().unwrap_or_else(|e| e.into_inner());
-    if cached.as_ref().is_none_or(|(cached, _)| cached != path) {
-        *cached = Some((path.to_path_buf(), super::roster_sql::open_ro(path).map_err(sql_error)?));
+    if cached.is_none() && db.is_autocommit() {
+        *cached = Some((path.to_path_buf(), db));
     }
-    let db = &cached.as_ref().expect("installed above").1;
-    read(db).map_err(sql_error)
+    result
 }
 
 fn sql_authoritative(root: &Path) -> Result<bool, AgentManagementError> {
@@ -774,16 +863,19 @@ fn read_snapshot_selection(root: &Path, directory: bool, action_ids: &[AgentActi
     if !path.exists() {
         return Ok(Arc::new(AgentManagementSnapshot::empty()));
     }
-    let mut cache = SNAPSHOT_CACHE.lock().map_err(|_| AgentManagementError::PersistenceUnavailable)?;
-    let current = cache.iter().find(|entry| entry.path == path && entry.directory == directory);
+    let current = SNAPSHOT_CACHE.lock().map_err(|_| AgentManagementError::PersistenceUnavailable)?
+        .iter().find(|entry| entry.path == path && entry.directory == directory).cloned();
     let (refreshed, selected_actions) = with_read_connection(&path, |db| {
         // Metadata and changed rows from one WAL snapshot.
-        db.execute_batch("BEGIN DEFERRED")?;
+        crate::store::sqlite_contention::context(
+            db.execute_batch("BEGIN DEFERRED").map_err(Into::into),
+            "agent_roster", "begin", "deferred", 5000,
+        )?;
         let result = (|| {
             let refreshed: anyhow::Result<Option<CachedSnapshot>> = (|| {
             let meta = super::roster_sql::meta(db)?.context("roster metadata missing")?;
             anyhow::ensure!(meta.verified, "roster database is not authoritative");
-            let Some(entry) = current.filter(|entry| entry.epoch == meta.epoch) else {
+            let Some(entry) = current.as_ref().filter(|entry| entry.epoch == meta.epoch) else {
                 let (meta, raw) = if directory { super::roster_sql::load_directory(db)? } else { super::roster_sql::load_all(db)? };
                 return Ok(Some(decoded(&path, meta, raw, directory)));
             };
@@ -838,14 +930,28 @@ fn read_snapshot_selection(root: &Path, directory: bool, action_ids: &[AgentActi
             }
             Ok((refreshed, selected))
         })();
-        db.execute_batch("COMMIT")?;
-        result
+        crate::store::sqlite_contention::context(
+            db.execute_batch("COMMIT").map_err(Into::into),
+            "agent_roster", "commit_read_snapshot", "deferred", 5000,
+        )?;
+        crate::store::sqlite_contention::context(result, "agent_roster", "read_snapshot", "deferred", 5000)
     })?;
-    if let Some(entry) = refreshed {
-        remember(&mut cache, entry);
-    }
-    let base = cache.iter().find(|entry| entry.path == path && entry.directory == directory)
-        .expect("cache filled above").state.clone();
+    let base = if let Some(entry) = refreshed {
+        let base = entry.state.clone();
+        let mut cache = SNAPSHOT_CACHE.lock().map_err(|_| AgentManagementError::PersistenceUnavailable)?;
+        let retired = if !cache.iter().any(|cached| cached.path == path && cached.directory == directory
+            && cached.epoch == entry.epoch && cached.change_seq >= entry.change_seq)
+        {
+            remember(&mut cache, entry)
+        } else {
+            None
+        };
+        drop(cache);
+        drop(retired);
+        base
+    } else {
+        current.expect("unchanged WAL view has a cached snapshot").state
+    };
     if selected_actions.is_empty() {return Ok(base);}
     let mut projected = (*base).clone();
     for (key, body) in selected_actions {
@@ -881,6 +987,7 @@ fn write_snapshot(
     root: &Path,
     base: &AgentManagementSnapshot,
     state: AgentManagementSnapshot,
+    facts: &[crate::agent_bus::operation_notices::Fact],
 ) -> Result<(), AgentManagementError> {
     let path = super::roster_sql::database_path(root);
     let mut changes = super::roster_sql::diff(base, &state).map_err(sql_error)?;
@@ -906,7 +1013,7 @@ fn write_snapshot(
         cache.retain(|entry| entry.path != path);
     }
     crate::director_address::invalidate_authority_cache();
-    let meta = super::roster_sql::commit(&path, base.store_revision, &state.schema, state.store_revision, &changes)
+    let meta = super::roster_sql::commit_with_notices(&path, base.store_revision, &state.schema, state.store_revision, &changes, facts)
         .map_err(sql_error)?;
     crate::director_address::invalidate_authority_cache();
     // Every key in the written state is now a row; then the same read-time
@@ -920,7 +1027,7 @@ fn write_snapshot(
     } else {
         materialise_project_states(&mut state)
     };
-    if let Ok(mut cache) = SNAPSHOT_CACHE.lock() {
+    let retired = if let Ok(mut cache) = SNAPSHOT_CACHE.lock() {
         remember(&mut cache, CachedSnapshot {
             path,
             directory: false,
@@ -928,12 +1035,11 @@ fn write_snapshot(
             change_seq: meta.change_seq,
             unstored_project_states,
             state: Arc::new(state),
-        });
-    }
-    // Audit export is after-commit and retryable: a failure leaves the outbox.
-    if let Err(error) = super::roster_sql::drain_audit(root, 4096) {
-        eprintln!("cutex: agent management roster audit export pending: {error:#}");
-    }
+        })
+    } else {
+        None
+    };
+    drop(retired);
     Ok(())
 }
 
@@ -985,7 +1091,7 @@ mod tests {
         assert!(store.edit_extra_pair("receipt", "outbox", |receipt, outbox| {
             *receipt = None;
             *outbox = None;
-            Err(AgentManagementError::InvalidStore)
+            Err::<(), _>(AgentManagementError::InvalidStore)
         }).is_err());
         assert_eq!(store.directory_snapshot_shared().unwrap().store_revision, before.store_revision);
         store.edit_extra_pair("receipt", "outbox", |receipt, outbox| {
@@ -1110,11 +1216,11 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let store = AgentManagementStore::open(&root).unwrap();
-        assert!(AgentManagementStore::try_directory_for_sender_header(&root).is_none());
+        assert!(AgentManagementStore::try_committed_directory(&root).is_none());
         store.with_state(true, |state| Ok((state, (), true))).unwrap();
-        assert!(AgentManagementStore::try_directory_for_sender_header(&root).is_some());
+        assert!(AgentManagementStore::try_committed_directory(&root).is_some());
         let (_process, held) = store.exclusive_store_lock().unwrap();
-        assert!(AgentManagementStore::try_directory_for_sender_header(&root).is_none());
+        assert!(AgentManagementStore::try_committed_directory(&root).is_none());
         drop(held);
         drop(_process);
         fs::remove_dir_all(root).unwrap();

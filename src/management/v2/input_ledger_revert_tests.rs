@@ -316,12 +316,12 @@ fn claude_facts(action: &str, thread: &str, state: &str, committed: bool, remove
 
 fn sessions(root: &Path) -> Vec<SessionView> {
     vec![
-        SessionView { id: "codex-1".into(), thread_id: Some("thread-c".into()), claude_state_dir: None, codex: true },
+        SessionView { id: "codex-1".into(), thread_id: Some("thread-c".into()), claude_state_dir: None, codex: true, acp_native_session_id: None },
         SessionView { id: "claude-1".into(), thread_id: Some("thread-a".into()),
-            claude_state_dir: Some(root.join("runtime/claude/sessions/claude-1")), codex: false },
+            claude_state_dir: Some(root.join("runtime/claude/sessions/claude-1")), codex: false, acp_native_session_id: None },
         // A Claude session with the Codex thread id never takes a Codex receipt.
         SessionView { id: "claude-2".into(), thread_id: Some("thread-x".into()),
-            claude_state_dir: Some(root.join("runtime/claude/sessions/claude-2")), codex: false },
+            claude_state_dir: Some(root.join("runtime/claude/sessions/claude-2")), codex: false, acp_native_session_id: None },
     ]
 }
 
@@ -355,15 +355,49 @@ fn only_completed_committed_receipts_count() {
     fixture_receipts(&root);
     let found = receipts(&root.join("runtime"), &sessions(&root));
     assert_eq!(found, vec![
-        Receipt { session: "codex-1".into(), action_id: Some("revert-a".into()), removed: vec!["c3".into(), "c2".into()] },
-        Receipt { session: "claude-1".into(), action_id: Some("op-1".into()), removed: vec!["a2".into()] },
+        Receipt { session: "codex-1".into(), action_id: Some("revert-a".into()), removed: vec!["c3".into(), "c2".into()], acp_fence: None },
+        Receipt { session: "claude-1".into(), action_id: Some("op-1".into()), removed: vec!["a2".into()], acp_fence: None },
     ]);
     // Two Codex sessions on one thread: ambiguous, skipped.
     let mut twice = sessions(&root);
-    twice.push(SessionView { id: "codex-2".into(), thread_id: Some("thread-c".into()), claude_state_dir: None, codex: true });
+    twice.push(SessionView { id: "codex-2".into(), thread_id: Some("thread-c".into()), claude_state_dir: None, codex: true, acp_native_session_id: None });
     assert!(codex_receipt(&codex_facts("r", "thread-c", "complete", &["c1"]), &twice).is_none());
     assert!(receipts(&root.join("absent"), &[]).is_empty());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn acp_startup_recovery_respects_the_session_binding_and_reused_turn_ids() {
+    let f = Fixture::new();
+    let runtime = f.root.join("runtime");
+    let session = SessionView {
+        id: "acp-1".into(),
+        thread_id: Some("facade-1".into()),
+        claude_state_dir: None,
+        codex: false,
+        acp_native_session_id: Some("native-1".into()),
+    };
+    let reused_turn = "native-1:turn:3";
+    owner_to(&f, &session.id, "old-input", Some(in_context(reused_turn)));
+    let revision = f.get_in(&session.id, "old-input").rev;
+    owner_to(&f, &session.id, "new-input", Some(in_context(reused_turn)));
+    let mut receipt = json!({
+        "actionId": "revert-acp", "status": "completed", "cutexSessionId": session.id,
+        "threadId": "facade-1", "nativeSessionId": "other-native",
+        "removedTurnIds": [reused_turn], "inputLedgerTargets": { "old-input": revision }
+    });
+    let path = runtime.join("history-reverts/revert-acp/receipt.json");
+    write(&path, &receipt);
+    let bindings = &[session];
+    assert!(receipts(&runtime, bindings).is_empty());
+
+    receipt["nativeSessionId"] = json!("native-1");
+    write(&path, &receipt);
+    let found = receipts(&runtime, bindings);
+    assert_eq!(recover(&f.ledger, &found), (1, 1));
+    assert_eq!(recover(&f.ledger, &found), (1, 0));
+    assert_eq!(f.get_in("acp-1", "old-input").reason.as_deref(), Some(HISTORY_REVERTED));
+    assert_eq!(f.get_in("acp-1", "new-input").state, InputState::InContext);
 }
 
 #[test]

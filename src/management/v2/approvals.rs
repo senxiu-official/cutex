@@ -32,6 +32,7 @@
 //! short cutex message through the alarm scheduler (`after_turn`, busy-aware;
 //! capability `approval-decision-notice`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::path::Path;
@@ -235,7 +236,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
         .spawn(|| {
             let mut failing = false;
             loop {
-                std::thread::sleep(WATCH_INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
                 match poll(false) {
                     Ok(()) => failing = false,
                     Err(error) => {
@@ -268,29 +269,38 @@ pub fn on_turn_completed(cutex_session_id: &str, params: &Value) {
 /// The message the requester gets after the owner's decision (None when
 /// the agent does not retry itself or the requester is not a local agent).
 pub fn decision_notice(record: &ApprovalRecord) -> Option<String> {
+    decision_content(record).map(|(message, _)| message)
+}
+
+fn decision_content(record: &ApprovalRecord) -> Option<(String, Value)> {
     if !crate::approvals::decision_needs_retry(record.kind)
         || !crate::agent_bus::routing::is_full_durable_cutex_session_id(&record.requester_cutex_session_id)
     {
         return None;
     }
     let summary: String = record.summary.chars().take(300).collect();
-    match record.state {
+    let same_action = record.state == ApprovalState::Approved && record.kind == crate::approvals::ApprovalKind::AgentProfile;
+    let note = record.note.as_deref().filter(|_| record.state == ApprovalState::Denied)
+        .map(|s| s.chars().take(500).collect::<String>());
+    let message = match record.state {
         ApprovalState::Approved => Some(format!(
             "[cutex approvals] The owner approved {} ({summary}). Retry the same tool call now with the same arguments{}; it proceeds once. The approval lapses after 24 h.",
             record.approval_id,
-            if record.kind == crate::approvals::ApprovalKind::AgentProfile { " and the same action_id" } else { "" },
+            if same_action { " and the same action_id" } else { "" },
         )),
         ApprovalState::Denied => Some(format!(
             "[cutex approvals] The owner denied {} ({summary}).{} Do not retry the same call; choose another way or ask the owner.",
             record.approval_id,
-            record
-                .note
-                .as_deref()
-                .map(|note| format!(" Owner's note: {}", note.chars().take(500).collect::<String>()))
+            note.as_deref()
+                .map(|note| format!(" Owner's note: {note}"))
                 .unwrap_or_default(),
         )),
         _ => None,
-    }
+    }?;
+    Some((message, json!({
+        "kind":"approvalDecision", "code":"approval_decision", "state":reason_of(record.state),
+        "approvalId":record.approval_id, "summary":summary, "note":note, "sameActionId":same_action,
+    })))
 }
 
 /// Queue [`decision_notice`] for the requester. Best effort: the decision
@@ -305,10 +315,10 @@ pub fn queue_decision_notice(record: &ApprovalRecord) {
 }
 
 fn try_queue_decision_notice(record: &ApprovalRecord) -> anyhow::Result<()> {
-    let Some(message) = decision_notice(record) else { return Ok(()); };
+    let Some((message, data)) = decision_content(record) else { return Ok(()); };
     let notice_id = format!("{}:{}", record.approval_id, reason_of(record.state));
-    crate::agent_bus::alarms::set_system_notice(
-        crate::agent_bus::alarms::APPROVAL_NOTICE_OWNER, &notice_id, &record.requester_cutex_session_id, &message,
+    crate::agent_bus::alarms::set_system_notice_with_data(
+        crate::agent_bus::alarms::APPROVAL_NOTICE_OWNER, &notice_id, &record.requester_cutex_session_id, &message, Some(&data),
     ).map(|_| ())
 }
 
@@ -558,6 +568,7 @@ pub fn handle(
             );
             match store.decide_as(&id, decision == Decision::Approve, body.note, Some(decided_by), now) {
                 Ok(record) => {
+                    record_owner_decision(&record, now);
                     publish_changed(
                         &record,
                         if decision == Decision::Approve { "approved" } else { "denied" },
@@ -675,6 +686,7 @@ fn decide_pa_project_creation(
     match record {
         Ok(record) => {
             if card.state == ApprovalState::Pending {
+                record_owner_decision(&record, now);
                 publish_changed(&record, if decision == Decision::Approve { "approved" } else { "denied" });
             }
             write_json_response(stream, 200, "OK", &json!({"approval": record}))
@@ -685,6 +697,15 @@ fn decide_pa_project_creation(
                 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", _ => "Service Unavailable",
             }, code, &error.to_string(), status == 503, json!({"approvalId":card.approval_id}))
         }
+    }
+}
+
+fn record_owner_decision(record: &ApprovalRecord, now: chrono::DateTime<chrono::Utc>) {
+    if record.decided_by.as_ref().is_some_and(|decider| decider.by == "owner")
+        && crate::agent_bus::routing::is_full_durable_cutex_session_id(&record.requester_cutex_session_id)
+        && record.decided_at.as_deref().and_then(crate::asks::parse_time) == Some(now)
+    {
+        crate::asks::wake::note_owner_activity_at(&record.requester_cutex_session_id, now);
     }
 }
 
@@ -899,6 +920,23 @@ mod tests {
         let mut denied = record("apr-3", ManagedService, ApprovalState::Denied);
         denied.note = Some("use port 3000".into());
         let text = decision_notice(&denied).unwrap();
+        let (model, fields) = decision_content(&denied).unwrap();
+        assert_eq!(model, text);
+        assert_eq!(fields["kind"], "approvalDecision");
+        assert_eq!(fields["code"], "approval_decision");
+        assert_eq!(fields["state"], "denied");
+        assert_eq!(fields["approvalId"], "apr-3");
+        assert_eq!(fields["note"], "use port 3000");
+        assert_eq!(fields["sameActionId"], false);
+        denied.summary = "x".repeat(310);
+        denied.note = Some("y".repeat(510));
+        let (_, fields) = decision_content(&denied).unwrap();
+        assert_eq!(fields["summary"], "x".repeat(300));
+        assert_eq!(fields["note"], "y".repeat(500));
+        let (_, fields) = decision_content(&record("apr-2", AgentProfile, ApprovalState::Approved)).unwrap();
+        assert_eq!(fields["sameActionId"], true);
+        assert_eq!(fields["state"], "approved");
+        assert!(fields["note"].is_null());
         assert!(text.contains("denied apr-3") && text.contains("use port 3000") && text.contains("Do not retry"), "{text}");
         assert!(decision_notice(&record("apr-9", StaticRoot, ApprovalState::Approved)).unwrap().contains("Retry the same tool call now"));
         assert!(decision_notice(&record("apr-4", AskDelivery, ApprovalState::Approved)).is_none(), "the scheduler acts itself");

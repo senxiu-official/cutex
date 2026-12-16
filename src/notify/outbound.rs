@@ -376,8 +376,7 @@ fn post(c: &Config, payload: &str) -> anyhow::Result<()> {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
     // The error text never includes the URL's query or the token.
-    let response = request
-        .send(payload.as_bytes())
+    let response = crate::platform::lock_accounting::checked_operation!(Http, request.send(payload.as_bytes()))
         .map_err(|error| anyhow::anyhow!("webhook transport failed: {}", transport_error_kind(&error)))?;
     let code = response.status().as_u16();
     ensure!((200..300).contains(&code), "webhook HTTP {code}");

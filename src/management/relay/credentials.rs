@@ -197,6 +197,7 @@ pub(super) fn certificate_reply(
     // Routes come only from owner-configured identity, never request headers,
     // the enrollment CSR, or the ordinary Management listener's address.
     let mut reply = json!({"schema":"cutex.relay-certificate.v1","hostId":super::super::instance::instance_id(),"deviceId":record.device_id,"certificateId":record.certificate_id,"certificatePem":record.certificate_pem,"caPem":identity.ca_pem,"serverCaSha256":fingerprint(&ca),"expiresAt":record.expires_at,"origin":format!("https://{}",identity.server_names[0])});
+    reply["dataRoute"] = json!("relay");
     if let Some(bind) = identity.tailnet_bind {
         reply["tailnet"] = json!({"dialHost":bind.ip().to_string(),"dialPort":bind.port()});
     }

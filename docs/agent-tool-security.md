@@ -231,16 +231,22 @@ directly linked projects are also expanded. An explicit link from a project to a
 has no project to label and remains in `other_agents` counts. Yourself, archived/disabled agents
 and native subagents are excluded from lists; a concrete `name` may look up your own enabled agent.
 
-List rows have `name`, `id`, `profile`, `model`, `status`, `queue`, `project` for another project, plus `is_director` when true
-and `agent_pause` / `pauseReasons` when set. `name` (concrete name/full or short ID) uses the same
-resolver as a delegate target, returning one agent's full allowed fields, including first-message
-and activity details. `project` also scopes name candidates. Cross-domain profile/model redaction
-is unchanged. Unknown or invisible targets are not exposed by the query.
+List rows have `name`, `id`, `status`, `queue`, and `project` for another project. Same-domain
+rows also have `profile`, `model`, and, when known, `reasoning` and non-default `serviceTier`.
+The tool displays Native `priority` as `fast`. Missing profile and model values are omitted.
+Active members can see assigned `scope` within their project. An active project member with a
+current operator grant can see these fields for visible local members of that project.
+The current Director alone can set scope with `member_settings` and receives `scopeMissing` on
+an eligible local member without a scope. Role and pause fields appear when applicable. `name` (concrete name/full or
+short ID) uses the delegate target resolver and adds first-message and activity details.
+`project` also scopes name candidates. Avatar data is on the session and peer Management API.
+See the [directory row schema](../src/asks/agent_list.schema.json).
 
 `limit` defaults to 50 (maximum 200); repeat `next_cursor` with the same project/include_offline/host
 filters. `otherHosts` contains per-host counts and capability/status metadata, without previews;
 `host` lists one host's compact page, and `name@host` or `host` + `name` returns one full exported
-agent. Peer directory wire formats, caches and HTTP agent/session APIs remain unchanged, including
+agent. The tool keeps profile and model values supplied by the peer. Peer directory wire formats,
+caches and HTTP agent/session APIs remain unchanged, including
 compatibility with older peers. Open delegations, incoming delegations, questions, unclaimed
 results and pending Director reviews are retained; finalized/superseded/aborted Director changes
 and resolved reviews are omitted. Unknown review states remain visible rather than being hidden.
@@ -456,8 +462,10 @@ small projects.
   `after_turn` and is allowed only where `agent_delegate` to that target would run without owner review
   (target visible in `agent_list`, agent-enabled, delegation gate not required); otherwise `wake_not_allowed`
   and nothing is sent. Loop guard: a wake back to the agent whose wake started the caller's current turn
-  continues that chain (`wakeChain` + 1); a chain above 3 is sent as a note (`wakeDowngraded: true`). The
-  result is `{ok, to, name, messageId?, deliveryKind, recipientState, wakeDowngraded?, detail}`; `detail` says what
+  continues that chain (`wakeChain` + 1) until an owner operation on either agent resets it.
+  A chain above the host's configured limit (default 5) is sent as a note.
+  The result includes `deliveryKind`, `wakeDowngraded: true`, and `wakeDowngradedReason: "loop_guard"` on downgrade.
+  The result also carries `ok`, `to`, `name`, optional `messageId`, `recipientState`, and `detail` which says what
   will happen given the recipient's state (busy / idle / offline) at send time.
   For local plain notes and delegation revisions, `messageId` is the bus send receipt's `id`, equal to
   that send's `cutex/agentBus/messageSent.params.messageId`. Replaying the same `action_id` returns the

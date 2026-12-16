@@ -334,3 +334,31 @@ pub(super) fn assert_r281_mutation_records(root: &std::path::Path) {
         );
     }
 }
+
+pub(super) fn assert_r320_reads_member_lifecycle_snapshot(
+    root: &std::path::Path,
+    action: &crate::agent_management::AgentActionId,
+) {
+    #[derive(serde::Deserialize)]
+    struct R320Snapshot {
+        // This strict historical receipt has the same Archive and Restore
+        // representation as r320. The snapshot itself accepts extensions.
+        human_management_project_mutations:
+            BTreeMap<String, r281::HumanManagementProjectMutationActionRecord>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
+    }
+    let snapshot = super::super::store::committed_for_tests(root);
+    let serialized = serde_json::to_value(snapshot).unwrap();
+    let old: R320Snapshot = serde_json::from_value(serialized.clone()).unwrap();
+    let row = &serialized["human_management_project_mutations"][action.as_str()]["receipt"];
+    assert_eq!(row["operation"], json!({"kind":"archive"}));
+    assert!(row.get("member_changes").is_none());
+    assert!(old.human_management_project_mutations.contains_key(action.as_str()));
+    assert!(old.extra.contains_key(&format!("project_member_lifecycle_v1/{action}")));
+
+    let mut incompatible = serialized;
+    incompatible["human_management_project_mutations"][action.as_str()]["receipt"]["member_changes"] =
+        json!([]);
+    assert!(serde_json::from_value::<R320Snapshot>(incompatible).is_err());
+}

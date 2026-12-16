@@ -6,12 +6,19 @@
     "cutex/session/retire",
     "cutex/session/restore",
     "cutex/session/defaults/update",
+    "cutex/session/acpApproval/update",
+    "cutex/session/autoOnlineOnBoot/update",
     "cutex/session/memberSettings/revert",
     "cutex/session/profile/set",
     "cutex/session/profile/clear",
     "cutex/session/metadata/update",
     "cutex/session/profile/switch",
     "cutex/session/history/revert",
+    "cutex/session/history/prepareRevert",
+    "cutex/session/history/confirmRevert",
+    "cutex/session/history/closeRevertReview",
+    "cutex/input/reviewIncoming",
+    "cutex/input/setIncomingHold",
     "cutex/session/files/revert",
     "cutex/session/delete",
     "cutex/session/fork",
@@ -64,7 +71,8 @@
     "cutex/userInput/queue/merge",
     "cutex/input/retry",
     "cutex/input/interruptSend",
-    "cutex/input/hold"
+    "cutex/input/hold",
+    "cutex/input/skipWait"
   ],
   "queries": [
     {

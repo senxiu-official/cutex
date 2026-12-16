@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -472,7 +473,18 @@ pub(crate) fn connect_runtime(
     binding: &CutexAppServerRuntimeBinding,
     runtime_agent_id: &str,
 ) -> anyhow::Result<AppServerRuntimeConnectResult> {
-    connect_runtime_with_model_provider(config, record, binding, runtime_agent_id, None)
+    let connect = || connect_runtime_with_model_provider(config, record, binding, runtime_agent_id, None);
+    if record.dsh_session.is_none() {
+        return connect();
+    }
+    cutex::agent_management::verify_claim_outside_host_fence(
+        "connect the ACP runtime",
+        || {
+            anyhow::ensure!(persisted_runtime_ownership_matches(record)?, "ACP occurrence changed before connection");
+            Ok(())
+        },
+        connect,
+    )
 }
 
 pub(crate) fn connect_runtime_with_model_provider(
@@ -487,6 +499,10 @@ pub(crate) fn connect_runtime_with_model_provider(
             "cannot connect a runtime for retired cutex session {}",
             record.cutex_session_id
         );
+    }
+    if cutex::app_server::runtime::is_acp_daemon_binding(binding) {
+        anyhow::ensure!(binding_endpoint_is_owned_by_process(binding, binding.pid)?,
+            "acp_daemon_endpoint_owner_mismatch");
     }
     let manager = runtime_manager();
     let mut resume =
@@ -648,7 +664,22 @@ pub(crate) fn recover_persisted_runtime_for_lifecycle(
                 .app_server_runtime
                 .as_ref()
                 .context("runtime reconnect claim omitted its app-server binding")?;
-            verify_exact_live_runtime_claim(expected, binding)?;
+            let had_fence = cutex::agent_management::host_fence_registered();
+            cutex::agent_management::verify_claim_outside_host_fence(
+                "verify persisted runtime endpoint",
+                || {
+                    anyhow::ensure!(
+                        persisted_runtime_ownership_matches(expected)?,
+                        "durable runtime ownership changed before reconnect"
+                    );
+                    Ok(())
+                },
+                || verify_exact_live_runtime_claim(expected, binding),
+            )?;
+            anyhow::ensure!(
+                !had_fence || cutex::agent_management::host_fence_registered(),
+                "could not reacquire authority before reconnecting a persisted runtime"
+            );
             let already_connected = runtime_manager()
                 .status(&expected.cutex_session_id)?
                 .is_some_and(|status| status.connected);
@@ -833,7 +864,7 @@ fn verify_exact_live_runtime_claim_with_probe(
             );
         }
         if attempt < attempts {
-            std::thread::sleep(retry_delay);
+            checked_operation!(RetrySleep, std::thread::sleep(retry_delay));
         }
     }
     validate_exact_live_runtime_claim_evidence(record, binding, initial_process_started_at, false)
@@ -882,6 +913,17 @@ fn binding_endpoint_is_owned_by_process(
     binding: &CutexAppServerRuntimeBinding,
     pid: u32,
 ) -> anyhow::Result<bool> {
+    if cutex::app_server::runtime::is_acp_daemon_binding(binding) {
+        if binding.pid != pid || !cutex::app_server::runtime::owns_acp_daemon_transport(binding) {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        return linux_acp_listener_is_owned_by_process(&binding.endpoint, pid);
+        #[cfg(windows)]
+        return windows_loopback_listener_is_owned_by_process(&binding.endpoint, pid);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        return Ok(false);
+    }
     let layout = AppServerRuntimeLayout::from_binding(binding)?;
     if !layout.endpoint_ready() {
         return Ok(false);
@@ -918,6 +960,29 @@ fn binding_endpoint_is_owned_by_process(
             )
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_acp_listener_is_owned_by_process(endpoint: &str, pid: u32) -> anyhow::Result<bool> {
+    let port: u16 = endpoint.strip_prefix("ws://127.0.0.1:")
+        .context("ACP listener is not explicit IPv4 loopback")?.parse()?;
+    let address = format!("0100007F:{port:04X}");
+    let tcp = fs::read_to_string(format!("/proc/{pid}/net/tcp"))?;
+    let listeners: std::collections::HashSet<_> = tcp.lines().skip(1).filter_map(|row| {
+        let mut fields = row.split_whitespace();
+        let local = fields.nth(1)?;
+        let state = fields.nth(1)?;
+        let inode = fields.nth(5)?;
+        (local == address && state == "0A").then(|| format!("socket:[{inode}]"))
+    }).collect();
+    for fd in fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let fd = fd?;
+        if fs::read_link(fd.path()).ok().and_then(|path| path.into_os_string().into_string().ok())
+            .is_some_and(|target| listeners.contains(&target)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// macOS has no `/proc/net/unix` or descriptor links: the kernel-backed peer
@@ -1281,6 +1346,25 @@ pub(crate) fn clear_stale_persisted_runtime(expected: &CutexSessionRecord) -> an
     )
 }
 
+pub(super) fn retire_orphaned_acp(
+    record: &CutexSessionRecord,
+    binding: &CutexAppServerRuntimeBinding,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(cutex::app_server::runtime::is_acp_daemon_binding(binding)
+        && record.app_server_runtime.as_ref() == Some(binding), "ACP occurrence changed");
+    let claim = || {
+        anyhow::ensure!(persisted_runtime_ownership_matches(record)?, "ACP occurrence changed");
+        Ok(())
+    };
+    claim()?;
+    cutex::agent_management::verify_claim_outside_host_fence("retire previous daemon ACP scope", claim, || {
+        let result = terminate_managed_agent_scope(&record.cutex_session_id, true)?;
+        anyhow::ensure!(result.stopped, "previous ACP scope remained active");
+        Ok(())
+    })?;
+    clear_stale_persisted_runtime(record)
+}
+
 pub(crate) fn persisted_runtime_ownership_matches(
     expected: &CutexSessionRecord,
 ) -> anyhow::Result<bool> {
@@ -1341,12 +1425,12 @@ fn clear_stale_persisted_runtime_if_dead(
     {
         anyhow::bail!("runtime process became live during stale cleanup: {pid}");
     }
-    if let Some(binding) = current.app_server_runtime.as_ref() {
-        let layout = AppServerRuntimeLayout::from_binding(binding)
-            .context("failed to reconstruct stale app-server endpoint")?;
+    let private_acp = current.app_server_runtime.as_ref()
+        .filter(|binding| cutex::app_server::runtime::is_acp_daemon_binding(binding));
+    if let Some(binding) = current.app_server_runtime.as_ref().filter(|_| private_acp.is_none()) {
         // An endpoint of a previous boot that answers now (a reused loopback
         // port or socket path) belongs to another process.
-        if !previous_boot && binding_endpoint_is_reachable(&layout)? {
+        if !previous_boot && binding_endpoint_is_reachable(binding)? {
             anyhow::bail!(
                 "stale app-server endpoint remains reachable during cleanup: {}",
                 binding.endpoint
@@ -1355,16 +1439,29 @@ fn clear_stale_persisted_runtime_if_dead(
         cleanup_runtime_binding_files(binding)?;
     }
     clear_cutex_session_runtime_record(&mut store, &key, true)?;
-    persist_cutex_session_store_and_im_record(&store, &key)
+    persist_cutex_session_store_and_im_record(&store, &key)?;
+    if let Some(binding) = private_acp {
+        if let Err(error) = cleanup_runtime_binding_files(binding) {
+            eprintln!("ACP stale binding files could not be removed ({key}): {error:#}");
+        }
+    }
+    Ok(())
 }
 
-fn binding_endpoint_is_reachable(layout: &AppServerRuntimeLayout) -> anyhow::Result<bool> {
-    match layout.endpoint() {
+fn binding_endpoint_is_reachable(binding: &CutexAppServerRuntimeBinding) -> anyhow::Result<bool> {
+    match binding.transport {
         #[cfg(unix)]
-        AppServerEndpoint::UnixSocket { socket_path } => {
+        CutexAppServerTransport::UnixSocket => {
+            let layout = AppServerRuntimeLayout::from_binding(binding)
+                .context("failed to reconstruct stale app-server endpoint")?;
+            let AppServerEndpoint::UnixSocket { socket_path } = layout.endpoint() else { unreachable!() };
             Ok(std::os::unix::net::UnixStream::connect(socket_path).is_ok())
         }
-        AppServerEndpoint::LoopbackWebSocket { .. } => Ok(layout.endpoint_ready()),
+        #[cfg(not(unix))]
+        CutexAppServerTransport::UnixSocket => anyhow::bail!("Unix socket runtime cannot run on this platform"),
+        CutexAppServerTransport::LoopbackWebSocket => {
+            Ok(cutex::app_server::runtime::loopback_listener_is_reachable(&binding.endpoint))
+        }
     }
 }
 
@@ -1456,7 +1553,8 @@ pub(crate) fn clear_dead_runtimes_at_startup(
             .filter(|record| {
                 // Explicit launches: only a proven-gone binding. Others: a
                 // proven-gone binding or (legacy, no binding) dead PIDs.
-                cutex::session::boot_fence::binding_is_proven_gone(record, host)
+                record.app_server_runtime.as_ref().is_some_and(cutex::app_server::runtime::is_acp_daemon_binding)
+                    || cutex::session::boot_fence::binding_is_proven_gone(record, host)
                     || (record.explicit_launch.is_none()
                         && record.app_server_runtime.is_none()
                         && ![record.runtime_pid, record.alden_pid]
@@ -1471,6 +1569,16 @@ pub(crate) fn clear_dead_runtimes_at_startup(
     for record in candidates {
         if started.elapsed() >= budget {
             summary.skipped = summary.skipped.saturating_add(1);
+            continue;
+        }
+        if let Some(binding) = record.app_server_runtime.as_ref().filter(|binding| {
+            cutex::app_server::runtime::is_acp_daemon_binding(binding)
+                && !cutex::app_server::runtime::owns_acp_daemon_transport(binding)
+        }) {
+            match retire_orphaned_acp(&record, binding) {
+                Ok(()) => summary.cleared_stale = summary.cleared_stale.saturating_add(1),
+                Err(error) => summary.failures.push(format!("{}: failed to clear previous ACP binding: {error:#}", record.cutex_session_id)),
+            }
             continue;
         }
         if record.explicit_launch.is_some() {
@@ -1667,7 +1775,7 @@ pub(crate) fn observe_late_runtimes(current_host: &str) {
     use cutex::app_server::late_adoption::{adoption_candidate, connection_losses, LateAdoptionPlanner, TICK};
     let mut planner = LateAdoptionPlanner::default();
     loop {
-        std::thread::sleep(TICK);
+        checked_operation!(RetrySleep, std::thread::sleep(TICK));
         // Read before the store: a loss during this plan re-plans next tick.
         let losses = connection_losses();
         let store = match cutex::session::store::load_cutex_session_store_shared() {

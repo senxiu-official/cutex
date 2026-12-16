@@ -142,7 +142,7 @@ def offline(d, op, rows, *, clock=time.monotonic, sleep=time.sleep, out=print):
         reply = d.api('/v2/sessions/' + urllib.parse.quote(sid, safe='') + '/cutex/requests', 'POST',
                       {'requestId': request_id, 'method': 'cutex/runtime/offline',
                        'params': {'expectedRuntimeGeneration': runtime['runtimeGeneration'],
-                                  'force': False, 'reason': 'r290 owner upgrade: preserve pause'}})
+                                  'force': False, 'reason': 'cutex:upgrade-maintenance'}})
         if reply.get('ok') is False or reply.get('error') or reply.get('outcomeUnknown') is True:
             raise RuntimeError('下线被拒绝或结果未知；原请求已保留，禁止重放：' + sid)
     waiting = {sid for sid, row in named.items() if row.get('offlineOutcome') == 'requested'}

@@ -8,7 +8,7 @@ import pytest
 sdk = pytest.importorskip('claude_agent_sdk')
 from claude_agent_sdk._internal.sdk_mcp_bridge import SdkMcpBridge
 from cute_claude.mcp_recovery import RecoveringMcpBridge, RecoveringSdkClient
-from cute_claude.subscription import CALL_FIELD, SdkToolBridge
+from cute_claude.subscription import CALL_FIELD, SdkToolBridge, install_live_catalog, install_role_catalog
 
 
 def make_bridge(handler):
@@ -23,6 +23,96 @@ async def initialize(bridge):
         'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '1'}}})
     assert 'result' in reply
     await bridge.handle({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+
+
+async def test_live_catalog_checks_each_sdk_listing_including_the_first():
+    visible = set()
+    name = 'host_maintenance_start'
+
+    async def list_for_thread(thread):
+        assert thread == 'the-thread'
+        return visible.copy()
+
+    async def handler(_args):
+        return {'content': []}
+
+    tools = [sdk.SdkMcpTool(name=tool, description='catalog fixture',
+                           input_schema={'type': 'object'}, handler=handler)
+             for tool in ('ordinary', name)]
+    server = sdk.create_sdk_mcp_server(name='cutex', tools=tools)
+    registry = SimpleNamespace(live_catalog=list_for_thread, live_tool_names={name})
+    install_live_catalog(server, tools, registry, 'the-thread')
+    bridge = SdkMcpBridge('cutex', server['instance'])
+    try:
+        await initialize(bridge)
+
+        async def listed(request_id):
+            reply = await bridge.handle({'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/list'})
+            return {tool['name'] for tool in reply['result']['tools']}
+
+        assert await listed(2) == {'ordinary'}
+        visible.add(name)
+        assert await listed(3) == {'ordinary', name}
+        visible.clear()
+        assert await listed(4) == {'ordinary'}
+    finally:
+        await bridge.aclose()
+
+
+async def test_role_catalog_promotes_and_revokes_with_one_sdk_server():
+    current = {'agent_list'}
+    registered = {}
+    executed = []
+    revisions = []
+
+    async def role_catalog(_thread):
+        return ','.join(sorted(current)), [
+            {'name': name, 'description': 'private fixture schema', 'inputSchema': {'type': 'object'}}
+            for name in sorted(current)]
+
+    def register(definition):
+        name = definition['name']
+        registered[name] = SimpleNamespace(name=name, description=definition['description'],
+                                           schema=definition['inputSchema'])
+        return registered[name]
+
+    async def execute(name, _args):
+        # The real facade rechecks role at execution even with an old catalog.
+        if name not in current:
+            return {'is_error': True, 'content': [{'type': 'text', 'text': '{"code":"tool_unavailable"}'}]}
+        executed.append(name)
+        return {'content': [{'type': 'text', 'text': 'fixture OK'}]}
+
+    adapter = SimpleNamespace(live_role_catalog=role_catalog, register_live_cutextool=register)
+    native = sdk.create_sdk_mcp_server(name='cutex', tools=[])
+    install_role_catalog(native, [], adapter, 'thread', SimpleNamespace(
+        execute=execute, observe_catalog_revision=revisions.append))
+    bridge = SdkMcpBridge('cutex', native['instance'])
+    try:
+        await initialize(bridge)
+
+        async def listing(request_id):
+            reply = await bridge.handle({'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/list'})
+            return {row['name'] for row in reply['result']['tools']}
+
+        async def call_director(request_id):
+            return (await bridge.handle({'jsonrpc': '2.0', 'id': request_id, 'method': 'tools/call',
+                'params': {'name': 'agent_pause', 'arguments': {'arguments': {}}}}))['result']
+
+        assert await listing(2) == {'agent_list'}
+        assert 'agent_pause' not in registered
+        assert (await call_director(3))['isError']
+        current.add('agent_pause')
+        assert await listing(4) == {'agent_list', 'agent_pause'}
+        assert not (await call_director(5)).get('isError', False)
+        current.remove('agent_pause')
+        assert (await call_director(6))['isError']
+        assert await listing(7) == {'agent_list'}
+        assert json.loads((await call_director(8))['content'][0]['text'])['code'] == 'tool_unavailable'
+        assert executed == ['agent_pause']
+        assert revisions[0] == revisions[-1] != revisions[1]
+    finally:
+        await bridge.aclose()
 
 
 async def call(bridge, request_id, mode):
@@ -227,3 +317,20 @@ async def test_real_sdk_query_routes_only_cutex_through_recovery():
         assert not reply['result'].get('isError')
     finally:
         await installed.aclose()
+@pytest.mark.asyncio
+async def test_role_revision_uses_only_compact_facade_reply(monkeypatch, tmp_path):
+    from cute_claude import cutex_tools
+
+    calls = []
+    revision = 'a' * 64
+
+    async def request(executable, binding, thread, *, method='tools/list'):
+        calls.append(method)
+        return {'result': {'catalogRevision': revision}}
+
+    monkeypatch.setattr(cutex_tools, 'request_catalog', request)
+    assert await cutex_tools.role_revision('fixture', tmp_path, 'thread') == revision
+    assert calls == ['cutex/catalogRevision']
+    assert cutex_tools.read_role_catalog({'result': {'_meta': {
+        'cutex.dev/roleCatalogV1': True, 'cutex.dev/catalogRevision': revision,
+    }, 'tools': []}}) == (revision, [])

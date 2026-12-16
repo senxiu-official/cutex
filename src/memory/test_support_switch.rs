@@ -17,13 +17,19 @@ impl Drop for Fixture {
     }
 }
 pub(crate) fn disabled() -> Fixture {
+    fixture(false)
+}
+pub(crate) fn enabled() -> Fixture {
+    fixture(true)
+}
+fn fixture(enabled: bool) -> Fixture {
     let unique = uuid::Uuid::new_v4().simple().to_string();
     let cwd = std::env::temp_dir().join(format!("memory-switch-{unique}"));
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("AGENTS.md"), "Keep this project instruction.").unwrap();
     let mut record = CutexSessionRecord::new(format!("cutex.{}", uuid::Uuid::new_v4()), None,
         "test".into(), cwd.to_string_lossy().into_owned(), None).unwrap();
-    record.memory_injection = false;
+    record.memory_injection = enabled;
     let mut sessions = crate::session::store::load_cutex_session_store().unwrap();
     sessions.sessions.insert(record.cutex_session_id.clone(), record.clone());
     crate::session::store::save_cutex_session_store(&sessions).unwrap();
@@ -41,13 +47,23 @@ pub(crate) fn disabled() -> Fixture {
     // A file where the memory directory belongs fails any enabled launch.
     // Disabled launch must resolve the path without creating or reading it.
     std::fs::create_dir_all(memory_dir.parent().unwrap()).unwrap();
-    std::fs::write(&memory_dir,"memory path blocked for the test").unwrap();
+    if !enabled {
+        std::fs::write(&memory_dir,"memory path blocked for the test").unwrap();
+    }
     Fixture { record, cwd, memory_dir }
 }
+pub(crate) fn assert_enabled(text: &str) {
+    assert_eq!(text.matches("What would another member do differently").count(), 1);
+    assert!(text.contains("for yourself alone"));
+    assert!(text.contains("## Current MEMORY.md"));
+    assert!(!text.contains("Project memory is off"));
+}
 pub(crate) fn assert_disabled(text: &str) {
+    assert!(!text.contains("What would another member do differently"));
     assert_eq!(text.matches("Project memory is off for this agent;").count(), 1, "{text}");
     assert!(text.contains("unless the owner personally and explicitly asks."));
     assert!(!text.contains("## Current MEMORY.md"));
     assert!(!text.contains("How to save a memory"));
+    assert!(!text.contains(super::instructions::MEMORY_FILE_EDITING_INSTRUCTION));
     assert!(!text.contains("Before relying on memory, read the full index"));
 }

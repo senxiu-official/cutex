@@ -1,4 +1,5 @@
 //! The only external device authority boundary. Keys stay in request headers.
+use crate::platform::lock_accounting::checked_operation;
 use super::{
     auth,
     model::*,
@@ -275,10 +276,11 @@ fn handle_devices(
             match (request.method.as_str(), parts.as_slice()) {
                 ("POST", [_, _, _, _, _, "heartbeat"]) => {
                     let body: Heartbeat = parse(&request.body)?;
-                    relay.heartbeat_activity(
+                    relay.heartbeat_observation(
                         &binding,
                         Duration::from_millis(settings.offline_ms),
                         body.owner_activity,
+                        body.observations(),
                     )?;
                     return Ok(Some(json!({"online":true})));
                 }
@@ -372,9 +374,9 @@ fn stream_events(
         if relay.check_binding_cached(binding).is_err() {
             break;
         }
-        match subscription
+        match checked_operation!(ThreadWait, subscription
             .receiver
-            .recv_timeout(Duration::from_millis(250))
+            .recv_timeout(Duration::from_millis(250)))
         {
             Ok(value) => {
                 if relay.check_binding(binding).is_err() {

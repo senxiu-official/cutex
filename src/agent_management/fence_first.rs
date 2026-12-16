@@ -20,6 +20,7 @@
 //! settlement) never waits for the fence either: the entry then only TRIES the
 //! execution mutex and the fence, nests into lanes this thread already owns,
 //! tries the others, and backs off with jitter up to the same budget.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use crate::management::v2::session_coordination::{OperationLane, OperationReservation};
 
@@ -226,7 +227,7 @@ impl AgentManagementProvider {
                 )));
             }
             let jitter = (uuid::Uuid::new_v4().as_u128() % 151) as u64;
-            std::thread::sleep(std::time::Duration::from_millis(50 + jitter));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50 + jitter)));
         }
     }
 

@@ -16,6 +16,7 @@
 //! has no ephemeral threads). One attempt per session per daemon run; any
 //! failure is logged and leaves the name unset.
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -112,6 +113,9 @@ pub(super) fn on_runtime_event(context: &AppServerRuntimeEventContext, event: &A
     if !needs_title(&record) {
         return;
     }
+    let Ok(Some(dispatch)) = cutex::maintenance::reserve_background_dispatch() else {
+        return;
+    };
     {
         let Ok(mut attempted) = ATTEMPTED.lock() else {
             return;
@@ -129,6 +133,7 @@ pub(super) fn on_runtime_event(context: &AppServerRuntimeEventContext, event: &A
     let _ = std::thread::Builder::new()
         .name("cutex-thread-title".to_string())
         .spawn(move || {
+            let _dispatch = dispatch;
             let (model, effort) = title_model(model, profile.as_deref(), session_model);
             if let Err(error) = generate(&session, &thread_id, &cwd, model, effort, &text) {
                 eprintln!("\x1b[33mwarning:\x1b[0m thread title for {session}: {error:#}");
@@ -312,8 +317,8 @@ fn collect_response(receiver: &mpsc::Receiver<Value>, turn_id: &str, deadline: I
     let mut response = None;
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
-        let event = receiver
-            .recv_timeout(wait)
+        let event = checked_operation!(ThreadWait, receiver
+            .recv_timeout(wait))
             .map_err(|_| anyhow::anyhow!("the title turn timed out"))?;
         let params = &event["params"];
         match event["method"].as_str() {

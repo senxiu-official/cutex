@@ -1,12 +1,13 @@
 //! Atomic shared admission reordering and immediate owner delivery.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::model::EventCorrelation;
 use super::repository::EventRepository;
-use super::session_coordination::ReservationError;
+use super::session_coordination::{OperationLane, OperationReservation, ReservationError};
 use super::server::{
     allowed_params, append_cutex_event, exact_params, invalid_user_input_error,
     persistence_user_input_error, post_operation_persistence_error, queue_not_found_error,
@@ -51,34 +52,44 @@ pub(super) fn dispatch(
     request: &ValidatedCutexRequest,
 ) -> Result<Value, UserInputExecutionError> {
     let lock = session_input_lock(session_id).map_err(persistence_user_input_error)?;
-    let mut result = {
-        let _guard = lock.lock().map_err(|error| persistence_user_input_error(error.into()))?;
-        dispatch_in_lane(events, queue, &mut steer, session_id, session, request)
-    };
-    if request.method != STEER_METHOD || !result.as_ref().is_err_and(steer_admission_busy) {
+    let mut guard = Some(lock.lock().map_err(|error| persistence_user_input_error(error.into()))?);
+    let result = dispatch_in_lane(events, queue, &mut steer, session_id, session, request);
+    if request.method != STEER_METHOD {
         return result;
     }
+    retry_steer(&lock, &mut guard, result, || {
+        dispatch_in_lane(events, queue, &mut steer, session_id, session, request)
+    })
+}
 
+/// The request's durable claim stays live outside this function. Release the
+/// actual outer session reservation during backoff, then retain the terminal
+/// attempt's reservation for its caller's settlement.
+pub(super) fn retry_steer<'a>(
+    lock: &'a OperationLane,
+    guard: &mut Option<OperationReservation<'a>>,
+    mut result: Result<Value, UserInputExecutionError>,
+    mut attempt: impl FnMut() -> Result<Value, UserInputExecutionError>,
+) -> Result<Value, UserInputExecutionError> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut delay = Duration::from_millis(50);
-    loop {
+    while result.as_ref().is_err_and(steer_admission_busy) {
+        guard.take();
         // Leave the lane free for native events and queue changes. The next
         // attempt checks the original item and revision before calling native.
-        std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        checked_operation!(RetrySleep, std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now()))));
         if Instant::now() >= deadline {
             return result;
         }
         delay = (delay * 2).min(Duration::from_millis(200));
-        let _guard = match lock.try_lock() {
-            Ok(guard) => guard,
+        *guard = match lock.try_lock() {
+            Ok(guard) => Some(guard),
             Err(ReservationError::WouldBlock) => continue,
             Err(error) => return Err(persistence_user_input_error(error.into())),
         };
-        result = dispatch_in_lane(events, queue, &mut steer, session_id, session, request);
-        if !result.as_ref().is_err_and(steer_admission_busy) {
-            return result;
-        }
+        result = attempt();
     }
+    result
 }
 
 fn steer_admission_busy(error: &UserInputExecutionError) -> bool {
@@ -88,7 +99,7 @@ fn steer_admission_busy(error: &UserInputExecutionError) -> bool {
         && error.details["reason"].as_str() == Some("admissionBusy")
 }
 
-fn dispatch_in_lane(
+pub(super) fn dispatch_in_lane(
     events: &EventRepository,
     queue: &UserInputRepository,
     steer: impl FnOnce(
@@ -117,6 +128,7 @@ fn dispatch_in_lane(
                 Some(reference)
             };
             let may_pass = crate::config::store::load_codez_config().queue.owner_may_pass_asks;
+            check_send_hold(queue, session_id, queue_id)?;
             let (admission, _queue_revision, items, _changed) = queue
                 .move_admission_item(session_id, queue_id, expected, before.as_ref(), may_pass)
                 .map_err(move_error)?;
@@ -175,6 +187,7 @@ fn dispatch_in_lane(
             {
                 return Err(queue_repository_error(QueueInputAlreadySubmitted.into()));
             }
+            check_send_hold(queue, session_id, queue_id)?;
             let thread_id = session
                 .pointer("/native/threadId")
                 .and_then(Value::as_str)
@@ -286,6 +299,24 @@ fn with_image_delivery(mut value: Value, delivery: Option<&str>) -> Value {
     value
 }
 
+pub(super) fn check_send_hold(queue: &UserInputRepository, session: &str, queue_id: &str) -> Result<(), UserInputExecutionError> {
+    use super::user_input::QueueSendHold;
+    let Some(hold) = queue.queue_send_hold(session, queue_id).map_err(persistence_user_input_error)? else {
+        return Ok(());
+    };
+    let (message, details) = match hold {
+        QueueSendHold::Failed => ("The queued input failed. Edit or remove it, or explicitly retry from the input ledger.",
+            json!({"queueId":queue_id,"reason":"failed"})),
+        QueueSendHold::Backoff(at) if at <= chrono::Utc::now() => return Ok(()),
+        QueueSendHold::Backoff(at) => ("The queued input is waiting for its next automatic attempt.",
+            json!({"queueId":queue_id,"reason":"retryBackoff","retryAt":at})),
+    };
+    Err(UserInputExecutionError {
+        stage: "queue".into(), code: "queue_input_held".into(), message: message.into(),
+        retryable: false, details, outcome_unknown: false,
+    })
+}
+
 fn move_error(error: anyhow::Error) -> UserInputExecutionError {
     match error.downcast_ref::<QueueMoveError>() {
         Some(QueueMoveError::PassingNotAllowed) => UserInputExecutionError {
@@ -359,7 +390,7 @@ pub const OWNER_INPUT_ERROR_CODES: &[&str] = &[
     "outcome_unknown", "request_outcome_unknown", "revision_conflict", "queue_item_not_found",
     "queue_input_already_submitted", "user_input_in_progress", "event_persistence_unavailable",
     "invalid_input", "app_server_unavailable", "interrupt_timeout", "owner_required",
-    "admission_timeout",
+    "admission_timeout", "attachment_message_conflict", "queue_input_held",
 ];
 
 /// queue/list `ownerAdmission.state` / `.reason` (`owner-admission-state-v1`).

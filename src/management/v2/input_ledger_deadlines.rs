@@ -1,6 +1,7 @@
 //! Receipt rechecks are independent of event delivery and maintenance.
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeSet;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -15,7 +16,7 @@ const NATIVE_BUDGET: Duration = Duration::from_secs(2);
 const LAST_NATIVE_MS: i64 = 4_000;
 
 struct Pool {
-    jobs: mpsc::SyncSender<DueInput>,
+    jobs: crossbeam_channel::Sender<DueInput>,
     finished: mpsc::Receiver<String>,
     active: BTreeSet<String>,
     #[cfg(test)]
@@ -24,8 +25,7 @@ struct Pool {
 
 impl Pool {
     fn start(run: impl Fn(&DueInput) + Send + Sync + 'static) -> std::io::Result<Self> {
-        let (jobs, requests) = mpsc::sync_channel::<DueInput>(WORKERS);
-        let requests = Arc::new(Mutex::new(requests));
+        let (jobs, requests) = crossbeam_channel::bounded::<DueInput>(WORKERS);
         let (completed, finished) = mpsc::sync_channel(WORKERS);
         let run = Arc::new(run);
         #[cfg(test)]
@@ -35,12 +35,7 @@ impl Pool {
             let _thread = std::thread::Builder::new()
                 .name("cutex-input-recheck".into())
                 .spawn(move || loop {
-                    let job = {
-                        let receiver = requests
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        receiver.recv()
-                    };
+                    let job = checked_operation!(ThreadWait, requests.recv());
                     let Ok(job) = job else { break };
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job))).is_err()
                     {
@@ -85,7 +80,7 @@ impl Pool {
     }
 
     fn wait(&mut self) {
-        if let Ok(session) = self.finished.recv_timeout(POLL) {
+        if let Ok(session) = checked_operation!(ThreadWait, self.finished.recv_timeout(POLL)) {
             self.active.remove(&session);
         }
     }
@@ -95,7 +90,7 @@ impl Pool {
         drop(self.jobs);
         drop(self.finished);
         for thread in self.threads {
-            thread.join().unwrap();
+            checked_operation!(ThreadWait, thread.join()).unwrap();
         }
     }
 }

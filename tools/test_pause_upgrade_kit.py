@@ -46,6 +46,7 @@ class Fake:
         self.calls.append((path, method, body))
         if method == 'GET': return {'asks': self.asks, 'hasMore': False}
         assert body['method'] == 'cutex/runtime/offline'
+        assert body['params']['reason'] == 'cutex:upgrade-maintenance'
         sid = path.split('/')[3]
         row = next(row for row in self.rows if row['cutexSessionId'] == sid)
         if self.stops:

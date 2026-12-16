@@ -141,9 +141,15 @@ fn agent_list_fixture_66_agents_output() {
     assert!(default["director_reviews"]["changes"].as_array().unwrap().is_empty());
     assert_eq!(default["director_reviews"]["handover"][0]["id"],"pending-review");
     for (n,row) in default["agents"].as_array().unwrap().iter().enumerate() {
-        assert_eq!(row.as_object().unwrap().len(),if n < 20 {6} else {7},"{row}");
-        if n < 20 {assert!(row.get("project").is_none(),"{row}");}
-        else {assert_eq!(row["project"],"cutex-desktop-side","{row}");}
+        assert_eq!(row.as_object().unwrap().len(),if n < 20 {6} else {5},"{row}");
+        if n < 20 {
+            assert!(row.get("project").is_none(),"{row}");
+            assert_eq!(row["profile"], "deepseek");
+            assert_eq!(row["model"], "deepseek-v4");
+        } else {
+            assert_eq!(row["project"],"cutex-desktop-side","{row}");
+            assert!(row.get("profile").is_none() && row.get("model").is_none(), "{row}");
+        }
     }
     let query = |args|agent_list_with_reviews(&ctx,args,reviews).unwrap();
     let detail = query(json!({"name":"worker-24"}));
@@ -180,7 +186,9 @@ fn agent_list_fixture_66_agents_output() {
     assert_eq!(boundary2["agents"][0]["project"],"cutex-desktop-side");
     assert_eq!(boundary2["next_cursor"],50);
     // Existing profile redaction across domains is not widened by full lookup.
-    assert!(query(json!({"name":names[30]}))["agents"][0]["profile"].is_null());
+    let linked = query(json!({"name":names[30]}));
+    assert!(linked["agents"][0].get("profile").is_none());
+    assert!(linked["agents"][0].get("model").is_none());
     assert!(world.directory.may_interact(REQUESTER,&ids[30]),"the configured link still authorizes communication");
     let page1 = query(json!({"limit":7,"include_offline":true}));
     assert_eq!(page1["next_cursor"],7);

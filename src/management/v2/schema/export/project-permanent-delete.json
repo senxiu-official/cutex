@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:project-permanent-delete",
+  "title": "Confirmed permanent project deletion",
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actionId", "previewDigest"],
+      "properties": {
+        "actionId": {"type": "string", "pattern": "^[a-zA-Z0-9_.:/@-]{1,256}$"},
+        "previewDigest": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "controlRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actionId", "previewDigest", "expectedControlRevision", "operation"],
+      "properties": {
+        "actionId": {"type": "string", "pattern": "^[a-zA-Z0-9_.:/@-]{1,256}$"},
+        "previewDigest": {"$ref": "#/$defs/digest"},
+        "expectedControlRevision": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "operation": {"enum": ["abandon", "resume"]}
+      }
+    },
+    "controlReceipt": {
+      "type": "object",
+      "required": ["controlRevision", "step", "state"],
+      "properties": {
+        "controlRevision": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "step": {"type": "string"},
+        "state": {"enum": ["abandoned", "ready"]}
+      }
+    },
+    "retainedPath": {
+      "type": "object",
+      "required": ["kind", "path", "hostId"],
+      "properties": {
+        "kind": {"type": "string"},
+        "path": {"type": "string", "minLength": 1},
+        "hostId": {"type": "string"}
+      }
+    },
+    "inventory": {
+      "type": "object",
+      "required": ["kind", "count", "bytes"],
+      "properties": {
+        "kind": {"type": "string"},
+        "count": {"type": "integer", "minimum": 0},
+        "bytes": {"type": ["integer", "null"], "minimum": 0}
+      }
+    },
+    "member": {
+      "type": "object",
+      "required": ["sessionId", "name", "hostId"],
+      "properties": {
+        "sessionId": {"type": "string"},
+        "name": {"type": "string"},
+        "hostId": {"type": "string"}
+      }
+    },
+    "action": {
+      "type": "object",
+      "required": ["code", "method", "path", "body"],
+      "properties": {
+        "code": {"type": "string"},
+        "method": {"const": "POST"},
+        "path": {"type": "string", "pattern": "^/v2/"},
+        "body": {"type": "object"}
+      }
+    },
+    "blocker": {
+      "type": "object",
+      "required": ["code", "target", "actions"],
+      "properties": {
+        "code": {"type": "string"},
+        "target": {
+          "type": "object",
+          "required": ["kind", "id", "name", "hostId"],
+          "properties": {
+            "kind": {"type": "string"}, "id": {"type": "string"},
+            "name": {"type": "string"}, "hostId": {"type": "string"}
+          }
+        },
+        "actions": {"type": "array", "items": {"$ref": "#/$defs/action"}}
+      }
+    },
+    "preview": {
+      "type": "object",
+      "required": ["contractVersion", "projectId", "projectRevision", "previewDigest", "deletes", "members", "retainedPaths", "blockers"],
+      "properties": {
+        "contractVersion": {"const": 1},
+        "projectId": {"type": "string"},
+        "projectRevision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "previewDigest": {"$ref": "#/$defs/digest"},
+        "deletes": {"type": "array", "items": {"$ref": "#/$defs/inventory"}},
+        "members": {"type": "array", "items": {"$ref": "#/$defs/member"}},
+        "retainedPaths": {"type": "array", "items": {"$ref": "#/$defs/retainedPath"}},
+        "blockers": {"type": "array", "items": {"$ref": "#/$defs/blocker"}}
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "required": ["contractVersion", "actionId", "projectId", "state", "retainedPaths"],
+      "properties": {
+        "contractVersion": {"const": 1},
+        "actionId": {"type": "string"},
+        "projectId": {"type": "string"},
+        "state": {"const": "complete"},
+        "retainedPaths": {"type": "array", "items": {"$ref": "#/$defs/retainedPath"}}
+      }
+    }
+  }
+}

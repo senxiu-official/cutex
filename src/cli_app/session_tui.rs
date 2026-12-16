@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Stdout};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -4849,8 +4850,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
             SessionTuiCycleOutcome::NewSession => {
                 selector_model.clear_frozen_agent_view();
                 match shell.handoff(|| -> anyhow::Result<std::process::ExitStatus> {
-                    Ok(std::process::Command::new(std::env::current_exe()?)
-                        .arg("new").status()?)
+                    Ok(checked_operation!(ProcessStart, std::process::Command::new(std::env::current_exe()?)
+                        .arg("new").status())?)
                 })? {
                     Ok(status) => selector_model.notice = Some(format!("New session returned ({status})")),
                     Err(error) => selector_model.warning = Some(format!("New session: {error:#}")),

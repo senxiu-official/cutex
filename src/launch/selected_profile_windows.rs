@@ -6,13 +6,12 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 fn read(path: &Path, route: &Route) -> anyhow::Result<(AuthCustody, Option<ApiKey>)> {
     ensure!(path.is_absolute(), "absolute auth path required");
-    let parent = path
-        .parent()
-        .context("auth parent missing")?
-        .canonicalize()?;
+    let credential = || crate::launch::LaunchPath::new(path, "selected_profile_credential");
+    let parent = path.parent().context("auth parent missing")?;
+    let directory = || crate::launch::LaunchPath::new(parent, "selected_profile_credential_directory");
+    let parent = parent.canonicalize().with_context(directory)?;
+    let (_directory, parent_id) = private_fs::open_validated_directory(&parent).with_context(directory)?;
     let path = parent.join(path.file_name().context("auth filename missing")?);
-    let (_directory, parent_id) = private_fs::open_validated_directory(&parent)
-        .with_context(|| format!("Validate profile credential directory {}", parent.display()))?;
     // Earlier releases replaced auth.json on an API-key edit with a file that
     // only inherits the private directory's owner ACE (no protected DACL), and
     // a native token refresh can do the same: re-protect such a file instead
@@ -26,20 +25,19 @@ fn read(path: &Path, route: &Route) -> anyhow::Result<(AuthCustody, Option<ApiKe
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(0x0020_0000)
-        .open(&path)?; // FILE_FLAG_OPEN_REPARSE_POINT
-    private_fs::validate_private_file(&file)
-        .with_context(|| format!("Validate profile credential file {}", path.display()))?;
+        .open(&path).with_context(credential)?; // FILE_FLAG_OPEN_REPARSE_POINT
+    private_fs::validate_private_file(&file).with_context(credential)?;
     let id = private_fs::identity(&file)?;
     let before = file.metadata()?;
     ensure!(before.len() <= 1024 * 1024, "auth file too large");
     let mut bytes = Vec::new();
-    (&mut file).take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    (&mut file).take(1024 * 1024 + 1).read_to_end(&mut bytes).with_context(credential)?;
     let after = file.metadata()?;
     let named = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(0x0020_0000)
-        .open(&path)?;
-    private_fs::validate_private_file(&named)?;
+        .open(&path).with_context(credential)?;
+    private_fs::validate_private_file(&named).with_context(credential)?;
     ensure!(
         bytes.len() <= 1024 * 1024
             && private_fs::identity(&named)? == id

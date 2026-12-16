@@ -4,6 +4,7 @@ use crate::app_server::client::{
     AppServerClientError, AppServerEvent, AppServerHandle, RequestHook,
 };
 use crate::app_server::external_input::{Delivery, Envelope, Message, Source, SourceKind};
+use crate::app_server::pre_turn_notes::{is_turn_input_method, triggers_turn};
 use crate::app_server::protocol::{RpcResponse, RpcResponseOutcome};
 use crate::session::model::CutexSessionRuntimeBackend;
 use anyhow::{Context, Result};
@@ -53,32 +54,6 @@ impl Environment for LiveEnvironment {
                 r.runtime_generation == generation && r.app_server_thread_id() == Some(thread)
             }),
         )
-    }
-}
-
-fn candidate_method(method: &str) -> bool {
-    matches!(
-        method,
-        "turn/start"
-            | "dsh/input/submit"
-            | "claude/input/submit"
-            | "thread/inter_agent_message"
-            | "thread/externalInput/submit"
-    )
-}
-
-pub fn triggers_turn(message: &Value, thread: &str) -> bool {
-    let method = message["method"].as_str().unwrap_or("");
-    let p = &message["params"];
-    if !candidate_method(method) || p["threadId"] != thread {
-        return false;
-    }
-    match method {
-        "turn/start" | "dsh/input/submit" => true,
-        "thread/externalInput/submit" => p["message"]["delivery"] != "passive",
-        "thread/inter_agent_message" => p["deliveryMode"] != "passive",
-        "claude/input/submit" => p["metadata"]["deliveryMode"] != "passive",
-        _ => false,
     }
 }
 
@@ -327,7 +302,7 @@ impl RequestHook for Hook {
         method: &str,
         response: &Result<RpcResponse, AppServerClientError>,
     ) {
-        if candidate_method(method)
+        if is_turn_input_method(method)
             && response
                 .as_ref()
                 .is_ok_and(|r| matches!(r.outcome, RpcResponseOutcome::Result(_)))
@@ -385,6 +360,9 @@ impl RequestHook for Hook {
 }
 
 pub fn install(handle: &AppServerHandle, session: &str, thread: &str, generation: u64) {
+    crate::memory::identity_note::install(handle, session, thread, generation);
+    crate::project_agendas::transport::install(handle,session,thread,generation);
+    crate::owner_variables::notices::install(handle, session, thread, generation);
     best_effort(session, || {
         let record = crate::session::store::shared_session_row(session)?
             .context("memory session missing")?;

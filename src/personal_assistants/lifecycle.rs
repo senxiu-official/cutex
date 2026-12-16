@@ -258,22 +258,68 @@ fn alarm_disposition_at(conn: &mut Connection, alarm: &Alarm) -> Result<Option<A
 /// through every intermediate state, including the restored session's first
 /// availability before the final registry commit.
 pub fn holds_session(session: &str) -> Result<bool> {
+    holds_session_with_timeout(session, std::time::Duration::ZERO)
+}
+
+/// Wait for the lifecycle store before acquiring runtime locks. The final
+/// authority check decides the hold with `holds_session` and no busy wait.
+pub fn preflight_runtime_start(session: &str) -> Result<()> {
+    if crate::management::v2::session_coordination::thread_holds_lane()
+        || crate::agent_management::host_fence_registered()
+    {
+        return Ok(());
+    }
+    holds_session_for_runtime_start(session).map(drop)
+}
+
+pub(crate) fn holds_session_for_runtime_start(session: &str) -> Result<bool> {
+    let timeout = if crate::management::v2::session_coordination::thread_holds_lane()
+        || crate::agent_management::host_fence_registered()
+    {
+        std::time::Duration::ZERO
+    } else {
+        crate::store::sqlite_contention::RUNTIME_BUSY_TIMEOUT
+    };
+    holds_session_with_timeout(session, timeout)
+}
+
+const RUNTIME_READ_STORE: &str = "personal_assistants";
+const RUNTIME_READ_PHASE: &str = "read_runtime_lifecycle";
+
+pub(crate) fn is_runtime_read_busy(error: &anyhow::Error) -> bool {
+    crate::store::sqlite_contention::is_busy_at(error, RUNTIME_READ_STORE, RUNTIME_READ_PHASE)
+}
+
+/// A stock start encountered PA contention after acquiring a durable claim.
+/// The claim or the prior offline intent could not be safely restored.
+#[derive(Debug)]
+pub(crate) struct RuntimeReadBusyUnsettled(pub String);
+
+impl std::fmt::Display for RuntimeReadBusyUnsettled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RuntimeReadBusyUnsettled {}
+
+pub(crate) fn is_retryable_runtime_read_busy(error: &anyhow::Error) -> bool {
+    is_runtime_read_busy(error) && !error.is::<RuntimeReadBusyUnsettled>()
+}
+
+fn holds_session_with_timeout(session: &str, timeout: std::time::Duration) -> Result<bool> {
     let root = Store::default_root()?;
     if !root.join(super::store::DB).try_exists()? {
         return Ok(false);
     }
-    let conn = Store::read_only(&root)?;
-    let assistant: Option<String> = conn
-        .query_row(
-            "SELECT id FROM pa_assistants WHERE session=?1",
-            [session],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(id) = assistant else {
-        return Ok(false);
-    };
-    Ok(read(&conn, &id)?.is_some())
+    crate::store::sqlite_contention::context((|| {
+        let conn = Store::read_only_with_timeout(&root, timeout)?;
+        let assistant: Option<String> = conn
+            .query_row("SELECT id FROM pa_assistants WHERE session=?1", [session], |row| row.get(0))
+            .optional()?;
+        let Some(id) = assistant else { return Ok(false) };
+        Ok(read(&conn, &id)?.is_some())
+    })(), RUNTIME_READ_STORE, RUNTIME_READ_PHASE, "autocommit", timeout.as_millis())
 }
 
 fn owned_alarm(alarm: &Alarm, session: &str) -> bool {

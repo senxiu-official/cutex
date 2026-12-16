@@ -29,6 +29,25 @@ use super::user_input::UserInputExecutionError;
 pub const METHOD: &str = "cutex/session/history/revert";
 pub const EVENT: &str = "cutex/session/historyReverted";
 
+thread_local! {
+    static REVIEW_CORRELATION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn current_review_id() -> Option<String> {
+    REVIEW_CORRELATION.with(|current| current.borrow().clone())
+}
+
+pub(super) fn in_review<T>(review_id: &str, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REVIEW_CORRELATION.with(|current| current.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(REVIEW_CORRELATION.with(|current| current.replace(Some(review_id.into()))));
+    run()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RevertParams {
     pub(super) before_turn_id: String,
@@ -75,6 +94,21 @@ pub(super) fn dispatch(
     session: &Value,
     request: &ValidatedCutexRequest,
 ) -> Result<Value, UserInputExecutionError> {
+    dispatch_with_review_check(event_repository, revert, owner, cutex_session_id, session, request, || {
+        super::incoming_review::Store::open_default().and_then(|store| store.read_review(cutex_session_id, None))
+            .map(|review| review.is_some())
+    })
+}
+
+fn dispatch_with_review_check(
+    event_repository: &EventRepository,
+    revert: ManagementHistoryRevertHandler,
+    owner: Option<&HumanManagementPrincipal>,
+    cutex_session_id: &str,
+    session: &Value,
+    request: &ValidatedCutexRequest,
+    review_active: impl FnOnce() -> anyhow::Result<bool>,
+) -> Result<Value, UserInputExecutionError> {
     if owner.is_none() {
         return Err(UserInputExecutionError {
             stage: "route".into(),
@@ -89,12 +123,31 @@ pub(super) fn dispatch(
     if params.expected_revision {
         require_session_revision(session, request.params.as_object().expect("validated object"))?;
     }
+    if review_active().map_err(super::server::persistence_user_input_error)? {
+        return Err(UserInputExecutionError {
+            stage: "route".into(), code: "revert_review_active".into(),
+            message: "use the current revert review to confirm or cancel".into(), retryable: false,
+            details: json!({}), outcome_unknown: false,
+        });
+    }
+    execute(event_repository, revert, cutex_session_id, &request.request_id,
+        &params.before_turn_id, params.rewind_files)
+}
+
+pub(super) fn execute(
+    event_repository: &EventRepository,
+    revert: ManagementHistoryRevertHandler,
+    cutex_session_id: &str,
+    request_id: &str,
+    before_turn_id: &str,
+    rewind_files: bool,
+) -> Result<Value, UserInputExecutionError> {
     crate::asks::lifecycle::check_no_obligations_default(cutex_session_id, "revert")
         .map_err(super::asks::operation_error)?;
     // The revert replaces the session's log / timeline: the offline history
     // reader must be gone (and stay gone) before the first file moves.
     let fence = super::history::fence_offline_reader(cutex_session_id);
-    let result = revert(cutex_session_id, &params.before_turn_id, params.rewind_files);
+    let result = revert(cutex_session_id, before_turn_id, rewind_files);
     // Caches built from the previous history; the next read starts afresh.
     super::history::invalidate_session(cutex_session_id);
     drop(fence);
@@ -114,13 +167,14 @@ pub(super) fn dispatch(
         cutex_session_id,
         &removed,
         result.get("actionId").and_then(Value::as_str),
+        &result["native"],
     );
     append_cutex_event(
         event_repository,
         cutex_session_id,
         super::model::EventCorrelation {
             thread_id: result.get("threadId").and_then(Value::as_str).map(str::to_string),
-            management_request_id: Some(request.request_id.clone()),
+            management_request_id: Some(request_id.to_string()),
             ..Default::default()
         },
         EVENT,
@@ -232,6 +286,33 @@ mod tests {
         let event = serde_json::to_value(&page.events[0]).unwrap();
         assert_eq!(event["cutex"]["method"], EVENT);
         assert_eq!(event["cutex"]["params"]["removedTurns"], 2);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn legacy_revert_refuses_open_review_and_keeps_direct_dispatch_after_close() {
+        use super::super::incoming_review::{CloseRequest, PrepareRequest, Store};
+        let (root, repository) = repository();
+        let id = "cutex.s1";
+        let store = Store::at(root.join("review.sqlite3"));
+        let session = json!({"revision": 7});
+        let owner = HumanManagementPrincipal::authenticated();
+        let command = request(json!({"beforeTurnId": "turn-2", "expectedRevision": 7}));
+        let review = store.start_review(id, &PrepareRequest {
+            before_turn_id: "turn-2".into(), expected_revision: 7, action_id: "prepare".into(),
+        }, 7).unwrap();
+        let active = || store.read_review(id, None).map(|review| review.is_some());
+        let denied = dispatch_with_review_check(&repository, refusing_handler, Some(&owner),
+            id, &session, &command, active).unwrap_err();
+        assert_eq!(denied.code, "revert_review_active");
+        assert!(repository.page(super::super::repository::ReplayQuery::default()).unwrap().events.is_empty());
+        store.close_review(id, &CloseRequest {
+            revert_review_id: review.revert_review_id, expected_revision: review.revision, action_id: "close".into(),
+        }).unwrap();
+        let direct = dispatch_with_review_check(&repository, ok_handler, Some(&owner),
+            id, &session, &command, active).unwrap();
+        assert_eq!(direct, sample_result(), "the old response does not acquire any review fields");
+        assert!(store.read_review(id, None).unwrap().is_none(), "direct dispatch did not open a review");
         std::fs::remove_dir_all(root).ok();
     }
 

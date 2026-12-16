@@ -664,10 +664,31 @@ fn delivery_reports_starting_while_a_start_is_pending() {
 }
 
 #[test]
+fn claude_continuation_handoff_missing_archive_preserves_retry_recovery() {
+    let f = Fixture::new();
+    let id = format!("ctask-{}", uuid::Uuid::new_v4().simple());
+    let input = NewInput { kind: InputKind::SystemNotice, sender: sender(SenderKind::ClaudeTask), ..note_input() };
+    f.go(&id, Next::sending().create(input));
+    f.go(&id, Next::uncertain("outcomeUnknown"));
+    f.go(&id, Next::waiting("ownerRetry"));
+    f.go(&id, Next::sending());
+    let accepted = f.go(&id, Next::accepted()).record;
+    assert_eq!(accepted.attempt, 2);
+    f.ledger.delivery_changed("s1", &session_delivery(&facts(true, None), t0())).unwrap();
+
+    il::capture_events(|| bus_drift_one(&f.ledger, &accepted, t0() + chrono::Duration::minutes(5)));
+
+    let after = f.get(&id);
+    assert_eq!((after.state, after.reason.as_deref()), (InputState::Uncertain, Some("outcomeUnknown")));
+    assert!(after.actions.contains(&il::Action::Dismiss));
+}
+
+#[test]
 fn bus_drift_corrects_only_a_state_the_store_proves() {
     use crate::management::v2::input_ledger_bus::{BusFacts, Target};
     let f = Fixture::new();
     let facts = |state: &str, inbox: bool| BusFacts {
+        notice: None,
         native_timeline: None,
         stale_release_allowed: false, projection_failure: None,
         delivery_diagnostics: None,

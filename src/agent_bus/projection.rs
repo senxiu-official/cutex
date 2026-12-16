@@ -87,6 +87,7 @@ fn agent_message_view(
     }
     if facts.wake_downgraded {
         data["wakeDowngraded"] = json!(true);
+        data["wakeDowngradedReason"] = json!(super::model::WAKE_DOWNGRADE_LOOP_GUARD);
     }
     let mut view = StructuredView { schema: AGENT_MESSAGE_VIEW_SCHEMA.into(), data };
     // Room for the body (and `"bodyTruncated":true` if it does not fit).
@@ -172,6 +173,7 @@ mod tests {
         assert_eq!(p.view.data["narrowerCapabilities"], true);
         assert_eq!(p.view.data["replyOnly"], true);
         assert_eq!(p.view.data["wakeDowngraded"], true);
+        assert_eq!(p.view.data["wakeDowngradedReason"], "loop_guard");
         assert_eq!(p.view.data["deliveryKind"], "wake");
     }
 

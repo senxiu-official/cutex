@@ -259,6 +259,7 @@ impl NativeObserved {
 /// The small facts of one stored bus message the ledger depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusFacts {
+    pub notice: Option<Value>,
     /// Exact current native attempt's audit item and carrying turn. It never
     /// substitutes for `external_receipt` or `a4`.
     pub native_timeline: Option<(String, String)>,
@@ -301,6 +302,7 @@ pub enum Target {
     Sending,
     Accepted { turn: Option<String> },
     InContext { evidence: Evidence, turn: Option<String>, item: Option<String> },
+    ContinuationHandoff,
     Uncertain(&'static str),
     Rejected(&'static str),
     Discarded(&'static str),
@@ -313,7 +315,7 @@ impl Target {
             Self::Waiting { .. } => InputState::Waiting,
             Self::Sending => InputState::Sending,
             Self::Accepted { .. } => InputState::Accepted,
-            Self::InContext { .. } => InputState::InContext,
+            Self::InContext { .. } | Self::ContinuationHandoff => InputState::InContext,
             Self::Uncertain(_) => InputState::Uncertain,
             Self::Rejected(_) => InputState::Rejected,
             Self::Discarded(_) => InputState::Discarded,
@@ -364,6 +366,7 @@ pub fn target_of(facts: &BusFacts) -> Target {
             return Target::InContext { evidence, turn: facts.turn.clone(), item: facts.item.clone() };
         }
         _ if facts.settlement_closed => return Target::Discarded("settlementClosed"),
+        "continuation_handoff" => return Target::ContinuationHandoff,
         "discarded" => return Target::Discarded("ownerDiscarded"),
         "quarantined" if owner_discarded => return Target::Discarded("ownerDiscarded"),
         "quarantined" if facts.error_code.as_deref() == Some("native_semantic_conflict") => {
@@ -439,10 +442,18 @@ fn next_of(target: &Target) -> Next {
             }
             next
         }
+        Target::ContinuationHandoff => continuation_handoff(),
         Target::Uncertain(reason) => Next::uncertain(reason),
         Target::Rejected(reason) => Next::rejected(reason),
         Target::Discarded(reason) => Next::discarded(reason),
     }
+}
+
+pub(super) fn continuation_handoff() -> Next {
+    // The task text belongs to the delegation continuation's input. There is
+    // no second native item for this Bus id to add to the timeline.
+    Next::in_context(Evidence::ContextPersisted).surface(Surface::None)
+        .details(json!({"continuationHandoff": true}))
 }
 
 /// The transitions that take a record in `current` (None: no record yet) to
@@ -462,6 +473,9 @@ pub fn plan(current: Option<InputState>, target: &Target, timing: Timing) -> Vec
     let via_sending = |next: Next| vec![Next::sending(), next];
     let next = next_of(target);
     match (current, target) {
+        // Committed Bus projections can race after the store lock is dropped.
+        // Leave a hidden terminal row even if the queued event has not run yet.
+        (None | Some(Received | Held | Waiting | Sending | Accepted | Uncertain), Target::ContinuationHandoff) => vec![next],
         (None, Target::Waiting { .. } | Target::Sending | Target::Rejected(_)) => vec![next],
         (None, Target::Accepted { .. } | Target::InContext { .. } | Target::Uncertain(_)) => via_sending(next),
         (None, Target::Discarded(_)) => vec![Next::waiting(timing_reason(timing)), next],
@@ -499,14 +513,24 @@ pub(super) fn same_delivery_diagnostics(current: Option<&Value>, source: Option<
 }
 
 pub fn drive_with_diagnostics(session: &str, id: &str, input: &NewInput, target: &Target, diagnostics: Option<&Value>) -> Option<InputRecord> {
+    drive_with_notice(session, id, input, target, diagnostics, None)
+}
+
+pub(super) fn drive_with_notice(
+    session: &str, id: &str, input: &NewInput, target: &Target,
+    diagnostics: Option<&Value>, notice: Option<&Value>,
+) -> Option<InputRecord> {
     if !active() {
         return None;
     }
     let existing = current(session, id);
     let mut last = None;
     let mut steps = plan(existing.as_ref().map(|record| record.state), target, input.intent.timing);
-    if steps.is_empty() && diagnostics.is_some() {
-        if let Some(record) = existing.as_ref().filter(|r| !r.state.is_terminal() && !same_delivery_diagnostics(r.details.get("deliveryDiagnostics"), diagnostics)) {
+    if steps.is_empty() {
+        if let Some(record) = existing.as_ref().filter(|r| !r.state.is_terminal() && (
+            (notice.is_some() && r.details.get("notice") != notice)
+            || (diagnostics.is_some() && !same_delivery_diagnostics(r.details.get("deliveryDiagnostics"), diagnostics))
+        )) {
             let mut next = Next::to(record.state).details(record.details.clone());
             next.reason = record.reason.clone(); next.stage = record.stage;
             steps.push(next);
@@ -535,6 +559,13 @@ pub fn drive_with_diagnostics(session: &str, id: &str, input: &NewInput, target:
             }
             let mut details = next.details.take().unwrap_or_else(|| existing.as_ref().filter(|r| r.state == next.state).map(|r|r.details.clone()).unwrap_or_else(||json!({})));
             details["deliveryDiagnostics"] = diagnostics.clone();
+            next.details = Some(details);
+        }
+        if let Some(notice) = notice {
+            let mut details = next.details.take().unwrap_or_else(|| existing.as_ref()
+                .filter(|r| r.state == next.state).map(|r| r.details.clone()).unwrap_or_else(|| json!({})));
+            if !details.is_object() { details = json!({}); }
+            details["notice"] = notice.clone();
             next.details = Some(details);
         }
         last = write(session, id, next.create(input.clone()));
@@ -615,10 +646,11 @@ fn apply_now(changes: Vec<BusChange>) {
     for change in changes {
         let target = target_of(&change.after);
         if change.before.as_ref().is_some_and(|before| target_of(before) == target && before.delivery_diagnostics == change.after.delivery_diagnostics
-            && before.native_timeline == change.after.native_timeline) {
+            && before.native_timeline == change.after.native_timeline && before.notice == change.after.notice) {
             continue;
         }
-        drive_with_diagnostics(&change.session, &change.message_id, &change.input, &target, change.after.delivery_diagnostics.as_ref());
+        drive_with_notice(&change.session, &change.message_id, &change.input, &target,
+            change.after.delivery_diagnostics.as_ref(), change.after.notice.as_ref());
         if let Some((native_id, turn)) = &change.after.native_timeline {
             native_item_attempt(&change.session, &change.message_id, &change.input, turn, false, native_id);
         }
@@ -934,7 +966,8 @@ pub fn backfill_batch(items: &[BackfillItem], now: DateTime<Utc>) -> usize {
                 }
             };
             for item in chunk.iter().filter(|item| missing.contains(&item.message_id)) {
-                if drive_with_diagnostics(session, &item.message_id, &item.input, &backfill_target(item, now), item.facts.delivery_diagnostics.as_ref()).is_some() {
+                if drive_with_notice(session, &item.message_id, &item.input, &backfill_target(item, now),
+                    item.facts.delivery_diagnostics.as_ref(), item.facts.notice.as_ref()).is_some() {
                     created += 1;
                 }
             }

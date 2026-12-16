@@ -1,5 +1,6 @@
 //! Offline profile choices from the selected adapter's shared reference data.
 //! No SDK runtime, account credentials, session catalogs or network are read.
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -371,7 +372,7 @@ fn probe_version(path: &Path) -> Result<String, CatalogError> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn().map_err(|_| CatalogError("claude_cli_probe_failed"))?;
+    let mut child = checked_operation!(ProcessStart, command.spawn()).map_err(|_| CatalogError("claude_cli_probe_failed"))?;
     let stdout = child.stdout.take().ok_or(CatalogError("claude_cli_probe_failed"))?;
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -383,15 +384,15 @@ fn probe_version(path: &Path) -> Result<String, CatalogError> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err(CatalogError("claude_cli_probe_failed")); }
+            Err(_) => { let _ = checked_operation!(ProcessStop, child.kill()); let _ = checked_operation!(ProcessWait, child.wait()); return Err(CatalogError("claude_cli_probe_failed")); }
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill(); let _ = child.wait(); return Err(CatalogError("claude_cli_probe_timeout"));
+                let _ = checked_operation!(ProcessStop, child.kill()); let _ = checked_operation!(ProcessWait, child.wait()); return Err(CatalogError("claude_cli_probe_timeout"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
     };
     if !status.success() { return Err(CatalogError("claude_cli_probe_failed")); }
-    let output = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    let output = checked_operation!(ThreadWait, receive.recv_timeout(deadline.saturating_duration_since(Instant::now())))
         .map_err(|_| CatalogError("claude_cli_probe_timeout"))?
         .map_err(|_| CatalogError("claude_cli_probe_failed"))?;
     if output.len() > 4096 { return Err(CatalogError("claude_cli_version_invalid")); }

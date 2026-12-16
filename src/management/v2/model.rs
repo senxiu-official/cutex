@@ -75,7 +75,8 @@ pub struct CutexMessage {
     pub params: Value,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingEvent {
     pub cutex_session_id: String,
     pub host_id: String,
@@ -142,7 +143,12 @@ impl PendingEvent {
             }
         }
         if let Some(cutex) = &self.cutex {
-            if !cutex.method.starts_with("cutex/") || cutex.method.matches('/').count() < 2 {
+            let host_maintenance = matches!(cutex.method.as_str(),
+                super::maintenance_api::CHANGED_EVENT | super::maintenance_api::NOTICE_EVENT);
+            if host_maintenance {
+                anyhow::ensure!(self.cutex_session_id == super::services::HOST_EVENT_SESSION_ID,
+                    "maintenance events require the reserved host session");
+            } else if !cutex.method.starts_with("cutex/") || cutex.method.matches('/').count() < 2 {
                 anyhow::bail!("cutex method must be a namespaced cutex method");
             }
             if !cutex.params.is_object() {
@@ -297,6 +303,33 @@ mod tests {
         let decoded: EventEnvelope =
             serde_json::from_slice(&encoded).expect("deserialize envelope");
         assert_eq!(decoded, envelope);
+    }
+
+    #[test]
+    fn host_maintenance_event_names_are_reserved_for_the_host_journal() {
+        let mut pending = PendingEvent {
+            cutex_session_id: super::super::services::HOST_EVENT_SESSION_ID.into(),
+            host_id: "fixture".into(),
+            source: EventSource::Cutex,
+            schema: None,
+            correlation: EventCorrelation::default(),
+            native: None,
+            cutex: Some(CutexMessage {
+                method: super::super::maintenance_api::NOTICE_EVENT.into(),
+                params: json!({"eventId":"fixture/operation/started","hostId":"fixture",
+                    "operationId":"c4ff9963-fbba-486b-b0ec-c9c4862514f1","phase":"preparing",
+                    "revision":1,"stage":"started"}),
+            }),
+        };
+        pending.validate().unwrap();
+        super::super::contract_validation::validate_cutex_event_message(
+            &serde_json::to_value(pending.cutex.as_ref().unwrap()).unwrap(),
+        ).unwrap();
+        pending.cutex_session_id = "cutex.session-1".into();
+        assert!(pending.validate().is_err());
+        pending.cutex_session_id = super::super::services::HOST_EVENT_SESSION_ID.into();
+        pending.cutex.as_mut().unwrap().method = "host/maintenance/unknown".into();
+        assert!(pending.validate().is_err());
     }
 
     #[test]

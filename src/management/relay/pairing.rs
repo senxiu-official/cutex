@@ -262,7 +262,11 @@ fn predecessor(store: &Store, user: &str, key_hash: &str, previous: Option<&str>
         .find(|id| of_user(id) && devices.iter().any(|t| &t.token_id == id && t.kind == KIND_DEVICE)))
 }
 pub(super) fn create(store: &Store, b: &Value) -> anyhow::Result<Value> {
-    create_with_urls(store, b, crate::management::listeners::pairing_urls())
+    let include_tailnet = match b.get("includeTailnet") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| err(400, "relay_invalid_request"))?,
+    };
+    create_with_urls(store, b, crate::management::listeners::mobile_pairing_urls(include_tailnet))
 }
 fn create_with_urls(store: &Store, b: &Value, direct: Vec<String>) -> anyhow::Result<Value> {
     store.locked(||{
@@ -1002,6 +1006,7 @@ mod tests {
         assert_eq!(requested["payload"]["caMode"], "fetch");
         assert!(requested["payload"].get("caDer").is_none());
         assert!(create(&f.store, &json!({"caMode":"unknown"})).is_err());
+        assert!(create(&f.store, &json!({"includeTailnet":"true"})).is_err());
     }
     #[test]
     fn bootstrap_hash_only_first_handshake_fetches_ca_without_trust_all() {

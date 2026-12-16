@@ -88,7 +88,8 @@ pub fn record_hold(repository: &AgentBusMessageRepository, message: &AgentBusMes
 fn notify_epoch(repository: &AgentBusMessageRepository, message: &AgentBusMessage,
     target: &str, epoch: &str) -> anyhow::Result<()> {
     notify_epoch_with(repository, message, target, epoch, |owner, key, to, text| {
-        alarms::set_system_notice(owner, key, to, text).map(|_| ())
+        let data = serde_json::json!({"kind":"runtimeGate", "code":"runtime_gate", "sourceId":to, "targetId":target});
+        alarms::set_system_notice_with_data(owner, key, to, text, Some(&data)).map(|_| ())
     })
 }
 

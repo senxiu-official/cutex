@@ -45,6 +45,11 @@ pub struct PeerTellFacts {
 }
 
 impl PeerTellFacts {
+    pub(crate) fn wake_downgraded_reason(&self) -> Option<&'static str> {
+        let reason = super::model::WAKE_DOWNGRADE_RATE_LIMITED;
+        (self.wake_downgraded.as_deref() == Some(reason)).then_some(reason)
+    }
+
     /// `<name>@<host>` (the remote session ID when it has no name).
     pub fn sender_label(&self) -> String {
         let name = self
@@ -235,6 +240,9 @@ pub fn view(
     }
     if facts.wake_downgraded.is_some() {
         data["wakeDowngraded"] = serde_json::json!(true);
+    }
+    if let Some(reason) = facts.wake_downgraded_reason() {
+        data["wakeDowngradedReason"] = serde_json::json!(reason);
     }
     if message.created_at_epoch_secs > 0 {
         data["occurredAtEpochSeconds"] = serde_json::json!(message.created_at_epoch_secs);

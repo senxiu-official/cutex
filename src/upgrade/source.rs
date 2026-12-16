@@ -9,6 +9,7 @@
 //! only for loopback) or a local absolute directory, and only the owner sets
 //! it (CLI `cutex upgrade config --source`, never the HTTP API).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -99,11 +100,11 @@ impl Source {
                     .context("host proxy setting")?
                     .build()
                     .new_agent();
-                let response = agent
+                let response = checked_operation!(Http, agent
                     .get(&url)
                     .header("User-Agent", concat!("cutex-upgrade/", env!("CARGO_PKG_VERSION")))
                     .header("Accept", "application/octet-stream")
-                    .call()
+                    .call())
                     .map_err(|error| match crate::config::proxy_outbound::proxy_error_message(&error) {
                         Some(message) => anyhow::anyhow!("cannot reach {url}: {message}"),
                         None => anyhow::Error::new(error).context(format!("cannot reach {url}")),
@@ -128,7 +129,12 @@ impl Source {
     /// Stream an artifact to `dest`, checking size and sha256 on the way;
     /// `dest` only exists afterwards when both match.
     pub fn download(&self, tag: &str, name: &str, dest: &Path, size: u64, sha256: &str) -> anyhow::Result<()> {
+        self.download_with_progress(tag, name, dest, size, sha256, |_, _| {})
+    }
+
+    pub(crate) fn download_with_progress(&self, tag: &str, name: &str, dest: &Path, size: u64, sha256: &str, mut progress: impl FnMut(u64, u64)) -> anyhow::Result<()> {
         use sha2::Digest;
+        progress(0, size);
         let mut reader = self.open(tag, name, size + 1)?;
         let partial = dest.with_extension("partial");
         if let Some(parent) = partial.parent() {
@@ -137,6 +143,7 @@ impl Source {
         let mut out = std::fs::File::create(&partial).with_context(|| format!("create {}", partial.display()))?;
         let mut hasher = sha2::Sha256::new();
         let mut total: u64 = 0;
+        let mut last_report = std::time::Instant::now();
         let mut buf = vec![0u8; 1 << 16];
         let result = (|| -> anyhow::Result<()> {
             loop {
@@ -148,6 +155,10 @@ impl Source {
                 ensure!(total <= size, "{name} is larger than the manifest says");
                 hasher.update(&buf[..n]);
                 out.write_all(&buf[..n])?;
+                if total == size || last_report.elapsed() >= Duration::from_millis(500) {
+                    progress(total, size);
+                    last_report = std::time::Instant::now();
+                }
             }
             ensure!(total == size, "{name}: {total} bytes, the manifest says {size}");
             let digest: String = hasher.clone().finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -161,7 +172,33 @@ impl Source {
             return Err(error);
         }
         std::fs::rename(&partial, dest)?;
+        if size == 0 { progress(0, 0); }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_setup_reports_archive_bytes_without_accepting_bad_hash() {
+        let root = crate::upgrade::stage::fixtures::temp("download-progress");
+        std::fs::create_dir(root.join("fixture")).unwrap();
+        let bytes = b"signed archive fixture";
+        std::fs::write(root.join("fixture/archive"), bytes).unwrap();
+        let source = Source::Dir { root: root.clone() };
+        let target = root.join("download");
+        let mut reports = Vec::new();
+        let size = bytes.len() as u64;
+        source.download_with_progress("fixture", "archive", &target, size,
+            &crate::upgrade::manifest::sha256_hex(bytes), |read, total| reports.push((read, total))).unwrap();
+        assert_eq!(reports, [(0, size), (size, size)]);
+        let bad = root.join("bad");
+        assert!(source.download_with_progress("fixture", "archive", &bad, size, &"0".repeat(64), |_,_| {}).is_err());
+        assert!(!bad.exists());
+        assert!(!bad.with_extension("partial").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

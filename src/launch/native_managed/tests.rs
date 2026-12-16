@@ -74,6 +74,85 @@ fn fixture() -> Fixture {
 }
 
 #[test]
+fn native_version_registry_records_an_independent_install() {
+    use super::super::version_registry;
+    let mut f = fixture();
+    let config = f.deployment.native_home.join("config.toml");
+    fs::write(&config, "").unwrap();
+    f.bundle.shared_config = VerifiedFile {
+        path: config.canonicalize().unwrap(),
+        sha256: file_sha256(&config).unwrap(),
+    };
+    if cfg!(windows) {
+        let mut companion = f.bundle.code_mode_host.path.clone();
+        companion.set_extension("exe");
+        fs::copy(&f.bundle.code_mode_host.path, &companion).unwrap();
+        f.bundle.code_mode_host.path = companion.canonicalize().unwrap();
+    }
+    fs::write(&f.bundle.schema.path, "{}").unwrap();
+    f.bundle.schema.sha256 = file_sha256(&f.bundle.schema.path).unwrap();
+    fs::write(&f.deployment.bundle_manifest, serde_json::to_vec(&f.bundle).unwrap()).unwrap();
+    f.deployment.install().unwrap();
+    let selected = LocalDeployment::require_selected().unwrap();
+    let bundle: StockBundle = serde_json::from_slice(&fs::read(&selected.bundle_manifest).unwrap()).unwrap();
+    let path = version_registry::registry_path().unwrap();
+    let registry = version_registry::load(&path).unwrap().unwrap();
+    assert_eq!(registry.latest_runtime.version, "0.164.0");
+    assert_eq!(registry.latest_cli.version, "0.164.0");
+    assert_eq!(registry.runtime_paths[bundle.executable.path.to_str().unwrap()].version, "0.164.0");
+    let before = fs::read(&path).unwrap();
+    backfill_selected_versions().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn native_version_registry_backfills_unregistered_selected_bytes_by_role() {
+    use super::super::version_registry;
+    let mut f = fixture();
+    let managed = root().unwrap();
+    fs::create_dir_all(&managed).unwrap();
+    let versioned = |role: &str, version: &str| {
+        #[cfg(windows)]
+        let (name, text) = (format!("{role}.cmd"), format!("@echo off\r\nrem Native registry fixture keeps the catalog cold-cache fixture distinct\r\necho {role} {version}\r\n"));
+        #[cfg(unix)]
+        let (name, text) = (role.to_owned(), format!("#!/bin/sh\nprintf '%s\\n' '{role} {version}'\n"));
+        let path = managed.join(name);
+        fs::write(&path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        VerifiedFile { sha256: file_sha256(&path).unwrap(), path: path.canonicalize().unwrap() }
+    };
+    f.bundle.executable = versioned("codex-app-server", "0.177.3-r900");
+    f.bundle.cli = Some(versioned("codex-cli", "0.176.0-r899"));
+    let path = version_registry::registry_path().unwrap();
+    fs::remove_file(&path).unwrap();
+    let manifest = managed.join("test-bundle.json");
+    fs::write(&manifest, serde_json::to_vec(&f.bundle).unwrap()).unwrap();
+    f.deployment.bundle_manifest = manifest.canonicalize().unwrap();
+    select_default(&f.deployment).unwrap();
+    backfill_installed_versions().unwrap();
+    let registry = version_registry::load(&path).unwrap().unwrap();
+    assert_eq!(registry.runtime_version(f.bundle.executable.sha256.as_str()), Some("0.177.3-r900"));
+    let cli = f.bundle.cli.unwrap();
+    assert_eq!(registry.runtime_version(cli.sha256.as_str()), Some("0.176.0-r899"));
+    assert_eq!(registry.latest_runtime.version, "0.177.3-r900");
+    assert_eq!(registry.latest_cli.version, "0.176.0-r899");
+
+    let historical = versioned("codex-history", "0.175.0-r898");
+    f.bundle.executable = historical.clone();
+    f.bundle.cli = None;
+    backfill_bundle_versions(&f.bundle, &f.deployment.native_home, None).unwrap();
+    let registry = version_registry::load(&path).unwrap().unwrap();
+    assert_eq!(registry.runtime_version(historical.sha256.as_str()), Some("0.175.0-r898"));
+    assert_eq!(registry.latest_runtime.version, "0.177.3-r900");
+    assert_eq!(registry.latest_cli.version, "0.176.0-r899");
+}
+
+#[test]
 fn scratch_registry_copy_keeps_old_paths_and_adds_managed_aliases() {
     let f = fixture();
     let before = super::super::version_registry::load(
@@ -137,12 +216,52 @@ fn copying_is_idempotent_and_concurrent_publishers_share_verified_bytes() {
 }
 
 #[test]
+fn bootstrap_rechecks_selected_deployment_across_managed_aliases() {
+    let f = fixture();
+    select_default(&f.deployment).unwrap();
+    let managed = copy(&f.deployment).unwrap();
+    let bundle: StockBundle = serde_json::from_slice(&fs::read(&managed.bundle_manifest).unwrap()).unwrap();
+    assert_ne!(managed.bundle_manifest, f.deployment.bundle_manifest);
+    verify_bootstrap_selection(&f.deployment, &managed, &bundle).unwrap();
+
+    let alias_dir = f._home.root().join("unknown-native-r74");
+    fs::create_dir(&alias_dir).unwrap();
+    for (role, file) in artifacts(&f.bundle) {
+        fs::copy(&file.path, alias_dir.join(filename(role, file))).unwrap();
+    }
+    let mut alternate = f.bundle.clone();
+    replace_paths(&mut alternate, &alias_dir).unwrap();
+    let mut selection = f.deployment.clone();
+    selection.bundle_manifest = alias_dir.join("bundle.json");
+    fs::write(&selection.bundle_manifest, serde_json::to_vec(&alternate).unwrap()).unwrap();
+    select_default(&selection).unwrap();
+    verify_bootstrap_selection(&f.deployment, &managed, &bundle).unwrap();
+    assert!(is_inside(&bundle.executable.path, &root().unwrap().canonicalize().unwrap()));
+
+    alternate.upstream_commit = "different-build".into();
+    fs::write(&selection.bundle_manifest, serde_json::to_vec(&alternate).unwrap()).unwrap();
+    let error = verify_bootstrap_selection(&f.deployment, &managed, &bundle).unwrap_err();
+    assert!(error.to_string().contains("local deployment changed"), "{error:#}");
+}
+
+#[test]
 fn corrupt_source_never_publishes_a_copy() {
     let f = fixture();
     fs::write(&f.bundle.executable.path, b"changed").unwrap();
     assert!(copy(&f.deployment).is_err());
     assert!(!root().unwrap().exists());
     assert_eq!(fs::read(&f.deployment.bundle_manifest).unwrap(), f.original);
+}
+
+#[test]
+fn missing_selected_artifact_keeps_its_manifest_path_and_source() {
+    let f = fixture();
+    fs::remove_file(&f.bundle.executable.path).unwrap();
+    let error = copy(&f.deployment).unwrap_err();
+    let path = error.downcast_ref::<crate::launch::LaunchPath>().unwrap();
+    assert_eq!(path.path, f.bundle.executable.path);
+    assert_eq!(path.source, "selected_native_manifest_artifact");
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]

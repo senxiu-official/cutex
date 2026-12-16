@@ -416,6 +416,8 @@ struct IssueRequest {
     /// The paired token's device scope (`full` default, `chat`, `read`).
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    include_tailnet: bool,
 }
 
 /// `POST /v2/pairing-codes`; the caller has checked root + loopback.
@@ -506,7 +508,7 @@ pub(crate) fn handle_issue_with(
         );
     };
     let host_id = crate::platform::host::current_host_name();
-    let urls = crate::management::listeners::pairing_urls();
+    let urls = crate::management::listeners::mobile_pairing_urls(body.include_tailnet);
     let instance_id = crate::management::instance::instance_id();
     let qr = qr_payload(&host_id, &instance_id, &urls, &issued.code);
     write_json_response(

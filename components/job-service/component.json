@@ -1,8 +1,1 @@
-{
-  "schema": "cutex/component/v1",
-  "name": "job-service",
-  "version": "0.1.3",
-  "platforms": [
-    "linux-x64"
-  ]
-}
+{ "schema": "cutex/component/v1", "name": "job-service", "version": "0.1.5", "platforms": ["linux-x64"] }

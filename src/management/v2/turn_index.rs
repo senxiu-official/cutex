@@ -8,7 +8,7 @@ use super::history::HistoryCallError;
 
 const CAPACITY: usize = 64;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TURNS: usize = 100_000;
+pub(super) const MAX_TURNS: usize = 100_000;
 const PAGE_SIZE: usize = 100; // Codex caps at 100; Claude caps at 200.
 const TAIL_SIZE: usize = 16;
 

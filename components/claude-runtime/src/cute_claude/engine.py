@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from typing import Awaitable, Callable
 
 from .config import Settings
 from .errors import RpcError
-from .provider import Provider, ProviderError
+from .provider import AnthropicMessages, Provider, ProviderError
+from .request_fingerprint import RequestFingerprints
 from .store import Store, identifier
 from . import usage_totals
 from .tools import ToolContext, ToolRegistry
@@ -18,6 +20,9 @@ Notify = Callable[[str, str, dict], Awaitable[None]]
 class Engine:
     def __init__(self, settings: Settings, store: Store, provider: Provider, tools: ToolRegistry):
         self.settings, self.store, self.provider, self.tools = settings, store, provider, tools
+        self.request_fingerprints = (
+            RequestFingerprints() if os.environ.get("CUTEX_REQUEST_FINGERPRINTS") == "1" else None
+        )
         self.workers: dict[str, asyncio.Task] = {}
         self.notify: Notify = self._noop
         # Frames for frontends only (subagent transcripts): no event log, no input observers.
@@ -123,9 +128,19 @@ class Engine:
                 thread = self.store.thread(tid)
                 history = self.store.model_history(tid, self.settings.max_history_bytes)
                 usage_calls.append({"step": step + 1, "outcome": "requested", "usage": None})
-                self._usage(turn_id, usage_calls)
-                completion = await self.provider.sample(history, self.tools.definitions(), thread["model"], on_text,
-                        system=self.settings.system + ("\n" + thread["instructions"] if thread["instructions"] else ""))
+                system = self.settings.system + ("\n" + thread["instructions"] if thread["instructions"] else "")
+                definitions = self.tools.definitions()
+                if isinstance(self.provider, AnthropicMessages) and self.request_fingerprints is not None:
+                    def record_request(body: dict) -> None:
+                        usage_calls[-1]["requestFingerprint"] = self.request_fingerprints.observe(tid, body)
+                        self._usage(turn_id, usage_calls)
+
+                    completion = await self.provider.sample(
+                        history, definitions, thread["model"], on_text, system=system, observe_request=record_request,
+                    )
+                else:
+                    self._usage(turn_id, usage_calls)
+                    completion = await self.provider.sample(history, definitions, thread["model"], on_text, system=system)
                 usage_calls[-1].update(outcome="received", usage=completion.usage, requestId=completion.request_id)
                 self._usage(turn_id, usage_calls)
                 if completion.stop_reason not in {"end_turn", "tool_use"}:

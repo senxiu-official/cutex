@@ -68,13 +68,21 @@ pub struct CatalogState {
     pub catalog: Option<Value>,
 }
 
-pub fn load(account: &StoredAccount) -> anyhow::Result<CatalogState> {
-    let snapshot = settings_api::codex_snapshot(account);
-    let path = snapshot
+fn catalog_path(account: &StoredAccount, snapshot: &CodexProfileConfigSnapshot) -> anyhow::Result<Option<PathBuf>> {
+    snapshot
         .model_catalog_json
         .as_deref()
         .map(|setting| resolve_catalog_path(account, setting))
-        .transpose()?;
+        .transpose()
+}
+
+pub(crate) fn current_catalog_path(account: &StoredAccount) -> anyhow::Result<Option<PathBuf>> {
+    catalog_path(account, &settings_api::codex_snapshot_checked(account)?)
+}
+
+pub fn load(account: &StoredAccount) -> anyhow::Result<CatalogState> {
+    let snapshot = settings_api::codex_snapshot(account);
+    let path = catalog_path(account, &snapshot)?;
     let catalog = match &path {
         Some(path) => match std::fs::read(path) {
             Ok(bytes) => Some(
@@ -100,6 +108,48 @@ pub fn discovered(account: &StoredAccount) -> Option<ModelCatalog> {
 
 fn int(row: &Value, key: &str) -> Option<i64> {
     row.get(key).and_then(Value::as_i64)
+}
+
+fn wire_input_modalities(value: Option<&Value>) -> Value {
+    match value {
+        None => json!(["text", "image"]),
+        Some(value) if value.as_array().is_some_and(|items| !items.is_empty()) => value.clone(),
+        Some(_) => json!(["text"]),
+    }
+}
+
+/// Some Native adapters or older runtimes omit their model capabilities.
+pub fn complete_native_model_list(response: &mut Value) {
+    if let Some(rows) = response.pointer_mut("/result/data").and_then(Value::as_array_mut) {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            let modalities = wire_input_modalities(row.get("inputModalities"));
+            row.insert("inputModalities".into(), modalities);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn model_lists_default_missing_modalities_but_preserve_text_only() {
+    let mut response = json!({"result":{"data":[
+        {"model":"missing"}, {"model":"null","inputModalities":null},
+        {"model":"empty","inputModalities":[]}, {"model":"text","inputModalities":["text"]},
+    ],"nextCursor":"page-two"}});
+    complete_native_model_list(&mut response);
+    let rows = response["result"]["data"].as_array().unwrap();
+    for (index, row) in rows.iter().enumerate() {
+        let expected = if index == 0 { json!(["text", "image"]) } else { json!(["text"]) };
+        assert_eq!(row["inputModalities"], expected);
+        let mut catalog_row = json!({"slug": row["model"]});
+        match index {
+            1 => catalog_row["input_modalities"] = Value::Null,
+            2 => catalog_row["input_modalities"] = json!([]),
+            3 => catalog_row["input_modalities"] = json!(["text"]),
+            _ => {}
+        }
+        assert_eq!(model_view(&catalog_row, &CodexProfileConfigSnapshot::default(), &[])["inputModalities"], expected);
+    }
+    assert_eq!(response["result"]["nextCursor"], "page-two");
 }
 
 /// camelCase view of one catalog row plus the effective limits after the
@@ -133,7 +183,7 @@ pub fn model_view(row: &Value, snapshot: &CodexProfileConfigSnapshot, discovered
         "autoCompactTokenLimit": catalog_auto_compact,
         "autoCompactPercent": int(row, "auto_compact_percent"), // r290 P13
         "effectiveContextWindowPercent": int(row, "effective_context_window_percent"),
-        "inputModalities": row.get("input_modalities").cloned().unwrap_or(json!(["text", "image"])),
+        "inputModalities": wire_input_modalities(row.get("input_modalities")),
         "supportedReasoningEfforts": efforts,
         "serviceTiers": row.get("service_tiers"),
         "defaultServiceTier": row.get("default_service_tier"),
@@ -212,7 +262,7 @@ pub fn models_resource(account: &StoredAccount) -> anyhow::Result<Value> {
     let edits = catalog_overlay.as_ref().filter(|edits| !edits.entries.is_empty());
     let (rows, models_source, models_unavailable) = if let Some(edits) = edits {
         // Profile management shows the complete catalog, including hidden rows.
-        match crate::profiles::native_models::upstream_for_profile(account) {
+        match overlay::upstream(account, &state, edits, super::native_models::StockCatalogRead::Direct) {
             Ok(native) => {
                 let resolved = if state.snapshot.model_context_settings_v1 {overlay::resolve_context(&native.rows, edits)}else{overlay::resolve(&native.rows,edits)};
                 unavailable = resolved.unavailable;
@@ -221,7 +271,7 @@ pub fn models_resource(account: &StoredAccount) -> anyhow::Result<Value> {
             // Upstream unavailable: show the catalog the profile last launched with.
             Err(reason) => {
                 let rows = state.catalog.as_ref().and_then(|c| c.get("models")).and_then(Value::as_array).cloned().unwrap_or_default();
-                (rows, Some(json!({ "kind": "overlay", "upstream": Value::Null })), Some(reason))
+                (rows, Some(json!({ "kind": "overlay", "upstream": Value::Null })), Some(reason.to_string()))
             }
         }
     } else if state.catalog.is_some() || discovery_supported(account) {
@@ -507,7 +557,9 @@ pub fn discover(account: &StoredAccount, apply: bool) -> anyhow::Result<Vec<crat
     let state = load(account)?;
     let edits = load_edits(account).unwrap_or_else(|| model_discovery::ModelEdits::starting_from(state.catalog.as_ref()));
     let (preset, changes) = model_discovery::preset_refreshed(&catalog, state.catalog.as_ref(), state.snapshot.model.as_deref(), Some(&edits));
-    select_catalog(account, &preset)?;
+    if state.catalog.as_ref() != Some(&preset) {
+        select_catalog(account, &preset)?;
+    }
     save_edits(account, &edits)?;
     Ok(changes)
 }
@@ -783,19 +835,14 @@ pub fn update_model(account: &StoredAccount, id: &str, patch: &ModelPatch) -> an
     if matches!(patch.request_model, ConfigValueUpdate::Set(_)) {
         ensure!(crate::profiles::model_variants::for_profile(account), "the selected native runtime does not support model variants");
     }
-    if let ConfigValueUpdate::Set(target) = &patch.request_model {
-        if !discovery_supported(account) {
-            // The complete upstream: a base the picker hides is still a model.
-            let native = crate::profiles::native_models::upstream_for_profile(account)
-                .map_err(anyhow::Error::msg)?;
-            ensure!(native.rows.iter().any(|row| row["slug"].as_str() == Some(target)),
-                "official configurations require a requestModel from the native catalog");
-        }
-    }
     if overlay::uses_overlay(account) {
         let pinned = pinned_keys(patch);
         let change = overlay::Change::Patch { request_model: &patch.request_model, pinned: &pinned };
         return overlay::edit(account, id, change, |catalog, upstream| {
+            if let ConfigValueUpdate::Set(target) = &patch.request_model {
+                ensure!(upstream.iter().any(|row| row["slug"].as_str() == Some(target)),
+                    "official configurations require a requestModel from the native catalog");
+            }
             let rows = rows_mut(catalog)?;
             // Editing an entry this profile hid shows it again.
             if !matches!(patch.request_model, ConfigValueUpdate::Set(_))
@@ -807,6 +854,14 @@ pub fn update_model(account: &StoredAccount, id: &str, patch: &ModelPatch) -> an
             }
             crate::profiles::model_variants::patch_row(rows, id, patch, true)
         });
+    }
+    if let ConfigValueUpdate::Set(target) = &patch.request_model {
+        if !discovery_supported(account) {
+            let native = crate::profiles::native_models::upstream_for_profile(account)
+                .map_err(anyhow::Error::msg)?;
+            ensure!(native.rows.iter().any(|row| row["slug"].as_str() == Some(target)),
+                "official configurations require a requestModel from the native catalog");
+        }
     }
     let mut catalog = crate::profiles::model_variants::catalog_for_edit(account, &state)?;
     if state.snapshot.model_context_settings_v1 {catalog=super::model_context::custom_provenance(&catalog,load_edits(account).as_ref());}
@@ -839,12 +894,12 @@ pub fn reset_model(account: &StoredAccount, id: &str) -> anyhow::Result<()> {
     let state = load(account)?;
     if overlay::uses_overlay(account) {
         // Back to the live upstream row (a configuration keeps its identity).
-        return overlay::edit(account, id, overlay::Change::Reset, |catalog, _| {
-            crate::profiles::model_variants::reset_catalog_row(account, &state, id, catalog)
+        return overlay::edit(account, id, overlay::Change::Reset, |catalog, upstream| {
+            crate::profiles::model_variants::reset_catalog_row(account, &state, id, catalog, Some(upstream))
         });
     }
     let mut catalog = crate::profiles::model_variants::catalog_for_edit(account, &state)?;
-    crate::profiles::model_variants::reset_catalog_row(account, &state, id, &mut catalog)?;
+    crate::profiles::model_variants::reset_catalog_row(account, &state, id, &mut catalog, None)?;
     select_catalog(account, &catalog)?;
     if let Some(mut edits) = load_edits(account) {
         edits.forget(id);

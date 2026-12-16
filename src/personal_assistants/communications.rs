@@ -385,8 +385,7 @@ pub(super) fn event(store: &Store, assistant: &str, revision: u64) {
 pub(crate) fn expire_director_grants(store: &Store, now: DateTime<Utc>) -> Result<()> {
     let mut db = store.connection()?;
     let mut rows = db.prepare(
-        "SELECT assistant,grant_id FROM pa_communication_grants
-        WHERE json_extract(body,'$.source')='autoDirectorReply'
+        "SELECT assistant,grant_id FROM pa_communication_grants WHERE json_extract(body,'$.source')='autoDirectorReply'
           AND json_extract(body,'$.state')='active'
           AND julianday(json_extract(body,'$.expiresAt'))<=julianday(?1) LIMIT 100",
     )?;
@@ -557,11 +556,35 @@ pub(crate) fn image_contact_scope(from: &Assistant) -> Result<Vec<Value>> {
     let db = store.connection()?;
     let mut contacts: Vec<(Contact,Option<String>)> = local_directory(&store)?
         .into_iter().map(|c|(c,None)).collect();
-    let mut cached = db.prepare("SELECT body,epoch FROM pa_communication_contacts ORDER BY instance,assistant")?;
-    for record in cached.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {
-        let (body,epoch) = record?;
-        contacts.push((serde_json::from_str(&body)?,Some(epoch)));
+    const PAGE: i64 = 128;
+    let tx = db.unchecked_transaction()?;
+    let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, String, String, String)> {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    };
+    let mut after = None;
+    loop {
+        let page: Vec<_> = if let Some((instance, assistant)) = after.as_ref() {
+            let mut query = tx.prepare_cached(
+                "SELECT instance,assistant,body,epoch FROM pa_communication_contacts WHERE (instance,assistant)>(?1,?2)
+                 ORDER BY instance,assistant LIMIT ?3",
+            )?;
+            let rows = query.query_map(params![instance, assistant, PAGE], read)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        } else {
+            let mut query = tx.prepare_cached(
+                "SELECT instance,assistant,body,epoch FROM pa_communication_contacts ORDER BY instance,assistant LIMIT ?1",
+            )?;
+            let rows = query.query_map([PAGE], read)?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let exhausted = page.len() < PAGE as usize;
+        after = page.last().map(|(instance, assistant, _, _)| (instance.clone(), assistant.clone()));
+        for (_, _, body, epoch) in page {
+            contacts.push((serde_json::from_str(&body)?, Some(epoch)));
+        }
+        if exhausted { break; }
     }
+    tx.commit()?;
     let source = AssistantRef::from_row(from);
     let mut scope = Vec::new();
     for (to,epoch) in contacts {
@@ -840,8 +863,7 @@ pub(crate) fn recent(store: &Store, id: &str, limit: usize) -> Result<Value> {
     let key = AssistantRef::from_row(&store.get(id)?).key();
     let db = store.connection()?;
     let mut rows = db.prepare(
-        "SELECT body FROM pa_communication_messages
-        WHERE (source=?1 OR target=?1) AND updated_at>=?2 AND json_extract(body,'$.state')<>'staged'
+        "SELECT body FROM pa_communication_messages WHERE (source=?1 OR target=?1) AND updated_at>=?2 AND json_extract(body,'$.state')<>'staged'
         ORDER BY updated_at DESC,seq DESC LIMIT ?3",
     )?;
     let items = rows
@@ -861,12 +883,25 @@ pub(crate) fn recent(store: &Store, id: &str, limit: usize) -> Result<Value> {
     Ok(json!({"items":items}))
 }
 
+pub(super) fn append_unavailable_images(text: &mut String, count: usize, limit: usize) {
+    const FULL: &str = "\n[image_unavailable reason=recipient_host_unsupported] The receiving host cannot accept this image.";
+    // Keep previously admissible messages near the byte limit intact.
+    let suffix = if FULL.len() * count <= limit.saturating_sub(text.len()) {
+        FULL
+    } else {
+        "\n[image_unavailable:unsupported]"
+    };
+    for _ in 0..count {
+        text.push_str(suffix);
+    }
+}
+
 fn validated_text(text: &str, summary: Option<&str>) -> Result<String> {
     require(
         !text.trim().is_empty() && text.len() <= 16 * 1024 && !text.contains('\0'),
         "invalid_arguments",
     )?;
-    let summary = summary.unwrap_or("PA 通信");
+    let summary = summary.unwrap_or("PA communication");
     require(
         summary.chars().count() <= 200 && !summary.chars().any(char::is_control),
         "invalid_arguments",
@@ -965,7 +1000,7 @@ fn send(store: &Store, caller: &str, input: Send) -> Result<Value> {
     let mut text=input.text.clone();
     let mut attachments=input.attachments.clone();
     if fallback {
-        for _ in &images { text.push_str("\n接收主机无法接收此图片。"); }
+        append_unavailable_images(&mut text, images.len(), 16 * 1024);
         attachments.retain(|a|a.owner_image_ref.is_none());
         images.clear();
         validated_text(&text,Some(&summary))?;
@@ -1126,8 +1161,7 @@ pub(crate) fn read_image_blocks(session:&str,id:&str)->Result<Vec<Value>> {
         let attachment=message.attachments.iter().find(|a|a.owner_image_ref.as_deref()==Some(reference))
             .ok_or_else(||fault("attachmentForwardDenied"))?;
         if attachment_check(std::slice::from_ref(attachment),session).is_err() {continue;}
-        let bytes:Vec<u8>=db.query_row("SELECT bytes FROM pa_delivered_owner_images
-            WHERE recipient=?1 AND communication=?2 AND ordinal=?3",params![session,id,ordinal as i64],|r|r.get(0))?;
+        let bytes:Vec<u8>=db.query_row("SELECT bytes FROM pa_delivered_owner_images WHERE recipient=?1 AND communication=?2 AND ordinal=?3",params![session,id,ordinal as i64],|r|r.get(0))?;
         let mime=image["mime"].as_str().ok_or_else(||fault("attachmentUnavailable"))?;
         require(bytes.len()<=8*1024*1024 && image["size"]==bytes.len() &&
             image["sha256"]==crate::asks::sha256_hex(&bytes) &&
@@ -1145,8 +1179,7 @@ fn inbox(store: &Store, me: &Contact, input: Inbox) -> Result<Value> {
     )?;
     let db = store.connection()?;
     let mut rows = db.prepare(
-        "SELECT seq,body FROM pa_communication_messages
-        WHERE (source=?1 OR target=?1) AND seq>?2 AND json_extract(body,'$.state')<>'staged'
+        "SELECT seq,body FROM pa_communication_messages WHERE (source=?1 OR target=?1) AND seq>?2 AND json_extract(body,'$.state')<>'staged'
         ORDER BY seq LIMIT ?3",
     )?;
     let mut items = Vec::new();
@@ -1505,9 +1538,9 @@ fn director_contact_local(
     let summary = validated_text(
         &input.text,
         Some(if input.kind == Operation::Note {
-            "主管留言"
+            "Director note"
         } else {
-            "主管回复"
+            "Director reply"
         }),
     )?;
     let tag = digest(&(&input.director, &input.action_id));
@@ -1544,9 +1577,8 @@ fn director_contact_local(
                 "SELECT EXISTS(SELECT 1 FROM pa_requests WHERE id=?1 AND assistant=?2 AND project=?3
                   AND director=?4 AND state IN ('queued','accepted','clarification','completed')
                   AND json_extract(body,'$.director.epoch')=?5
-                  UNION ALL SELECT 1 FROM pa_crosshost_delivery d
-                  JOIN pa_crosshost_outbox o ON o.assistant=d.assistant AND o.action=d.action
-                  WHERE o.assistant=?2 AND o.destination=?6 AND o.epoch=?7
+                  UNION ALL SELECT 1 FROM pa_crosshost_outbox o JOIN pa_crosshost_delivery d ON o.assistant=d.assistant AND o.action=d.action WHERE o.assistant=?2
+                  AND o.destination=?6 AND o.epoch=?7
                   AND json_extract(d.receipt,'$.requestId')=?1
                   AND json_extract(o.intent,'$.target.projectId')=?3
                   AND json_extract(o.intent,'$.director.sessionId')=?4
@@ -2037,4 +2069,17 @@ mod tests {
                 .is_none()
         );
     }
+}
+#[test]
+fn communication_summary_defaults_only_when_absent() {
+    assert_eq!(validated_text("正文", None).unwrap(), "PA communication");
+    assert_eq!(validated_text("正文", Some("主管回复")).unwrap(), "主管回复");
+}
+#[test]
+fn near_limit_fallback_preserves_text_and_one_code_per_image() {
+    let input = "a".repeat(8192 - 2 * "\n接收主机无法接收此图片。".len());
+    let mut message = input.clone();
+    append_unavailable_images(&mut message, 2, 8192);
+    assert!(message.len() <= 8192 && message.starts_with(&input));
+    assert_eq!(message.matches("[image_unavailable").count(), 2);
 }

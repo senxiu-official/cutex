@@ -1,5 +1,6 @@
 //! `cutex upgrade …` and `cutex service …` (docs/backend-upgrade.md).
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -80,13 +81,14 @@ fn follow(layout: &Layout, run_id: &str) -> anyhow::Result<()> {
         {
             continue;
         }
-        std::thread::sleep(Duration::from_secs(1));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
     }
 }
 
 pub(super) fn run_upgrade(command: UpgradeCommand) -> anyhow::Result<()> {
     let keys = cutex::upgrade::keys::trusted_keys();
     match command {
+        UpgradeCommand::MaintenanceKit => cutex::maintenance::serve_kit(),
         UpgradeCommand::Selftest { json } => {
             let result = control::selftest();
             if json {

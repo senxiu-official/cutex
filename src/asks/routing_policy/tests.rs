@@ -5,6 +5,20 @@ use serde_json::json;
 fn now() -> DateTime<Utc> {
     "2026-10-27T00:00:00Z".parse().unwrap()
 }
+
+#[test]
+fn project_agendas_non_owner_cannot_stamp_an_explicit_owner_project() {
+    use crate::asks::store::{tests::new_ask, AskState};
+    let mut ask = AskState::provisional(&new_ask("member-select", "Member request"), now());
+    assert!(ask.requester.session().is_some());
+    let project = crate::agent_management::ProjectId::new("selected").unwrap();
+    let roster = crate::agent_management::AgentManagementSnapshot::empty();
+    let error = integration::stamp_requester_project(&roster, &mut ask, Some(&project))
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_arguments");
+    assert!(ask.requester_project_id.is_none());
+}
+
 fn r(id: &str) -> RoutingRef {
     RoutingRef::new("host-a", id).unwrap()
 }

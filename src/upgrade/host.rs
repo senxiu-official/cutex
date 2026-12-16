@@ -88,17 +88,16 @@ impl RealHost {
         }
     }
 
-    fn runtime_request(&self, id: &str, method: &str, reason: &str) -> anyhow::Result<()> {
+    fn runtime_request(&self, id: &str, method: &str) -> anyhow::Result<()> {
         let session = self
             .sessions()?
             .into_iter()
             .find(|s| s["cutexSessionId"] == id)
             .with_context(|| format!("session {id} not found"))?;
         let generation = session["runtime"]["runtimeGeneration"].as_u64().unwrap_or(0);
-        let mut params = json!({ "expectedRuntimeGeneration": generation });
-        if method.ends_with("offline") {
-            params["reason"] = json!(reason);
-        } else {
+        let mut params = json!({ "expectedRuntimeGeneration": generation,
+            "reason": crate::agent_bus::operation_notices::UPGRADE_MAINTENANCE_REASON });
+        if method.ends_with("online") {
             params["openVisibleTerminal"] = json!(false);
         }
         let path = format!("/v2/sessions/{}/cutex/requests", url_component(id));
@@ -222,11 +221,11 @@ impl Host for RealHost {
     }
 
     fn set_offline(&self, id: &str) -> anyhow::Result<()> {
-        self.runtime_request(id, "cutex/runtime/offline", "cutex upgrade: graceful offline of an idle runtime before the restart")
+        self.runtime_request(id, "cutex/runtime/offline")
     }
 
     fn set_online(&self, id: &str) -> anyhow::Result<()> {
-        self.runtime_request(id, "cutex/runtime/online", "")
+        self.runtime_request(id, "cutex/runtime/online")
     }
 
     fn package_run_all(&self) -> anyhow::Result<Option<String>> {

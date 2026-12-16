@@ -227,17 +227,17 @@ fn query_rows(connection: &Connection, since: i64) -> rusqlite::Result<Vec<Row>>
 /// Import new completed rows; returns the number of rows written. Errors
 /// (no database, SQLite failure, ledger write) go to `errors`.
 pub(super) fn scan(
-    root: &Path,
+    scan: &store::SourceScan<'_>,
     state: &mut ScanState,
     context: &RowContext<'_>,
     errors: &mut Vec<String>,
     seen: &mut HashSet<String>,
-) -> u64 {
+) -> anyhow::Result<u64> {
     let db = match database(&context.spec.path) {
         Ok(db) => db,
         Err(message) => {
             errors.push(format!("{DB_RELATIVE}: {message}"));
-            return 0;
+            return Ok(0);
         }
     };
     seen.insert(DB_RELATIVE.to_string());
@@ -248,7 +248,7 @@ pub(super) fn scan(
         Err(error) => {
             // SQLite messages carry no row contents.
             errors.push(format!("{DB_RELATIVE}: {error}"));
-            return 0;
+            return Ok(0);
         }
     };
     let mut entries = Vec::new();
@@ -285,9 +285,12 @@ pub(super) fn scan(
             tokens,
         ));
     }
-    if let Err(error) = store::append_external_entries(root, &context.spec.id, &entries) {
+    if let Err(error) = scan.append(&entries) {
+        if error.is::<store::SourcePurged>() {
+            return Err(error);
+        }
         errors.push(format!("{DB_RELATIVE}: ledger write failed: {error:#}"));
-        return 0;
+        return Ok(0);
     }
     for (id, completed_at) in imported {
         cursor.watermark = cursor.watermark.max(completed_at);
@@ -303,7 +306,7 @@ pub(super) fn scan(
         file = FileState { len, mtime_ms, inode, offset: len, cursor: Default::default() };
     }
     state.files.insert(DB_RELATIVE.to_string(), file);
-    entries.len() as u64
+    Ok(entries.len() as u64)
 }
 
 #[cfg(test)]

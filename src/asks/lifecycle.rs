@@ -12,6 +12,8 @@
 //! - **Retry = new attempt** with a fresh gate revalidation, never the
 //!   native `thread/externalInput/retry`.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
@@ -98,17 +100,7 @@ pub(crate) fn with_unavailable_store<T>(body: impl FnOnce() -> T) -> T {
 /// After a revert removed `turn_ids` of `session`: flag asks answered in
 /// them. Returns the flagged ask ids.
 pub fn mark_reverted(state: &mut AskState, session: &str, turn_ids: &[String], now: DateTime<Utc>) -> Vec<String> {
-    let flagged: Vec<String> = state
-        .asks
-        .values()
-        .filter(|ask| (ask.remote.is_none() && ask.target_cutex_session_id == session) && !ask.target_reverted)
-        .filter(|ask| {
-            ask.attempts
-                .iter()
-                .any(|attempt| attempt.turn_id.as_ref().is_some_and(|turn| turn_ids.contains(turn)))
-        })
-        .map(|ask| ask.ask_id.clone())
-        .collect();
+    let flagged = reverted_ask_ids(state, session, turn_ids);
     for ask_id in &flagged {
         state.update_ask(ask_id, now, |ask| ask.target_reverted = true);
         if let Some(ask) = state.asks.get(ask_id).cloned() {
@@ -123,6 +115,26 @@ pub fn mark_reverted(state: &mut AskState, session: &str, turn_ids: &[String], n
     flagged
 }
 
+fn reverted_ask_ids(state: &AskState, session: &str, turn_ids: &[String]) -> Vec<String> {
+    let removed: BTreeSet<&str> = turn_ids.iter().map(String::as_str).collect();
+    let delivered_in_removed_turn: BTreeSet<&str> = state.answers.values()
+        .filter(|answer| answer.metadata.delivered_from.as_ref()
+            .is_some_and(|source| removed.contains(source.turn_id.as_str())))
+        .map(|answer| answer.ask_id.as_str())
+        .collect();
+    state
+        .asks
+        .values()
+        .filter(|ask| (ask.remote.is_none() && ask.target_cutex_session_id == session) && !ask.target_reverted)
+        .filter(|ask| {
+            delivered_in_removed_turn.contains(ask.ask_id.as_str()) || ask.attempts
+                .iter()
+                .any(|attempt| attempt.turn_id.as_deref().is_some_and(|turn| removed.contains(turn)))
+        })
+        .map(|ask| ask.ask_id.clone())
+        .collect()
+}
+
 pub fn mark_reverted_default(session: &str, turn_ids: &[String]) {
     if turn_ids.is_empty() {
         return;
@@ -132,7 +144,7 @@ pub fn mark_reverted_default(session: &str, turn_ids: &[String]) {
     };
     if let Ok(Some(_)) = store.peek() {
         if let Err(error) = mark_reverted_in_store(&store,session,turn_ids,Utc::now()) {
-            eprintln!("asks: could not flag reverted asks of {session}: {error:#}");
+            eprintln!("delegation: could not flag reverted asks of {session}: {error:#}");
         }
     }
 }
@@ -141,10 +153,9 @@ pub fn mark_reverted_default(session: &str, turn_ids: &[String]) {
 /// Inventory both locations once, then promote+mark under the same write lock.
 pub(crate) fn mark_reverted_in_store(store:&AskStore,session:&str,turn_ids:&[String],now:DateTime<Utc>)->anyhow::Result<Vec<String>> {
     let historical=store.history_snapshot()?;
-    let ids:Vec<&str>=historical.asks.values().filter(|ask|ask.remote.is_none()&&ask.target_cutex_session_id==session&&!ask.target_reverted)
-        .filter(|ask|ask.attempts.iter().any(|attempt|attempt.turn_id.as_ref().is_some_and(|turn|turn_ids.contains(turn))))
-        .map(|ask|ask.ask_id.as_str()).collect();
-    store.with_records(&ids,|state|mark_reverted(state,session,turn_ids,now))
+    let ids = reverted_ask_ids(&historical, session, turn_ids);
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    store.with_records(&refs, |state| mark_reverted(state, session, turn_ids, now))
 }
 
 /// `session` was retired (archived): settle its open asks as **target**.
@@ -222,7 +233,7 @@ pub fn settle_retired_target_default(session: &str) {
                 crate::management::v2::asks::publish_pending_notices(&store);
             }
         }
-        Err(error) => eprintln!("asks: could not settle the delegations of retired {session}: {error:#}"),
+        Err(error) => eprintln!("delegation: could not settle the delegations of retired {session}: {error:#}"),
     }
 }
 

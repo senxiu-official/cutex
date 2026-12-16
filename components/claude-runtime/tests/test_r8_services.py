@@ -113,6 +113,28 @@ async def test_native_requires_binding_and_validates_digest_and_view(h):
     assert not h.store.pending(tid)
 
 
+async def test_unconsumed_identity_is_coalesced_without_editing_other_notes(h):
+    import uuid
+
+    tid = await h.thread()
+    service = install(h, subscription=True)
+    await invoke(service, h, 'submit', envelope(tid, 'ordinary', passive=True), after=False)
+    ids = []
+    for name in ('Old identity', 'Current identity'):
+        mid = f'agent-identity-{uuid.uuid4()}'
+        value = envelope(tid, mid, passive=True)
+        value['message'].update(source={'kind': 'service', 'id': 'cutex-agent-identity'},
+                                type='agent_identity', text=name)
+        value['semanticSha256'] = semantic_digest(value)
+        await invoke(service, h, 'submit', value, after=False)
+        ids.append(mid)
+    await invoke(service, h, 'submit', envelope(tid, 'trigger'), after=False)
+    turn = h.store.claim(tid)['turn_id']
+    assert [mid for mid, _ in h.store.turn_note_payloads(turn)] == ['ordinary', ids[1]]
+    preserved = service._row(tid, ids[0])
+    assert json.loads(preserved['envelope'])['message']['text'] == 'Old identity'
+
+
 async def test_native_passive_notes_do_not_start_turns_and_join_next_active(h):
     service = install(h)
     tid = await h.thread()

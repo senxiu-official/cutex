@@ -4,9 +4,11 @@
 //! `usage-currency`; docs/usage-pricing.md).
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::{Datelike, Utc};
 use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
@@ -20,8 +22,10 @@ use crate::profiles::provider_category::ProviderCategory;
 use super::catalog;
 use super::catalog::CatalogCache;
 use super::catalog::FxCache;
+use super::model::parse_timestamp;
 use super::model::UsageAttribution;
 use super::model::UsageSample;
+use super::price_periods::SCHEDULES;
 use super::prices::estimate_cost;
 use super::prices::token_cost;
 use super::prices::UsagePriceTable;
@@ -61,6 +65,37 @@ impl PriceOrigin {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SamplePrice {
+    pub amount: f64,
+    pub currency: Currency,
+    pub origin: PriceOrigin,
+}
+
+/// Original currency units per USD and the source of the rate used.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FxQuote {
+    pub rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_date: Option<String>,
+    pub rate_source: &'static str,
+}
+
+impl FxQuote {
+    pub(crate) fn new(currency: Currency, rates: &ExchangeRates, automatic: Option<&FxCache>) -> Self {
+        let rate = rates.per_usd(currency);
+        // An auto cache may omit a currency or contain an invalid rate. In
+        // either case effective_rates used the configured rate for that currency.
+        let applied = automatic.filter(|cache| cache.rates.get(currency.code()) == Some(&rate));
+        Self {
+            rate,
+            rate_date: applied.and_then(|cache| cache.date.clone()),
+            rate_source: if applied.is_some() { "auto" } else { "config" },
+        }
+    }
+}
+
 pub struct PriceContext {
     pub manual: Option<UsagePriceTable>,
     manual_index: HashMap<String, String>,
@@ -70,9 +105,11 @@ pub struct PriceContext {
     pub source: PriceSource,
     pub display: Currency,
     pub rates: ExchangeRates,
+    automatic_fx: Option<FxCache>,
     /// Profile name → effective provider category (library key prefixes
     /// when the sample's provider name says nothing).
     pub profile_categories: HashMap<String, ProviderCategory>,
+    pub(crate) scheduled_profiles: HashMap<String, &'static str>,
     /// Report metadata (`pricing` object).
     pub info: Value,
 }
@@ -97,7 +134,9 @@ impl PriceContext {
             source: settings.price_source,
             display: settings.display_currency,
             rates,
+            automatic_fx: None,
             profile_categories: HashMap::new(),
+            scheduled_profiles: HashMap::new(),
             info: Value::Null,
         }
     }
@@ -129,6 +168,7 @@ impl PriceContext {
         let (rates, rates_source, fx) = catalog::effective_rates(cache_dir, settings);
         let mut context = Self::new(settings, manual, library, rates);
         context.info = pricing_info(settings, context.library.as_deref(), &rates, rates_source, fx.as_ref());
+        context.automatic_fx = fx.filter(|_| rates_source == "auto");
         (context, warnings)
     }
 
@@ -172,20 +212,80 @@ impl PriceContext {
         self.price_mapped(sample).0
     }
 
-    /// `price` plus the `modelMap` target the sample was priced as.
+    /// `price` plus the model-map or fallback target the sample was priced as.
     pub fn price_mapped(&self, sample: &UsageSample) -> (Option<(f64, PriceOrigin)>, Option<&str>) {
-        match self.mapped_model(sample) {
-            Some(to) => {
-                let mut attribution = sample.attribution.clone();
-                attribution.model = Some(to.to_string());
-                attribution.request_model = None;
-                (self.price_as(&attribution, sample), Some(to))
-            }
-            None => (self.price_as(&sample.attribution, sample), None),
-        }
+        let (price, model) = self.original_price_mapped(sample);
+        (price.map(|price| (self.to_display(price), price.origin)), model)
     }
 
-    fn price_as(&self, attribution: &UsageAttribution, sample: &UsageSample) -> Option<(f64, PriceOrigin)> {
+    pub(super) fn to_display(&self, price: SamplePrice) -> f64 {
+        self.rates.convert(price.amount, price.currency, self.display)
+    }
+
+    pub(super) fn fx_quote(&self, currency: Currency) -> FxQuote {
+        FxQuote::new(currency, &self.rates, self.automatic_fx.as_ref())
+    }
+
+    pub(super) fn original_price_mapped(&self, sample: &UsageSample) -> (Option<SamplePrice>, Option<&str>) {
+        let (mut price, mapped) = self.base_price_mapped(sample);
+        if let Some(price) = &mut price {
+            if let Some(schedule) = self.sample_schedule(sample, mapped) {
+                if let Ok(at) = parse_timestamp(&sample.observed_at) {
+                    price.amount *= schedule.multiplier(at.with_timezone(&Utc));
+                }
+            }
+        }
+        (price, mapped)
+    }
+
+    fn sample_schedule(&self, sample: &UsageSample, mapped: Option<&str>) -> Option<&'static super::price_periods::Schedule> {
+        if sample.source.is_some() {
+            return None;
+        }
+        let profile = sample.profile_id.as_ref().or(sample.profile.as_ref())?;
+        let provider = *self.scheduled_profiles.get(profile)?;
+        let model = mapped.or(sample.attribution.model.as_deref()).or(sample.attribution.request_model.as_deref())?;
+        SCHEDULES.iter().find(|schedule| schedule.provider == provider && schedule.matches_model(model))
+    }
+
+    fn base_price_mapped(&self, sample: &UsageSample) -> (Option<SamplePrice>, Option<&str>) {
+        if let Some(cost) = self.profile_price(sample) {
+            return (Some(cost), None);
+        }
+        if let Some(to) = self.mapped_model(sample) {
+            return (self.price_as_model(sample, to), Some(to));
+        }
+        let recorded_price = self.price_as(&sample.attribution, sample);
+        if recorded_price.is_some() || self.source == PriceSource::Manual {
+            return (recorded_price, None);
+        }
+        let Some(to) = fallback_pricing_model(sample) else {
+            return (None, None);
+        };
+        let cost = self.price_as_model(sample, to);
+        (cost, cost.map(|_| to))
+    }
+
+    fn profile_price(&self, sample: &UsageSample) -> Option<SamplePrice> {
+        let table = self.manual.as_ref()?;
+        let id = sample.profile_id.as_deref()?;
+        let prefix = format!("profile/{}/", id.to_ascii_lowercase());
+        let attribution = &sample.attribution;
+        let price = attribution.model.as_deref().into_iter().chain(attribution.request_model.as_deref())
+            .map(|model| format!("{prefix}{}", model.trim().to_ascii_lowercase()))
+            .find_map(|key| self.manual_index.get(&key).and_then(|stored| table.models.get(stored)))?;
+        let currency = table.entry_currency(price)?;
+        Some(SamplePrice { amount: estimate_cost(price, &sample.tokens), currency, origin: PriceOrigin::Manual })
+    }
+
+    fn price_as_model(&self, sample: &UsageSample, model: &str) -> Option<SamplePrice> {
+        let mut attribution = sample.attribution.clone();
+        attribution.model = Some(model.to_string());
+        attribution.request_model = None;
+        self.price_as(&attribution, sample)
+    }
+
+    fn price_as(&self, attribution: &UsageAttribution, sample: &UsageSample) -> Option<SamplePrice> {
         let model = attribution.pricing_model()?;
         if let Some(table) = &self.manual {
             // An explicit configuration price wins, but its normalized display
@@ -193,10 +293,12 @@ impl PriceContext {
             let configured = attribution.request_model.as_ref().and_then(|_| {
                 table.exact_price_for_indexed(&self.manual_index, attribution.provider.as_deref(), attribution.model.as_deref())
             });
-            if let Some((_, price)) = configured.or_else(|| table.price_for_indexed(&self.manual_index, attribution.provider.as_deref(), Some(model))) {
+            if let Some((_, price)) = configured.or_else(||
+                table.price_for_indexed(&self.manual_index, attribution.provider.as_deref(), Some(model)))
+            {
                 if let Some(currency) = table.entry_currency(price) {
                     let cost = estimate_cost(price, &sample.tokens);
-                    return Some((self.rates.convert(cost, currency, self.display), PriceOrigin::Manual));
+                    return Some(SamplePrice { amount: cost, currency, origin: PriceOrigin::Manual });
                 }
             }
         }
@@ -214,18 +316,56 @@ impl PriceContext {
                         Some(long) => token_cost(&sample.tokens, long.input, long.cached_input, long.cache_write_input, long.output),
                         None => token_cost(&sample.tokens, price.input, price.cached_input, price.cache_write_input, price.output),
                     } * multiplier;
-                    return Some((self.rates.convert(usd, Currency::Usd, self.display), origin));
+                    return Some(SamplePrice { amount: usd, currency: Currency::Usd, origin });
                 }
             }
         }
         if self.source != PriceSource::Manual {
             if let Some(nanos) = derive_sample_estimates(attribution, &sample.tokens).api_equivalent_usd_nanos {
                 let usd = nanos as f64 / 1e9;
-                return Some((self.rates.convert(usd, Currency::Usd, self.display), PriceOrigin::Builtin));
+                return Some(SamplePrice { amount: usd, currency: Currency::Usd, origin: PriceOrigin::Builtin });
             }
         }
         None
     }
+}
+
+fn fallback_pricing_model(sample: &UsageSample) -> Option<&'static str> {
+    let attribution = &sample.attribution;
+    if attribution.request_model.is_some() {
+        return None;
+    }
+    match (attribution.provider.as_deref()?, attribution.model.as_deref()?) {
+        // The Spark preview is the small, low-latency sibling of GPT-5.3-Codex.
+        // https://openai.com/index/introducing-gpt-5-3-codex-spark/ (2026-12-10)
+        ("openai", "gpt-5.3-codex-spark") => Some("gpt-5.3-codex"),
+        // Audited Claude Code 2.1.301 assistant transcripts resolve this
+        // October cohort to Sonnet 5.5. Keep other dates and sources unmapped.
+        ("cute-claude", "sonnet") if sample.source.is_none()
+            && observed_in_october_2026(sample, 10..=24) =>
+        {
+            Some("claude-sonnet-5-5")
+        }
+        // The October 2026 Enterprise rate card identified the Auto Review
+        // model as GPT-5.4. Apply its API-equivalent price to the historical
+        // Codex imports only; current ChatGPT auto-review checks are free.
+        // https://help.openai.com/en/articles/20001415 (2026-12-10)
+        ("openai", "codex-auto-review") if sample.source.as_ref().is_some_and(|source| {
+            source.kind == "codex" && source.billing.as_deref() == Some("subscription")
+        })
+            && observed_in_october_2026(sample, 6..=11) =>
+        {
+            Some("gpt-5.4")
+        }
+        _ => None,
+    }
+}
+
+fn observed_in_october_2026(sample: &UsageSample, days: RangeInclusive<u32>) -> bool {
+    parse_timestamp(&sample.observed_at).is_ok_and(|timestamp| {
+        let utc = timestamp.with_timezone(&Utc);
+        utc.year() == 2026 && utc.month() == 10 && days.contains(&utc.day())
+    })
 }
 
 /// `pricing` object of the usage report / prices resource.

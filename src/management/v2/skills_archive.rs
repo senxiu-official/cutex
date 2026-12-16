@@ -20,6 +20,7 @@
 //! the warm codex config app-server is stopped so the next `skills/list`
 //! re-scans.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
@@ -204,7 +205,7 @@ fn resolve_entry(roots: &Roots, path: &str) -> Result<(&'static str, PathBuf, &'
             return Ok((kind, root.join(rel), "directory"));
         }
         // A link in the root pointing at the skill elsewhere: move the link.
-        if let Ok(entries) = std::fs::read_dir(&root) {
+        if let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&root)) {
             for entry in entries.flatten() {
                 let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false)
                     || std::fs::read_link(entry.path()).is_ok();
@@ -245,7 +246,7 @@ fn view(record: &Value, archive_dir: &Path) -> Value {
 /// Active archive records, newest first.
 pub fn list(roots: &Roots) -> Result<Value, ArchiveError> {
     let mut records = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&roots.archive_dir) {
+    if let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&roots.archive_dir)) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with('.') || !entry.path().is_dir() {
@@ -274,7 +275,7 @@ fn sanitize(name: &str) -> String {
 
 fn find_by_request(roots: &Roots, request_id: &str, field: &str, restored: bool) -> Option<Value> {
     let dir = if restored { roots.archive_dir.join(RESTORED_DIR) } else { roots.archive_dir.clone() };
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+    checked_operation!(DirectoryScan, std::fs::read_dir(dir)).ok()?.flatten().find_map(|entry| {
         let path = if restored { entry.path() } else { entry.path().join(RECORD_FILE) };
         read_record(&path).filter(|record| record[field].as_str() == Some(request_id))
     })

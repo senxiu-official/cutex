@@ -20,6 +20,8 @@ use crate::agent_management::ProjectId;
 
 #[path = "index.rs"]
 mod index;
+#[path = "project_delete.rs"]
+pub(crate) mod project_delete;
 pub use index::{MemoryIndexView, MemoryProblem};
 pub(crate) use index::is_index_companion;
 

@@ -178,6 +178,32 @@ pub fn lookup_at(root: &Path, key: &Key<'_>) -> Result<Option<Binding>> {
     row(&db, key)
 }
 pub fn bind_at(root: &Path, key: &Key<'_>, binding: &Binding) -> Result<Binding> {
+    let encoded = encode_binding(key, binding)?;
+    let mut db = open(root, true)?.ok_or(PinError::Unavailable)?;
+    bind_in(&mut db, key, &encoded)
+}
+
+/// Open and initialize SQLite before acquiring either name-authority fence.
+/// This connection owns no SQLite transaction while the caller takes a fence.
+pub(crate) struct PreparedBinding(Connection);
+
+pub(crate) fn prepare_binding() -> Result<PreparedBinding> {
+    let root = crate::config::paths::runtime_dir().map_err(|_| PinError::Unavailable)?;
+    Ok(PreparedBinding(open(&root, true)?.ok_or(PinError::Unavailable)?))
+}
+
+impl PreparedBinding {
+    pub(crate) fn lookup(&self, key: &Key<'_>) -> Result<Option<Binding>> {
+        if !key_valid(key) { return Err(PinError::Invalid); }
+        row(&self.0, key)
+    }
+
+    pub(crate) fn bind(&mut self, key: &Key<'_>, binding: &Binding) -> Result<Binding> {
+        bind_in(&mut self.0, key, &encode_binding(key, binding)?)
+    }
+}
+
+fn encode_binding(key: &Key<'_>, binding: &Binding) -> Result<String> {
     if !key_valid(key) || !binding_valid(binding) {
         return Err(PinError::Invalid);
     }
@@ -185,7 +211,10 @@ pub fn bind_at(root: &Path, key: &Key<'_>, binding: &Binding) -> Result<Binding>
     if encoded.len() > 65536 {
         return Err(PinError::Invalid);
     }
-    let mut db = open(root, true)?.ok_or(PinError::Unavailable)?;
+    Ok(encoded)
+}
+
+fn bind_in(db: &mut Connection, key: &Key<'_>, encoded: &str) -> Result<Binding> {
     let tx = sql(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
     sql(tx.execute("INSERT OR IGNORE INTO name_target_pins(caller,tool,action,digest,binding_json) VALUES(?1,?2,?3,?4,?5)",
         params![key.caller,key.tool,key.action,key.digest,encoded]))?;

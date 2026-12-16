@@ -475,25 +475,92 @@ fn cancel_is_revision_guarded_and_unrelated_process_survives() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let service = JobService::open(config(root.path())).unwrap();
-    let mut unrelated = Command::new("/bin/sleep").arg("300").spawn().unwrap();
-    let request = job_request(cwd.path(), "cancel", "/bin/sleep 30");
+    let request = job_request(cwd.path(), "cancel", "printf ready; exec /bin/sleep 30");
     let receipt = service
         .submit(API, request.clone(), issue(&request))
         .unwrap();
+    let id = &receipt.job.job_id;
+    // Wait until the payload is running inside the real sandbox session.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = service.read_output(API, id, "stdout", 0, 16).unwrap();
+        if output.bytes_hex == hex::encode("ready") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "sandbox payload never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(matches!(
-        service.cancel(API, &receipt.job.job_id, receipt.job.revision + 1),
+        service.cancel(API, id, receipt.job.revision + 1),
         Err(JobError::Conflict(_))
     ));
-    service
-        .cancel(API, &receipt.job.job_id, receipt.job.revision)
-        .unwrap();
-    let job = await_terminal(&service, &receipt.job.job_id);
-    assert_eq!(job.state, JobState::Cancelled);
-    let observation = job.execution.expect("cancel still observes child wait");
-    assert!(observation.observed_run_duration_millis.is_some());
-    assert!(unrelated.try_wait().unwrap().is_none());
+    assert_eq!(service.query(API, id).unwrap().state, JobState::Running);
+    let mut unrelated = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let cancelled = service.cancel(API, id, receipt.job.revision);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let terminal = loop {
+        let job = service.query(API, id).unwrap();
+        if job.state.terminal() || Instant::now() >= deadline {
+            break job;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let unrelated_alive = unrelated.try_wait().unwrap().is_none();
     let _ = unrelated.kill();
     let _ = unrelated.wait();
+    cancelled.unwrap();
+    assert_eq!(terminal.state, JobState::Cancelled);
+    let observation = terminal.execution.expect("cancel still observes launcher wait");
+    assert!(observation.observed_run_duration_millis.is_some());
+    assert!(unrelated_alive);
+}
+
+#[test]
+fn cancel_after_sandbox_start_kills_the_sandbox_session() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut cfg = config(root.path());
+    cfg.cancel_grace = Duration::from_secs(2);
+    let service = JobService::open(cfg).unwrap();
+    let marker = format!("cutex-cancel-{}", cwd.path().file_name().unwrap().to_string_lossy());
+    let mut request = job_request(
+        cwd.path(),
+        "cancel-started-sandbox",
+        r#"trap 'printf term; exit 0' TERM
+end=$(( $(date +%s) + 30 ))
+printf ready
+while [ $(date +%s) -lt "$end" ]; do /bin/sleep 0.02; done"#,
+    );
+    request.argv.push(marker.clone());
+    let receipt = service.submit(API, request.clone(), issue(&request)).unwrap();
+    let id = &receipt.job.job_id;
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = service.read_output(API, id, "stdout", 0, 64).unwrap();
+        if hex::decode(output.bytes_hex).unwrap() == b"ready" {
+            break;
+        }
+        assert!(Instant::now() < until, "sandboxed command did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let processes_with_marker = || {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                entry.file_name().to_str()?.parse::<u32>().ok()?;
+                std::fs::read(entry.path().join("cmdline")).ok()
+            })
+            .filter(|cmdline| cmdline.split(|byte| *byte == 0).any(|arg| arg == marker.as_bytes()))
+            .count()
+    };
+    assert!(processes_with_marker() > 0, "sandboxed command marker is absent");
+    service.cancel(API, id, receipt.job.revision).unwrap();
+    let job = await_terminal(&service, id);
+    assert_eq!(job.state, JobState::Cancelled);
+    assert_eq!(processes_with_marker(), 0, "sandboxed command survived cancel");
+    let output = service.read_output(API, id, "stdout", 0, 64).unwrap();
+    assert_eq!(hex::decode(output.bytes_hex).unwrap(), b"readyterm");
 }
 
 #[test]
@@ -556,7 +623,7 @@ fn owner_death_kills_job_and_recovery_marks_interrupted() {
 }
 
 #[test]
-fn observed_runner_duration_excludes_sentinel_and_output_drain_collection() {
+fn observed_runner_duration_ends_at_launcher_exit_with_background_output_writer() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let service = JobService::open(config(root.path())).unwrap();
@@ -565,21 +632,18 @@ fn observed_runner_duration_excludes_sentinel_and_output_drain_collection() {
         "timing-excludes-drain",
         "(sleep 30) & printf parent-exited",
     );
-    let before = Instant::now();
     let receipt = service
         .submit(API, request.clone(), issue(&request))
         .unwrap();
     let job = await_terminal(&service, &receipt.job.job_id);
-    let total = before.elapsed();
     let observed = job.execution.unwrap().observed_run_duration_millis.unwrap();
+    assert_eq!(job.state, JobState::Exited);
     assert!(
         observed < 1_000,
-        "runner interval incorrectly included sentinel/drain: {observed}ms"
+        "runner interval incorrectly included descendant cleanup: {observed}ms"
     );
-    assert!(
-        total >= Duration::from_millis(1_800),
-        "fixture did not exercise the post-wait sentinel/drain delay: {total:?}"
-    );
+    let output = service.read_output(API, &job.job_id, "stdout", 0, 128).unwrap();
+    assert_eq!(hex::decode(output.bytes_hex).unwrap(), b"parent-exited");
 }
 
 #[test]
@@ -648,8 +712,10 @@ fn private_unix_protocol_requires_peer_token() {
     let caps = raw(API, "capabilities", json!({}));
     assert_eq!(
         caps["result"]["humanOperations"],
-        json!(["list", "query", "cancel", "readOutput", "markExternal", "closeFollowUp"])
+        json!(["list", "query", "cancel", "readOutput", "readOutputTail", "activeList", "markExternal", "closeFollowUp"])
     );
+    assert_eq!(caps["result"]["maintenanceFence"], true);
+    assert_eq!(caps["result"]["storeVersionMax"], 4);
     // Human operations take the root token only: no caller grant.
     let cancel = json!({"jobId":"missing","expectedRevision":1});
     assert_eq!(

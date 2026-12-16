@@ -32,6 +32,7 @@
 //! Every entry point is a no-op while `management.inputLedger.enabled` is off.
 //! None of them may be called while holding the host authority fence.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -645,6 +646,40 @@ pub fn add_result_input(result: &mut Value, session: &str, client_user_message_i
     }
 }
 
+pub(super) fn maintenance_held(
+    session: &str,
+    params: &UserInputSubmitParams,
+    submit: &Value,
+    operation: uuid::Uuid,
+) {
+    if !ledger::enabled() {
+        return;
+    }
+    let id = &params.client_user_message_id;
+    // A rollback can project this hold as failed. Its ordinary owner retry
+    // must have the original input even though this submit never entered C-010.
+    super::input_ledger_settle::remember_owner_submit(session, id, submit);
+    let maintenance = json!({"maintenanceOperationId": operation});
+    let record = current_record(session, id).or_else(|| {
+        ledger::record(
+            session, id, Expect::NEW,
+            Next::received().create(new_input(params.strategy, &params.input))
+                .surface(Surface::NextUp)
+                .deadline(None)
+                .details(maintenance.clone()),
+        ).map(|transition| transition.record)
+    });
+    if let Some(record) = record.filter(|record| {
+        record.state == InputState::Received
+            && record.details["maintenanceOperationId"] == maintenance["maintenanceOperationId"]
+    }) {
+        ledger::record(
+            session, id, Expect { rev: Some(record.rev) },
+            Next::held("hostBusy").deadline(None).details(maintenance),
+        );
+    }
+}
+
 /// `cutex/userInput/routeAccepted` → `received` (§2.9). A repeated identity
 /// (a ledger record or a C-010 delivery record exists) creates nothing.
 pub fn route_accepted(session: &str, params: &UserInputSubmitParams) {
@@ -1177,6 +1212,8 @@ pub fn handle_test_hold_fence(
         match fence {
             Ok(fence) => {
                 let _ = acquired.send(Ok(()));
+                // This private test hook deliberately creates lock contention
+                // so clients can exercise their retry and timeout paths.
                 std::thread::sleep(std::time::Duration::from_secs(seconds));
                 drop(fence);
             }
@@ -1185,7 +1222,7 @@ pub fn handle_test_hold_fence(
             }
         }
     })?;
-    match wait.recv_timeout(std::time::Duration::from_secs(30)) {
+    match checked_operation!(ThreadWait, wait.recv_timeout(std::time::Duration::from_secs(30))) {
         Ok(Ok(())) => crate::http::server::write_json_response(stream, 200, "OK", &json!({
             "held": true,
             "seconds": seconds,

@@ -4,7 +4,7 @@ The open adapter owns RPC, FIFO inbox and host tool execution. The unmodified
 selected official runtime owns inference/authentication/native context. Local history
 is an audit projection, never replayed as a native Claude transcript.
 
-Public SDK API target: claude-agent-sdk 0.2.188. No credentials are extracted.
+Public SDK API target: claude-agent-sdk 0.2.190. No credentials are extracted.
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from .live_settings import Compaction
 from .model_observations import ModelObservations
 from .mcp_recovery import RecoveringSdkClient, cancelled_host_tool_result
 
-from .subagent_transcripts import SubagentTranscripts
+from .subagent_transcripts import NATIVE_AGENT_ID, SubagentTranscripts
 from .subagent_policy import DENIED as CHILD_TOOL_DENIED, child_context, readonly_tool, agent_definitions
 from .native_tools import (COMMAND_TOOLS, EDIT_TOOLS, OWNER_DECLINED, OWNER_STOPPED, UNANSWERED_PERMISSION, NativeTools,
                            PlanState, bypass_safety_denial, command_spec, exclusions, external_mcp_allowed,
@@ -50,9 +50,92 @@ from .tool_gate import ENDED as GATE_ENDED, EXPIRED as GATE_EXPIRED, HOOK_TIMEOU
 # Largest single message read from Claude Code (SDK `max_buffer_size`; its default is 1 MiB).
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
-SDK_TARGET = '0.2.188'
+SDK_TARGET = '0.2.190'
 SERVER_NAME = 'cutex'
 CALL_FIELD = '_cutex_invocation'
+
+
+def cutex_tool_input_schema(tool) -> dict:
+    # PreToolUse supplies the one-use invocation; permissions and tool journals
+    # receive the ordinary original arguments.
+    return {'type': 'object', 'properties': {
+        'arguments': deepcopy(tool.schema),
+        CALL_FIELD: {'type': 'string', 'description': 'Runtime-managed field; omit this field.'},
+    }, 'required': ['arguments'], 'additionalProperties': False}
+
+
+def install_role_catalog(server, sdk_tools, registry, thread_id, bridge) -> None:
+    """Present only the schemas returned by the authenticated host listing."""
+    from jsonschema import Draft202012Validator
+    from mcp import types
+
+    instance = server['instance']
+    local = {tool.name: tool for tool in sdk_tools if registry.tools[tool.name].mcp_server != SERVER_NAME}
+    announced = {}
+
+    async def list_request(_context, _params):
+        revision, definitions = await registry.live_role_catalog(thread_id)
+        active = {}
+        tools = [types.Tool(name=tool.name, description=tool.description, inputSchema=tool.input_schema)
+                 for tool in local.values()]
+        for definition in definitions:
+            tool = registry.register_live_cutextool(definition)
+            schema = cutex_tool_input_schema(tool)
+            active[tool.name] = schema
+            tools.append(types.Tool(name=tool.name, description=tool.description, inputSchema=schema,
+                                    annotations=definition.get('annotations')))
+        announced.clear()
+        announced.update(active)
+        bridge.observe_catalog_revision(revision)
+        return types.ListToolsResult(tools=tools)
+
+    async def call_request(_context, params):
+        args = params.arguments or {}
+        if params.name in local:
+            awaitable = local[params.name].handler
+            schema = local[params.name].input_schema
+        else:
+            schema = announced.get(params.name)
+            awaitable = None
+        if schema is None:
+            return types.CallToolResult(isError=True, content=[types.TextContent(
+                type='text', text=dump({'ok': False, 'status': 'no_write', 'code': 'tool_unavailable',
+                    'detail': 'This tool is unavailable under your current permissions. Refresh tools/list.'}))])
+        if not Draft202012Validator(schema).is_valid(args):
+            return types.CallToolResult(isError=True, content=[types.TextContent(
+                type='text', text='Invalid tool arguments: schema validation failed')])
+        result = await awaitable(args) if awaitable else await bridge.execute(params.name, args)
+        return types.CallToolResult.model_validate({'content': result.get('content', []),
+                                                   'isError': result.get('is_error', False)})
+
+    instance.add_request_handler('tools/list', types.PaginatedRequestParams, list_request)
+    instance.add_request_handler('tools/call', types.CallToolRequestParams, call_request)
+
+
+def install_live_catalog(server, sdk_tools, registry, thread_id: str, observe_revision=None) -> None:
+    """Replace the SDK helper's static listing before its first request."""
+    from mcp import types
+
+    async def list_tools():
+        snapshot = getattr(registry, 'live_catalog_snapshot', None)
+        if snapshot is None:
+            names = await registry.live_catalog(thread_id)
+        else:
+            revision, names = await snapshot(thread_id)
+            if observe_revision is not None:
+                observe_revision(revision)
+        return [types.Tool(name=tool.name, description=tool.description, inputSchema=tool.input_schema)
+                for tool in sdk_tools if tool.name not in registry.live_tool_names or tool.name in names]
+
+    instance = server['instance']
+    if hasattr(instance, 'add_request_handler'):
+        async def list_request(_context, _params):
+            return types.ListToolsResult(tools=await list_tools())
+        instance.add_request_handler('tools/list', types.PaginatedRequestParams, list_request)
+    else:
+        instance.list_tools()(list_tools)
+
+
 # Tools a subagent may use in plan mode (besides MCP tools).
 PLAN_SUBAGENT_TOOLS = frozenset({'Read', 'Grep', 'Glob', 'LS', 'WebSearch', 'WebFetch', 'AskUserQuestion',
                                  'Agent', 'Task', 'TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'})
@@ -66,6 +149,9 @@ MAX_BACKGROUND = 64
 BACKGROUND_NO_HOST_TOOLS = ('cutex tools are not available to a background subagent. Finish without them and say '
                             'in your final reply what the main agent should do with them.')
 BACKGROUND_NO_AGENTS = 'A background subagent cannot start subagents. Do the work yourself.'
+RESUME_DENIED = 'SendMessage requires the exact ID of a completed direct subagent of this session.'
+RESUME_REVERTED = 'Session history was rolled back. Start a new subagent with Agent to continue this work.'
+RESUME_ARGUMENTS = {'to', 'message', 'summary', 'type', 'recipient', 'recipient_kind', 'content'}
 BACKGROUND_NO_QUESTIONS = ('A background subagent cannot ask the user. Make a reasonable choice or stop, and say '
                            'in your final reply what needs the user.')
 BACKGROUND_NEEDS_APPROVAL = ('This tool call needs approval, and a background subagent cannot ask for it. Do not '
@@ -151,6 +237,23 @@ def history_signature_rejected(texts) -> bool:
     # Native error diagnostics only, bounded and never echoed: provider text may contain secrets.
     pattern = r'(?:thinking|redacted_thinking|reasoning).{0,100}signature|signature.{0,100}(?:thinking|reasoning)|encrypted.{0,80}(?:reasoning|content|decrypt)'
     return any(isinstance(text, str) and re.search(pattern, text[:8192], re.I | re.S) for text in texts)
+
+
+class AutoModeUnchecked(ProviderError):
+    codex_error_info = 'other'
+    additional_details = '{"diagnosticCode":"auto_mode_unchecked"}'
+
+    def __init__(self):
+        super().__init__('Claude Code stopped the turn because its automatic permission check could not verify one or more '
+                         'actions. The unchecked actions did not run. The failed input is not retried automatically.')
+
+    @staticmethod
+    def reported(errors):
+        # Claude Code 2.1.337 puts the tag in ResultMessage.errors. The
+        # intervening text may include tool arguments, so never forward it.
+        return any(isinstance(text, str)
+                   and text.startswith('Auto mode could not check some actions Claude tried, so they did not run:')
+                   and text.endswith('[auto_mode_unchecked]') for text in errors)
 
 
 class SdkResponseError(ProviderError):
@@ -349,20 +452,22 @@ class OfficialSdkDriver:
         # the first request checks the key. Login status stays available through
         # `subscription_auth status` and cutex's account status check.
         bridge = SdkToolBridge(engine, tid, None, session_id)
+        role_catalog = getattr(engine.tools, 'live_role_catalog', None) is not None
+        initial_names = None
+        if role_catalog:
+            _, definitions = await engine.tools.live_role_catalog(tid)
+            initial_names = {tool['name'] for tool in definitions}
         sdk_tools = []
         for tool in engine.tools.tools.values():
-            # The envelope avoids changing the caller's original JSON Schema.
-            # A PreToolUse hook adds a one-use correlation handle; the model's
-            # supplied value is ignored. The host sees ordinary original args.
-            schema = {'type': 'object', 'properties': {
-                'arguments': deepcopy(tool.schema),
-                CALL_FIELD: {'type': 'string', 'description': 'Runtime-managed field; omit this field.'}},
-                'required': ['arguments'], 'additionalProperties': False}
             async def handler(args: dict, name=tool.name):
                 return await bridge.execute(name, args)
             sdk_tools.append(self.sdk.SdkMcpTool(name=tool.name, description=tool.description,
-                input_schema=schema, handler=handler))
+                input_schema=cutex_tool_input_schema(tool), handler=handler))
         server = self.sdk.create_sdk_mcp_server(name=SERVER_NAME, version='0.3.0', tools=sdk_tools)
+        if role_catalog:
+            install_role_catalog(server, sdk_tools, engine.tools, tid, bridge)
+        elif engine.tools.live_catalog is not None:
+            install_live_catalog(server, sdk_tools, engine.tools, tid, bridge.observe_catalog_revision)
         async def background_permission(name, args, context, call_id, agent_id):
             """A background subagent's permission request: no turn can show an
             approval, so it is declined; under full access a safety block is
@@ -508,7 +613,10 @@ class OfficialSdkDriver:
             cli_path=str(self.cli), cwd=str(engine.settings.workspace), model=thread['model'],
             effort=engine.thread_effort(tid), thinking=ModelConfig(engine.settings).thinking(),
             tools=[] if engine.settings.personal_assistant else {'type':'preset','preset':'claude_code'},
-            disallowed_tools=exclusions(engine.settings), allowed_tools=[f'mcp__{SERVER_NAME}__{tool.name}' for tool in engine.tools.tools.values() if tool.read_only],
+            disallowed_tools=exclusions(engine.settings), allowed_tools=[
+                f'mcp__{SERVER_NAME}__{tool.name}' for tool in engine.tools.tools.values()
+                if tool.read_only and tool.name not in engine.tools.live_tool_names
+                and (initial_names is None or tool.mcp_server != SERVER_NAME or tool.name in initial_names)],
             permission_mode=engine.permissions.effective_mode(tid),
             extra_args={'allow-dangerously-skip-permissions': None, 'replay-user-messages': None,
                         'include-hook-events': None, **prompt_args},
@@ -519,7 +627,7 @@ class OfficialSdkDriver:
             # --strict-mcp-config keeps every other MCP source out; claude.ai connectors (subscription
             # logins only) are fetched by Claude Code only without it.
             mcp_servers={**engine.settings.mcp_servers, SERVER_NAME: server}, strict_mcp_config=not connectors,
-            agents={} if engine.settings.personal_assistant else agent_definitions(self.sdk, engine),
+            agents={} if engine.settings.personal_assistant else agent_definitions(self.sdk, engine, initial_names),
             # The SDK warns that can_use_tool is never invoked under bypassPermissions; Claude Code still
             # calls it for AskUserQuestion and for its safety checks (NativeTools.approve declines those).
             # Settings sources are the profile's opt-in (project / user = the account home); plugins stay off.
@@ -548,6 +656,8 @@ class OfficialSdkDriver:
             settings=engine.flag_settings(tid) if hasattr(engine, 'flag_settings') else (
                 json.dumps(self.api_account.cli_settings()) if self.api_account else None),
             env={**(self.api_account.environment() if self.api_account else {}),
+                 **({'ENABLE_TOOL_SEARCH': os.environ.get('ENABLE_TOOL_SEARCH', 'true')}
+                    if role_catalog and (self.api_account is None or self.api_account.base_url is None) else {}),
                  'CLAUDE_CONFIG_DIR': str(self.config_dir), 'CLAUDE_CODE_MAX_RETRIES': '3' if self.api_account else '0',
                  'API_TIMEOUT_MS': str(int(engine.settings.api_timeout * 1000)),
                  # Cross-session messaging off (ListAgents / SendMessage / SendFile and the
@@ -564,7 +674,28 @@ class OfficialSdkDriver:
         from .retry_settings import hooks_configured
         bridge.settings_hooks_configured = hooks_configured(engine.settings.workspace, self.config_dir,
             engine.settings.setting_sources, engine.flag_settings_dict(tid))
-        return RecoveringSdkClient(self.sdk.ClaudeSDKClient(options=options)), bridge
+        changes = getattr(engine.tools, 'live_catalog_changes', None)
+        async def catalog_status(healthy):
+            await engine.emit(tid, 'claude/mcp/catalogStatus', {
+                'threadId': tid, 'server': SERVER_NAME, 'status': 'recovered' if healthy else 'degraded',
+            })
+        async def role_catalog_revision():
+            read_revision = getattr(engine.tools, 'live_role_revision', None)
+            if read_revision is not None:
+                return await read_revision(tid)
+            revision, _ = await engine.tools.live_role_catalog(tid)
+            return revision
+
+        return RecoveringSdkClient(
+            self.sdk.ClaudeSDKClient(options=options),
+            catalog_changes=(lambda: changes(tid)) if changes is not None else None,
+            host_tools_busy=lambda: bool(bridge.binding or bridge.host_tasks or bridge.grants
+                                         or bridge.background or bridge.background_spawns),
+            catalog_revision=lambda: bridge.catalog_revision,
+            catalog_status=catalog_status,
+            catalog_lock=bridge.catalog_lock,
+            role_catalog_revision=role_catalog_revision if role_catalog else None,
+        ), bridge
 
 
 class SdkToolBridge:
@@ -579,6 +710,8 @@ class SdkToolBridge:
         self.native_questions: dict[str, tuple] = {}
         self.grants: dict[str, tuple[tuple[str, str], dict, str | None]] = {}
         self.host_tasks: set[asyncio.Task] = set()
+        self.catalog_lock = asyncio.Lock()
+        self.catalog_revision: int | str | None = None
         self.children: dict[str, tuple] = {}
         self.call_agents: dict[str, str | None] = {}
         # Background subagents (claude-r23): spawning Agent call id -> origin binding
@@ -588,9 +721,15 @@ class SdkToolBridge:
         self.background_spawns: dict[str, tuple[str, str]] = {}
         self.background: dict[str, tuple[str, str]] = {}
         self.background_calls: dict[str, str] = {}
+        # A send reserves its target before native execution. Only its matching SDK
+        # start can turn the reservation into a background tool binding.
+        self.pending_resumes: dict[str, tuple] = {}
         self.context_hooks: set[str] = set()
         if turn_id is not None:
             self.begin_turn(turn_id)
+
+    def observe_catalog_revision(self, revision: int | str | None) -> None:
+        self.catalog_revision = revision
 
     def begin_turn(self, turn_id: str) -> None:
         if self.binding or self.host_tasks:
@@ -625,11 +764,38 @@ class SdkToolBridge:
     async def end_turn(self) -> None:
         if self.binding is not None and getattr(self.engine, 'subagents', None) is not None:
             await self.engine.subagents.turn_ended(self.tid, self.binding[0])
+            for target, pending in list(self.pending_resumes.items()):
+                if pending[1] == self.binding:
+                    self.engine.subagents.release_resume(self.tid, self.sid, target, pending[0])
+                    del self.pending_resumes[target]
         self.revoke()
         if self.host_tasks:
             await self.cancel_tools()
             raise OutcomeUncertain('Native result arrived while a host tool was still live; inspect effects.')
         self.binding = None
+
+    def reserve_resume(self, target, call_id, arguments, binding):
+        if (target in self.pending_resumes or target in self.background or target in self.children
+                or len(self.background) + len(self.pending_resumes) >= MAX_BACKGROUND):
+            return False
+        subagents = getattr(self.engine, 'subagents', None)
+        if subagents is None:
+            return False
+        reservation = subagents.reserve_resume(self.tid, self.sid, target, call_id)
+        if reservation is None:
+            return False
+        spawn, usage_baseline = reservation
+        self.pending_resumes[target] = (call_id, binding, spawn, usage_baseline, arguments['message'])
+        return True
+
+    def adopt_resume(self, task_id, call_id):
+        pending = self.pending_resumes.get(task_id)
+        if (pending is None or pending[0] != call_id
+                or not self.engine.subagents.resume_pending(pending[2], call_id)):
+            return None
+        self.pending_resumes.pop(task_id)
+        self.background[task_id] = pending[1]
+        return pending
 
     @staticmethod
     def denied(reason: str) -> dict:
@@ -687,6 +853,16 @@ class SdkToolBridge:
         call_id = tool_use_id or data.get('tool_use_id')
         if not isinstance(call_id, str) or not call_id:
             return self.denied('Missing native tool-call ID')
+        if name == 'SendMessage':
+            return self.denied(RESUME_DENIED)
+        owner = getattr(self.engine.driver, 'owners', {}).get(self.tid)
+        task = owner.tasks.rows.get(agent_id) if owner else None
+        if task and task.get('_resumeId'):
+            cwd = data.get('cwd')
+            if not isinstance(cwd, str) or Path(cwd).resolve() != self.engine.settings.workspace.resolve():
+                return self.denied('The resumed subagent must use this session’s workspace.')
+            if task['status'] not in {'running', 'pending'}:
+                return self.denied('Native subagent context ended')
         if self.background_calls.get(call_id, agent_id) != agent_id or call_id in self.call_agents:
             return self.denied('Native tool-call identity belongs to another agent')
         if name in {'Agent', 'Task'}:
@@ -715,6 +891,8 @@ class SdkToolBridge:
         held = await self.hold_at_gate(call_id, name, agent_id, None)
         if held is not None:
             return held
+        if agent_id not in self.background:
+            return self.denied('Native subagent context ended')
         while len(self.background_calls) >= 4096:
             self.background_calls.pop(next(iter(self.background_calls)))
         self.background_calls[call_id] = agent_id
@@ -745,7 +923,8 @@ class SdkToolBridge:
         agent_id = data.get('agent_id')
         parent = getattr(self.engine.tools, 'parent_agent_name', None) or self.engine.settings.external_owner_id or 'the parent agent'
         framing = {'hookSpecificOutput': {'hookEventName': 'SubagentStart', 'additionalContext': child_context(parent)}}
-        if data.get('session_id') == self.sid and isinstance(agent_id, str) and agent_id in self.background:
+        if (data.get('session_id') == self.sid and isinstance(agent_id, str)
+                and (agent_id in self.background or agent_id in self.pending_resumes)):
             return framing
         if (data.get('session_id') != self.sid or not self.accepting or not self.binding
                 or not isinstance(agent_id, str) or not agent_id or len(agent_id) > 256 or agent_id in self.background):
@@ -815,6 +994,8 @@ class SdkToolBridge:
                                        'The completed action was not executed again; inspect its existing result.')
                 checkpoint.admit(call_id, full_name)
         agent_id = data.get('agent_id')
+        if full_name == 'SendMessage' and agent_id:
+            return self.denied(RESUME_DENIED)
         if call_id in self.call_agents and self.call_agents[call_id] != agent_id:
             return self.denied('Native tool-call identity belongs to another agent')
         self.call_agents[call_id] = agent_id
@@ -825,6 +1006,10 @@ class SdkToolBridge:
             arguments = data.get('tool_input', {})
             if not isinstance(arguments, dict):
                 return self.denied('Invalid subagent arguments')
+            if 'resume' in arguments:
+                if self.engine.settings.can_resume_subagents:
+                    return self.denied('Use SendMessage with the completed subagent ID to continue it.')
+                return self.denied('Agent cannot resume a subagent in this configuration. Start a new subagent.')
             # Newer Claude Code runs a subagent in the background unless the call says otherwise, so
             # only an explicit `run_in_background: false` is a foreground subagent (claude-r23:
             # background ones run on after the turn; a subagent's own subagents stay foreground).
@@ -840,6 +1025,24 @@ class SdkToolBridge:
         held = await self.hold_at_gate(call_id, full_name, agent_id, binding)
         if held is not None:
             return held
+        if full_name == 'SendMessage':
+            if not self.engine.settings.can_resume_subagents:
+                return self.denied('Tool is not enabled by this runtime configuration')
+            arguments = data.get('tool_input', {})
+            target = arguments.get('to') if isinstance(arguments, dict) else None
+            if (not isinstance(target, str) or not NATIVE_AGENT_ID.fullmatch(target)
+                    or not set(arguments) <= RESUME_ARGUMENTS
+                    or not isinstance(arguments.get('message'), str) or not arguments['message'].strip()
+                    or arguments.get('type') != 'message' or arguments.get('recipient_kind') != 'agent'
+                    # The CLI clips the hook's content preview for longer messages.
+                    or arguments.get('recipient') != target or not isinstance(arguments.get('content'), str)
+                    or ('summary' in arguments and not isinstance(arguments['summary'], str))
+                    or len(call_id) > 256 or self.engine.permissions.planning(self.tid)):
+                return self.denied(RESUME_DENIED)
+            if not self.reserve_resume(target, call_id, arguments, binding):
+                if self.engine.subagents.resume_reverted(self.tid, target):
+                    return self.denied(RESUME_REVERTED)
+                return self.denied(RESUME_DENIED)
         if (self.engine.settings.personal_assistant_agent and not agent_id
                 and full_name in {'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}):
             import hashlib
@@ -1057,6 +1260,7 @@ class SubscriptionEngine(Engine):
         self.driver = driver
         self.open_tools: dict[str, dict[str, dict]] = {}
         self.queue_backoffs: dict[str, asyncio.Event] = {}
+        self.tool_held_queues: set[str] = set()
         from .checkpoint_recovery import install
         install(store)
         self.checkpoints = {}
@@ -1116,7 +1320,7 @@ class SubscriptionEngine(Engine):
                 or active is not None and active.turn_id == turn_id and active.interrupted):
             raise TurnInterrupted('Turn interrupted before retry submission.')
 
-    async def add_task_usage(self, tid: str, turn_id: str, task_id: str, usage: dict) -> None:
+    async def add_task_usage(self, tid: str, turn_id: str, task_id: str, usage: dict, *, resume_id=None) -> None:
         """G9, best effort: a background subagent's model usage (its messages' usage,
         summed per API message) is added to its origin turn as a `modelRequests`
         entry of kind `background-task`. The thread's `total` then grows once, so
@@ -1124,6 +1328,8 @@ class SubscriptionEngine(Engine):
         still running takes it with its Result."""
         entry = {'kind': 'background-task', 'taskId': task_id[:256], 'outcome': 'received', 'usage': usage,
                  'billingScope': 'background-subagent-messages-estimate'}
+        if resume_id is not None:
+            entry['resumeId'] = resume_id
         row = self.store.db.execute('SELECT state FROM turns WHERE id=? AND thread_id=?', (turn_id, tid)).fetchone()
         if row is None:
             return
@@ -1151,7 +1357,8 @@ class SubscriptionEngine(Engine):
     def _merge_task_usage(calls: list[dict], entry: dict) -> None:
         # Each restarted phase reports cumulative per-message usage for one task.
         for old in calls:
-            if old.get('kind') == 'background-task' and old.get('taskId') == entry['taskId']:
+            if (old.get('kind') == 'background-task' and old.get('taskId') == entry['taskId']
+                    and old.get('resumeId') == entry.get('resumeId')):
                 counts = old.get('usage') or {}
                 old['usage'] = {**counts, **{k: max(v, counts.get(k, 0)) for k, v in entry['usage'].items()}}
                 return
@@ -1229,16 +1436,15 @@ class SubscriptionEngine(Engine):
         row = self.store.db.execute('SELECT effort FROM thread_efforts WHERE thread_id=?', (tid,)).fetchone()
         return row[0] if row else self.settings.effort
 
-    async def set_model_effort(self, tid: str, model: str, effort, fast: bool | None = None, *, live: bool = False) -> None:
-        """`live` (a CLI that takes these on the running child, live_settings): applied to the running
-        child, also while a turn runs. Otherwise a model change alone goes live and an effort / fast mode
-        change (or a model change that changes auto-compaction) replaces the idle child."""
+    async def set_model_effort(self, tid: str, model: str, effort, fast: bool | None = None, *,
+                               live: bool = False, defer_coupled: bool = False) -> str | None:
+        """Apply or defer settings on live CLIs; older CLIs need an idle
+        replacement for effort, fast mode, or a change in model compaction."""
         if fast is not None and fast == self.thread_fast(tid):
             fast = None
         owner = self.driver.owners.get(tid) if getattr(self.driver, 'persistent', False) else None
         if live and owner is not None and not owner.task.done():
-            await owner.set_model_effort(model, effort, fast, live=True)
-            return
+            return await owner.set_model_effort(model, effort, fast, live=True, defer_coupled=defer_coupled)
         if effort == self.thread_effort(tid) and fast is None and not self.compaction.differs(self.store.thread(tid)['model'], model):
             await self.set_model(tid, model)
             return
@@ -1339,7 +1545,7 @@ class SubscriptionEngine(Engine):
     def model_status(self, tid: str) -> dict:
         """Read stored evidence without starting a client or resolving an alias."""
         owner = self.driver.owners.get(tid) if getattr(self.driver, 'persistent', False) else None
-        return self.model_observations.status(tid, owner)
+        return self.model_observations.status(tid, owner, effort=self.thread_effort(tid))
 
     async def observe_model(self, tid: str, turn_id: str, message: Any) -> None:
         owner = self.driver.owners.get(tid) if getattr(self.driver, 'persistent', False) else None
@@ -1359,8 +1565,10 @@ class SubscriptionEngine(Engine):
         origin = field(message, 'origin')
         if origin is not None and (not isinstance(origin, dict) or origin.get('kind') != 'human'):
             return
+        pending = owner.pending_model_effort
+        requested = pending.prior_model if pending else self.store.thread(tid)['model']
         if self.model_observations.record(tid, turn_id, field(message, 'model'),
-                requested_model=self.store.thread(tid)['model'], connection_id=owner.connection_id,
+                requested_model=requested, connection_id=owner.connection_id,
                 connection_generation=owner.native_connection_generation, selection_id=owner.model_selection_id):
             await self.emit(tid, 'claude/model/observed', self.model_status(tid))
 
@@ -1399,6 +1607,7 @@ class SubscriptionEngine(Engine):
     async def close_runtime(self, tid: str) -> dict:
         self.store.thread(tid)
         self.offline_threads.add(tid)
+        self.tool_held_queues.discard(tid)
         if tid in self.queue_backoffs:
             self.queue_backoffs[tid].set()
         if not getattr(self.driver, 'persistent', False):
@@ -1426,6 +1635,15 @@ class SubscriptionEngine(Engine):
         if tid not in self.offline_threads:
             super().wake(tid)
 
+    async def resume_after_tool_gate(self, tid: str) -> None:
+        # Only rearm a worker that actually encountered the closed gate.
+        # The temporary close/open on observer attach must not drain old inboxes.
+        if not self.tool_gate.closed(tid) and tid in self.tool_held_queues:
+            self.tool_held_queues.remove(tid)
+            if self.store.pending(tid):
+                self.wake(tid)
+        await self.restore_retained_probe(tid)
+
     async def _worker(self, tid: str) -> None:
         try:
             while not self.closing and tid not in self.offline_threads:
@@ -1438,6 +1656,10 @@ class SubscriptionEngine(Engine):
                     finally:
                         self.queue_backoffs.pop(tid, None)
                 if self.closing or tid in self.offline_threads:
+                    break
+                if self.tool_gate.closed(tid):
+                    if self.store.pending(tid):
+                        self.tool_held_queues.add(tid)
                     break
                 record = self.store.claim(tid)
                 if record is None: break
@@ -1782,7 +2004,10 @@ class SubscriptionEngine(Engine):
                     def safe_reason(value):
                         return value if isinstance(value, str) and len(value) <= 80 and value.replace('_', '').isalnum() and value.isascii() else 'unknown'
                     reason = f"subtype={safe_reason(subtype)}, terminal={safe_reason(terminal)}"
-                    if history_signature_rejected(field(message, 'errors', []) or []):
+                    errors = field(message, 'errors') or []
+                    if AutoModeUnchecked.reported(errors):
+                        terminal_failure = AutoModeUnchecked()
+                    elif history_signature_rejected(errors):
                         terminal_failure = terminal_failure or HISTORY_SIGNATURE_REJECTION
                     else:
                         terminal_failure = terminal_failure or f'Official runtime ended unsuccessfully ({reason}). You may submit a new instruction; the failed input is not automatically retried.'
@@ -1994,7 +2219,7 @@ class SubscriptionEngine(Engine):
             if transient_attempt and isinstance(terminal_failure, SdkResponseError):
                 terminal_failure.args = (f'{terminal_failure} Silent transient retries used: {transient_attempt}/2.',)
             if terminal_failure:
-                raise terminal_failure if isinstance(terminal_failure, SdkResponseError) else ProviderError(terminal_failure)
+                raise terminal_failure if isinstance(terminal_failure, ProviderError) else ProviderError(terminal_failure)
             if not got_result:
                 raise ProviderError('Official SDK stream ended without a terminal result; outcome uncertain, no replay.')
         except (asyncio.CancelledError, TurnInterrupted):
@@ -2007,8 +2232,9 @@ class SubscriptionEngine(Engine):
             fallback = (f'{api_error_subject(account)} turn failed ({type(exc).__name__}). Check the API account configuration.'
                         if account else f'Subscription turn failed ({type(exc).__name__}). Inspect official login/seat access; no API fallback.')
             msg = str(exc) if isinstance(exc, (RpcError, ProviderError)) else fallback
-            error = {'message': msg, 'codexErrorInfo': exc.codex_error_info if isinstance(exc, SdkResponseError) else ({'httpConnectionFailed': {'httpStatusCode': None}} if getattr(exc, 'transport_failure', False) else 'other'),
-                     'additionalDetails': exc.additional_details if isinstance(exc, SdkResponseError) else
+            classified = isinstance(exc, (SdkResponseError, AutoModeUnchecked))
+            error = {'message': msg, 'codexErrorInfo': exc.codex_error_info if classified else ({'httpConnectionFailed': {'httpStatusCode': None}} if getattr(exc, 'transport_failure', False) else 'other'),
+                     'additionalDetails': exc.additional_details if classified else
                      ('attachmentUnavailable' if isinstance(exc, AttachmentUnavailable) else None)}
         finally:
             from .queue_recovery import plan, held_plan, QueueRetryHeld, owner_stamp
@@ -2070,6 +2296,8 @@ class SubscriptionEngine(Engine):
                 self.store.defer_silent_input(tid, turn_id, recovery, continuation=bool(record.get('retry_continuation') or got_result), error=error, receipt=receipt, dispatch='terminal-empty' if got_result else 'not-submitted')
             else:
                 self.store.finish(tid, turn_id, state, error, queue_recovery=recovery)
+                if getattr(owner, 'pending_model_effort', None):
+                    await owner.model_effort_after_completion(turn_id)
             await self._flush_task_usage(tid, turn_id)
             if uncertain and not defer_input:
                 self.store.db.execute("UPDATE inputs SET state='uncertain' WHERE turn_id=?", (turn_id,))

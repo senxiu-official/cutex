@@ -282,14 +282,29 @@ fn queue_interrupts(state:&mut AskState,project:&str,now:DateTime<Utc>) {
     let Some(control)=state.project_control.projects.get(project)
         .filter(|p|p.pause_id.is_some()&&p.mode==Mode::Interrupt) else {return};
     let pause_id=control.pause_id.clone().unwrap();
+    let queued: BTreeSet<_> = state.commands.iter().filter_map(|item| match &item.command {
+        super::store::RuntimeCommand::ProjectPauseInterrupt {
+            project_id, pause_id: queued_pause, cutex_session_id, runtime_generation, turn_id,
+        } if project_id == project && queued_pause == &pause_id => {
+            Some((cutex_session_id.as_str(), *runtime_generation, turn_id.as_str()))
+        }
+        _ => None,
+    }).collect();
     let occurrences:Vec<_>=control.members.difference(&control.excluded_session_ids)
         .filter(|id|!control.interrupt_unknown.contains(*id)).filter_map(|id|{
-            occurrence(state,id).map(|(generation,turn)|(id.clone(),generation,turn))
+            let (generation, turn) = occurrence(state, id)?;
+            (!queued.contains(&(id.as_str(), generation, turn.as_str())))
+                .then(|| (id.clone(), generation, turn))
         }).collect();
     for (session,generation,turn_id) in occurrences {
-        super::control::queue_command(state,super::store::RuntimeCommand::ProjectPauseInterrupt{
-            project_id:project.into(),pause_id:pause_id.clone(),cutex_session_id:session,runtime_generation:generation,turn_id,
-        },now);
+        state.commands.push(super::store::QueuedCommand {
+            command_id: super::new_id("cmd"),
+            command: super::store::RuntimeCommand::ProjectPauseInterrupt {
+                project_id: project.into(), pause_id: pause_id.clone(),
+                cutex_session_id: session, runtime_generation: generation, turn_id,
+            },
+            created_at: super::now_rfc3339(now),
+        });
     }
 }
 

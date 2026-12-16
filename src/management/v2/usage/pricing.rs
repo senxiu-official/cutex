@@ -7,7 +7,7 @@ const NANOS_PER_UNIT: u128 = 1_000_000_000;
 const TOKENS_PER_MILLION: u128 = 1_000_000;
 
 pub const CODEX_CREDIT_RATE_CARD_ID: &str = "openai-codex-credits-2026-08-13";
-pub const API_EQUIVALENT_RATE_CARD_ID: &str = "provider-api-2026-12-01";
+pub const API_EQUIVALENT_RATE_CARD_ID: &str = "provider-api-2026-12-10";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +116,8 @@ pub(super) fn rate_cards() -> Vec<UsageRateCard> {
                 "https://docs.z.ai/guides/overview/pricing".to_string(),
                 "https://platform.moonshot.ai/docs/pricing/chat".to_string(),
                 "https://api-docs.deepseek.com/quick_start/pricing/".to_string(),
+                "https://aistudio.google.com/docs/pricing#gemini-3-flash-preview".to_string(),
+                "https://platform.claude.com/docs/en/about-claude/pricing".to_string(),
             ],
         },
     ]
@@ -180,6 +182,10 @@ fn api_provider(provider: Option<&str>) -> Option<&'static str> {
         Some("kimi")
     } else if is_deepseek_provider(provider) {
         Some("deepseek")
+    } else if is_gemini_provider(provider) {
+        Some("gemini")
+    } else if is_claude_provider(provider) {
+        Some("claude")
     } else {
         None
     }
@@ -195,7 +201,7 @@ fn is_glm_provider(provider: Option<&str>) -> bool {
 fn is_kimi_provider(provider: Option<&str>) -> bool {
     provider.is_some_and(|provider| {
         let provider = provider.trim().to_ascii_lowercase();
-        provider == "kimi" || provider == "moonshot"
+        matches!(provider.as_str(), "kimi" | "moonshot" | "moonshot-kimi")
     })
 }
 
@@ -203,6 +209,18 @@ fn is_deepseek_provider(provider: Option<&str>) -> bool {
     provider.is_some_and(|provider| {
         let provider = provider.trim().to_ascii_lowercase();
         matches!(provider.as_str(), "deepseek" | "dsh")
+    })
+}
+
+fn is_gemini_provider(provider: Option<&str>) -> bool {
+    provider.is_some_and(|provider| {
+        matches!(provider.trim().to_ascii_lowercase().as_str(), "gemini" | "custom")
+    })
+}
+
+fn is_claude_provider(provider: Option<&str>) -> bool {
+    provider.is_some_and(|provider| {
+        matches!(provider.trim().to_ascii_lowercase().as_str(), "cute-claude" | "anthropic" | "claude")
     })
 }
 
@@ -227,7 +245,8 @@ fn codex_credit_rates(model: &str) -> Option<TokenRates> {
 fn api_rates(provider: Option<&str>, model: &str, long_context: bool) -> Option<TokenRates> {
     if is_glm_provider(provider) {
         let rates = match model {
-            "glm-5.3" | "glm-5.2" | "glm-5.1" => TokenRates::with_cache_write(
+            // Z.AI international API, USD: https://docs.z.ai/guides/overview/pricing (2026-12-10).
+            "glm-5.4" | "glm-5.3" | "glm-5.2" | "glm-5.1" => TokenRates::with_cache_write(
                 1_400_000_000,
                 260_000_000,
                 1_400_000_000,
@@ -244,7 +263,12 @@ fn api_rates(provider: Option<&str>, model: &str, long_context: bool) -> Option<
         return Some(rates);
     }
     if is_kimi_provider(provider) {
+        // International standard API with the default 5-minute cache TTL:
+        // https://platform.kimi.ai/docs/pricing/chat (2026-12-10).
         let rates = match model {
+            "kimi-k3.1-pro" | "k3.1-pro" => {
+                TokenRates::with_cache_write(2_000_000_000, 200_000_000, 2_000_000_000, 10_000_000_000)
+            }
             "kimi-k3" | "k3" | "k3-256k" => TokenRates::with_cache_write(
                 3_000_000_000,
                 300_000_000,
@@ -257,16 +281,53 @@ fn api_rates(provider: Option<&str>, model: &str, long_context: bool) -> Option<
     }
     if is_deepseek_provider(provider) {
         // The provider bills less during off-peak hours and local holidays.
-        // Use the published peak rate for this fallback estimate.
+        // USD peak rates and legacy Flash IDs:
+        // https://api-docs.deepseek.com/quick_start/pricing/ (2026-12-10).
         return match model {
-            "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => {
+            "deepseek-flash" | "deepseek-v4.1-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => {
                 Some(TokenRates::new(300_000_000, 6_000_000, 1_200_000_000))
             }
             "deepseek-v4-pro" => Some(TokenRates::new(1_320_000_000, 44_000_000, 3_960_000_000)),
             _ => None,
         };
     }
+    if is_gemini_provider(provider) {
+        // Developer API standard text rates for the historical Antigravity ID.
+        // https://aistudio.google.com/docs/pricing#gemini-3-flash-preview (2026-12-10).
+        return match model {
+            "gemini-3-flash" | "gemini-3-flash-preview" => {
+                Some(TokenRates::with_cache_write(500_000_000, 50_000_000, 500_000_000, 3_000_000_000))
+            }
+            _ => None,
+        };
+    }
+    if is_claude_provider(provider) {
+        // Standard API and 5-minute cache write:
+        // https://platform.claude.com/docs/en/about-claude/pricing (2026-12-10).
+        return match model {
+            "claude-sonnet-5-5" => {
+                Some(TokenRates::with_cache_write(2_000_000_000, 100_000_000, 2_500_000_000, 10_000_000_000))
+            }
+            _ => None,
+        };
+    }
+    // GPT-5.3-Codex's published standard price is flat across its context window.
+    // https://developers.openai.com/api/docs/models/gpt-5.3-codex (2026-12-10).
+    if model == "gpt-5.3-codex" {
+        return Some(TokenRates::new(1_750_000_000, 175_000_000, 14_000_000_000));
+    }
     let rates = match model {
+        // OpenAI standard API and 30-minute cache write:
+        // https://developers.openai.com/api/docs/pricing (2026-12-10).
+        "gpt-6.2-astra" => TokenRates::with_cache_write(
+            8_000_000_000,
+            400_000_000,
+            10_000_000_000,
+            40_000_000_000,
+        ),
+        "gpt-6.2-sol" => {
+            TokenRates::with_cache_write(2_000_000_000, 100_000_000, 2_500_000_000, 10_000_000_000)
+        }
         "gpt-6-astra" => TokenRates::with_cache_write(
             10_000_000_000,
             1_000_000_000,
@@ -292,6 +353,8 @@ fn api_rates(provider: Option<&str>, model: &str, long_context: bool) -> Option<
             TokenRates::with_cache_write(200_000_000, 20_000_000, 250_000_000, 1_200_000_000)
         }
         "gpt-5.5" => TokenRates::with_cache_write(5_000_000_000, 500_000_000, 0, 30_000_000_000),
+        // https://developers.openai.com/api/docs/models/gpt-5.4 (2026-12-10).
+        "gpt-5.4" => TokenRates::new(2_500_000_000, 250_000_000, 15_000_000_000),
         _ => return None,
     };
     Some(if long_context {
@@ -366,9 +429,8 @@ fn api_multiplier(
         // The Claude adapter emits priority for Fast. Opus 5.5 charges twice
         // the standard API rates; the same cache ratios apply to Fast.
         // https://platform.claude.com/docs/en/about-claude/pricing (2026-12-03)
-        Some("priority" | "fast") if provider.is_some_and(|provider| {
-            matches!(provider.trim().to_ascii_lowercase().as_str(), "cute-claude" | "anthropic" | "claude")
-        }) && super::catalog::model_candidates(model).iter().any(|model| model == "claude-opus-5-5") =>
+        Some("priority" | "fast") if is_claude_provider(provider)
+            && super::catalog::model_candidates(model).iter().any(|model| model == "claude-opus-5-5") =>
         {
             Some(Multiplier { numerator: 2, denominator: 1 })
         }

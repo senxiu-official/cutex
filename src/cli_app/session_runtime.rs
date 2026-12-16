@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
@@ -65,6 +66,7 @@ pub(crate) fn record_cutex_session_user_action(
 }
 
 pub(crate) fn cmd_session_takeover(id: &str) -> anyhow::Result<()> {
+    let _maintenance = cutex::maintenance::reserve_dispatch()?;
     let store = load_cutex_session_store()?;
     if let Some(key) = cutex_session_key_for_user_id(&store, id) {
         if store.sessions[&key].explicit_launch.is_some() {
@@ -97,6 +99,7 @@ pub(crate) fn cmd_session_resume_alden_with_profile(
     id: &str,
     launch_profile: Option<&str>,
 ) -> anyhow::Result<()> {
+    let _maintenance = cutex::maintenance::reserve_dispatch()?;
     let store = load_cutex_session_store()?;
     let key = cutex_session_key_for_user_id(&store, id)
         .ok_or_else(|| anyhow!("cutex session is not known: {id}"))?;
@@ -263,7 +266,7 @@ fn cmd_session_close_and_wait_with_output(
                 RUNTIME_CLOSE_WAIT_TIMEOUT.as_secs()
             );
         }
-        std::thread::sleep(RUNTIME_CLOSE_POLL_INTERVAL);
+        checked_operation!(RetrySleep, std::thread::sleep(RUNTIME_CLOSE_POLL_INTERVAL));
     }
 }
 
@@ -566,6 +569,7 @@ fn cmd_session_resume_foreground_inner(
     cwd_override: Option<&str>,
     launch_profile: Option<&str>,
 ) -> anyhow::Result<()> {
+    let _maintenance = cutex::maintenance::reserve_dispatch()?;
     if record.explicit_launch.is_some() {
         validate_managed_launch_overrides(record, cwd_override, launch_profile)?;
         return super::stock_lifecycle::attach(&record.cutex_session_id);

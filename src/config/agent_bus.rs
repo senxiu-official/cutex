@@ -36,13 +36,38 @@ pub enum WakeBusyWait {
     Secs(f64),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub const DEFAULT_WAKE_CHAIN_LIMIT: u32 = 5;
+pub const MAX_WAKE_CHAIN_LIMIT: u32 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentBusSettings {
     pub wake_busy_wait: WakeBusyWait,
     pub result_coalescing: super::result_coalescing::ResultCoalescing,
+    pub wake_chain_limit: Option<u32>,
+}
+
+impl Default for AgentBusSettings {
+    fn default() -> Self {
+        Self {
+            wake_busy_wait: WakeBusyWait::default(),
+            result_coalescing: Default::default(),
+            wake_chain_limit: Some(DEFAULT_WAKE_CHAIN_LIMIT),
+        }
+    }
 }
 
 const WAKE_BUSY_WAIT_KEY: &str = "wake_busy_wait_secs";
+const WAKE_CHAIN_LIMIT_KEY: &str = "wake_chain_limit";
+
+fn wake_chain_limit(value: &Value) -> Result<Option<u32>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_u64().and_then(|limit| u32::try_from(limit).ok())
+        .filter(|limit| (1..=MAX_WAKE_CHAIN_LIMIT).contains(limit))
+        .map(Some)
+        .ok_or_else(|| format!("agentBus.wakeChainLimit: must be 1-{MAX_WAKE_CHAIN_LIMIT} or null"))
+}
 
 /// A whole number of seconds as a JSON integer, else as a float.
 fn secs_json(secs: f64) -> Value {
@@ -106,6 +131,7 @@ impl AgentBusSettings {
         let mut next = *self;
         for (key, value) in object {
             match key.as_str() {
+                "wakeChainLimit" => next.wake_chain_limit = wake_chain_limit(value)?,
                 "resultCoalescing" => next.result_coalescing = next.result_coalescing.patched(value)?,
                 "wakeBusyWaitSecs" => {
                     next.wake_busy_wait = match value {
@@ -135,9 +161,9 @@ impl AgentBusSettings {
     /// `/v2/settings` fields: `agentBus`, `agentBusDefault`, `agentBusRange`.
     pub fn view(&self) -> Value {
         json!({
-            "agentBus": { "wakeBusyWaitSecs": self.wake_busy_wait.view(), "resultCoalescing": self.result_coalescing },
-            "agentBusDefault": { "wakeBusyWaitSecs": DEFAULT_WAKE_BUSY_WAIT_SECS, "resultCoalescing": super::result_coalescing::ResultCoalescing::default() },
-            "agentBusRange": { "wakeBusyWaitSecs": [0, MAX_WAKE_BUSY_WAIT_SECS], "resultCoalescing": {"quietSecs":[0,3600],"maxWaitSecs":[0,3600],"coldQuietSecs":[0,3600],"coldMaxWaitSecs":[0,3600]} },
+            "agentBus": { "wakeBusyWaitSecs": self.wake_busy_wait.view(), "wakeChainLimit": self.wake_chain_limit, "resultCoalescing": self.result_coalescing },
+            "agentBusDefault": { "wakeBusyWaitSecs": DEFAULT_WAKE_BUSY_WAIT_SECS, "wakeChainLimit": DEFAULT_WAKE_CHAIN_LIMIT, "resultCoalescing": super::result_coalescing::ResultCoalescing::default() },
+            "agentBusRange": { "wakeBusyWaitSecs": [0, MAX_WAKE_BUSY_WAIT_SECS], "wakeChainLimit": [1, MAX_WAKE_CHAIN_LIMIT], "resultCoalescing": {"quietSecs":[0,3600],"maxWaitSecs":[0,3600],"coldQuietSecs":[0,3600],"coldMaxWaitSecs":[0,3600]} },
         })
     }
 }
@@ -145,6 +171,9 @@ impl AgentBusSettings {
 impl Serialize for AgentBusSettings {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut object = serde_json::Map::new();
+        if self.wake_chain_limit != Some(DEFAULT_WAKE_CHAIN_LIMIT) {
+            object.insert(WAKE_CHAIN_LIMIT_KEY.into(), json!(self.wake_chain_limit));
+        }
         if self.result_coalescing != super::result_coalescing::ResultCoalescing::default() {
             object.insert("result_coalescing".into(), serde_json::to_value(self.result_coalescing).map_err(serde::ser::Error::custom)?);
         }
@@ -167,6 +196,8 @@ impl<'de> Deserialize<'de> for AgentBusSettings {
         let value = Value::deserialize(deserializer)?;
         Ok(Self {
             wake_busy_wait: WakeBusyWait::from_raw(value.get(WAKE_BUSY_WAIT_KEY)),
+            wake_chain_limit: value.get(WAKE_CHAIN_LIMIT_KEY).and_then(|limit| wake_chain_limit(limit).ok())
+                .unwrap_or(Some(DEFAULT_WAKE_CHAIN_LIMIT)),
             result_coalescing: value.get("result_coalescing").map(super::result_coalescing::ResultCoalescing::from_raw).unwrap_or_default(),
         })
     }
@@ -228,6 +259,26 @@ mod tests {
         assert_eq!(saved(thirty)["agent_bus"], json!({"wake_busy_wait_secs": 30}));
         let zero = parsed(r#"{"agent_bus":{"wake_busy_wait_secs":0}}"#);
         assert_eq!(saved(zero)["agent_bus"], json!({"wake_busy_wait_secs": 0}));
+    }
+
+    #[test]
+    fn wake_chain_limit_uses_default_and_round_trips_unlimited() {
+        let settings = AgentBusSettings::default();
+        assert_eq!(settings.view()["agentBus"]["wakeChainLimit"], 5);
+        assert_eq!(settings.view()["agentBusDefault"]["wakeChainLimit"], 5);
+        assert_eq!(settings.view()["agentBusRange"]["wakeChainLimit"], json!([1, 20]));
+        for limit in [json!(1), json!(5), json!(20), Value::Null] {
+            let patched = settings.patched(&json!({"wakeChainLimit": limit})).unwrap();
+            assert_eq!(patched.view()["agentBus"]["wakeChainLimit"], limit);
+            let saved = serde_json::to_value(patched).unwrap();
+            if limit.is_null() {
+                assert_eq!(saved.get("wake_chain_limit"), Some(&Value::Null));
+            }
+            assert_eq!(serde_json::from_value::<AgentBusSettings>(saved).unwrap(), patched);
+        }
+        for bad in [json!(0), json!(21), json!(2.5), json!("5"), json!(true)] {
+            assert!(settings.patched(&json!({"wakeChainLimit": bad})).is_err());
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{PrivateKeyDer, UnixTime};
@@ -261,11 +262,11 @@ pub(super) fn start(
                     tailnet = None;
                     super::TAILNET_LISTENING.store(false, Ordering::Release);
                 }
-                std::thread::sleep(if progress {
+                checked_operation!(RetrySleep, std::thread::sleep(if progress {
                     Duration::from_millis(1)
                 } else {
                     Duration::from_millis(10)
-                });
+                }));
             }
         })?)
 }
@@ -281,7 +282,7 @@ impl Drop for FinishHttp {
 }
 fn socket_pair() -> anyhow::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-    let client = TcpStream::connect(listener.local_addr()?)?;
+    let client = checked_operation!(Http, TcpStream::connect(listener.local_addr()?))?;
     let expected = client.local_addr()?;
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -293,7 +294,7 @@ fn socket_pair() -> anyhow::Result<(TcpStream, TcpStream)> {
             }
             Ok((other, _)) => drop(other),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(1))
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(1)))
             }
             Err(e) => return Err(e.into()),
         }
@@ -565,7 +566,7 @@ fn pump(
             closing = true;
         }
         if !progress {
-            std::thread::sleep(Duration::from_millis(5));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(5)));
         }
     }
 }

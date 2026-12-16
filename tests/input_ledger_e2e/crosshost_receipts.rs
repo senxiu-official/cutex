@@ -802,7 +802,7 @@ fn paired_assistants_forward_owner_image_with_version_pinned_grant() {
     loop {
         let read = pa_call(&target, "pa_communication_read", json!({"communicationId":legacy_id}));
         if read["receipt"]["state"] == "delivered" {
-            assert_eq!(read["text"], "Image for your inbox.\n接收主机无法接收此图片。");
+            assert_eq!(read["text"], "Image for your inbox.\n[image_unavailable reason=recipient_host_unsupported] The receiving host cannot accept this image.");
             assert!(!read.to_string().contains(reference));
             assert!(!read.to_string().contains(&grant));
             break;

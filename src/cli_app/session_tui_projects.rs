@@ -4,6 +4,7 @@
 //! lifetime of this workspace. The terminal thread only sends commands and
 //! polls replies, keeping drawing and keyboard handling responsive.
 
+use cutex::platform::lock_accounting::checked_operation;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -565,7 +566,7 @@ fn project_worker(receiver: Receiver<ProjectRequest>, sender: Sender<WorkerEvent
             return;
         }
     };
-    while let Ok(request) = receiver.recv() {
+    while let Ok(request) = checked_operation!(ThreadWait, receiver.recv()) {
         let event = match request {
             ProjectRequest::List { cursor } => WorkerEvent::Page(
                 client

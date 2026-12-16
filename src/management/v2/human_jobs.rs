@@ -11,6 +11,7 @@
 //! The Job Service is a separate Linux-only daemon on a private Unix socket;
 //! cutex authenticates to it with its root `api.token`. No caller grants are
 //! involved: these operations act for the human owner.
+use crate::platform::lock_accounting::checked_operation;
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use serde_json::{json, Map, Value};
 use std::net::TcpStream;
@@ -427,7 +428,7 @@ pub fn prime_capabilities() {
             let _ = sender.send(());
         }).is_ok() {
             // Also bounds filesystem stalls; a late probe still seeds the cache.
-            let _ = receiver.recv_timeout(std::time::Duration::from_secs(1));
+            let _ = checked_operation!(ThreadWait, receiver.recv_timeout(std::time::Duration::from_secs(1)));
         } else {
             let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
             state.finish(None);

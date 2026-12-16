@@ -11,6 +11,7 @@
 //! resolver), with a short deadline and size limits, follows only redirects
 //! that stay inside the service, and caches the answer for `refreshSeconds`.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::io::Read;
 use std::io::Write;
@@ -356,7 +357,7 @@ fn http_get(
 ) -> Result<Answer, FetchError> {
     if super::control_ports::forbidden(record.port){return Err(FetchError::new("service_control_port_forbidden","service target is a cutex control port"));}
     let address = SocketAddr::from(([127, 0, 0, 1], record.port));
-    let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?).map_err(|error| {
+    let mut stream = checked_operation!(Http, TcpStream::connect_timeout(&address, remaining(deadline)?)).map_err(|error| {
         if matches!(error.kind(), std::io::ErrorKind::TimedOut) {
             timeout()
         } else {

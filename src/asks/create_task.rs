@@ -3,7 +3,7 @@
 //!
 //! A sparse create / replace with a `task` (default `task_mode`) starts the
 //! new agent idle; the Agent Bus then delegates the task from the caller to
-//! it through the `agent_delegate` tool itself ([`super::tools::handle`]),
+//! it through the `agent_delegate` tool itself ([`super::tools::handle_unprojected`]),
 //! so gate, boundary, idempotency, questions, progress and the result all
 //! work exactly as for an `agent_delegate` call. The delegation's action id
 //! is derived from the create's action id: an exact create retry finds the
@@ -43,6 +43,7 @@ pub fn attach(
     response: &mut Value,
     caller: &str,
     task: &str,
+    title: Option<&str>,
     create_action_id: &str,
     facade: u32,
 ) {
@@ -62,6 +63,7 @@ pub fn attach(
         &world,
         caller,
         task,
+        title,
         create_action_id,
         crate::agent_bus::tool_policy::delegation_wait_enabled(caller),
         facade,
@@ -76,6 +78,7 @@ pub fn attach_with(
     world: &dyn super::scheduler::SchedulerWorld,
     caller: &str,
     task: &str,
+    title: Option<&str>,
     create_action_id: &str,
     wait_tool: bool,
     facade: u32,
@@ -107,12 +110,15 @@ pub fn attach_with(
     // creation captures provisional authority without waiting for lifecycle;
     // final scheduler admission fences/revalidates and alone spends the grant.
     // Do not call AskState.create_ask directly as a create+task fast path.
-    let body = json!({
+    let mut body = json!({
         "tool": super::tools::AGENT_DELEGATE,
         "arguments": {"target": agent, "text": task},
         "action_id": action_id,
     });
-    let delegation = super::tools::handle(&ctx, body.to_string().as_bytes());
+    if let Some(title) = title {
+        body["arguments"]["title"] = json!(title);
+    }
+    let delegation = super::tools::handle_unprojected(&ctx, body.to_string().as_bytes());
     if is_uncertain(&delegation) {
         set(response, uncertain_delegation(action_id, delegation));
         return;
@@ -137,6 +143,8 @@ pub const PENDING_TASKS_EXTENSION: &str = "create_pending_tasks_v1";
 pub struct PendingTask {
     pub caller: String,
     pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub facade: u32,
     pub recorded_at: String,
 }
@@ -248,8 +256,22 @@ mod tests {
     }
 
     fn run(world: &crate::asks::scheduler::tests::FakeWorld, store: &AskStore, response: &mut Value, action: &str) {
-        attach_with(response, store, world, REQUESTER, "Map the repo and report", action, true,
+        attach_with(response, store, world, REQUESTER, "Map the repo and report", None, action, true,
             crate::asks::tools::FACADE_DELEGATIONS);
+    }
+
+    #[test]
+    fn member_scope_create_task_uses_explicit_delegation_title() {
+        let (world, root) = world("create-task-title");
+        let (store, directory) = temp_store("create-task-title");
+        let mut response = created(TARGET);
+        attach_with(&mut response, &store, &world, REQUESTER, "Director assigned this work",
+            Some("Independent review"), "explicit-title", true, crate::asks::tools::FACADE_DELEGATIONS);
+        assert_eq!(response["outcome"]["receipt"]["result"]["delegation"]["ok"], true);
+        let state = store.snapshot().unwrap();
+        assert_eq!(state.asks.values().next().unwrap().title, "Independent review");
+        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn read_tool(world: &crate::asks::scheduler::tests::FakeWorld, store: &AskStore, caller: &str, id: &str) -> Value {

@@ -16,13 +16,15 @@ pub struct AgentInfo {
     pub name: Option<String>,
     pub profile: Option<String>,
     pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub catalog_reasoning: Option<String>,
+    pub service_tier: Option<String>,
     pub project: Option<String>,
     pub archived: bool,
     pub agent_enabled: bool,
     pub claude: bool,
     pub runtime_generation: u64,
     pub thread_id: Option<String>,
-    pub note: Option<String>,
     pub avatar: Option<crate::session::model::CutexSessionAvatar>,
     pub avatar_picture: Option<serde_json::Value>,
 }
@@ -165,6 +167,19 @@ impl Directory {
                 .values()
                 .map(|record| {
                     let registered = Self::creation_registered(record,&roster);
+                    let configured = record.claude_session.as_ref().and_then(|session| session.effort.map(|level| level.as_str()))
+                        .or(record.reasoning_defaults.as_deref())
+                        .filter(|level| !crate::profiles::reasoning::is_default(level));
+                    let model = record.claude_session.as_ref().map(|session| session.model.as_str())
+                        .or(record.model_defaults.as_deref());
+                    let captured = record.reasoning_resolution.as_ref().filter(|saved| {
+                        saved.resolution.configured.as_deref() == configured
+                            && model.is_none_or(|model| model == saved.requested_model)
+                    });
+                    let reasoning = match captured {
+                        Some(saved) => saved.resolution.value.clone(),
+                        None => configured.map(str::to_owned),
+                    };
                     (
                         record.cutex_session_id.clone(),
                         AgentInfo {
@@ -172,13 +187,15 @@ impl Directory {
                             name: registered.then(||record.formal_agent_name.clone().or_else(|| record.display_name_override.clone())).flatten(),
                             profile: record.profile.clone(),
                             model: record.model_defaults.clone(),
+                            catalog_reasoning: reasoning.clone().filter(|_| configured.is_none()),
+                            reasoning,
+                            service_tier: record.service_tier.clone(),
                             project: crate::memory::project_for_session(&roster,&record.cutex_session_id).map(|project|project.as_str().to_owned()),
                             archived: Self::target_archived(record,&roster),
                             agent_enabled: registered && record.agent_enabled,
                             claude: record.runtime_backend == CutexSessionRuntimeBackend::ClaudeSubscription,
                             runtime_generation: record.runtime_generation,
                             thread_id: record.app_server_thread_id().map(str::to_string),
-                            note: record.note.clone(),
                             avatar: record.avatar.clone(),
                             avatar_picture: crate::session::model::session_avatar_picture(record),
                         },

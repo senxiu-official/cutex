@@ -21,6 +21,23 @@ pub fn ask_error(error: Error) -> AskError {
     )
 }
 
+fn declaration_error(error: Error, current_revision: Option<u64>) -> AskError {
+    match error {
+        Error::RevisionConflict => {
+            let detail = match current_revision {
+                Some(revision) => format!("The current continuation revision is {revision}. To replace the declaration, set continuation.expectedRevision to {revision} and use a new action_id."),
+                None => "There is no continuation revision for this declaration. Omit continuation.expectedRevision and use a new action_id.".into(),
+            };
+            AskError::new(error.code(), detail).with(json!({"expectedRevision": current_revision}))
+        }
+        Error::UnverifiedChild => AskError::new(error.code(),
+            "A listed child could not be verified as a delegation created in this attempt. Use the delegation IDs returned by agent_delegate in the current attempt, or choose a timed wake."),
+        Error::ConditionUnsupported => AskError::new(error.code(),
+            "Child wake conditions support cutex delegations. Use kind=delegation for a child created in this attempt, or choose a timed wake."),
+        _ => ask_error(error),
+    }
+}
+
 pub fn current_director(ask: &AskRecord) -> Option<String> {
     let snapshot = crate::asks::directory::Directory::director_snapshot_shared().ok()?;
     let project = crate::agent_management::ProjectId::new(ask.project_id.clone()?).ok()?;
@@ -153,7 +170,7 @@ pub fn capture_claude_task(
         return Ok(Ordinary);
     }
     let id = candidate.ask_id.clone();
-    store.with_state(|state| {
+    store.edit_background_notice(&id, session, |state| {
         let Some(ask) = state.asks.get(&id) else { return Ordinary };
         let Some((index, stage)) = task_source(ask, session, generation, turn) else { return Ordinary };
         if let Some(previous) = &stage.background_notice {
@@ -201,15 +218,7 @@ pub(in crate::asks) fn private_task_text(ask: &AskRecord, from_attempt: u32) -> 
         .map(|notice| notice.text.as_str())
 }
 
-fn exact_lease(state: &AskState, context: &AttemptIdentity) -> bool {
-    if state
-        .presence
-        .get(&context.owner_session_id)
-        .and_then(|p| p.runtime_generation)
-        .is_some_and(|generation| generation != context.runtime_generation)
-    {
-        return false;
-    }
+fn matches_bound_lease(state: &AskState, context: &AttemptIdentity) -> bool {
     state.leases.get(&context.owner_session_id).is_some_and(|lease| {
         lease.runtime_generation == context.runtime_generation && lease.turn_id.as_deref() == Some(&context.parent_turn_id)
             && matches!(&lease.holder, LeaseHolder::Ask { ask_id, attempt }
@@ -281,7 +290,9 @@ pub fn declare_current(
             .flatten()
         })
         .ok_or_else(|| ask_error(Error::NotCurrentHandler))?;
-    if !exact_lease(state, &context) || request.expected_attempt_id != context.attempt_id {
+    let live_generation_matches = state.presence.get(caller).and_then(|presence| presence.runtime_generation)
+        .is_none_or(|generation| generation == context.runtime_generation);
+    if !live_generation_matches || !matches_bound_lease(state, &context) || request.expected_attempt_id != context.attempt_id {
         return Err(ask_error(Error::NotCurrentHandler));
     }
     guards.stopped |= ask
@@ -293,11 +304,15 @@ pub fn declare_current(
         .awaiting
         .as_ref()
         .is_some_and(|wait| ask.current_attempt().is_some_and(|a| a.n == wait.attempt));
-    let child_facts=super::delegation_children::collect(state,&context,request.wake.as_ref()).map_err(ask_error)?;
+    if let Some(detail) = request.argument_issue() {
+        return Err(AskError::new(Error::InvalidArguments.code(), detail));
+    }
+    let child_facts=super::delegation_children::collect(state,&context,request.wake.as_ref())
+        .map_err(|error| declaration_error(error, None))?;
     let receipt = state
         .update_ask(ask_id, now, |ask| {
             let mut data=ask.bounded_continuation.clone();
-            super::delegation_children::apply(&mut data,child_facts)?;
+            super::delegation_children::apply(&mut data,child_facts).map_err(ask_error)?;
             let result=data.declare(
                 &actor,
                 &context,
@@ -306,12 +321,11 @@ pub fn declare_current(
                 guards,
                 ConditionSupport{native_children:false,delegation_children:true},
                 now,
-            )?;
+            ).map_err(|error| declaration_error(error, data.current.as_ref().map(|plan| plan.revision)))?;
             ask.bounded_continuation=data;
-            Ok(result)
+            Ok::<_, AskError>(result)
         })
-        .ok_or_else(|| ask_error(Error::NotCurrentHandler))?
-        .map_err(ask_error)?;
+        .ok_or_else(|| ask_error(Error::NotCurrentHandler))??;
     changed_and_notice(state, ask_id, current_director, now);
     Ok(
         json!({"accepted": true, "continuation": projection_record(&receipt.continuation), "replayed": receipt.replayed}),
@@ -364,145 +378,54 @@ pub fn has_active_plan(ask: &AskRecord, attempt: u32) -> bool {
     })
 }
 
-const PROGRESS_HISTORY: usize = 4;
-const TOOL_DIGEST_LIMIT: usize = 64;
-
-fn normalize_poll_output(text: &str) -> String {
-    const UNITS: &[&str] = &[
-        "ns", "us", "ms", "s", "sec", "secs", "second", "seconds", "m", "min", "mins",
-        "minute", "minutes", "h", "hr", "hrs", "hour", "hours", "d", "day", "days",
-        "w", "week", "weeks", "month", "months", "year", "years",
-    ];
-    let trim_spacing = |ch| matches!(ch, ' ' | '\t');
-    let mut output = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(|ch: char| ch.is_ascii_digit()) {
-        let (mut prefix, number) = rest.split_at(start);
-        let bytes = number.as_bytes();
-        let timestamp = bytes.get(4) == Some(&b'-') && bytes.get(7) == Some(&b'-');
-        if timestamp {
-            let end = number.find(|ch: char| {
-                !ch.is_ascii_digit() && !matches!(ch, '-' | '+' | ':' | '.' | 'T' | 't' | 'Z' | 'z')
-            }).unwrap_or(number.len());
-            if DateTime::parse_from_rfc3339(&number[..end]).is_ok() {
-                output.push_str(prefix);
-                output.push_str("<n>");
-                rest = &number[end..];
-                continue;
-            }
-        }
-        let mut end = 1;
-        while bytes.get(end).is_some_and(|byte| byte.is_ascii_digit()
-            || (matches!(*byte, b'.' | b':' | b'-' | b'/')
-                && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)))
-        {
-            end += 1;
-        }
-        rest = &number[end..];
-        let unit = rest.trim_start_matches(trim_spacing);
-        let unit_end = unit.find(|ch: char| !ch.is_ascii_alphabetic()).unwrap_or(unit.len());
-        if UNITS.contains(&&unit[..unit_end]) {
-            rest = &unit[unit_end..];
-            let after_unit = rest.trim_start_matches(trim_spacing);
-            if after_unit.len() < rest.len() {
-                if let Some(after_ago) = after_unit.strip_prefix("ago").filter(|tail|
-                    !tail.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_')) {
-                    rest = after_ago;
-                    if let Some(before_about) = prefix.strip_suffix("about ").filter(|before|
-                        !before.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')) {
-                        prefix = before_about;
-                    }
-                }
-            }
-        }
-        output.push_str(prefix);
-        output.push_str("<n>");
-    }
-    output.push_str(rest);
-    output
-}
-
-fn normalize_poll_blocks(blocks: &[Value]) -> Vec<Value> {
-    blocks.iter().cloned().map(|mut block| {
-        if let Some(text) = block.get_mut("text") {
-            if let Some(output) = text.as_str() {
-                *text = json!(normalize_poll_output(output));
-            }
-        }
-        block
-    }).collect()
-}
-
 pub fn observe_tool_progress(activity: &mut model::Activity, item: &Value) {
-    let text = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
-    let evidence = match item["type"].as_str() {
-        Some("commandExecution") if item["status"] == "completed"
-            && item["exitCode"].as_i64().is_none_or(|code| code == 0)
-            && text(&item["aggregatedOutput"]) =>
-                json!(["commandExecution", item["command"],
-                    normalize_poll_output(item["aggregatedOutput"].as_str().unwrap())]),
-        Some("fileChange") if item["status"] == "completed"
-            && item["changes"].as_array().is_some_and(|changes| !changes.is_empty()) => {
-            activity.continuation_tool_effect = true;
-            return;
-        }
-        Some("mcpToolCall") if item["status"] == "completed" && item["error"].is_null()
-            && item["result"]["isError"] != true => {
-            let server = item["server"].as_str().unwrap_or_default();
-            if server == "cutex" && item["tool"] == "artifact_publish" {
-                let Some(output) = super::super::awaits::structured_result(&item["result"]) else { return };
-                if output["new_version"] != true || !text(&output["artifact_id"]) || !output["version"].is_u64() {
-                    return;
-                }
-                json!(["artifact", output["artifact_id"], output["version"]])
-            } else {
-                // Coordination tools can return a fresh receipt on every poll.
-                let Some(blocks) = item["result"]["content"].as_array() else { return };
-                if matches!(server, "cutex" | "cutex_job") || !blocks.iter().any(|block|
-                    if block["type"] == "text" { text(&block["text"]) } else { !block.is_null() }) {
-                    return;
-                }
-                json!(["mcpToolCall", server, item["tool"], normalize_poll_blocks(blocks)])
-            }
-        }
-        Some("dynamicToolCall") if item["status"] == "completed" && item["success"] == true
-            && item["contentItems"].as_array().is_some_and(|blocks| blocks.iter()
-                .any(|block| text(&block["text"]) || text(&block["imageUrl"]))) =>
-                json!(["dynamicToolCall", item["tool"],
-                    normalize_poll_blocks(item["contentItems"].as_array().unwrap())]),
-        _ => return,
-    };
-    let bytes = serde_json::to_vec(&evidence).expect("tool evidence is JSON");
-    activity.continuation_tool_digests.insert(crate::asks::sha256_hex(&bytes));
-    if activity.continuation_tool_digests.len() > TOOL_DIGEST_LIMIT {
-        activity.continuation_tool_digests.pop_last();
+    if item["status"] != "completed" {
+        return;
     }
+    match item["type"].as_str() {
+        Some("fileChange") if item["changes"].as_array().is_some_and(|changes| !changes.is_empty()) => {
+            activity.continuation_tool_effect = true;
+        }
+        Some("mcpToolCall") if item["server"] == "cutex" && item["tool"] == "artifact_publish"
+            && item["error"].is_null() && item["result"]["isError"] != true =>
+        {
+            let Some(output) = super::super::awaits::structured_result(&item["result"]) else { return };
+            activity.continuation_artifact_published |= output["new_version"] == true
+                && output["artifact_id"].as_str().is_some_and(|id| !id.is_empty())
+                && output["version"].is_u64();
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn merge_tool_progress(activity: &mut model::Activity, observation: model::Activity) {
+    activity.continuation_tool_effect |= observation.continuation_tool_effect;
+    activity.continuation_artifact_published |= observation.continuation_artifact_published;
 }
 
 fn wake_progressed(state: &AskState, ask: &AskRecord, attempt: &model::AttemptRecord, activity: &model::Activity) -> bool {
-    let previous = || ask.attempts.iter().rev().filter(|a| a.n < attempt.n).take(PROGRESS_HISTORY);
-    if attempt.progress.iter().any(|note| {
-        (!note.text.trim().is_empty() || note.steps.is_some())
-            && !previous().flat_map(|a| &a.progress)
-                .any(|old| old.text.trim() == note.text.trim() && old.steps == note.steps)
-    }) || activity.continuation_tool_effect
-        || activity.continuation_tool_digests.iter().any(|digest|
-            !previous().any(|a| a.activity.continuation_tool_digests.contains(digest)))
+    let previous = || ask.attempts.iter().filter(|earlier| earlier.n < attempt.n);
+    let high_water = previous().flat_map(|earlier| &earlier.progress)
+        .filter_map(|note| note.steps.as_ref().map(|steps| steps.done)).max().unwrap_or(0);
+    if attempt.progress.iter().any(|note| note.steps.as_ref().is_some_and(|steps| steps.done > high_water))
+        || activity.continuation_tool_effect
+        || activity.continuation_artifact_published
         || attempt.native_diff_artifact.as_ref().is_some_and(|artifact|
-            !previous().any(|a| a.native_diff_artifact.as_ref() == Some(artifact))) {
+            !previous().any(|earlier| earlier.native_diff_artifact.as_ref() == Some(artifact))) {
         return true;
     }
     let since = ask.bounded_continuation.stages.last().map(|stage| stage.ended_at);
     let new = |at: &str| crate::asks::parse_time(at).is_some_and(|at| since.is_none_or(|since| at > since));
-    ask.jobs.iter().any(|job| job.attempt == attempt.n || job.terminal.as_ref().is_some_and(|done| new(&done.at)))
-        || state.questions.values().any(|question| question.ask_id == ask.ask_id && question.attempt == attempt.n)
+    ask.jobs.iter().any(|job| job.terminal.as_ref().is_some_and(|done| new(&done.at)))
+        || state.questions.values().any(|question| question.ask_id == ask.ask_id
+            && question.state == model::QuestionState::Resolved
+            && question.resolution.as_ref().is_some_and(|resolution| new(&resolution.at)))
         || state.answers.values().any(|answer| answer.ask_id == ask.ask_id && answer.attempt == attempt.n)
         || state.asks.values().any(|child| {
             child.parent_ask.as_deref() == Some(ask.ask_id.as_str())
                 && child.source_lineage.as_ref().is_some_and(|proof| proof.owner_session_id == ask.target_cutex_session_id)
-                && (new(&child.created_at) || child.closed_at.as_deref().is_some_and(new)
-                    || child.current_attempt().is_some_and(|a| a.state == AttemptState::Answered
-                        && a.ended_at.as_deref().is_some_and(new)))
+                && child.current_attempt().is_some_and(|attempt| attempt.state == AttemptState::Answered
+                    && attempt.ended_at.as_deref().is_some_and(new))
         })
 }
 
@@ -524,7 +447,9 @@ pub fn finish_turn(
     if ask.bounded_continuation.current.is_none() {
         return false;
     }
-    if !exact_lease(state, context)
+    // A completion proves the exact leased occurrence, even if the runtime
+    // has since reported a new generation. New declarations require live authority.
+    if !matches_bound_lease(state, context)
         || ask
             .current_attempt()
             .is_none_or(|attempt| format!("{}#{}", ask.ask_id, attempt.n) != context.attempt_id)
@@ -598,7 +523,7 @@ pub fn finish_turn(
                 question.state = QuestionState::Stale;
             }
         }
-        // exact_lease was checked in this transaction; never release another
+        // The bound lease was checked in this transaction; never release another
         // delegation's new lease in response to this old turn.
         state.leases.remove(&context.owner_session_id);
     }

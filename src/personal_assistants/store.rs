@@ -91,6 +91,7 @@ pub struct Store {
 }
 impl Store {
     pub(super) fn root(&self) -> &Path { &self.root }
+    pub(crate) fn bubble_pack_root(&self) -> PathBuf { self.root.join("chat-bubbles") }
     pub(crate) fn publish_events(&self) -> bool { self.publish_host_events }
     pub(super) fn publish_brief_changed(&self, id: &str) {
         if self.publish_host_events {
@@ -142,6 +143,7 @@ impl Store {
             )? {
                 conn.execute_batch(CLOSED_SCHEDULE_INDEX)?;
             }
+            crate::chat_bubbles::install_schema(&mut conn)?;
             return Ok(store);
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -175,6 +177,7 @@ impl Store {
         tx.execute_batch(super::request_staleness::INDEX)?;
         tx.execute_batch(super::request_stop::INDEX)?;
         tx.commit()?;
+        crate::chat_bubbles::install_schema(&mut conn)?;
         Ok(store)
     }
     pub fn present() -> Result<bool> {
@@ -213,12 +216,18 @@ impl Store {
         Ok(count)
     }
     pub(super) fn read_only(root: &Path) -> Result<Connection> {
+        // Alarm and authority rechecks use this opener under locks. They must
+        // fail closed rather than wait for a concurrent SQLite writer.
+        Self::read_only_with_timeout(root, std::time::Duration::ZERO)
+    }
+
+    pub(super) fn read_only_with_timeout(root: &Path, timeout: std::time::Duration) -> Result<Connection> {
         let conn =
             Connection::open_with_flags(
                 root.join(DB),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
             )?;
-        conn.busy_timeout(std::time::Duration::ZERO)?;
+        conn.busy_timeout(timeout)?;
         Ok(conn)
     }
     pub(super) fn visit_bound_sessions(root: &Path, mut visit: impl FnMut(String)) -> Result<()> {
@@ -240,7 +249,7 @@ impl Store {
         let conn = Self::read_only(&Self::default_root()?)?;
         Ok(!Self::by_session(&conn, session)?.enabled)
     }
-    pub(super) fn connection(&self) -> Result<Connection> {
+    pub(crate) fn connection(&self) -> Result<Connection> {
         let conn = Connection::open(self.root.join(DB))?;
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -339,6 +348,9 @@ impl Store {
         )?;
         trim_history(&tx, &assistant, owner_action)?;
         tx.commit()?;
+        if verb == "configure" && details["chatBubblePackRetired"] == true {
+            crate::chat_bubbles::finish_retirement(self);
+        }
         if self.publish_host_events {
             // Only new commits invalidate owner views. Event replay carries identifiers only.
             let area = match verb {
@@ -367,6 +379,9 @@ impl Store {
                     super::communications::event(self,&assistant,revision);
                 }
             }
+            if verb == "configure" && details["chatBubbleChanged"] == true {
+                crate::chat_bubbles::publish_assistant(&assistant);
+            }
             crate::management::v2::documents::publish_host_event(super::CHANGED_EVENT, event);
         }
         Ok(reply)
@@ -387,6 +402,18 @@ impl Store {
             params![row.id, row.session_id, serde_json::to_string(row)?],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn record_bubble_upgrade(tx: &Transaction<'_>, id: &str, from: &str, to: &str, at: &str) -> Result<()> {
+        let mut row = Self::read(tx, id)?;
+        row.revision = row.revision.checked_add(1).ok_or_else(|| crate::chat_bubbles::error(409, "revision_conflict"))?;
+        Self::save(tx, &row)?;
+        tx.execute(
+            "INSERT INTO pa_audit(assistant,actor,action,verb,at,detail) VALUES (?1,'system',?2,'chatBubbleUpgrade',?3,?4)",
+            params![id, format!("chat-bubble-upgrade-{id}-{}", row.revision), at,
+                json!({"uploadedBy": "owner", "beforeSha256": from, "afterSha256": to}).to_string()],
+        )?;
+        trim_history(tx, id, true)
     }
 
     pub(super) fn runtime_configuration_audit(
@@ -491,7 +518,7 @@ impl Store {
         cfg: Config,
         validate: impl FnOnce(&Config) -> Result<()>,
     ) -> Result<Assistant> {
-        self.begin_runtime(actor, action, cfg, None, None, None, validate)
+        self.begin_runtime(actor, action, cfg, None, None, None, None, validate)
     }
     pub fn begin_agent(
         &self, actor: &str, action: &str, cfg: Config,
@@ -506,14 +533,28 @@ impl Store {
         approval_rules:Option<super::creation_rules::Choices>,
         validate:impl FnOnce(&Config)->Result<()>,
     )->Result<Assistant> {
-        self.begin_runtime(actor, action, cfg,
-            Some(super::runtime_policy::AgentRuntime::new(mode.unwrap_or_default())), mode, approval_rules, validate)
+        self.begin_agent_with_creation_options(actor, action, cfg, mode, approval_rules, None, validate)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_agent_with_creation_options(
+        &self, actor: &str, action: &str, cfg: Config,
+        mode: Option<super::runtime_policy::PermissionMode>,
+        approval_rules: Option<super::creation_rules::Choices>,
+        project_creation: Option<super::project_admin::PreparedCreationPolicy>,
+        validate: impl FnOnce(&Config) -> Result<()>,
+    ) -> Result<Assistant> {
+        self.begin_runtime(actor, action, cfg,
+            Some(super::runtime_policy::AgentRuntime::new(mode.unwrap_or_default())),
+            mode, approval_rules, project_creation, validate)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn begin_runtime(
         &self, actor: &str, action: &str, cfg: Config,
         runtime_policy: Option<super::runtime_policy::AgentRuntime>,
         requested_mode: Option<super::runtime_policy::PermissionMode>,
         requested_rules: Option<super::creation_rules::Choices>,
+        requested_project_creation: Option<super::project_admin::PreparedCreationPolicy>,
         validate: impl FnOnce(&Config) -> Result<()>,
     ) -> Result<Assistant> {
         cfg.validate()?;
@@ -523,9 +564,13 @@ impl Store {
         // old receipt stays legacy; only a new owner creation opts into Agent.
         if let Some(mode) = requested_mode { original["permissionMode"] = json!(mode); }
         if let Some(rules)=&requested_rules { original["approvalRules"]=json!(rules); }
+        if let Some(project_creation) = &requested_project_creation {
+            original["projectCreation"] = json!(project_creation.input);
+        }
         let choices=super::creation_rules::resolved(requested_rules.as_ref())?;
         self.action(actor, action, "create", &original, |tx| {
             validate(&cfg)?;
+            let project_creation = requested_project_creation.map(|prepared| prepared.policy).transpose()?;
             let mut cfg=cfg.clone();cfg.name=cfg.name.trim().into();
             let id = id("pa");
             let coordination_project_id = format!("{id}-home");
@@ -546,7 +591,7 @@ impl Store {
                 brief: None,
                 project_scope: None,
                 project_rules: None,
-                project_creation: None,
+                project_creation,
                 auto_confirm_project_role_changes: false,
                 standalone_agents: None,
                 profile_access: None,
@@ -664,6 +709,11 @@ impl Store {
                 require(matches!(change,Update::Enabled{enabled:false}),"assistant_runtime_migration_pending")?;
             }
             change.apply(&mut row)?;
+            let retired_bubble_pack = if let Update::ChatBubble { chat_bubble } = change {
+                crate::chat_bubbles::set_assistant(tx, id, chat_bubble.as_ref())?
+            } else {
+                false
+            };
             if prior.project_rules.is_some() {
                 require(row.config.project_ids == prior.config.project_ids, "project_rules_upgrade_required")?;
             }
@@ -691,8 +741,19 @@ impl Store {
             row.revision += 1;
             row.track_scope_change(&prior);
             Self::save(tx, &row)?;
+            if let Some(notice_actor) = crate::agent_bus::operation_notices::Actor::current()
+                .or((actor == "owner").then_some(crate::agent_bus::operation_notices::Actor::Owner)) {
+                super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &prior, &row, notice_actor)?;
+            }
             if let Some(intent)=intent {super::naming_host::save_prepared(tx,intent)?;}
-            Ok((id.into(), row.clone(), json!({"before":prior,"after":row})))
+            let mut details = json!({"before":prior,"after":row});
+            if matches!(change, Update::ChatBubble { .. }) {
+                details["chatBubbleChanged"] = json!(true);
+            }
+            if retired_bubble_pack {
+                details["chatBubblePackRetired"] = json!(true);
+            }
+            Ok((id.into(), row.clone(), details))
         })
     }
 
@@ -913,10 +974,14 @@ impl Store {
             page
         };
         for (id, recipient, message, attempts, data) in rows {
-            // set_system_notice deduplicates by this durable transition id, including after a crash.
+            // Acknowledge only a confirmed obsolete notice or a durable handoff.
+            // The alarm store deduplicates by transition ID if the handoff
+            // commits before this outbox acknowledgement can be recorded.
             match data.as_deref().map(serde_json::from_str).transpose().map_err(anyhow::Error::from)
                 .and_then(|data: Option<Value>| {
-                    if super::request_notice::still_deliverable(self, &id, &recipient, &message)? {
+                    if super::request_notice::still_deliverable(self, &id, &recipient, &message)?
+                        && super::request_notice::current_creation_notice(self, &message, &recipient)?
+                    {
                         send(&id, &recipient, &message, data.as_ref())?;
                     }
                     Ok(())
@@ -925,7 +990,11 @@ impl Store {
                     conn.execute("DELETE FROM pa_notices WHERE id=?1", [id])?;
                 }
                 Err(e) => {
-                    if host::notice_recipient_gone(&recipient, u64::from(attempts) + 1) {
+                    // Keep outstanding requests for recovery even when the
+                    // Director's session is missing from the current catalog.
+                    if !super::request_notice::is_request_notice(&message)
+                        && host::notice_recipient_gone(&recipient, u64::from(attempts) + 1)
+                    {
                         if conn.execute(
                             "DELETE FROM pa_notices WHERE id=?1 AND attempts=?2",
                             params![id, attempts],
@@ -999,6 +1068,10 @@ pub enum Update {
     ProfileAccess {
         policy: super::profile_access::PolicyInput,
     },
+    ChatBubble {
+        #[serde(rename = "chatBubble", deserialize_with = "crate::chat_bubbles::required_selection")]
+        chat_bubble: Option<super::ChatBubbleSelection>,
+    },
     Enabled {
         enabled: bool,
     },
@@ -1031,6 +1104,7 @@ impl Update {
                 row.standalone_agents = Some(policy.clone());
             }
             Self::ProfileAccess { policy } => row.profile_access = Some(policy.snapshot()?),
+            Self::ChatBubble { .. } => {}
             Self::Enabled { enabled } => row.enabled = *enabled,
         }
         Ok(())

@@ -1,5 +1,6 @@
 //! Design 043 A3/A4 discovery only. No removal, rename, config reads or repair writes.
 //! The cleanup engine must still fence paths/identities and check the entire tree's newest mtime.
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
@@ -183,7 +184,7 @@ fn children_bounded(
         }
     }
     let mut out = Vec::new();
-    for entry in fs::read_dir(root.join(relative))? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(root.join(relative)))? {
         if !budget.proceed() {
             break;
         }

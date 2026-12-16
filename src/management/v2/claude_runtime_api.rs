@@ -50,7 +50,7 @@ pub enum Route {
     Repin(String),
 }
 
-fn decode_id(encoded: &str) -> Option<String> {
+pub(super) fn decode_id(encoded: &str) -> Option<String> {
     if encoded.is_empty() || encoded.contains('/') {
         return None;
     }

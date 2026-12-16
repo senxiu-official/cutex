@@ -219,6 +219,9 @@ fn lifecycle_failure(profile: &str, failure: LifecycleError) -> CreateFailure {
         LifecycleError::NameConflict(name) => {
             (409, "Conflict", "profile_name_conflict", false, json!({ "name": name }))
         }
+        LifecycleError::NameIsAgent { name, suggestion } => (
+            409, "Conflict", "name_is_agent", false, json!({ "name": name, "suggestion": suggestion })
+        ),
         LifecycleError::InUse(sessions) => (
             409,
             "Conflict",
@@ -513,7 +516,7 @@ pub(super) fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, path: 
                 Err(error) => {
                     // Keep PATCH all-or-nothing: undo the rename.
                     if let Some((from, _)) = &renamed {
-                        if let Err(revert) = lifecycle::rename_profile_locked(&account_id, from) {
+                        if let Err(revert) = lifecycle::revert_profile_rename_locked(&account_id, from) {
                             eprintln!("profile PATCH: could not revert rename of {account_id} to {from}: {revert}");
                         }
                     }

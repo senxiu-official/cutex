@@ -1,40 +1,48 @@
-# Known issues — cutex 0.2.7
+# macOS Apple silicon distribution notes
 
-The public batch provides Windows x64 and Linux x64 host packages with Native 0.172.0-r74.
-On macOS, Cutex Desktop connects to a compatible remote host running cutex. The local macOS backend and Native runtime will be available after the fix.
+The Cutex daemon and available runtime archives for Apple silicon are signed with the Cutex release key. Their executables use ad-hoc macOS code signatures. This release has not been notarized by Apple.
 
-macOS 目前仅提供 Cutex Desktop，用于连接运行 cutex 的兼容远端主机。macOS 本地后端和 Native 运行时将在修复后提供。
+A browser download may carry the macOS quarantine attribute. Gatekeeper can block installation or first launch. Verify the downloaded archive and its signature before proceeding. When macOS offers **Open Anyway** in **System Settings → Privacy & Security**, use it for that verified item. For a command-line executable, you can first inspect the exact file with `xattr -p com.apple.quarantine /absolute/path/to/cutex`. If the attribute is present and you have verified the file, remove it from that file with `xattr -d com.apple.quarantine /absolute/path/to/cutex`. Apply this only to an individual artifact you verified.
 
-## One-way upgrade from 0.2.6
+# macOS Apple 芯片发行说明
 
-Upgrading cutex 0.2.6 to 0.2.7 crosses a one-way data migration. Older backends cannot read
-staged images, attachment records, appearance fields, or personal assistant roles written by 0.2.7.
-The managed updater blocks rollback across this boundary. Keep a complete, consistent offline
-backup from before the upgrade and retain the upgrade backup. To return to 0.2.6, restore the
-pre-upgrade data together with the matching 0.2.6 binaries. See the [backend upgrade guide](backend-upgrade.md).
+面向 Apple 芯片的 Cutex 后端与可用运行时归档使用 Cutex 发布密钥签名。程序采用 macOS 即席代码签名。本发行版尚未经过 Apple 公证。
 
-cutex 从 0.2.6 升至 0.2.7 会跨过单向数据迁移。旧版无法读取 0.2.7 写入的图片暂存、附件记录、外观字段或个人助理角色。托管更新器会阻止跨越这条边界的回退。升级前请保留完整且一致的离线备份，并保留升级备份。如需退回 0.2.6，请一并恢复升级前的数据和对应的 0.2.6 程序。详见[后端升级指南](backend-upgrade.md)。
+浏览器下载可能带有 macOS 隔离标记，Gatekeeper 可能阻止安装或首次启动。请先核验归档和签名。如果「系统设置 → 隐私与安全性」显示「仍要打开」，可对已经验证的项目使用该选项。对于命令行程序，可用 `xattr -p com.apple.quarantine /absolute/path/to/cutex` 查看该文件的标记。如果标记存在且文件已经核验，可用 `xattr -d com.apple.quarantine /absolute/path/to/cutex` 只移除这个文件的标记。
 
-## Linux Native sandbox requirements
+[Apple Support — Safely open apps on your Mac](https://support.apple.com/en-us/102445)
 
-The Linux Native 0.172.0-r74 package requires system bubblewrap (`bwrap`), `pidfd_open`
-(Linux 5.3 or newer), and a host policy that permits sandbox startup. AppArmor rules that block
-user namespaces can prevent transparent TCP proxy mode from starting.
 
-## Job Service and NCI remote jobs require Linux
+# Known issues — 0.2.6
 
-Job Service remains Linux-only. Job Service 0.1.2 cannot read records written by 0.1.3 that
-contain unconfirmed jobs. Keep a backup and avoid downgrading that store.
+> **0.2.6 upgrade boundary:** after 0.2.6 starts, rollback to 0.2.5 is unsupported. Keep a complete, consistent offline backup from before upgrading and the upgrade-run backup. The old 0.2.5 managed backup excludes personal-assistant and schedule stores; preserve consistent snapshots separately for data created by 0.2.6. Older rollback instructions below describe earlier release boundaries.
+>
+> **0.2.6 升级边界：**0.2.6 启动后，不支持退回 0.2.5。请保留升级前完整且一致的离线备份和升级程序备份；旧版备份不含个人助理与任务日程存储，0.2.6 新增数据须另留这两份存储的一致快照。下文旧版回退步骤仅描述更早的版本边界。
 
-## Phone pairing and push notifications unavailable
 
-Phone pairing and mobile push require a publicly available mobile app.
+For cutex 0.2.6, the public Native runtime is 0.172.0-r70. On Linux it requires a capable system `bwrap`, `pidfd_open` (Linux 5.3 or newer), and a host policy permitting sandbox startup. It does not bundle bubblewrap. AppArmor restrictions on user namespaces can prevent transparent TCP proxy startup. Missing capabilities refuse startup without silently weakening sandboxing.
 
-<details>
-<summary>Older versions</summary>
 
-The upgrade from cutex 0.2.5 to 0.2.6 was also one-way. The 0.2.5 managed backup excluded
-personal assistant and schedule stores. See the [0.2.6 changelog](../CHANGELOG.md#026-beautiful-world)
-for that boundary.
+# Known issues — cutex 0.2.4
 
-</details>
+## Worker records require the new backend
+
+The new `worker` service runtime is stored in the service registry. Older versions
+cannot read these records. This release therefore declares a one-way record-format
+boundary. Keep a backup and explicitly confirm the upgrade; do not downgrade a store
+containing worker registrations to an older backend. Removing user records to force a
+downgrade is not an upgrade or recovery procedure.
+
+## External model transport failures
+
+Runtime recovery fixes do not establish or resolve the cause of model failures with
+no HTTP response. Check host connectivity and provider status before retrying.
+
+## Host and phone availability
+
+This release provides Windows x64 and Linux x64 hosts. macOS is a desktop client.
+No public phone app is included; cutex-mobile remains a separate private dependency.
+
+## Manual return to 0.2.3
+
+On a manual return to 0.2.3, dismissals still waiting to apply are not applied there; dismiss those rows again in that version. The records are retained and used again after returning to 0.2.4.

@@ -1,5 +1,6 @@
 //! Admission measurement against corrected55 fixture metadata. The provider is
 //! a fixed ten-row page, not a claim about a legacy runtime's history SQL.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -59,7 +60,7 @@ fn native_turn_scale() {
             peak_encoded.fetch_max(encoded.fetch_add(response.len(),Ordering::SeqCst)+response.len(),Ordering::SeqCst);
             peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             while !release.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(1)));
             }
             let decoded: serde_json::Value = serde_json::from_slice(&response).unwrap();
             assert_eq!(decoded["data"].as_array().unwrap().len(), 10);
@@ -77,7 +78,7 @@ fn native_turn_scale() {
             Instant::now() < deadline,
             "admission fixture did not settle"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(1)));
     }
     let waiting = heavy_pool().counts().1;
     let started = Instant::now();
@@ -86,7 +87,7 @@ fn native_turn_scale() {
     drop(control);
     release.store(true, Ordering::SeqCst);
     for worker in workers {
-        worker.join().unwrap();
+        checked_operation!(ThreadWait, worker.join()).unwrap();
     }
     let result = json!({"fixtureHistory":history,"nativeHistoryRows":native_history.len(),"historyRowsVisited":visited.load(Ordering::SeqCst),"peakEncodedResponseBytes":peak_encoded.load(Ordering::SeqCst),"requestBytes":request("thread/turns/list").body.len(),"responseBytes":response_bytes,
         "rowsDecodedPerResponse":10,"requests":32,"peakAdmitted":peak.load(Ordering::SeqCst),"queuedBeforeRelease":waiting,"controlAdmissionNs":control_ns,"class":format!("{class:?}")});

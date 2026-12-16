@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -1199,6 +1200,15 @@ impl EventRepository {
         if state.next_sequence > MAX_SAFE_SEQUENCE {
             anyhow::bail!("management v2 event sequence exhausted the JSON-safe range");
         }
+        let maintained_reply = if pending.correlation.management_request_id.as_deref()
+            .is_some_and(|id| id.starts_with("maintenance-reply-"))
+        {
+            super::native_events::final_reply_id(&pending)?.filter(|id| {
+                Some(id.as_str()) == pending.correlation.management_request_id.as_deref()
+            })
+        } else {
+            None
+        };
         let envelope = EventEnvelope {
             contract_version: CONTRACT_VERSION,
             // An owner-notify outbox retry is the same logical event. Keeping
@@ -1212,7 +1222,7 @@ impl EventRepository {
                     .unwrap_or_else(Uuid::new_v4).to_string()
             } else if pending.source == EventSource::Cutex && pending.cutex.as_ref().is_some_and(|event|matches!(event.method.as_str(),crate::owner_notify::CREATED_EVENT|crate::owner_notify::UPDATED_EVENT|crate::owner_notify::DELETED_EVENT)) {
                 pending.correlation.management_request_id.as_deref().and_then(|id|id.strip_prefix("owner-notify-outbox:")).and_then(|id|Uuid::parse_str(id).ok()).map(|id|id.to_string()).unwrap_or_else(||Uuid::new_v4().to_string())
-            } else {Uuid::new_v4().to_string()},
+            } else {maintained_reply.unwrap_or_else(|| Uuid::new_v4().to_string())},
             cursor: format!("c2:{}", Uuid::new_v4()),
             stream_id: state.stream_id.clone(),
             sequence: state.next_sequence,
@@ -1975,7 +1985,7 @@ impl EventRepository {
     fn read_first_record_locked(&self) -> anyhow::Result<Option<EventEnvelope>> {
         // One directory listing instead of failed opens of every empty slot
         // below the oldest retained file (this runs for every page).
-        let present = match fs::read_dir(&self.root) {
+        let present = match checked_operation!(DirectoryScan, fs::read_dir(&self.root)) {
             Ok(entries) => entries
                 .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
                 .collect::<HashSet<_>>(),

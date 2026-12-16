@@ -72,7 +72,7 @@ fn source_text(source: &Value) -> String {
             Some(version) => format!("the bundled model list of the deployed Codex CLI ({version})"),
             None => "the bundled model list of the deployed Codex CLI".into(),
         },
-        _ => "the profile's native model list".into(),
+        _ => format!("the {}'s native model list", configuration_noun()),
     }
 }
 
@@ -94,11 +94,19 @@ pub fn applies(account: &StoredAccount) -> bool {
 
 /// The native list of `account` with its model edits applied.
 pub fn list_for(account: &StoredAccount) -> Result<ModelList, String> {
-    let NativeModels { rows, source } = crate::profiles::native_models::upstream_for_profile(account)?;
-    let overlay = crate::profiles::catalog_overlay::load(account).map_err(|error| format!("{error:#}"))?;
+    use crate::profiles::{catalog_api, catalog_overlay, native_models::StockCatalogRead};
+    let overlay = catalog_overlay::load(account).map_err(|error| format!("{error:#}"))?;
     Ok(match overlay.filter(|overlay| !overlay.entries.is_empty()) {
-        Some(edits) => ModelList::from_rows(&crate::profiles::catalog_overlay::resolve(&rows, &edits).rows, &source),
-        None => ModelList::from_rows(&rows, &source),
+        Some(edits) => {
+            let state = catalog_api::load(account).map_err(|error| format!("{error:#}"))?;
+            let native = catalog_overlay::upstream(account, &state, &edits, StockCatalogRead::Direct)
+                .map_err(|error| format!("{error:#}"))?;
+            ModelList::from_rows(&catalog_overlay::resolve(&native.rows, &edits).rows, &native.source)
+        }
+        None => {
+            let NativeModels { rows, source } = crate::profiles::native_models::upstream_for_profile(account)?;
+            ModelList::from_rows(&rows, &source)
+        }
     })
 }
 
@@ -129,8 +137,9 @@ pub fn refusal(profile: &str, model: &str, list: &ModelList) -> String {
     }
     let allowed = if shown.is_empty() { "(none shown)".to_string() } else { shown.join(", ") };
     format!(
-        "Model '{model}' is not on the model list of profile '{profile}' ({}). Allowed models: {allowed}. \
+        "Model '{model}' is not on the model list of {} '{profile}' ({}). Allowed models: {allowed}. \
 If this is a brand-new server model the list does not show yet, pass allow_unlisted: true; nothing was changed.",
+        configuration_noun(),
         list.source
     )
 }
@@ -139,10 +148,12 @@ If this is a brand-new server model the list does not show yet, pass allow_unlis
 pub fn warning(model: &str, check: &Check) -> Option<String> {
     match check {
         Check::Unreadable(reason) => Some(format!(
-            "the model list of this profile could not be read ({reason}); model '{model}' was not checked"
+            "the model list of this {} could not be read ({reason}); model '{model}' was not checked",
+            configuration_noun(),
         )),
         Check::Unlisted(list) => Some(format!(
-            "model '{model}' is not on the profile's model list ({}); allowed by allow_unlisted",
+            "model '{model}' is not on the {}'s model list ({}); allowed by allow_unlisted",
+            configuration_noun(),
             list.source
         )),
         Check::NotChecked | Check::Listed => None,
@@ -206,7 +217,7 @@ pub fn ambiguous(profile: &str, model: &str, candidates: &[String]) -> String {
         listed.push("…");
     }
     format!(
-        "Model '{model}' is not on the model list of profile '{profile}' and matches several of its models: {}. \
+        "Model '{model}' is not on the model list of account '{profile}' and matches several of its models: {}. \
 Pass one of them exactly; nothing was changed.",
         listed.join(", ")
     )
@@ -248,6 +259,7 @@ impl std::error::Error for UnlistedModel {}
 thread_local! {
     /// `allow_unlisted` of the agent-management request running on this thread.
     static ALLOW_UNLISTED: Cell<bool> = const { Cell::new(false) };
+    static AGENT_WORDING: Cell<bool> = const { Cell::new(false) };
     /// The warning of the agent-management request running on this thread.
     static WARNING: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The model short form the request resolved: (requested, resolved).
@@ -258,20 +270,37 @@ thread_local! {
 /// a new request starts without a warning.
 pub struct RequestScope {
     previous: bool,
+    previous_agent_wording: bool,
 }
 
 impl RequestScope {
     pub fn enter(allow_unlisted: bool) -> Self {
+        Self::enter_with_wording(allow_unlisted, false)
+    }
+
+    pub(crate) fn enter_agent(allow_unlisted: bool) -> Self {
+        Self::enter_with_wording(allow_unlisted, true)
+    }
+
+    fn enter_with_wording(allow_unlisted: bool, agent_wording: bool) -> Self {
         WARNING.with(|slot| slot.borrow_mut().take());
         RESOLVED.with(|slot| slot.borrow_mut().take());
-        Self { previous: ALLOW_UNLISTED.with(|slot| slot.replace(allow_unlisted)) }
+        Self {
+            previous: ALLOW_UNLISTED.with(|slot| slot.replace(allow_unlisted)),
+            previous_agent_wording: AGENT_WORDING.with(|slot| slot.replace(agent_wording)),
+        }
     }
 }
 
 impl Drop for RequestScope {
     fn drop(&mut self) {
         ALLOW_UNLISTED.with(|slot| slot.set(self.previous));
+        AGENT_WORDING.with(|slot| slot.set(self.previous_agent_wording));
     }
+}
+
+pub(crate) fn configuration_noun() -> &'static str {
+    if AGENT_WORDING.with(Cell::get) { "account" } else { "profile" }
 }
 
 pub fn unlisted_allowed() -> bool {

@@ -20,6 +20,7 @@ pub mod manifest;
 pub mod metrics;
 pub mod notify;
 pub mod outbox;
+pub mod sqlite_contention;
 
 #[cfg(test)]
 mod ratchet;

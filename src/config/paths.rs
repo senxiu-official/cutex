@@ -357,6 +357,9 @@ pub fn runtime_tmp_dir() -> anyhow::Result<PathBuf> {
 /// would otherwise hand its own natives the other home's temporary directory
 /// (and with it a writable root outside its home).
 pub fn is_foreign_runtime_tmp(path: &Path) -> bool {
+    if crate::management::v2::storage_directories::inherited_managed_temp(path) {
+        return true;
+    }
     let own = runtime_dir().ok().map(|dir| dir.join(RUNTIME_TMP_DIR_NAME));
     is_foreign_runtime_tmp_of(path, own.as_deref())
 }
@@ -364,6 +367,7 @@ pub fn is_foreign_runtime_tmp(path: &Path) -> bool {
 /// Includes per-launch children inherited from this instance's own shells.
 pub fn is_runtime_tmp_path(path: &Path) -> bool {
     is_foreign_runtime_tmp_of(path, None)
+        || crate::management::v2::storage_directories::inherited_managed_temp(path)
 }
 
 fn is_foreign_runtime_tmp_of(path: &Path, own: Option<&Path>) -> bool {
@@ -409,6 +413,9 @@ pub fn launch_tmp_dir(configured: Option<&str>) -> anyhow::Result<PathBuf> {
         .filter(|path| !is_foreign_runtime_tmp(Path::new(path)))
     {
         return Ok(path.into());
+    }
+    if let Some(id) = crate::management::v2::storage_directories::creation_temp_root() {
+        return crate::management::v2::storage_directories::temp_path(&id);
     }
     runtime_tmp_dir()
 }

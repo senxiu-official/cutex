@@ -13,15 +13,111 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from cute_claude import runtime_tasks
 from cute_claude.subscription import (BACKGROUND_NEEDS_APPROVAL, BACKGROUND_NO_AGENTS, BACKGROUND_NO_HOST_TOOLS,
-                                      BACKGROUND_NO_QUESTIONS)
+                                      BACKGROUND_NO_QUESTIONS, RESUME_DENIED, RESUME_REVERTED)
 from cute_claude.subagent_transcripts import SubagentTranscripts
 from cute_claude.store import identifier
 from test_persistent import ph, until  # noqa: F401  (fixture)
 from test_questions_plan import begin
 
 PROBE = json.loads((Path(__file__).parent / 'fixtures/background_subagent_probe.json').read_text())
+
+
+@pytest.mark.parametrize('invalid_start', [None, {'spawn_depth': 2}, {'tool_use_id': 'unrelated-call'}])
+async def test_resume_requires_completed_direct_lineage_and_preserves_background_tool_policy(ph, monkeypatch, invalid_start):
+    tid, turn, bridge = await begin(ph)
+    tasks = ph.engine.driver.owners[tid].tasks
+    subagents = ph.engine.subagents
+    agent_id = 'a0123456789abcdef'
+    spawn = 'toolu_direct_spawn'
+    base = {'session_id': bridge.sid}
+    assert await bridge.pre_tool({**base, 'tool_name': 'Agent', 'tool_input': {
+        'run_in_background': False, 'prompt': 'Test direct lineage'}}, spawn, {}) == {}
+    frame = {**base, 'type': 'system', 'subtype': 'task_started', 'task_id': agent_id, 'task_type': 'local_agent',
+             'tool_use_id': spawn, 'run_id': 'spawn-run', 'is_backgrounded': False, 'spawn_depth': 1}
+    await tasks.observe(frame, turn)
+    await subagents.finished(spawn, True)
+    folder = Path(ph.engine.driver.config_dir) / 'projects' / 'fixture' / bridge.sid / 'subagents'
+    folder.mkdir(parents=True)
+    history = folder / f'agent-{agent_id}.jsonl'
+    transcript = {'type': 'user', 'agentId': agent_id, 'sessionId': bridge.sid, 'isSidechain': True}
+    history.write_text(json.dumps(transcript) + '\n')
+    args = {'to': agent_id, 'recipient': agent_id, 'recipient_kind': 'agent',
+            'type': 'message', 'message': 'Continue the test', 'content': 'Continue the test'}
+
+    async def invoke(arguments, call_id=None, **details):
+        return await bridge.pre_tool({**base, 'tool_name': 'SendMessage', 'tool_input': arguments, **details},
+                                     call_id or identifier(), {})
+
+    async def denied(arguments, **details):
+        decision = await invoke(arguments, **details)
+        assert decision['hookSpecificOutput']['permissionDecision'] == 'deny'
+
+    # Completion must come from the same SDK run and call as the direct start.
+    finished = {**frame, 'subtype': 'task_notification', 'status': 'completed'}
+    await tasks.observe({**finished, 'run_id': 'wrong-run'}, turn)
+    await denied(args)
+    await tasks.observe(finished, turn)
+    await denied({**args, 'to': 'same-name'})
+    await denied({**args, 'recipient': 'a1111111111111111'})
+    await denied({**args, 'content': {'attachment': 'file'}})
+    await denied(args, parent_tool_use_id='unbound-child')
+    with monkeypatch.context() as changed:
+        changed.setattr(ph.engine.driver, 'config_dir', folder)
+        await denied(args)
+    history.write_text(json.dumps({**transcript, 'sessionId': identifier()}) + '\n')
+    await denied(args)
+    history.write_text(json.dumps(transcript) + '\n')
+
+    failed_send = 'toolu_no_sdk_start'
+    assert await invoke(args, failed_send) == {}
+    assert subagents._row(spawn)['resume_turn_id'] is None
+    await bridge.end_turn()
+    assert subagents._row(spawn)['resume_state'] == 'completed'
+    bridge.begin_turn(turn)
+    assert (await invoke(args, failed_send))['hookSpecificOutput']['permissionDecisionReason'] == RESUME_DENIED
+
+    assert await invoke(args, 'toolu_before_restart') == {}
+    ph.engine.subagents = subagents = SubagentTranscripts(ph.engine)
+    assert subagents._row(spawn)['resume_state'] == 'completed'
+    await bridge.end_turn()
+    bridge.begin_turn(turn)
+    ph.store.db.execute('UPDATE turns SET reverted=1 WHERE id=?', (turn,))
+    reverted = await invoke(args)
+    assert reverted['hookSpecificOutput']['permissionDecisionReason'] == RESUME_REVERTED
+    ph.store.db.execute('UPDATE turns SET reverted=0 WHERE id=?', (turn,))
+
+    send_call = 'toolu_continue'
+    assert await invoke(args, send_call) == {}
+    await denied(args)  # reserve before releasing the hook
+    continuation = {**frame, 'is_backgrounded': True, 'run_id': 'resume-run', 'tool_use_id': send_call}
+    if invalid_start:
+        await tasks.observe({**continuation, **invalid_start}, turn)
+        assert subagents._row(spawn)['resume_state'] == 'interrupted'
+        await tasks.observe(continuation, turn)
+        assert agent_id not in bridge.background
+        await bridge.end_turn()
+        assert subagents._row(spawn)['resume_state'] == 'interrupted'
+        bridge.begin_turn(turn)
+        await denied(args)
+        return
+    await tasks.observe(continuation, turn)
+    assert bridge.background[agent_id][0] == turn
+    assert subagents._row(spawn)['resume_turn_id'] == turn
+    await tasks.observe(finished, turn)  # stale original completion
+    assert tasks.rows[agent_id]['status'] == 'running'
+    await denied(args, agent_id=agent_id)
+    data = {**base, 'agent_id': agent_id, 'tool_name': 'Read', 'tool_input': {'file_path': 'fixture'}}
+    assert (await bridge.pre_tool({**data, 'cwd': str(folder)}, 'other-cwd', {}))['hookSpecificOutput']['permissionDecision'] == 'deny'
+    assert await bridge.pre_tool({**data, 'cwd': str(ph.settings.workspace)}, 'read-in-workspace', {}) == {}
+    subagents.stop_requested(tid, bridge.sid, agent_id)
+    await tasks.observe({**continuation, 'subtype': 'task_notification', 'status': 'completed'}, turn)
+    await tasks._finish_resume(tasks.rows[agent_id])
+    assert subagents._row(spawn)['resume_state'] == 'interrupted'
+    await denied(args)
 
 
 def task_events(ph, tid):
@@ -189,6 +285,7 @@ async def test_sdk_restarts_completed_background_spawn_with_original_binding(ph)
     origin = row['_originBinding']
     assert task_id not in run.bridge.background
     start = {'type': 'system', 'subtype': 'task_started', 'task_id': task_id,
+             'session_id': run.owner.session_id, 'run_id': 'second-run', 'spawn_depth': 1,
              'tool_use_id': call_id, 'task_type': 'local_agent', 'is_backgrounded': True, 'uuid': 'phase-2'}
     # Late progress, an old start, a changed call or missing background proof
     # cannot restore tool admission for a closed child.
@@ -207,7 +304,7 @@ async def test_sdk_restarts_completed_background_spawn_with_original_binding(ph)
                                          'tool_name': 'Read', 'tool_use_id': 'phase-2-read',
                                          'tool_input': {'file_path': 'a.txt'}}, 'phase-2-read', {})
     assert decision.get('hookSpecificOutput', {}).get('permissionDecision') != 'deny'
-    await tasks.observe({'type': 'system', 'subtype': 'task_notification', 'task_id': task_id,
+    await tasks.observe({**start, 'subtype': 'task_notification',
                          'status': 'completed', 'summary': 'second phase done'}, None)
     assert task_id not in run.bridge.background
     assert ph.engine.subagents._row(call_id)['status'] == 'completed'
@@ -311,7 +408,7 @@ async def test_background_child_denials(ph):
     assert await reason('Agent', {'prompt': 'x', 'run_in_background': False}) == BACKGROUND_NO_AGENTS
     assert await reason('Task', {'prompt': 'x'}) == BACKGROUND_NO_AGENTS
     assert await reason('AskUserQuestion', {'questions': []}) == BACKGROUND_NO_QUESTIONS
-    assert await reason('SendMessage') == 'Tool is not enabled by this runtime configuration'
+    assert await reason('SendMessage') == RESUME_DENIED
     assert await reason('mcp__unknown__x') == 'Tool is not enabled by this runtime configuration'
     assert 'identity mismatch' in await reason('Read', session_id='other-session')
     assert await reason('Read', {'file_path': '/w/a'}) is None

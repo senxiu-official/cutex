@@ -184,6 +184,14 @@ fn empty_registry_creation_replay_conflict_overlap_and_per_assistant_grants() {
         .unwrap();
     assert_eq!(changed.grants, grants);
     assert_eq!(store.get(&other.id).unwrap().grants, Grants::default());
+    let db = store.connection().unwrap();
+    let payload: String = db.query_row(
+        "SELECT fact FROM operation_notice_facts WHERE json_extract(fact,'$.subject')=?
+         AND json_extract(fact,'$.change')='assistantTierChanged'",
+        [&f.session], |row| row.get(0)).unwrap();
+    let fact: crate::agent_bus::operation_notices::Fact = serde_json::from_str(&payload).unwrap();
+    assert_eq!(fact.actor, crate::agent_bus::operation_notices::Actor::Owner);
+    drop(db);
     must_fail(
         store.configure(
             "owner",
@@ -558,10 +566,14 @@ fn memory_and_tool_calls_are_scoped_to_authenticated_session() {
 #[test]
 fn empty_eva_fixture_project_has_no_director_or_members() {
     use crate::agent_management::{
-        AgentManagementProvider, ProjectId, ProjectPaletteColor, ProjectPresentationInput,
+        canonical_workspace_root, AgentManagementProvider, ProjectId, ProjectPaletteColor,
+        ProjectPresentationInput,
     };
     use crate::management::control_plane::*;
     let provider = AgentManagementProvider::open_default().unwrap();
+    let workspace = std::env::temp_dir().join(id("pa-test-workspace"));
+    std::fs::create_dir(&workspace).unwrap();
+    let workspace = canonical_workspace_root(workspace.to_str().unwrap()).unwrap();
     let project = id("pa-test-empty");
     let request = HumanManagementProjectMutationRequest {
         schema: HumanManagementProjectMutationSchema::V1,
@@ -576,7 +588,7 @@ fn empty_eva_fixture_project_has_no_director_or_members() {
                 color: ProjectPaletteColor::Blue,
                 icon: None,
             },
-            workspace_root: None,
+            workspace_root: Some(workspace.clone()),
             create_workspace_root: false,
             director_cutex_session_id: None,
         },
@@ -617,7 +629,8 @@ fn empty_eva_fixture_project_has_no_director_or_members() {
     let item=&listed["items"][0];
     assert_eq!(item["projectId"], project);
     assert_eq!(item["displayName"],"Empty assistant fixture");
-    assert!(item["cwd"].is_null() && item["director"]["name"].is_null());
+    assert_eq!(item["cwd"], workspace);
+    assert!(item["director"]["name"].is_null());
     let resolved=tools::call(&store,&session,"pa_project_read",&json!({"query":"Empty assistant fixture"})).unwrap();
     assert_eq!(&resolved,item);
     must_fail(tools::call(&store,&session,"pa_project_read",&json!({"query":"private unknown"})),"project_unresolved");

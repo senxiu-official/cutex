@@ -8,19 +8,23 @@
 //! line, so a report decodes only the lines it selected.
 //!
 //! Every file has a checkpoint: the byte length already indexed. Appends
-//! advance it under the usage store lock right after the line is synced; a
-//! read catches up any tail beyond it (an older binary, a crash between the
+//! advance it right after the line is synced; a read catches up any tail
+//! beyond it (an older binary, a crash between the
 //! append and the index commit, a missing index), so recovery scans only
 //! what follows the checkpoint. A file that shrank or whose first bytes
 //! changed (purged and re-imported) is re-indexed from the start; rows of a
 //! file that no longer exists are dropped.
 //!
-//! Ledger checkpoints are written under the usage store lock. Report readers
-//! pin a SQLite snapshot and open the ledger files while holding it, then
+//! The index discovers files outside the usage lock, captures their committed
+//! lengths under the lock, then stages those prefixes outside it. Publication
+//! checks for destructive ledger changes. Report readers pin
+//! the SQLite snapshot and open its files before releasing the lock, then
 //! decode outside. Archive backfill fences each batch against the checkpoint.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::fs::File;
 use std::io::BufRead;
@@ -33,6 +37,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
+use fs2::FileExt;
 use rusqlite::params;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -45,7 +50,7 @@ use crate::store::StoreDb;
 
 use super::model::parse_timestamp;
 use super::model::UsageLedgerEntry;
-use super::store::USAGE_EXTERNAL_DIR;
+use super::store::{LedgerVersion, USAGE_EXTERNAL_DIR};
 use super::store::USAGE_LEDGER_DIR;
 
 pub(super) const USAGE_INDEX_FILE: &str = "usage-index.sqlite3";
@@ -76,6 +81,12 @@ impl LedgerFileKey {
         };
         dir.join(format!("{}.jsonl", self.month))
     }
+}
+
+pub(super) enum SyncFiles<'a> {
+    All,
+    Native,
+    Appended(&'a [LedgerFileKey]),
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -198,32 +209,6 @@ impl UsageIndex {
             Ok(found)
         })
     }
-    pub fn sync_native(&self, root: &Path) -> anyhow::Result<SyncStats> {
-        let months = month_stems(&root.join(USAGE_LEDGER_DIR))?;
-        let stats = self.db.write(|tx| {
-            let known = known_files(tx.sql())?;
-            let mut stats = SyncStats::default();
-            for (key, state) in &known {
-                if key.source == OWN_SOURCE && !months.contains(&key.month) {
-                    drop_file(tx.sql(), state.file_id)?;
-                    stats.files_dropped += 1;
-                }
-            }
-            for month in &months {
-                let key = LedgerFileKey {
-                    source: OWN_SOURCE.into(),
-                    month: month.clone(),
-                };
-                stats.files_seen += 1;
-                sync_file(tx.sql(), root, &key, known.get(&key), true, &mut stats)?;
-            }
-            archive::mark_catalog_ready(tx.sql())?;
-            Ok(stats)
-        })?;
-        note_sync(&stats);
-        Ok(stats)
-    }
-
     /// Open (or create) the index of `root`. A database of another format
     /// or one SQLite cannot read is removed and recreated empty; the next
     /// sync rebuilds it from the ledger.
@@ -233,6 +218,12 @@ impl UsageIndex {
         if let Some(db) = open.get(&path) {
             return Ok(Self { db: db.clone() });
         }
+        // Cross-process guard for schema initialization and corrupt-cache
+        // replacement. It is never taken while holding the ledger lock.
+        fs::create_dir_all(root)?;
+        super::store::secure_directory(root)?;
+        let opening = super::store::open_private_lock(&root.join("usage-index-open.lock"))?;
+        FileExt::lock_exclusive(&opening)?;
         let index = match Self::open_existing(&path) {
             Ok(index) => index,
             Err(error) if is_unusable(&error) => {
@@ -277,64 +268,90 @@ impl UsageIndex {
         Ok(Self { db })
     }
 
-    /// Bring the index up to the ledger files under `root`: index tails past
-    /// the checkpoints, re-index replaced files, drop vanished files.
-    /// `verify` also compares the start fingerprint of unchanged-length
-    /// files (once per process and root; cheap: 4 KiB per file).
-    pub fn sync(&self, root: &Path, verify: bool) -> anyhow::Result<SyncStats> {
-        let on_disk = ledger_files(root)?;
-        let stats = self.db.write(|tx| {
+    /// Stage index updates in SQLite, then obtain the caller's ledger guard
+    /// for the commit. An error in the guard drops the entire transaction.
+    pub fn sync_checked<G, S>(
+        &self,
+        root: &Path,
+        files: &SyncFiles<'_>,
+        verify: bool,
+        version: &LedgerVersion,
+        capture: impl FnOnce(&BTreeSet<LedgerFileKey>) -> anyhow::Result<(BTreeMap<LedgerFileKey, u64>, S)>,
+        commit_guard: impl FnOnce() -> anyhow::Result<G>,
+    ) -> anyhow::Result<(SyncStats, G, S)> {
+        let on_disk: BTreeSet<_> = match files {
+            SyncFiles::All => ledger_files(root, &version.removing)?.into_iter().collect(),
+            SyncFiles::Native => month_stems(&root.join(USAGE_LEDGER_DIR))?
+                .into_iter()
+                .map(|month| LedgerFileKey { source: OWN_SOURCE.into(), month })
+                .collect(),
+            SyncFiles::Appended(keys) => keys.iter().cloned().collect(),
+        };
+        let result = self.db.write(|tx| {
+            // The index writer is already held so a concurrent pass cannot
+            // publish newer checkpoints before this one starts from them.
+            let (lengths, snapshot) = capture(&on_disk)?;
             let sql = tx.sql();
-            let known = known_files(sql)?;
-            let mut stats = SyncStats { files_seen: on_disk.len() as u64, ..SyncStats::default() };
+            let mut known = known_files(sql)?;
+            let mut stats = SyncStats { files_seen: lengths.len() as u64, ..SyncStats::default() };
+            // Purge and reimport may produce a file with the exact same
+            // first 4 KiB and length. The durable source invalidation makes
+            // every file in that source start from a fresh checkpoint.
+            if matches!(files, SyncFiles::All) {
+                for (source, version) in &version.purges {
+                    let name = format!("purge:{source}");
+                    let indexed: Option<String> = sql.query_row(
+                        "SELECT value FROM usage_index_meta WHERE key=?1", [&name], |row| row.get(0),
+                    ).optional()?;
+                    if indexed.as_ref() == Some(version) {
+                        continue;
+                    }
+                    let removed: Vec<_> = known.keys().filter(|key| &key.source == source).cloned().collect();
+                    for key in removed {
+                        drop_file(sql, known.remove(&key).expect("selected known file").file_id)?;
+                        stats.files_dropped += 1;
+                    }
+                    sql.execute(
+                        "INSERT OR REPLACE INTO usage_index_meta (key,value) VALUES (?1,?2)",
+                        params![name, version],
+                    )?;
+                }
+            }
             for (key, state) in &known {
-                if !on_disk.contains(key) {
+                let in_scope = match files {
+                    SyncFiles::All => true,
+                    SyncFiles::Native => key.source == OWN_SOURCE,
+                    SyncFiles::Appended(_) => false,
+                };
+                if in_scope && !lengths.contains_key(key) {
                     drop_file(sql, state.file_id)?;
                     stats.files_dropped += 1;
                 }
             }
-            for key in &on_disk {
-                sync_file(sql, root, key, known.get(key), verify, &mut stats)?;
+            for (key, length) in lengths {
+                sync_file(sql, root, &key, length, known.get(&key), verify, &mut stats)?;
             }
-            archive::mark_catalog_ready(sql)?;
-            Ok(stats)
+            if !matches!(files, SyncFiles::Appended(_)) {
+                archive::mark_catalog_ready(sql)?;
+            }
+            Ok((stats, commit_guard()?, snapshot))
         })?;
-        note_sync(&stats);
-        Ok(stats)
+        note_sync(&result.0);
+        Ok(result)
     }
 
-    /// Index whatever follows the checkpoint of the given files (after an
-    /// append under the same lock).
+    #[cfg(test)]
+    pub fn sync(&self, root: &Path, verify: bool) -> anyhow::Result<SyncStats> {
+        self.sync_checked(root, &SyncFiles::All, verify, &LedgerVersion::default(), |keys| {
+            Ok((ledger_lengths(root, keys.iter().cloned())?, ()))
+        }, || Ok(())).map(|r| r.0)
+    }
+
+    #[cfg(test)]
     pub fn sync_files(&self, root: &Path, keys: &[LedgerFileKey]) -> anyhow::Result<SyncStats> {
-        let stats = self.db.write(|tx| {
-            let sql = tx.sql();
-            let known = known_files(sql)?;
-            let mut stats = SyncStats::default();
-            for key in keys {
-                if key.path(root).exists() {
-                    stats.files_seen += 1;
-                    sync_file(sql, root, key, known.get(key), false, &mut stats)?;
-                }
-            }
-            Ok(stats)
-        })?;
-        note_sync(&stats);
-        Ok(stats)
-    }
-
-    /// Forget every row of one external source (its directory was removed).
-    pub fn purge_source(&self, source: &str) -> anyhow::Result<()> {
-        self.db.write(|tx| {
-            let sql = tx.sql();
-            let ids = sql
-                .prepare("SELECT file_id FROM usage_index_files WHERE source = ?1")?
-                .query_map([source], |row| row.get::<_, i64>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for id in ids {
-                drop_file(sql, id)?;
-            }
-            Ok(())
-        })
+        self.sync_checked(root, &SyncFiles::Appended(keys), false, &LedgerVersion::default(), |keys| {
+            Ok((ledger_lengths(root, keys.iter().cloned())?, ()))
+        }, || Ok(())).map(|r| r.0)
     }
 
     /// Run `read` on one SQLite snapshot of the index. The snapshot is
@@ -469,18 +486,18 @@ fn remove_index_files(path: &Path) -> anyhow::Result<()> {
 
 /// Ledger files in the old reader's order: own ledger first, then external
 /// sources by directory name; months sorted within each.
-fn ledger_files(root: &Path) -> anyhow::Result<Vec<LedgerFileKey>> {
+fn ledger_files(root: &Path, removing: &BTreeSet<String>) -> anyhow::Result<Vec<LedgerFileKey>> {
     let mut out = Vec::new();
     for month in month_stems(&root.join(USAGE_LEDGER_DIR))? {
         out.push(LedgerFileKey { source: OWN_SOURCE.to_string(), month });
     }
     let base = root.join(USAGE_EXTERNAL_DIR);
-    let mut sources = match fs::read_dir(&base) {
+    let mut sources = match checked_operation!(DirectoryScan, fs::read_dir(&base)) {
         Ok(entries) => entries
             .filter_map(Result::ok)
             .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
             .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && !removing.contains(name))
             .collect::<Vec<_>>(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
@@ -497,7 +514,7 @@ fn ledger_files(root: &Path) -> anyhow::Result<Vec<LedgerFileKey>> {
 }
 
 fn month_stems(dir: &Path) -> anyhow::Result<Vec<String>> {
-    let mut stems = match fs::read_dir(dir) {
+    let mut stems = match checked_operation!(DirectoryScan, fs::read_dir(dir)) {
         Ok(entries) => entries
             .filter_map(Result::ok)
             .map(|entry| entry.path())
@@ -511,6 +528,24 @@ fn month_stems(dir: &Path) -> anyhow::Result<Vec<String>> {
     };
     stems.sort();
     Ok(stems)
+}
+
+/// Collect file lengths while the canonical writer is paused. Later
+/// appends to these files are excluded from the staged prefix.
+pub(super) fn ledger_lengths(
+    root: &Path,
+    keys: impl IntoIterator<Item = LedgerFileKey>,
+) -> anyhow::Result<BTreeMap<LedgerFileKey, u64>> {
+    let mut lengths = BTreeMap::new();
+    for key in keys {
+        let path = key.path(root);
+        match fs::metadata(&path) {
+            Ok(meta) => { lengths.insert(key, meta.len()); }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("Read usage ledger length: {}", path.display())),
+        }
+    }
+    Ok(lengths)
 }
 
 fn drop_file(tx: &Connection, file_id: i64) -> anyhow::Result<()> {
@@ -540,6 +575,7 @@ fn sync_file(
     tx: &Connection,
     root: &Path,
     key: &LedgerFileKey,
+    length: u64,
     known: Option<&FileState>,
     verify: bool,
     stats: &mut SyncStats,
@@ -558,7 +594,6 @@ fn sync_file(
             return Err(error).with_context(|| format!("Failed to open usage ledger: {}", path.display()))
         }
     };
-    let length = file.metadata()?.len();
     let mut start = match known {
         Some(state) if length < state.checkpoint => None,
         Some(state) if length == state.checkpoint && !verify => return Ok(()),
@@ -638,7 +673,7 @@ fn sync_file(
             unterminated = false;
             if !piece.is_empty() {
                 drop((insert_entry, insert_warning, select_primary, insert_duplicate, reader));
-                return reindex_file(tx, root, key, file_id, stats);
+                return reindex_file(tx, root, key, length, file_id, stats);
             }
             if terminated {
                 continue;
@@ -727,12 +762,13 @@ fn reindex_file(
     tx: &Connection,
     root: &Path,
     key: &LedgerFileKey,
+    length: u64,
     file_id: i64,
     stats: &mut SyncStats,
 ) -> anyhow::Result<()> {
     drop_file(tx, file_id)?;
     stats.files_reindexed += 1;
-    sync_file(tx, root, key, None, false, stats)
+    sync_file(tx, root, key, length, None, false, stats)
 }
 
 struct IndexRow {

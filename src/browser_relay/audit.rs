@@ -1,5 +1,6 @@
 //! Metadata-only browser audit group, reusing the existing rotating AuditLog.
 //! Queue/rotation loss is counted; this log is never an idempotency authority.
+use crate::platform::lock_accounting::checked_operation;
 use super::private_store::Directory;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -132,7 +133,7 @@ pub fn record(mut record: Record) {
         std::thread::Builder::new()
             .name("browser-audit".into())
             .spawn(move || {
-                while let Ok(record) = rx.recv() {
+                while let Ok(record) = checked_operation!(ThreadWait, rx.recv()) {
                     let result = crate::config::paths::runtime_dir()
                         .and_then(|root| append(&root.join("browser/audit"), &record));
                     if result.is_err() {

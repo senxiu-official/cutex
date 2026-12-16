@@ -89,7 +89,7 @@ pub fn append_project_director_changed(
 ) -> anyhow::Result<()> {
     append_project_director_changed_at(management_v2_repository()?, owner, change_id, params)
 }
-fn append_project_director_changed_at(
+pub(crate) fn append_project_director_changed_at(
     repository: &EventRepository,
     owner: &str,
     change_id: &str,

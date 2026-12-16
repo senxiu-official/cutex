@@ -51,7 +51,8 @@ pub(super) fn save(
     assistant: &str,
     action: &str,
     epoch: &str,
-    intent: &Intent,
+    intent: &mut Intent,
+    fallback_images: usize,
     now_ms: i64,
 ) -> Result<i64> {
     intent.draft.validate()?;
@@ -60,18 +61,30 @@ pub(super) fn save(
         intent.target.project_id == intent.draft.project_id,
         "project_mismatch",
     )?;
-    let body = serde_json::to_string(intent)?;
     if let Some((original_epoch, original, saved)) = tx.query_row(
         "SELECT epoch,COALESCE((SELECT intent FROM pa_crosshost_initial_intents WHERE assistant=?1 AND action=?2),intent),saved_ms FROM pa_crosshost_outbox WHERE assistant=?1 AND action=?2",
         params![assistant,action], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get(2)?))
     ).optional()? {
         let original: Intent = serde_json::from_str(&original)?;
+        // The caller verifies the image digest. Reconstruct the exact old suffix only
+        // for a replay of the same fallback, never infer provenance from user text.
+        if fallback_images > 0 {
+            let old = format!("{}{}", intent.draft.outcome, "\n接收主机无法接收此图片。".repeat(fallback_images));
+            if original.draft.outcome == old {
+                intent.draft.outcome = old;
+            } else {
+                super::communications::append_unavailable_images(&mut intent.draft.outcome, fallback_images, super::inbox::MAX_OUTCOME_BYTES);
+            }
+        }
         require(original_epoch == epoch && original.target == intent.target
             && serde_json::to_value(original.draft)? == serde_json::to_value(&intent.draft)?
             && serde_json::to_value(original.image_manifest)? == serde_json::to_value(&intent.image_manifest)?,
             "action_conflict")?;
         return Ok(saved);
     }
+    super::communications::append_unavailable_images(&mut intent.draft.outcome, fallback_images, super::inbox::MAX_OUTCOME_BYTES);
+    intent.draft.validate()?;
+    let body = serde_json::to_string(intent)?;
     tx.execute("INSERT INTO pa_crosshost_outbox(assistant,action,destination,epoch,intent,saved_ms) VALUES(?1,?2,?3,?4,?5,?6)",
         params![assistant,action,intent.target.instance_id,epoch,body,now_ms])?;
     Ok(now_ms)
@@ -202,23 +215,29 @@ mod tests {
         .unwrap();
         let tx = conn.transaction().unwrap();
         assert_eq!(
-            save(&tx, "pa", "action", "pair1", &intent, 123).unwrap(),
+            save(&tx, "pa", "action", "pair1", &mut intent, 0, 123).unwrap(),
             123
         );
         tx.commit().unwrap();
         let tx = conn.transaction().unwrap();
         assert_eq!(
-            save(&tx, "pa", "action", "pair1", &intent, 456).unwrap(),
+            save(&tx, "pa", "action", "pair1", &mut intent, 0, 456).unwrap(),
             123
         );
         intent.director.session_id = Some("replacement".into());
-        assert_eq!(save(&tx, "pa", "action", "pair1", &intent, 789).unwrap(), 123);
+        assert_eq!(save(&tx, "pa", "action", "pair1", &mut intent, 0, 789).unwrap(), 123);
         let frozen: String = tx.query_row("SELECT intent FROM pa_crosshost_outbox",
             [], |row| row.get(0)).unwrap();
         assert_eq!(serde_json::from_str::<Intent>(&frozen).unwrap().director.session_id.as_deref(), Some("director"));
-        assert!(save(&tx, "pa", "action", "pair2", &intent, 789).is_err());
+        assert!(save(&tx, "pa", "action", "pair2", &mut intent, 0, 789).is_err());
+        intent.draft.outcome = "测试\n接收主机无法接收此图片。".into();
+        save(&tx, "pa", "old", "pair1", &mut intent, 0, 111).unwrap();
+        intent.draft.outcome = "测试".into();
+        assert_eq!(save(&tx, "pa", "old", "pair1", &mut intent, 1, 222).unwrap(), 111);
+        intent.draft.outcome = "其他".into();
+        assert!(save(&tx, "pa", "old", "pair1", &mut intent, 1, 222).is_err());
         intent.draft.outcome = "changed".into();
-        assert!(save(&tx, "pa", "action", "pair1", &intent, 789).is_err());
+        assert!(save(&tx, "pa", "action", "pair1", &mut intent, 0, 789).is_err());
     }
 
     #[test]
@@ -281,7 +300,7 @@ pub(super) fn prepare(
     caller: &super::project_admin::VerifiedCaller,
     action: &str,
     target: ProjectRef,
-    mut draft: super::inbox::Draft,
+    draft: super::inbox::Draft,
     refs: &[String],
 ) -> Result<serde_json::Value> {
     caller.revalidate()?;
@@ -315,6 +334,7 @@ pub(super) fn prepare(
     caller.revalidate()?;
     let pa=store.get(caller.assistant_id())?;
     let mut image_manifest=None;
+    let mut fallback_images = 0;
     if !refs.is_empty() {
         use crate::peers::owner_images::{Manifest,Image,Authority,Route};
         require(refs.len()<=8,"invalid_arguments")?;
@@ -341,8 +361,7 @@ pub(super) fn prepare(
         if peer.negotiated_features.iter().any(|f|f==crate::peers::owner_images::FEATURE) {
             image_manifest=Some(manifest);
         } else {
-            for _ in refs {draft.outcome.push_str("\n接收主机无法接收此图片。");}
-            draft.validate()?;
+            fallback_images = refs.len();
         }
     }
     let mut db = store.connection()?;
@@ -352,7 +371,7 @@ pub(super) fn prepare(
     require(pa.id == caller.assistant_id(), "assistant_required")?;
     require(pa.project_rules.as_ref().is_some_and(|rules| rules.revision == rule_revision),
         "destination_scope_stale")?;
-    let intent = Intent {
+    let mut intent = Intent {
         image_manifest,
         target,
         awaiting_first_seat: observed.as_ref().is_none_or(|seat|seat.session_id.is_none()),
@@ -379,7 +398,8 @@ pub(super) fn prepare(
         &pa.id,
         action,
         &epoch,
-        &intent,
+        &mut intent,
+        fallback_images,
         chrono::Utc::now().timestamp_millis(),
     )?;
     if !existing {

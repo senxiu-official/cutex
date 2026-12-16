@@ -1,7 +1,6 @@
 //! Owner pins (备忘): things an agent pinned for the owner with the
 //! `owner_pin` tool — something to decide or do, or a note worth keeping —
-//! kept until the agent or the owner resolves them. Never delivered, never
-//! counted as needs-you; the owner reads them from Management v2
+//! kept until the agent or the owner resolves them. The owner reads them from Management v2
 //! (`/v2/owner-pins`, host event `cutex/ownerPin/changed`).
 //!
 //! Rules the agent cannot get around (design owner-pins-design-20261110 §4.3):
@@ -19,6 +18,10 @@ use serde_json::{json, Value};
 pub use store::OwnerPinsStore;
 
 pub const CHANGED_EVENT: &str = "cutex/ownerPin/changed";
+pub const ANSWERS_CAPABILITY: &str = "owner-pin-answers";
+pub const MAX_OPTION_LABEL: usize = 80;
+pub const MAX_OPTION_DESCRIPTION: usize = 300;
+pub const MAX_ANSWER_TEXT: usize = 2000;
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_DETAIL_CHARS: usize = 2000;
 pub const MAX_LINKS: usize = 5;
@@ -95,6 +98,36 @@ pub struct Link {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Answer {
+    Option { option_index: usize, label: String, #[serde(skip_serializing_if = "Option::is_none")] note: Option<String>, answered_at: String },
+    Custom { text: String, #[serde(skip_serializing_if = "Option::is_none")] note: Option<String>, answered_at: String },
+    None { answered_at: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Decision {
+    pub options: Vec<DecisionOption>,
+    pub allow_custom: bool,
+    pub answer: Option<Answer>,
+}
+
+impl Default for Decision {
+    fn default() -> Self {
+        Self { options: Vec::new(), allow_custom: true, answer: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerPin {
     pub pin_id: String,
@@ -115,6 +148,8 @@ pub struct OwnerPin {
     pub updated_at: String,
     pub resolved_at: Option<String>,
     pub revision: u64,
+    #[serde(default, flatten)]
+    pub decision: Option<Decision>,
 }
 
 #[derive(Debug)]
@@ -127,6 +162,10 @@ pub enum PinError {
     RateLimited,
     IdempotencyConflict,
     RevisionConflict(u64),
+    OptionsRequireDecision,
+    NotDecision,
+    CustomDisabled,
+    AnswerConflict,
     Storage(anyhow::Error),
 }
 
@@ -155,6 +194,10 @@ impl PinError {
             Self::Invalid(message) => ("invalid_arguments", message.clone()),
             Self::NotFound => ("pin_not_found", "no such pin".into()),
             Self::NotOpen => ("pin_not_open", "the pin is already resolved".into()),
+            Self::OptionsRequireDecision => ("pin_options_require_decide", "only decide pins accept options or allowCustom".into()),
+            Self::NotDecision => ("pin_not_decision", "only decide pins accept an answer".into()),
+            Self::CustomDisabled => ("pin_custom_answer_disabled", "choose one of the offered options".into()),
+            Self::AnswerConflict => ("pin_answer_conflict", "the pin already has a different answer".into()),
             Self::TooManyOpen(n) => ("too_many_open_pins", format!(
                 "you already have {n} open pins (limit {MAX_OPEN_PER_AGENT}); resolve one (state done/dropped) or update one with its key first")),
             Self::HostFull => ("pinboard_full", format!("the owner's Memos have {MAX_OPEN_PER_HOST} open pins; it takes no more until some are resolved")),

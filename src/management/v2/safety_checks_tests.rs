@@ -1,6 +1,19 @@
 use super::*;
 use crate::owner_notify::store::State;
 
+#[test]
+fn compact_grant_keeps_commands_that_fit_the_old_alarm_limit() {
+    let mut block = block_from_wire("claude", &wire("long", "granted")).unwrap();
+    for at in [None, Some("2026-12-14T12:00:00Z".to_string())] {
+        block.hard_expires_at = at;
+        block.command.clear();
+        block.command = "x".repeat(65536 - legacy_grant_text(&block).len());
+        let text = grant_text(&block);
+        assert!(text.len() <= 65536 && text.ends_with(&block.command));
+        assert!(text.starts_with("[safety_grant_once]"));
+    }
+}
+
 const AGENT: &str = "cutex.agent-a";
 
 #[test]
@@ -170,7 +183,11 @@ fn grant_reaches_the_runtime_closes_the_item_and_tells_the_agent_once() {
     assert_eq!(result["notice"]["inputId"], "alarm-approval-test");
     let input = submitted.unwrap();
     assert_eq!(input.block_id, "sb-1");
-    assert_eq!(grant_text(&input), "主人已批准一次：rm -rf $S/$v（30 分钟内有效，仅此一次）");
+    let data = grant_data(&input).unwrap();
+    assert_eq!(data["blockId"], "sb-1");
+    assert_eq!(data["command"], input.command);
+    assert_eq!(data["grantSeconds"], 1800);
+    assert_eq!(data["startsOnRead"], false);
     let notice = record(&store, "sb-1");
     assert!(!notice.pending() && notice.is_final());
     assert_eq!(notice.state, State::Acknowledged);
@@ -234,7 +251,7 @@ fn grant_needs_a_running_runtime_that_supports_it() {
 #[test]
 fn grant_text_uses_the_grant_window() {
     let block = block_from_wire("claude", &wire("sb-1", "granted")).unwrap();
-    assert_eq!(grant_text(&block), "主人已批准一次：rm -rf $S/$v（30 分钟内有效，仅此一次）");
+    assert_eq!(grant_text(&block), "[safety_grant_once] The owner approved this command for one use within 30 minutes.\nrm -rf $S/$v");
     assert!(block_from_wire("claude", &json!({"blockId": "x"})).is_none());
     assert!(block_from_wire("claude", &wire("sb-1", "weird")).is_none());
 }
@@ -279,5 +296,20 @@ fn safety_notice_identity_binds_recipient_and_round_trips_read_window() {
     let encoded = serde_json::to_value(&block).unwrap();
     assert_eq!(encoded["noticeInputId"], value["noticeInputId"]);
     assert_eq!(encoded["noticeReadAt"], value["noticeReadAt"]);
-    assert!(grant_text(&block).contains("读到后 30 分钟"));
+    let data = grant_data(&block).unwrap();
+    assert_eq!(data["startsOnRead"], true);
+    assert_eq!(data["hardExpiresAt"], value["hardExpiresAt"]);
+    assert_eq!(data["validMinutes"], 30);
+    assert!(grant_text(&block).contains("within 30 minutes of reading this notice and no later than 2026-11-10T08:00:00Z"));
+}
+
+#[test]
+fn long_commands_keep_the_original_in_the_notice_and_fit_the_view() {
+    let mut block = block_from_wire("claude", &wire("long", "granted")).unwrap();
+    block.command = "示例\n\\\"".repeat(3000);
+    assert!(grant_text(&block).ends_with(&block.command));
+    let data = grant_data(&block).unwrap();
+    assert_eq!(data["commandTruncated"], true);
+    assert!(block.command.starts_with(data["command"].as_str().unwrap()));
+    StructuredView { schema: alarms::ALARM_VIEW_SCHEMA.into(), data }.canonical_json().unwrap();
 }

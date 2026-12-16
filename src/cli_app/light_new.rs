@@ -1,4 +1,5 @@
 //! Human new-agent bootstrap: persist an empty native thread, then adopt it.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use cutex::app_server::client::{AppServerClient, AppServerClientOptions, AppServerEndpoint};
 use cutex::launch::local_deployment::LocalDeployment;
@@ -64,9 +65,17 @@ pub(super) fn ensure_codex_default_profile() -> anyhow::Result<()> {
 }
 
 fn create_configured(formal_name: &str, cwd: &str, configuration: cutex::launch::stock::StockConfiguration, notification: cutex::notify::session::Level) -> anyhow::Result<cutex::agent_management::HumanAdoptResult> {
-    create_configured_with(formal_name, cwd, configuration, notification, |request| {
-        super::management_control_plane::ManagementControlClient::connect()?
-            .adopt_saved_native(request)
+    use cutex::management::v2::storage_directories;
+    cutex::agent_names::require_new_formal_name(formal_name)?;
+    cutex::session::store::assert_host_formal_name_available_at(
+        &cutex::session::store::cutex_sessions_path()?, formal_name, None,
+    )?;
+    let temp = storage_directories::selected_temp_root()?;
+    storage_directories::with_temp_root(temp, || {
+        create_configured_with(formal_name, cwd, configuration, notification, |request| {
+            super::management_control_plane::ManagementControlClient::connect()?
+                .adopt_saved_native(request)
+        })
     })
 }
 
@@ -157,6 +166,19 @@ pub(super) fn create_configured_with(
         &cutex::agent_management::HumanAdoptRequest,
     ) -> anyhow::Result<cutex::agent_management::HumanAdoptResult>,
 ) -> anyhow::Result<cutex::agent_management::HumanAdoptResult> {
+    create_configured_before_start(formal_name, cwd, configuration, notification, || Ok(()), adopt)
+}
+
+pub(super) fn create_configured_before_start(
+    formal_name: &str,
+    cwd: &str,
+    configuration: cutex::launch::stock::StockConfiguration,
+    notification: cutex::notify::session::Level,
+    before_start: impl FnOnce() -> anyhow::Result<()>,
+    adopt: impl FnOnce(
+        &cutex::agent_management::HumanAdoptRequest,
+    ) -> anyhow::Result<cutex::agent_management::HumanAdoptResult>,
+) -> anyhow::Result<cutex::agent_management::HumanAdoptResult> {
     ensure!(
         !formal_name.trim().is_empty()
             && formal_name.trim() == formal_name
@@ -173,40 +195,58 @@ pub(super) fn create_configured_with(
     ));
     // The roster import refuses a root cwd; refuse it before the native thread exists.
     ensure!(cwd.parent().is_some(), "agent cwd must not be a filesystem root");
-    let native = create_native(&cwd, &configuration, |_| {})?;
+    let native = create_native_before_start(&cwd, &configuration, before_start, |_| {})?;
     cutex::notify::session::session(&native, cutex::notify::session::Change::Set(notification))?;
-    adopt(&cutex::agent_management::HumanAdoptRequest {
+    let request = cutex::agent_management::HumanAdoptRequest {
         owner_created_native: true,
-            session_only: false,
-            creation_defaults: Some(cutex::agent_management::HumanCreationDefaults {
-                profile: configuration.profile_name.clone(),
-                model: configuration.model.clone(),
-                reasoning: configuration.reasoning.clone(),
-                reasoning_resolution: configuration.reasoning_resolution.clone(),
-                permissions: Some(launch_permissions(&configuration)),
-            }),
-            action_id: cutex::agent_management::AgentActionId::new(format!("human-new-{native}"))?,
-            native_id: native.clone(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            formal_name: formal_name.into(),
-        })
-        .with_context(|| format!("Saved native thread {native} exists; retry Adopt for this ID"))
+        session_only: false,
+        creation_defaults: Some(cutex::agent_management::HumanCreationDefaults {
+            profile: configuration.profile_name.clone(),
+            model: configuration.model.clone(),
+            reasoning: configuration.reasoning.clone(),
+            reasoning_resolution: configuration.reasoning_resolution.clone(),
+            permissions: Some(launch_permissions(&configuration)),
+        }),
+        action_id: cutex::agent_management::AgentActionId::new(format!("human-new-{native}"))?,
+        native_id: native,
+        cwd: cwd.to_string_lossy().into_owned(),
+        formal_name: formal_name.into(),
+    };
+    adopt(&request).with_context(|| SavedNativeAdoption(request))
+}
+
+#[derive(Debug)]
+pub(super) struct SavedNativeAdoption(pub cutex::agent_management::HumanAdoptRequest);
+
+impl std::fmt::Display for SavedNativeAdoption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Saved native thread {} exists; retry Adopt for this ID", self.0.native_id)
+    }
 }
 
 /// Persist an empty native thread without a model turn or management recursion.
 /// Report its identity immediately so typed callers can journal late failures.
-#[cfg(any(unix, windows))]
 pub(super) fn create_native(
     cwd: &std::path::Path,
     configuration: &cutex::launch::stock::StockConfiguration,
+    captured: impl FnMut(&str),
+) -> anyhow::Result<String> {
+    create_native_before_start(cwd, configuration, || Ok(()), captured)
+}
+
+#[cfg(any(unix, windows))]
+fn create_native_before_start(
+    cwd: &std::path::Path,
+    configuration: &cutex::launch::stock::StockConfiguration,
+    before_start: impl FnOnce() -> anyhow::Result<()>,
     mut captured: impl FnMut(&str),
 ) -> anyhow::Result<String> {
     let _runtime_reference = cutex::runtime::reference_guard::acquire_shared()?;
     let mut timing = CreateTiming::new("create_native");
-    let deployment = cutex::launch::native_managed::copy(
-        &LocalDeployment::selected()?.context("No local runtime installed")?,
-    )?;
-    let bundle: StockBundle = serde_json::from_slice(&std::fs::read(&deployment.bundle_manifest)?)?;
+    let selected = LocalDeployment::require_selected()?;
+    let deployment = cutex::launch::native_managed::copy(&selected)?;
+    let bundle: StockBundle = serde_json::from_slice(&std::fs::read(&deployment.bundle_manifest)
+        .with_context(|| cutex::launch::LaunchPath::new(&deployment.bundle_manifest, "managed_native_manifest"))?)?;
     StockBundle::load_references(
         bundle
             .shared_config
@@ -250,9 +290,7 @@ pub(super) fn create_native(
             &deployment.native_home,
         )
     })?;
-    let current = LocalDeployment::selected()?.context("local deployment disappeared during bootstrap")?;
-    ensure!(current.native_home == deployment.native_home && current.bundle_manifest == deployment.bundle_manifest,
-        "local deployment changed while preparing native arguments");
+    cutex::launch::native_managed::verify_bootstrap_selection(&selected, &deployment, &bundle)?;
     let launch = permission_profile(launch, configuration)?;
     #[cfg(unix)]
     let launch = launch.arg("--listen").arg(format!("unix://{}", socket.display()));
@@ -294,14 +332,16 @@ pub(super) fn create_native(
         }
     }
     #[cfg(unix)]
-    let owned = Owned(command.spawn()?);
+    let owned = Owned(checked_operation!(ProcessStart, command.spawn())
+        .with_context(|| cutex::launch::LaunchPath::new(&bundle.executable.path, "managed_native_executable"))?);
     #[cfg(windows)]
     let owned = {
         let lease = std::fs::File::create(directory.join("bootstrap.lock"))?;
         let secret = configuration.selected_projection.as_ref()
             .map(|projection| projection.secret()).transpose()?.flatten();
         let mut child = super::stock_publication::spawn_with_secret(&launch, cwd.to_str().context("cwd must be UTF-8")?,
-            &directory.join("native.stderr.log"), &lease, secret.as_ref())?;
+            &directory.join("native.stderr.log"), &lease, secret.as_ref())
+            .with_context(|| cutex::launch::LaunchPath::new(&bundle.executable.path, "managed_native_executable"))?;
         child.start_ephemeral()?;
         child
     };
@@ -313,6 +353,7 @@ pub(super) fn create_native(
     let client = AppServerClient::connect(AppServerClientOptions::new(endpoint))?;
     let handle = client.handle();
     timing.phase("connect");
+    before_start()?;
     let response = handle.request("thread/start", thread_start_body(cwd, &configuration)).context("Native creation response unconfirmed; inspect Recent before creating another agent")?;
     let native = response["thread"]["id"]
         .as_str()
@@ -361,9 +402,10 @@ pub(super) fn create_native(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn create_native(
+fn create_native_before_start(
     _cwd: &std::path::Path,
     _configuration: &cutex::launch::stock::StockConfiguration,
+    _before_start: impl FnOnce() -> anyhow::Result<()>,
     _captured: impl FnMut(&str),
 ) -> anyhow::Result<String> {
     anyhow::bail!("Managed native creation requires the Linux runtime adapter; no session was created")
@@ -587,9 +629,13 @@ pub(super) fn adopt_saved(
 /// New ordinary Cutex session (quick chat): native history + dedicated
 /// owner, no Agent import. Uses the quick-chat launch defaults.
 pub(super) fn create_owned_session(profile: &str, cwd: &std::path::Path) -> anyhow::Result<String> {
+    use cutex::management::v2::storage_directories;
     let configuration = human_configuration(Some(profile), cutex::config::new_thread::ThreadKind::QuickChat, None)?;
-    create_owned_session_with(profile, cwd, configuration, |id| eprintln!("Session: {id}"), |request| {
-        super::management_control_plane::ManagementControlClient::connect()?.adopt_saved_native(request)
+    let temp = storage_directories::selected_temp_root()?;
+    storage_directories::with_temp_root(temp, || {
+        create_owned_session_with(profile, cwd, configuration, |id| eprintln!("Session: {id}"), |request| {
+            super::management_control_plane::ManagementControlClient::connect()?.adopt_saved_native(request)
+        })
     })
 }
 
@@ -758,24 +804,36 @@ mod tests {
         .unwrap();
         let files = cutex::profiles::materialize::materialized_account_files(&account).unwrap();
         std::fs::create_dir_all(files.auth_path.parent().unwrap()).unwrap();
+        let profile = "model = \"gpt-5.6-sol\"\nmodel_reasoning_effort = \"medium\"\n";
+        std::fs::write(&files.config_path, profile).unwrap();
+        write_chatgpt_login(&files.auth_path);
+        install_native_home(home);
+        let mut config = cutex::config::store::load_codez_config();
+        config.default_profile = Some("orchid".into());
+        cutex::config::store::save_codez_config(&config).unwrap();
+        files.config_path
+    }
+
+    fn write_chatgpt_login(auth_path: &std::path::Path) {
         use base64::Engine;
         let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(br#"{"https://api.openai.com/auth":{"chatgpt_user_id":"user-test"}}"#);
         let auth = serde_json::json!({"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{
             "id_token":format!("header.{claims}.signature"),"access_token":"fake-access",
             "refresh_token":"fake-refresh","account_id":"account-test"},"last_refresh":null});
-        std::fs::write(&files.auth_path, serde_json::to_vec(&auth).unwrap()).unwrap();
-        let profile = "model = \"gpt-5.6-sol\"\nmodel_reasoning_effort = \"medium\"\n";
-        std::fs::write(&files.config_path, profile).unwrap();
-        let profile_dir = files.auth_path.parent().unwrap();
+        std::fs::write(auth_path, serde_json::to_vec(&auth).unwrap()).unwrap();
+        let profile_dir = auth_path.parent().unwrap();
         #[cfg(windows)]
         cutex::platform::private_fs::secure_tree(profile_dir).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(profile_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::set_permissions(&files.auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
+
+    fn install_native_home(home: &IsolatedTestHome) -> std::path::PathBuf {
         let native_home = home.root().join("native-home");
         std::fs::create_dir_all(&native_home).unwrap();
         std::fs::write(native_home.join("config.toml"), "").unwrap();
@@ -790,10 +848,49 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let mut config = cutex::config::store::load_codez_config();
-        config.default_profile = Some("orchid".into());
-        cutex::config::store::save_codez_config(&config).unwrap();
-        files.config_path
+        native_home
+    }
+
+    #[test]
+    fn fresh_chatgpt_profile_uses_native_default_for_first_agent() {
+        use cutex::profiles::lifecycle::{NewProfile, NewProfileKind, create_profile};
+
+        let home = IsolatedTestHome::new_private("fresh-chatgpt-profile").unwrap();
+        let native_home = install_native_home(&home);
+        let profile = create_profile(&NewProfile {
+            name: "Fresh ChatGPT".into(),
+            kind: NewProfileKind::Chatgpt,
+            preset: None,
+            base_url: None,
+            model: None,
+            api_key: None,
+        }).unwrap();
+        let files = cutex::profiles::materialize::materialized_account_files(&profile).unwrap();
+        assert!(!files.auth_path.exists());
+        write_chatgpt_login(&files.auth_path);
+        let original = std::fs::read_to_string(&files.config_path).unwrap();
+        assert!(original.parse::<toml::Table>().unwrap().get("model").is_none());
+
+        let missing = match super::human_configuration(Some(&profile.id), ThreadKind::Agent, None) {
+            Ok(_) => panic!("expected missing model"),
+            Err(error) => error,
+        };
+        assert!(missing.is::<cutex::profiles::ProfileModelUnset>());
+
+        std::fs::write(native_home.join(cutex::profiles::native_models::NATIVE_MODELS_CACHE_FILE),
+            serde_json::to_vec(&serde_json::json!({"models": [
+                {"slug": "another-model", "priority": 10, "visibility": "list"},
+                {"slug": "hidden-model", "priority": 0, "visibility": "hide"},
+                {"slug": "default-model", "priority": 2, "visibility": "list",
+                 "default_reasoning_level": "medium", "supported_reasoning_levels": [{"effort":"medium"}]}
+            ]})).unwrap()).unwrap();
+        let selected = super::human_configuration(Some(&profile.id), ThreadKind::Agent, None).unwrap();
+        assert_eq!(selected.model, "default-model");
+        assert_eq!(selected.reasoning.as_deref(), Some("medium"));
+        let explicit = LaunchOverrides { model: Some("another-model".into()), ..Default::default() };
+        let selected = super::human_configuration(Some(&profile.id), ThreadKind::Agent, Some(&explicit)).unwrap();
+        assert_eq!(selected.model, "another-model");
+        assert_eq!(std::fs::read_to_string(&files.config_path).unwrap(), original);
     }
 
     #[test]

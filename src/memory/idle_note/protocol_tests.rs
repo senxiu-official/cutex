@@ -4,6 +4,8 @@ use crate::app_server::client::{
     AppServerClient, AppServerClientOptions, AppServerEndpoint, RequestHook,
 };
 use crate::app_server::external_input::Receipt;
+use crate::app_server::external_input::automatic_batch::{SUBMIT_METHOD, test_batch_params};
+use crate::app_server::pre_turn_notes::triggers_turn;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::sync::{
@@ -155,7 +157,7 @@ fn peer(
                 json!({"turnId":"busy-turn"})
             } else {
                 assert!(
-                    transport::triggers_turn(&request, "t"),
+                    triggers_turn(&request, "t"),
                     "unexpected fixture method {method}"
                 );
                 s.carriers.push((method.into(), p.clone()));
@@ -221,6 +223,8 @@ fn carrier(method: &str) -> serde_json::Value {
             json!({"threadId":"t","messageId":"another-agent-input","author":"peer","recipient":"cutex.s",
             "content":"TRIGGER_ORIGINAL","deliveryMode":"after_turn"})
         }
+        SUBMIT_METHOD => test_batch_params("cutex.s", "t", 1, "batch-trigger", "delegation_result",
+            crate::app_server::external_input::Delivery::AfterTurn),
         _ => {
             use crate::app_server::external_input::*;
             let mut e = Envelope {
@@ -258,7 +262,7 @@ fn cold_boundary_and_all_admission_routes_attach_once_without_changing_owner_pay
         (
             "claude",
             Route::Native,
-            vec!["turn/start", "thread/externalInput/submit"],
+            vec!["turn/start", "thread/externalInput/submit", SUBMIT_METHOD],
         ),
         (
             "dsh",

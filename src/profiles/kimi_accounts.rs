@@ -11,6 +11,7 @@
 //! copies its bytes once from the login staging home. No function here returns,
 //! logs or formats a token.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read};
@@ -520,7 +521,7 @@ impl Drop for RefreshLock {
     fn drop(&mut self) {
         if let Some((stop, handle)) = self.keeper.take() {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = handle.join();
+            let _ = checked_operation!(ThreadWait, handle.join());
         }
         let _ = std::fs::remove_dir(&self.dir);
     }
@@ -888,7 +889,7 @@ fn spawn_login(cli: &super::kimi::KimiCli, account: &KimiAccount, staging_home: 
         command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         crate::platform::windows_job::create_agent_job(&format!("cutex-kimi-login-{}", uuid::Uuid::new_v4().simple()))?
     };
-    let child = command.spawn().map_err(|error| anyhow::anyhow!("start kimi login: {}", error.kind()))?;
+    let child = checked_operation!(ProcessStart, command.spawn()).map_err(|error| anyhow::anyhow!("start kimi login: {}", error.kind()))?;
     let process = LoginProcess { child, #[cfg(windows)] job, staging: staging_home };
     #[cfg(windows)]
     crate::platform::windows_job::adopt_suspended_child(&process.job, &process.child)?;
@@ -905,8 +906,8 @@ fn kill_login(child: &mut Child) {
         LOGIN_GROUP_KILLS.with(|count| count.set(count.get() + 1));
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = checked_operation!(ProcessStop, child.kill());
+    let _ = checked_operation!(ProcessWait, child.wait());
 }
 
 #[cfg(all(test, unix))]
@@ -1049,7 +1050,7 @@ fn drive_login(mut process: LoginProcess, entry: Arc<(Mutex<LoginEntry>, Condvar
                     let _ = crate::platform::windows_job::wait_for_job_empty(&process.job, Duration::from_secs(3));
                 }
                 if let Some(reader) = reader.take() {
-                    let _ = reader.join();
+                    let _ = checked_operation!(ThreadWait, reader.join());
                 }
                 if status.success() {
                     {

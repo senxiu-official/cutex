@@ -64,8 +64,10 @@ pub enum Path {
     EventRepositoryLock,
     EventReplayLock,
     OwnerHeldDelivery,
+    AdmissionProjection,
+    ProjectDelegationTree,
 }
-const PATHS: [Path; 35] = [
+const PATHS: [Path; 37] = [
     Path::InputSubmit,
     Path::InputHistory,
     Path::InputNative,
@@ -101,6 +103,8 @@ const PATHS: [Path; 35] = [
     Path::EventRepositoryLock,
     Path::EventReplayLock,
     Path::OwnerHeldDelivery,
+    Path::AdmissionProjection,
+    Path::ProjectDelegationTree,
 ];
 impl Path {
     pub fn from_tool(name: &str) -> Self {
@@ -158,6 +162,8 @@ impl Path {
             Self::EventRepositoryLock => "management.repository_lock",
             Self::EventReplayLock => "management.replay_lock",
             Self::OwnerHeldDelivery => "input.held_delivery",
+            Self::AdmissionProjection => "admission.projection",
+            Self::ProjectDelegationTree => "projects.delegation_tree",
         }
     }
 }
@@ -513,13 +519,17 @@ impl Trace {
     pub fn dispatch_step<T>(&mut self, step: &'static str, run: impl FnOnce() -> T) -> T {
         let started = Instant::now();
         let result = run();
-        let elapsed = nanos(started.elapsed());
+        self.record_dispatch_step(step, started.elapsed());
+        result
+    }
+
+    pub(super) fn record_dispatch_step(&mut self, step: &'static str, elapsed: std::time::Duration) {
+        let elapsed = nanos(elapsed);
         if let Some((_, sum)) = self.dispatch_steps.iter_mut().find(|(name, _)| *name == step) {
             *sum = sum.saturating_add(elapsed);
         } else {
             self.dispatch_steps.push((step, elapsed));
         }
-        result
     }
 
     pub fn dispatch_steps(&self) -> Value {
@@ -594,6 +604,7 @@ impl Drop for Trace {
 pub fn snapshot() -> Value {
     let mut value = registry().snapshot();
     value["scheduler"] = crate::asks::scheduler::diagnostics();
+    value["askHistoryColdMergesDiscarded"] = json!(crate::asks::store::history_cold_merge_discarded());
     value
 }
 

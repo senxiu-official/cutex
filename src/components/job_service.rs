@@ -30,6 +30,7 @@
 //!   that is not one of this install's versions is reported `external` and
 //!   never replaced. Linux only.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -797,11 +798,11 @@ impl Handler for JobService {
             .with_context(|| format!("{} is neither a cutex checkout nor components/job-service", source.display()))?;
         let built = crate_dir.join("target/release").join(JOB_EXE);
         if !built.is_file() {
-            let status = std::process::Command::new("cargo")
+            let status = checked_operation!(ProcessStart, std::process::Command::new("cargo")
                 .args(["build", "--release", "--locked", "--bin", JOB_EXE])
                 .current_dir(&crate_dir)
                 .stdin(std::process::Stdio::null())
-                .status()
+                .status())
                 .context("cannot run cargo")?;
             ensure!(status.success(), "cargo build of {} failed", crate_dir.display());
         }

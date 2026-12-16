@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use serde::{Deserialize, Serialize};
 use std::{io::Read, net::IpAddr, time::Duration};
 use ureq::{
@@ -152,7 +153,7 @@ fn get_with_agent(
     if let Some(last_modified) = &validators.last_modified {
         request = request.header("If-Modified-Since", last_modified);
     }
-    let response = request.call().map_err(|_| Failure::network())?;
+    let response = checked_operation!(Http, request.call()).map_err(|_| Failure::network())?;
     match response.status().as_u16() {
         304 if validators.etag.is_some() || validators.last_modified.is_some() => return Ok(None),
         200 => (),

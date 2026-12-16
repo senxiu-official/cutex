@@ -1,5 +1,6 @@
 //! Management-only overload worker. Observer hooks never acquire a session
 //! lane or issue RPC: the RPC reader may be calling the observer synchronously.
+use cutex::platform::lock_accounting::checked_operation;
 use chrono::Utc;
 use cutex::app_server::{
     client::{AppServerEvent, AppServerHandle},
@@ -346,6 +347,9 @@ fn fire(
     if store.is_disabled() {
         return Ok(());
     }
+    let Some(_dispatch) = cutex::maintenance::reserve_background_dispatch()? else {
+        return Ok(());
+    };
     let lane = cutex::management::v2::session_coordination::session_lane(session)?;
     let _reservation = match lane.try_lock() {
         Ok(reservation) => reservation,
@@ -621,7 +625,7 @@ pub(super) fn spawn_worker() -> anyhow::Result<()> {
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(500)));
         })?;
     Ok(())
 }

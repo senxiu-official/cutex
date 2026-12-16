@@ -1,9 +1,9 @@
 use crate::model::{ExecutionObservation, JobError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
@@ -45,13 +45,13 @@ pub(crate) fn complete_observation(
 pub(crate) struct LiveProcess {
     pub pid: u32,
     pub start_ticks: u64,
-    pub _liveness_write: OwnedFd,
+    liveness_write: Option<OwnedFd>,
     pub cancelled: Arc<AtomicBool>,
 }
 
 pub(crate) struct Spawned {
     pub child: Child,
-    pub sentinel: Child,
+    pub launcher_status: File,
     pub live: LiveProcess,
     pub stdout_observed: Arc<AtomicU64>,
     pub stderr_observed: Arc<AtomicU64>,
@@ -71,16 +71,22 @@ pub(crate) fn spawn_contained(
     stdout_path: &Path,
     stderr_path: &Path,
     output_limit: u64,
+    cancel_grace: Duration,
 ) -> Result<Spawned, JobError> {
     let (gate_read, gate_write) = pipe()?;
     let (live_read, live_write) = pipe()?;
-    clear_cloexec(gate_read.as_raw_fd())?;
-    clear_cloexec(live_read.as_raw_fd())?;
+    let (report_read, report_write) = pipe()?;
+    let gate_fd = gate_read.as_raw_fd();
+    let live_fd = live_read.as_raw_fd();
+    let report_fd = report_write.as_raw_fd();
 
     let mut command = Command::new(current_exe);
     command
-        .arg("__runner")
-        .arg(gate_read.as_raw_fd().to_string())
+        .arg("__supervisor")
+        .arg(live_fd.to_string())
+        .arg(report_fd.to_string())
+        .arg(cancel_grace.as_millis().to_string())
+        .arg(gate_fd.to_string())
         .arg(launcher)
         .arg(sandbox_json)
         .arg(cwd)
@@ -91,65 +97,85 @@ pub(crate) fn spawn_contained(
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+        command.pre_exec(move || {
+            set_cloexec(gate_fd, false)?;
+            set_cloexec(live_fd, false)?;
+            set_cloexec(report_fd, false)
         });
     }
     let mut child = command.spawn()?;
     drop(gate_read);
-    let pid = child.id();
-    let start_ticks = process_start_ticks(pid)?;
-
-    let sentinel = Command::new(current_exe)
-        .arg("__sentinel")
-        .arg(live_read.as_raw_fd().to_string())
-        .arg(pid.to_string())
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
     drop(live_read);
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| JobError::Invalid("runner stdout unavailable".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| JobError::Invalid("runner stderr unavailable".into()))?;
-    let stdout_observed = Arc::new(AtomicU64::new(0));
-    let stderr_observed = Arc::new(AtomicU64::new(0));
-    let stdout_drain = drain_bounded(
-        stdout,
-        stdout_path,
-        output_limit,
-        Arc::clone(&stdout_observed),
-    )?;
-    let stderr_drain = drain_bounded(
-        stderr,
-        stderr_path,
-        output_limit,
-        Arc::clone(&stderr_observed),
-    )?;
-    let execution_start = ExecutionStart {
-        monotonic: Instant::now(),
-        wall_epoch_millis: epoch_millis(SystemTime::now()),
+    drop(report_write);
+    let mut launcher_status = File::from(report_read);
+    let setup = (|| -> Result<_, JobError> {
+        let mut pid_bytes = [0; 4];
+        launcher_status.read_exact(&mut pid_bytes)?;
+        let pid = u32::from_ne_bytes(pid_bytes);
+        let start_ticks = process_start_ticks(pid)?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| JobError::Invalid("runner stdout unavailable".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| JobError::Invalid("runner stderr unavailable".into()))?;
+        let stdout_observed = Arc::new(AtomicU64::new(0));
+        let stderr_observed = Arc::new(AtomicU64::new(0));
+        let stdout_drain = drain_bounded(
+            stdout,
+            stdout_path,
+            output_limit,
+            Arc::clone(&stdout_observed),
+        )?;
+        let stderr_drain = drain_bounded(
+            stderr,
+            stderr_path,
+            output_limit,
+            Arc::clone(&stderr_observed),
+        )?;
+        let execution_start = ExecutionStart {
+            monotonic: Instant::now(),
+            wall_epoch_millis: epoch_millis(SystemTime::now()),
+        };
+        File::from(gate_write).write_all(&[1])?;
+        Ok((
+            pid,
+            start_ticks,
+            stdout_observed,
+            stderr_observed,
+            stdout_drain,
+            stderr_drain,
+            execution_start,
+        ))
+    })();
+    let (
+        pid,
+        start_ticks,
+        stdout_observed,
+        stderr_observed,
+        stdout_drain,
+        stderr_drain,
+        execution_start,
+    ) = match setup {
+        Ok(setup) => setup,
+        Err(error) => {
+            drop(live_write);
+            let _ = child.wait();
+            return Err(error);
+        }
     };
-    File::from(gate_write).write_all(&[1])?;
     Ok(Spawned {
         child,
-        sentinel,
+        launcher_status,
         live: LiveProcess {
             pid,
             start_ticks,
-            _liveness_write: live_write,
+            liveness_write: Some(live_write),
             cancelled: Arc::new(AtomicBool::new(false)),
         },
         stdout_observed,
@@ -217,20 +243,188 @@ pub(crate) fn drain_bounded<R: Read + Send + 'static>(
     }))
 }
 
-pub(crate) fn cancel(process: &LiveProcess, grace: Duration) -> Result<(), JobError> {
+pub(crate) fn cancel(process: &mut LiveProcess) -> Result<(), JobError> {
+    if process.cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if process_start_ticks(process.pid)? != process.start_ticks {
         return Err(JobError::Conflict("process birth identity changed".into()));
     }
     process.cancelled.store(true, Ordering::Release);
-    signal_group(process.pid, libc::SIGTERM)?;
-    let deadline = std::time::Instant::now() + grace;
-    while std::time::Instant::now() < deadline {
-        if !group_exists(process.pid) {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(20));
+    // EOF also requests cleanup if the service exits unexpectedly.
+    drop(process.liveness_write.take());
+    Ok(())
+}
+
+pub(crate) fn supervisor_main(args: &[String]) -> Result<(), JobError> {
+    if args.len() < 9 {
+        return Err(JobError::Invalid("invalid private supervisor invocation".into()));
     }
-    signal_group(process.pid, libc::SIGKILL)
+    let liveness = inherited_file(&args[0])?;
+    let mut report = inherited_file(&args[1])?;
+    let grace = Duration::from_millis(args[2].parse().map_err(|_| {
+        JobError::Invalid("invalid cancel grace".into())
+    })?);
+    let gate = inherited_file(&args[3])?;
+    let gate_fd = gate.as_raw_fd();
+
+    // Keep any orphaned sandbox descendants under this job, including those
+    // that move to a new session and cannot be signalled via the launcher PGID.
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // The cleanup loop uses this task's own child list. Verify procfs before launch.
+    File::open("/proc/thread-self/children")?;
+
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("__runner")
+        .args(&args[3..])
+        .process_group(0);
+    unsafe {
+        command.pre_exec(move || set_cloexec(gate_fd, false));
+    }
+    let mut launcher = command.spawn()?;
+    drop(gate);
+    let _ = report.write_all(&launcher.id().to_ne_bytes());
+
+    let mut asked_to_exit = HashSet::new();
+    let status = wait_for_launcher(&mut launcher, &liveness, grace, &mut asked_to_exit);
+    let deadline = match status {
+        Ok((status, deadline)) => {
+            // Report the actual launcher wait before sweeping descendants or draining output.
+            let _ = report.write_all(&status.into_raw().to_ne_bytes());
+            deadline
+        }
+        Err(_) => {
+            let _ = launcher.kill();
+            let _ = launcher.wait();
+            None
+        }
+    };
+    reap_descendants(deadline, &mut asked_to_exit)?;
+    status?;
+    Ok(())
+}
+
+fn wait_for_launcher(
+    launcher: &mut Child,
+    liveness: &File,
+    grace: Duration,
+    asked_to_exit: &mut HashSet<libc::pid_t>,
+) -> std::io::Result<(ExitStatus, Option<Instant>)> {
+    let interval = Duration::from_millis(20);
+    let mut watch = libc::pollfd {
+        fd: liveness.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Do not reap the launcher before signalling its group. Its unreaped PID
+    // pins the PGID even when the launcher is already a zombie.
+    loop {
+        match unsafe { libc::poll(&mut watch, 1, interval.as_millis() as i32) } {
+            -1 => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            0 => {}
+            _ => break,
+        }
+        if let Some(status) = launcher.try_wait()? {
+            return Ok((status, None));
+        }
+    }
+
+    let pgid = launcher.id();
+    let deadline = Instant::now() + grace;
+    signal_group(pgid, libc::SIGTERM)?;
+    signal_group(pgid, libc::SIGCONT)?;
+    signal_owned_children(libc::SIGTERM, Some(pgid), asked_to_exit)?;
+    loop {
+        if let Some(status) = launcher.try_wait()? {
+            return Ok((status, Some(deadline)));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            signal_group(pgid, libc::SIGKILL)?;
+            return launcher.wait().map(|status| (status, Some(deadline)));
+        }
+        thread::sleep(remaining.min(interval));
+        // Orphans can be adopted while the launcher is still stopping.
+        if Instant::now() < deadline {
+            signal_owned_children(libc::SIGTERM, Some(pgid), asked_to_exit)?;
+        }
+    }
+}
+
+fn reap_descendants(
+    deadline: Option<Instant>,
+    asked_to_exit: &mut HashSet<libc::pid_t>,
+) -> std::io::Result<()> {
+    loop {
+        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+            -1 => {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::ECHILD) => return Ok(()),
+                    Some(libc::EINTR) => continue,
+                    _ => return Err(error),
+                }
+            }
+            0 => {
+                // Each newly adopted child gets the remainder of the original
+                // grace window, even if it left the launcher's process group.
+                let graceful = deadline.is_some_and(|deadline| Instant::now() < deadline);
+                let signal = if graceful { libc::SIGTERM } else { libc::SIGKILL };
+                signal_owned_children(signal, None, asked_to_exit)?;
+                thread::sleep(Duration::from_millis(5));
+            }
+            reaped => {
+                asked_to_exit.remove(&reaped);
+            }
+        }
+    }
+}
+
+fn signal_owned_children(
+    signal: libc::c_int,
+    launcher: Option<u32>,
+    asked_to_exit: &mut HashSet<libc::pid_t>,
+) -> std::io::Result<()> {
+    // This single-threaded supervisor is the only reaper. The kernel keeps
+    // each listed direct child's PID occupied until the supervisor waits.
+    let children = std::fs::read_to_string("/proc/thread-self/children")?;
+    for child in children.split_whitespace() {
+        let pid: libc::pid_t = child.parse().expect("procfs child PID");
+        if launcher == Some(pid as u32)
+            || (signal == libc::SIGTERM && !asked_to_exit.insert(pid))
+        {
+            continue;
+        }
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inherited_file(arg: &str) -> Result<File, JobError> {
+    let fd = arg
+        .parse()
+        .map_err(|_| JobError::Invalid("invalid private pipe fd".into()))?;
+    set_cloexec(fd, true)?;
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(crate) fn wait_report(report: &mut File) -> std::io::Result<ExitStatus> {
+    let mut status = [0; 4];
+    report.read_exact(&mut status)?;
+    Ok(ExitStatus::from_raw(i32::from_ne_bytes(status)))
 }
 
 pub(crate) fn runner_main(args: &[String]) -> Result<(), JobError> {
@@ -239,10 +433,7 @@ pub(crate) fn runner_main(args: &[String]) -> Result<(), JobError> {
             "invalid private runner invocation".into(),
         ));
     }
-    let gate: i32 = args[0]
-        .parse()
-        .map_err(|_| JobError::Invalid("invalid gate fd".into()))?;
-    let mut gate = unsafe { File::from_raw_fd(gate) };
+    let mut gate = inherited_file(&args[0])?;
     let mut byte = [0u8; 1];
     if gate.read_exact(&mut byte).is_err() || byte[0] != 1 {
         return Err(JobError::Invalid(
@@ -266,31 +457,7 @@ pub(crate) fn runner_main(args: &[String]) -> Result<(), JobError> {
     Err(JobError::Io(err))
 }
 
-pub(crate) fn sentinel_main(args: &[String]) -> Result<(), JobError> {
-    if args.len() != 2 {
-        return Err(JobError::Invalid(
-            "invalid private sentinel invocation".into(),
-        ));
-    }
-    let fd: i32 = args[0]
-        .parse()
-        .map_err(|_| JobError::Invalid("invalid liveness fd".into()))?;
-    let pgid: u32 = args[1]
-        .parse()
-        .map_err(|_| JobError::Invalid("invalid process group".into()))?;
-    let mut pipe = unsafe { File::from_raw_fd(fd) };
-    let mut sink = [0u8; 32];
-    while pipe.read(&mut sink)? != 0 {}
-    let _ = signal_group(pgid, libc::SIGTERM);
-    thread::sleep(Duration::from_secs(2));
-    if group_exists(pgid) {
-        let _ = signal_group(pgid, libc::SIGKILL);
-    }
-    Ok(())
-}
-
 pub(crate) fn exit_code(status: ExitStatus) -> Option<i32> {
-    use std::os::unix::process::ExitStatusExt;
     status
         .code()
         .or_else(|| status.signal().map(|signal| -signal))
@@ -333,19 +500,15 @@ fn parse_process_state(stat: &str, expected_start: u64) -> Option<&'static str> 
     }
 }
 
-fn signal_group(pgid: u32, signal: i32) -> Result<(), JobError> {
+fn signal_group(pgid: u32, signal: i32) -> std::io::Result<()> {
     let result = unsafe { libc::kill(-(pgid as i32), signal) };
     if result != 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(JobError::Io(error));
+            return Err(error);
         }
     }
     Ok(())
-}
-
-fn group_exists(pgid: u32) -> bool {
-    unsafe { libc::kill(-(pgid as i32), 0) == 0 }
 }
 
 fn pipe() -> Result<(OwnedFd, OwnedFd), JobError> {
@@ -356,10 +519,18 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), JobError> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-fn clear_cloexec(fd: i32) -> Result<(), JobError> {
+fn set_cloexec(fd: i32, enabled: bool) -> std::io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
-        return Err(JobError::Io(std::io::Error::last_os_error()));
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let flags = if enabled {
+        flags | libc::FD_CLOEXEC
+    } else {
+        flags & !libc::FD_CLOEXEC
+    };
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } < 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }

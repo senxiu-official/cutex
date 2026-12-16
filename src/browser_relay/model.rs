@@ -13,6 +13,8 @@ pub struct RelayError {
     pub code: &'static str,
     pub status: u16,
 }
+pub const ACTION_BATCH_V1: &str = "browser-action-batch-v1";
+pub const ACTION_BATCH_READBACK_V1: &str = "browser-action-batch-readback-v1";
 pub type Result<T> = std::result::Result<T, RelayError>;
 impl RelayError {
     pub fn new(code: &'static str) -> Self {
@@ -116,6 +118,8 @@ pub fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
 }
 
 pub const IDENTITIES_V1: &str = "browser-identities-v1";
+pub const TAB_OBSERVATION_V1: &str = "browser-tab-observation-v1";
+pub const OPEN_VISIBILITY_V1: &str = "browser-open-visibility-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -218,7 +222,39 @@ pub struct Empty {}
 pub struct Heartbeat {
     #[serde(default)]
     pub owner_activity: bool,
+    #[serde(default)]
+    pub tabs: Option<Box<serde_json::value::RawValue>>,
 }
+impl Heartbeat {
+    pub fn observations(&self) -> Option<Vec<TabObservation>> {
+        // Optional telemetry can contain an invalid Unicode escape in one title.
+        // Decode the envelope and each observation separately to retain liveness.
+        let raw: Vec<&serde_json::value::RawValue> = serde_json::from_str(self.tabs.as_ref()?.get()).ok()?;
+        if raw.len() > 256 { return None; }
+        Some(raw.into_iter().filter_map(|row| serde_json::from_str(row.get()).ok()).collect())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TabObservation {
+    pub lease_id: String,
+    pub committed_url: Option<String>,
+    pub pending_url: Option<String>,
+    pub title: String,
+    pub page_generation: u64,
+    pub loading: bool,
+    pub controller: TabController,
+    pub availability: TabAvailability,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabController { Agent, Owner }
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAvailability { Background, ForegroundCheckRequired, Busy, Paused, Unavailable }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

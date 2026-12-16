@@ -99,6 +99,10 @@ pub fn record_answer_delivery(state: &mut AskState, ask: &AskRecord, answer_id: 
     push(state, ask, DeliveryKind::Answer, answer_id.to_string(), ask.options.notify == Notify::Passive, now)
 }
 
+pub(super) fn record_expired_answer_delivery(state: &mut AskState, ask: &AskRecord, answer_id: &str, now: DateTime<Utc>) {
+    push(state, ask, DeliveryKind::Answer, answer_id.to_string(), false, now);
+}
+
 pub(super) fn record_terminal_notice(state:&mut AskState,ask:&AskRecord,reference:String,now:DateTime<Utc>)->Option<String> {
     let id=push(state,ask,DeliveryKind::State,reference.clone(),ask.options.notify==Notify::Passive,now)?;
     state.deliveries.get_mut(&id).unwrap().notice_ref=Some(reference);
@@ -360,6 +364,11 @@ pub fn claim_for_wait(
     let mut claimed = Vec::new();
     let mine = ids_for(state, requester, |delivery| asks.is_empty() || asks.contains(&delivery.ask_id));
     for id in mine {
+        if state.deliveries.get(&id).is_some_and(|delivery| delivery.state == DeliveryState::Pending
+            && crate::management::v2::incoming_review::block_automatic_delivery(state, requester, delivery))
+        {
+            continue;
+        }
         let Some(delivery) = state.deliveries.get_mut(&id) else { continue };
         let mine_before = delivery.state == DeliveryState::ClaimedByWait
             && delivery.claimed_by.as_deref() == Some(action_id);
@@ -386,8 +395,12 @@ pub fn requesters_with_pending(state: &AskState) -> Vec<String> {
     let mut sessions: Vec<String> = state
         .deliveries
         .values()
-        .filter(|delivery| actionable(state, delivery) && !delivery.passive)
-        .filter_map(|delivery| recipient(state, delivery))
+        .filter(|delivery| actionable(state, delivery))
+        .filter_map(|delivery| {
+            let session = recipient(state, delivery)?;
+            (!crate::management::v2::incoming_review::hide_delivery_from_automatic_view(state, &session, delivery) && !delivery.passive)
+                .then_some(session)
+        })
         .collect();
     sessions.sort();
     sessions.dedup();
@@ -422,6 +435,18 @@ pub fn coalesce_into_event(state: &mut AskState, requester: &str, native_message
 
 /// Claim the selected ridealong deliveries into one event.
 pub fn coalesce_selected_into_event(state: &mut AskState, requester: &str, native_message_id: &str, ids: Vec<String>, now: DateTime<Utc>) -> Option<String> {
+    // Callers may already have rendered the entire batch. Decline this
+    // reservation and let them refit eligible items with a new identity.
+    if ids.iter().any(|id| state.deliveries.get(id).is_some_and(|delivery|
+        crate::management::v2::incoming_review::block_automatic_delivery(state, requester, delivery)))
+    {
+        return None;
+    }
+    coalesce_admitted_into_event(state, requester, native_message_id, ids, now)
+}
+
+/// For callers that just checked the complete batch under the same source lane.
+pub(crate) fn coalesce_admitted_into_event(state: &mut AskState, requester: &str, native_message_id: &str, ids: Vec<String>, now: DateTime<Utc>) -> Option<String> {
     let ids: Vec<String> = ids.into_iter().filter(|id| {
         state.deliveries.get(id).is_some_and(|delivery| {
             actionable(state, delivery) && !delivery.passive && is_for(state, delivery, requester)
@@ -444,7 +469,7 @@ pub fn coalesce_selected_into_event(state: &mut AskState, requester: &str, nativ
     state.events.insert(
         event_id.clone(),
         EventOutboxRecord {
-            automatic_batch_id: None,
+            delegation_source_v1: false, automatic_batch_id: None,
             held_runtime_generation: None,
             event_id: event_id.clone(),
             cutex_session_id: requester.to_string(),

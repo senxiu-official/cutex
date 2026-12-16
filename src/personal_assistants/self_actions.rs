@@ -964,8 +964,13 @@ fn plan(tx: &Transaction<'_>, row: &Assistant, operation: &Operation) -> Result<
         | Operation::MemoryDelete { .. }
         | Operation::Default { .. }
         | Operation::Calendar { .. } => Plan::Local,
+        Operation::Rename { name } => {
+            if crate::agent_names::profile_name_key(name) != crate::agent_names::profile_name_key(&row.config.name) {
+                super::naming::check_new_name_profile_collision(name)?;
+            }
+            Plan::Effect
+        }
         Operation::WriteMemo { .. }
-        | Operation::Rename { .. }
         | Operation::Avatar { .. }
         | Operation::MemoryInjection { .. }
         | Operation::Archive
@@ -2079,6 +2084,25 @@ mod tests {
             });
             assert!(roles_narrow(&row, &[base]));
         }
+    }
+
+    #[test]
+    fn refuses_self_rename_to_a_profile_before_recording_an_effect() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let f = Fixture::new();
+        let mut profiles = crate::profiles::model::AccountsStore::default();
+        profiles.accounts.push(crate::profiles::lifecycle::base_account(
+            "Profile Clash", crate::profiles::model::CliKind::Dsh, "dsh",
+        ));
+        crate::profiles::store::save_store(&profiles).unwrap();
+        let mut db = f.store.connection().unwrap();
+        let tx = db.transaction().unwrap();
+        let result = plan(&tx, &f.row, &Operation::Rename { name: "profile clash".into() });
+        let Err(error) = result else { panic!("self rename should be refused during planning"); };
+        assert_eq!(error.downcast_ref::<crate::agent_names::NameError>().unwrap().code, "name_is_profile");
+        drop(tx);
+        assert_eq!(f.store.get(&f.row.id).unwrap(), f.row);
+        assert!(super::super::naming::pending(&db, &f.row.id).unwrap().is_none());
     }
 
     #[test]

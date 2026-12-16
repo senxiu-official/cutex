@@ -157,7 +157,10 @@ fn unknown_enum_values_are_preserved_without_becoming_local_decisions() {
         assert!(internal
             .unknown_state_message()
             .unwrap()
-            .contains("本机版本不认识"));
+            .starts_with("[remoteStateUnknown]"));
+        let old = format!("对端状态：{}（本机版本不认识）", decoded.unknown_states().join(", "));
+        assert!(internal.matches_legacy_unknown_state(&old));
+        assert!(!internal.matches_legacy_unknown_state("对端状态：different（本机版本不认识）"));
         assert_eq!(decoded, WireSnapshotV1::from(&internal));
     }
     let mut encoded = serde_json::to_value(WireSnapshotV1::from(&snapshot())).unwrap();

@@ -20,6 +20,42 @@ import { startMock } from './mock-llm.mjs';
 const component = process.env.KIMI_E2E_COMPONENT;
 const KEY = `sk-fake-r266-kimi-e2e-${uuid()}`;
 
+test('Kimi Human New keeps explicit and inherited Never Ask on first start', { skip: !component || !binary, timeout: 8 * 60 * 1000 }, async t => {
+  const mock = await startMock();
+  t.after(() => mock.close());
+  const daemon = await privateDaemon(t, { label: 'kimi-create-never', component,
+    baseUrl: `http://127.0.0.1:${mock.port}/v1`, secrets: [KEY] });
+  const { api, state, history, send } = daemon;
+  const { profile } = await api('/v2/profiles', { name: 'Moonshot New', kind: 'apiKey', preset: 'moonshot',
+    baseUrl: 'https://api.moonshot.ai/v1', model: 'kimi-k2.6', apiKey: KEY });
+  await api(`/v2/profiles/${encodeURIComponent(profile.id)}/variants`, { runtime: 'kimi', defaults: { model: 'kimi-k2.6' } });
+  const pair = { sandbox: 'danger-full-access', approvalPolicy: 'never' };
+  for (const inherited of [false, true]) {
+    if (inherited) await api('/v2/settings', { newThreadDefaults: { agent: pair } }, { method: 'PATCH' });
+    const name = inherited ? 'Kimi New Inherited' : 'Kimi New Explicit';
+    const created = await api('/v2/human/agents', { requestId: uuid(), name, cwd: daemon.cwd, profile: profile.id,
+      variantId: 'kimi', start: true, ...(inherited ? {} : { launch: pair }) });
+    const agent = { name, id: created.cutexSessionId, facade: created.session.native.threadId,
+      path: `/v2/sessions/${encodeURIComponent(created.cutexSessionId)}` };
+    daemon.agents.push(agent);
+    const launched = await poll(() => state(agent), value => value.runtime?.appServerConnected, `${name} first start`);
+    assert.equal(launched.runtimeDefaults.sandboxMode, pair.sandbox);
+    assert.equal(launched.runtimeDefaults.approvalPolicy, pair.approvalPolicy);
+    await send(agent, 'CALL Bash {"command":"echo kimi-never-ask-passed"}');
+    let observedApprovals = 0;
+    const turns = await poll(async () => {
+      const current = await state(agent);
+      observedApprovals += current.runtime?.pendingServerRequests?.length ?? 0;
+      return history(agent);
+    }, value => value.at(-1)?.status === 'completed', `${name} read-only command`, 90000);
+    const command = turns.at(-1).items.find(item => item.type === 'commandExecution');
+    assert.match(command?.aggregatedOutput ?? '', /kimi-never-ask-passed/);
+    assert.equal(observedApprovals, 0, 'Never Ask must not request command approval');
+    assert.equal((await state(agent)).runtime?.pendingServerRequests?.length ?? 0, 0);
+  }
+  daemon.markPassed();
+});
+
 function filesContaining(root, secret, found = []) {
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     const path = join(root, entry.name);
@@ -67,10 +103,13 @@ test('r266 Kimi Code: variant agents, approvals, delivery, delegation, structure
   });
 
   await step('a folder under a stray empty .git is refused at start (Kimi would read above it)', async () => {
+    await call('/v2/settings', { newThreadDefaults: { agent: { sandbox: 'danger-full-access', approvalPolicy: 'never' } } }, { method: 'PATCH' });
     const stray = join(daemon.home, 'stray');
     mkdirSync(join(stray, '.git'), { recursive: true });
     mkdirSync(join(stray, 'agent'));
     const created = await call('/v2/human/agents', { requestId: uuid(), name: 'kimi-e2e-stray', cwd: join(stray, 'agent'), profile: profile.id, variantId: 'kimi', start: false });
+    assert.equal(created.session.runtimeDefaults.sandboxMode, 'danger-full-access');
+    assert.equal(created.session.runtimeDefaults.approvalPolicy, 'never');
     const stray_agent = agentFor(created.cutexSessionId, created.session.native.threadId, 'kimi-e2e-stray');
     let refused = null;
     try { await request(stray_agent, 'cutex/runtime/online', { expectedRuntimeGeneration: 0, openVisibleTerminal: false, reason: 'stray' }); }
@@ -82,9 +121,10 @@ test('r266 Kimi Code: variant agents, approvals, delivery, delegation, structure
   });
 
   await step('agent A from the kimi variant (human path), online, model/list', async () => {
-    const created = await call('/v2/human/agents', { requestId: uuid(), name: 'kimi-e2e-a', cwd: daemon.cwd, profile: profile.id, variantId: 'kimi', start: false });
+    const created = await call('/v2/human/agents', { requestId: uuid(), name: 'kimi-e2e-a', cwd: daemon.cwd, profile: profile.id, variantId: 'kimi', start: false, launch: { sandbox: 'workspace-write', approvalPolicy: 'on-request' } });
+    assert.equal(created.session.runtimeDefaults.sandboxMode, 'workspace-write');
+    assert.equal(created.session.runtimeDefaults.approvalPolicy, 'on-request');
     a = agentFor(created.cutexSessionId, created.session.native.threadId, 'kimi-e2e-a');
-    await request(a, 'cutex/session/defaults/update', { patch: { sandboxMode: 'workspace-write', approvalPolicy: 'on-request' } });
     await daemon.online(a);
     const session = await state(a);
     assert.equal(session.launchBinding?.variantId, 'kimi');
@@ -324,7 +364,7 @@ test('r266 Kimi Code: a Kimi account agent (device-code login, shared credential
   const leaked = filesContaining(daemon.home, 'fake-refresh-').map(path => path.slice(daemon.home.length)).filter(path => !path.includes('/kimi-accounts/'));
   assert.deepEqual(leaked, [], 'tokens stay in the account home');
 
-  // r266 B1 (host-a QA2 canary): Kimi's own Read tool and a shell command
+  // r266 B1 (Windows QA2 canary): Kimi's own Read tool and a shell command
   // print the linked credentials file. Kimi (the model) sees the tokens, as
   // with the official CLI; nothing cutex records or serves holds them.
   const stats = async () => (await fetch(`${base}/stats`)).json();

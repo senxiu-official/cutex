@@ -17,10 +17,13 @@ pub mod owner_policy;
 #[cfg(windows)]
 pub mod private_fs;
 pub mod process;
+pub mod restore_epoch;
 #[cfg(windows)]
 pub mod windows_job;
 #[cfg(windows)]
 pub mod windows_parent_guard;
+#[cfg(windows)]
+pub(crate) mod windows_acp_pipe;
 #[cfg(windows)]
 pub mod windows_spawn;
 

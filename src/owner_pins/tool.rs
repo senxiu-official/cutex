@@ -32,6 +32,13 @@ pub fn definitions() -> Vec<Value> {
                     "kind": {"type": "string", "enum": ["decide", "todo", "note"], "description": "decide: the owner must decide or answer; todo: the owner must do it; note: keep for later. Required for a new pin."},
                     "title": {"type": "string", "minLength": 1, "maxLength": MAX_TITLE_CHARS, "description": "One line the owner can act on. Required for a new pin."},
                     "detail": {"type": "string", "maxLength": MAX_DETAIL_CHARS, "description": "Optional markdown: context, the options, the exact command."},
+                    "options": {"type": ["array", "null"], "minItems": 2, "maxItems": 6, "description": "Optional choices for a decide pin. Put the recommended option first. Null clears the choices.", "items": {
+                        "type": "object", "required": ["label"], "additionalProperties": false, "properties": {
+                            "label": {"type": "string", "minLength": 1, "maxLength": MAX_OPTION_LABEL},
+                            "description": {"type": "string", "maxLength": MAX_OPTION_DESCRIPTION}
+                        }
+                    }},
+                    "allowCustom": {"type": "boolean", "default": true, "description": "For decide pins, let the owner write their own answer. False requires choices."},
                     "links": {"type": "array", "maxItems": MAX_LINKS, "items": {"type": "object", "properties": {
                         "target": {"type": "string", "maxLength": MAX_LINK_TARGET_CHARS, "description": "A cutex:artifact/… link, an absolute file path or an http(s) URL."},
                         "label": {"type": "string", "maxLength": MAX_LINK_LABEL_CHARS}
@@ -79,6 +86,9 @@ struct PinArgs {
     state: Option<String>,
     #[serde(default)]
     note: Option<String>,
+    options: Option<Vec<DecisionOption>>,
+    #[serde(rename = "allowCustom")]
+    allow_custom: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +110,10 @@ fn args<T: serde::de::DeserializeOwned>(value: Value) -> PinResult<T> {
 
 /// Validate `owner_pin` arguments into a store request.
 pub fn request(value: Value) -> PinResult<AgentRequest> {
+    let options_present = value.get("options").is_some();
+    if value.get("allowCustom").is_some_and(|allow| !allow.is_boolean()) {
+        return Err(invalid("allowCustom: boolean"));
+    }
     let a: PinArgs = args(value)?;
     let optional = |v: Option<String>, field: &str, max: usize, multiline: bool| -> PinResult<Option<String>> {
         v.filter(|s| !s.trim().is_empty()).map(|s| text(&s, field, max, multiline)).transpose()
@@ -124,7 +138,29 @@ pub fn request(value: Value) -> PinResult<AgentRequest> {
         links: a.links.map(checked_links).transpose()?,
         resolve,
         note: optional(a.note, "note", MAX_NOTE_CHARS, true)?,
+        options: if let Some(options) = a.options {
+            if !(2..=6).contains(&options.len()) {
+                return Err(invalid("options: give 2 to 6 choices"));
+            }
+            let mut labels = std::collections::HashSet::new();
+            let mut checked = Vec::with_capacity(options.len());
+            for option in options {
+                let label = text(&option.label, "options.label", MAX_OPTION_LABEL, false)?;
+                if !labels.insert(label.clone()) {
+                    return Err(invalid("options: labels must be distinct"));
+                }
+                checked.push(DecisionOption { label, description: optional(option.description, "options.description", MAX_OPTION_DESCRIPTION, true)? });
+            }
+            Some(checked)
+        } else { options_present.then(Vec::new) },
+        allow_custom: a.allow_custom,
     };
+    if (request.options.is_some() || request.allow_custom.is_some()) && matches!(request.kind, Some(Kind::Todo | Kind::Note)) {
+        return Err(PinError::OptionsRequireDecision);
+    }
+    if (request.options.is_some() || request.allow_custom.is_some()) && request.resolve.is_some() {
+        return Err(invalid("options and allowCustom cannot be changed when resolving a pin"));
+    }
     if request.note.is_some() && request.resolve.is_none() {
         return Err(invalid("note: only with state done or dropped"));
     }
@@ -148,7 +184,15 @@ pub fn handle_with(store: &OwnerPinsStore, caller: &AgentCaller, allowed: bool, 
             let pins = store.agent_list(&caller.agent_id, all)?;
             let rows: Vec<Value> = pins
                 .iter()
-                .map(|p| json!({"pinId": p.pin_id, "key": p.key, "kind": p.kind.as_str(), "title": p.title, "state": p.state.as_str(), "resolvedBy": p.resolved_by, "createdAt": p.created_at}))
+                .map(|p| {
+                    let mut row = json!({"pinId": p.pin_id, "key": p.key, "kind": p.kind.as_str(), "title": p.title, "state": p.state.as_str(), "resolvedBy": p.resolved_by, "createdAt": p.created_at});
+                    if let Some(decision) = &p.decision {
+                        row["options"] = json!(decision.options);
+                        row["allowCustom"] = json!(decision.allow_custom);
+                        if all { row["answer"] = json!(decision.answer); }
+                    }
+                    row
+                })
                 .collect();
             return Ok(json!({"ok": true, "pins": rows}));
         }
@@ -175,7 +219,7 @@ pub fn handle_from_asks(ctx: &crate::asks::tools::ToolContext<'_>, tool: &str, a
         .flatten()
         .and_then(|state| state.presence.get(ctx.caller).and_then(|presence| presence.turn_id.clone()));
     let audience = crate::config::owner_notify::current().tool_audience;
-    let allowed = crate::agent_bus::tool_policy::owner_notify_allowed(ctx.caller, &audience);
+    let allowed = crate::agent_bus::tool_policy::owner_pins_allowed(ctx.caller, &audience);
     let caller = AgentCaller { agent_id: ctx.caller.to_string(), agent_name, turn_id };
     match OwnerPinsStore::open_default() {
         Ok(store) => handle_with(&store, &caller, allowed, tool, args, action_id, ctx.now),

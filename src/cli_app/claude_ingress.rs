@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use cutex::app_server::client::{AppServerClientError, AppServerHandle};
 use cutex::app_server::external_input::{
-    Delivery, DeliveryState, Envelope, Message, Response, Source, Status,
+    Delivery, DeliveryState, Envelope, ImageCapability, Message, Response, Source, Status,
 };
 use cutex::launch::stock::ExternalInputBinding;
 
@@ -46,10 +46,10 @@ pub(crate) fn envelope(
     generation: u64,
     legacy: &Value,
 ) -> anyhow::Result<Envelope> {
-    envelope_for_runtime(owner,thread,generation,legacy,false)
+    envelope_for_runtime(owner, thread, generation, legacy, None)
 }
 
-pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:&Value,images:bool)->anyhow::Result<Envelope>{
+pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:&Value,initialize:Option<&Value>)->anyhow::Result<Envelope>{
     // An Agent Management start / notice: the Codex native envelope's v1
     // shape (service source, no view).
     let management = matches!(legacy["eventType"].as_str(), Some("management_start" | "management_notice"))
@@ -64,7 +64,27 @@ pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:
         && legacy["source"]["kind"] == "service" && legacy["source"]["id"] == cutex::services::change_notice::SOURCE
         && matches!(legacy["metadata"]["deliveryMode"].as_str(), Some("passive" | "after-turn" | "soon"))
         && legacy.get("view").is_none();
-    let service_without_view = management || rename_notice || service_change;
+    let operation_notice = legacy["eventType"] == cutex::agent_bus::operation_notices::EVENT_TYPE
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == cutex::agent_bus::operation_notices::SOURCE
+        && legacy["metadata"]["deliveryMode"] == "passive";
+    let quota_notice = legacy["eventType"] == cutex::agent_bus::quota_notice::EVENT
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == cutex::agent_bus::quota_notice::SOURCE
+        && legacy["metadata"]["deliveryMode"] == "passive";
+    let artifact_notice = legacy["eventType"] == cutex::artifacts::version_notices::EVENT
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == cutex::artifacts::version_notices::SOURCE
+        && legacy["metadata"]["deliveryMode"] == "passive" && legacy.get("view").is_none();
+    use cutex::management::v2::incoming_review::{REPLAY_EVENT, REPLAY_SOURCE, REPLAY_VIEW};
+    let incoming_replay = legacy["eventType"] == REPLAY_EVENT
+        && legacy["source"]["kind"] == "service"
+        && legacy["source"]["id"] == REPLAY_SOURCE
+        && legacy["metadata"]["deliveryMode"] == "soon"
+        && legacy["view"]["schema"] == REPLAY_VIEW;
+    let service_without_view = management || rename_notice || service_change
+        || (operation_notice && legacy.get("view").is_none())
+        || (quota_notice && legacy.get("view").is_none()) || artifact_notice;
     ensure!(
         legacy["threadId"] == thread
             && (legacy["eventType"] == "agent_message"
@@ -98,8 +118,12 @@ pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:
                         legacy["metadata"]["deliveryMode"].as_str(),
                         Some("after-turn" | "soon")
                     ))
-                || service_without_view),
-        "not a Claude agent-message, peer-message, Claude task, alarm, Agent Management or formal-name notice projection"
+                || (operation_notice && legacy["view"]["schema"] == cutex::agent_bus::operation_notices::CONTROL
+                    && legacy["view"]["data"]["code"] == cutex::agent_bus::operation_notices::EVENT_TYPE)
+                || (quota_notice && legacy["view"]["schema"] == cutex::agent_bus::quota_notice::VIEW_SCHEMA
+                    && legacy["view"]["data"]["code"] == cutex::agent_bus::quota_notice::EVENT)
+                || incoming_replay || service_without_view),
+        "unsupported Claude external input projection"
     );
     let mut value = Envelope {
         version: if service_without_view { 1 } else { 2 },
@@ -144,7 +168,9 @@ pub(crate) fn envelope_for_runtime(owner:&str,thread:&str,generation:u64,legacy:
     };
     if let Some(raw)=legacy.pointer("/view/data/ownerImageRefs"){
         let refs:Vec<String>=serde_json::from_value(raw.clone())?;
-        cutex::management::v2::owner_images::project_to_envelope(&mut value,&refs,images)?;
+        cutex::management::v2::owner_images::project_to_envelope(
+            &mut value, &refs, ImageCapability::from_adapter_initialize(initialize),
+        )?;
     }
     value.semantic_sha256 = value.digest();
     value.validate()?;
@@ -311,6 +337,30 @@ mod tests {
     }
 
     #[test]
+    fn operation_notice_preserves_legacy_v1_and_only_admits_matching_passive_views() {
+        use cutex::agent_bus::operation_notices::{CONTROL, EVENT_TYPE, SOURCE};
+        let mut legacy = json!({"threadId":"thread","messageId":"operation-1",
+            "source":{"kind":"service","id":SOURCE},"eventType":EVENT_TYPE,
+            "text":"旧记录", "metadata":{"deliveryMode":"passive"}});
+        let old = envelope("owner", "thread", 7, &legacy).unwrap();
+        assert_eq!(old.version, 1);
+        assert!(old.view.is_none());
+        assert_eq!(old.message.text, "旧记录");
+        legacy["text"] = json!("The owner restarted member Example.");
+        legacy["view"] = json!({"schema": CONTROL, "data": {"code": EVENT_TYPE}});
+        let current = envelope("owner", "thread", 7, &legacy).unwrap();
+        assert_eq!(current.version, 2);
+        assert_eq!(current.message.delivery, Delivery::Passive);
+        assert_eq!(current.view.unwrap().schema, CONTROL);
+        for (pointer, wrong) in [("/metadata/deliveryMode", "soon"), ("/source/id", "fake"),
+                ("/view/schema", "bad.v1"), ("/view/data/code", "wrong")] {
+            let mut changed = legacy.clone();
+            *changed.pointer_mut(pointer).unwrap() = json!(wrong);
+            assert!(envelope("owner", "thread", 7, &changed).is_err(), "{pointer}");
+        }
+    }
+
+    #[test]
     fn alarm_native_submit_keeps_system_source_and_pending_is_only_local_acceptance() {
         let payload = json!({"threadId":"thread","messageId":"alarm-test",
             "source":{"kind":"service","id":"Cutex Alarm"},"eventType":"alarm",
@@ -342,6 +392,32 @@ mod tests {
         let mut passive = payload;
         passive["metadata"]["deliveryMode"] = json!("passive");
         assert!(super::envelope("owner", "thread", 7, &passive).is_err());
+    }
+
+    #[test]
+    fn incoming_review_replay_is_a_typed_soon_service_input() {
+        use cutex::management::v2::incoming_review::{REPLAY_EVENT, REPLAY_SOURCE, REPLAY_VIEW};
+        let payload = json!({
+            "threadId": "thread", "messageId": "replayed-input", "eventType": REPLAY_EVENT,
+            "source": {"kind": "service", "id": REPLAY_SOURCE}, "metadata": {"deliveryMode": "soon"},
+            "text": "Message Type: INCOMING_REVIEW_REPLAY\nOriginal and owner note",
+            "view": {"schema": REPLAY_VIEW, "data": {"originalInputId": "original-id",
+                "note": {"label": "Owner note", "author": "Owner", "text": "Review note"}}}
+        });
+        let replay = envelope("owner", "thread", 7, &payload).unwrap();
+        assert_eq!(replay.version, 2);
+        assert_eq!(replay.message.delivery, Delivery::Soon);
+        assert_eq!(replay.message.event_type, REPLAY_EVENT);
+        assert_eq!(replay.message.source.id, REPLAY_SOURCE);
+        assert_eq!(serde_json::to_value(replay.view).unwrap(), payload["view"]);
+        for (path, wrong) in [
+            ("/source/id", json!("other-service")), ("/source/kind", json!("agent")),
+            ("/metadata/deliveryMode", json!("passive")), ("/view/schema", json!("other.v1")),
+        ] {
+            let mut mismatched = payload.clone();
+            *mismatched.pointer_mut(path).unwrap() = wrong;
+            assert!(envelope("owner", "thread", 7, &mismatched).is_err(), "{path}");
+        }
     }
 
     /// A cross-host note is passive; a cross-host wake (cutex.peer.tell.v2)

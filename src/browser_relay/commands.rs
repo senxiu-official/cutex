@@ -149,6 +149,7 @@ pub struct Plan {
     pub generation: String,
     pub lease_id: Option<String>,
     pub operation: Value,
+    pub open_visibility_ignored: bool,
 }
 pub struct Admission {
     pub key: String,
@@ -167,6 +168,7 @@ pub(crate) struct Cached {
     pub bytes: usize,
     pub page_generation: Option<u64>,
     pub refs: Vec<String>,
+    pub replaces_refs: bool,
 }
 pub(crate) struct Command {
     pub key: String,
@@ -178,6 +180,7 @@ pub(crate) struct Command {
     pub lease_id: Option<String>,
     pub operation: Value,
     pub operation_kind: String,
+    pub open_visibility_ignored: bool,
     pub title: String,
     pub purpose: &'static str,
     pub deadline: Instant,
@@ -224,6 +227,11 @@ fn operation(input: &AgentCommand) -> Result<Value> {
     Ok(match input.tool.as_str() {
         "browser_read" => json!({"kind":"tab.snapshot"}),
         "browser_find" => json!({"kind":"tab.find","query":input.arguments["query"]}),
+        "browser_act" if input.arguments.get("actions").is_some() => {
+            let mut batch = json!({"kind":"tab.actBatch","actions":input.arguments["actions"]});
+            if input.arguments["snapshot"] == true { batch["snapshot"] = json!(true); }
+            batch
+        }
         "browser_act" => json!({"kind":"tab.act","action":input.arguments["action"]}),
         "browser_navigate" => json!({"kind":"tab.navigate","url":input.arguments["url"]}),
         "browser_screenshot" => {
@@ -258,6 +266,11 @@ impl Relay {
                 state::preferred_device(&state).ok_or(RelayError::new("browser_unavailable"))?;
             let identity = device.identity.clone();
             let negotiated = device.registration.identities_v1();
+            let visibility = if input.tool == "browser_open" { input.arguments.get("visible") } else { None };
+            let visibility_supported = device.registration.capabilities.iter().any(|cap| cap == OPEN_VISIBILITY_V1);
+            if let Some(visible) = visibility.filter(|_| visibility_supported) {
+                operation["visible"] = visible.clone();
+            }
             if let Some(requested) = input.arguments.get("identity") {
                 if negotiated {
                     operation["identity"] = requested.clone();
@@ -282,6 +295,7 @@ impl Relay {
                 generation: device.generation.clone(),
                 lease_id: None,
                 operation,
+                open_visibility_ignored: visibility.is_some() && !visibility_supported,
             };
             drop(state);
             identity.check()?;
@@ -311,11 +325,18 @@ impl Relay {
             .filter(|d| d.sender.is_some() && d.generation == lease.generation)
             .ok_or(RelayError::new("browser_unavailable"))?;
         let identity = device.identity.clone();
+        if operation["kind"] == "tab.actBatch" && !device.registration.capabilities.iter().any(|feature| feature == super::model::ACTION_BATCH_V1) {
+            return Err(RelayError::new("browser_action_batch_unavailable"));
+        }
+        if operation["snapshot"] == true && !device.registration.capabilities.iter().any(|feature| feature == ACTION_BATCH_READBACK_V1) {
+            return Err(RelayError::new("browser_batch_snapshot_unavailable"));
+        }
         let plan = Plan {
             target: lease.view.target.clone(),
             generation: device.generation.clone(),
             lease_id: Some(lease.view.lease_id.clone()),
             operation,
+            open_visibility_ignored: false,
         };
         drop(state);
         identity.check()?;
@@ -442,6 +463,7 @@ impl Relay {
                 lease_id: admission.plan.lease_id,
                 operation: admission.plan.operation,
                 operation_kind: kind,
+                open_visibility_ignored: admission.plan.open_visibility_ignored,
                 title: admission.title,
                 purpose: admission.purpose,
                 deadline: admission.deadline,
@@ -548,7 +570,7 @@ impl Relay {
         result.validate()?;
         binding.identity.check()?;
         let settings = crate::config::browser::current();
-        let (key, kind, current) = {
+        let (key, kind, current, batch_len, batch_snapshot, open_visibility_ignored) = {
             let mut state = self
                 .state
                 .lock()
@@ -596,12 +618,21 @@ impl Relay {
                 request.key.clone(),
                 request.operation_kind.clone(),
                 Arc::clone(&request.authority.current),
+                request.operation["actions"].as_array().map(Vec::len),
+                request.operation["snapshot"] == true,
+                request.open_visibility_ignored,
             )
         };
         let authorized = current();
         let projection = if result.status == Status::Succeeded && result.metadata_only != Some(true)
         {
-            Some(super::results::project(result.result.unwrap(), &kind))
+            Some(super::results::project_with_visibility(result.result.unwrap(), &kind, open_visibility_ignored).and_then(|projected| {
+                if kind == "tab.actBatch" && (batch_len.is_none() || projected.batch_len != batch_len
+                    || projected.replaces_refs && !batch_snapshot) {
+                    return Err(RelayError::new("invalid_result"));
+                }
+                Ok(projected)
+            }))
         } else {
             None
         };
@@ -823,13 +854,11 @@ impl Relay {
                 .clone()
                 .or_else(|| request.open_lease.clone());
             let generation = request.generation.clone();
-            let replaces_refs =
-                matches!(request.operation_kind.as_str(), "tab.snapshot" | "tab.find");
             if let Some(body) = request.body.take() {
                 if let Some(lease) = lease_id.and_then(|id| state.leases.get_mut(&id)) {
                     if lease.generation == generation
                         && lease.page_generation == body.page_generation
-                        && replaces_refs
+                        && body.replaces_refs
                     {
                         lease.refs = body.refs.into_iter().collect();
                     }
@@ -937,6 +966,7 @@ fn finish(
             at: Instant::now(),
             page_generation: p.page_generation,
             refs: p.refs,
+            replaces_refs: p.replaces_refs,
         })
     });
     audit(request);
@@ -1099,6 +1129,9 @@ mod tests {
             Self::with_identities(false)
         }
         fn with_identities(negotiated: bool) -> Self {
+            Self::with_capabilities(if negotiated { vec![IDENTITIES_V1.into()] } else { Vec::new() })
+        }
+        fn with_capabilities(capabilities: Vec<String>) -> Self {
             let relay = Arc::new(Relay::new());
             let identity = DesktopIdentity {
                 id: "root:test".into(),
@@ -1112,7 +1145,7 @@ mod tests {
                         host_id: "local".into(),
                         provider_id: "browser".into(),
                         executor: "inApp".into(),
-                        capabilities: if negotiated { vec![IDENTITIES_V1.into()] } else { Vec::new() },
+                        capabilities,
                     },
                     10000,
                     30000,
@@ -1187,6 +1220,7 @@ mod tests {
                         .into(),
                     lease_id: Some(self.lease.clone()),
                     operation,
+                    open_visibility_ignored: false,
                 },
                 title: "Observe".into(),
                 deadline: Instant::now() + COMMAND_TIMEOUT,
@@ -1208,6 +1242,31 @@ mod tests {
             }
             serde_json::from_value(value).unwrap()
         }
+    }
+
+    #[test]
+    fn browser_open_forwards_explicit_visibility_only_to_a_negotiated_device() {
+        let old = Fixture::new();
+        let fresh = Fixture::with_capabilities(vec![OPEN_VISIBILITY_V1.into()]);
+        let agent = old.admission("agent", json!({})).authority.agent;
+        let mut input = AgentCommand {
+            request_id: "fixture".into(), tool: "browser_open".into(),
+            arguments: json!({"title":"Open","url":"about:blank"}),
+        };
+        let default = old.relay.plan(&agent, &input).unwrap();
+        assert!(default.operation.get("visible").is_none());
+        assert!(!default.open_visibility_ignored);
+        for visible in [true, false] {
+            input.arguments["visible"] = json!(visible);
+            let legacy = old.relay.plan(&agent, &input).unwrap();
+            assert!(legacy.operation.get("visible").is_none());
+            assert!(legacy.open_visibility_ignored);
+            let negotiated = fresh.relay.plan(&agent, &input).unwrap();
+            assert_eq!(negotiated.operation["visible"], json!(visible));
+            assert!(!negotiated.open_visibility_ignored);
+        }
+        input.arguments["visible"] = json!("true");
+        assert_eq!(fresh.relay.plan(&agent, &input).err().unwrap().code, "invalid_request");
     }
 
     #[test]
@@ -1416,6 +1475,33 @@ mod tests {
             "stale_connection"
         );
     }
+    #[test]
+    fn browser_action_batch_requires_opt_in_and_retains_partial_results() {
+        let command = AgentCommand {
+            request_id: "batch".into(),
+            tool: "browser_act".into(),
+            arguments: json!({"guestId":"g","title":"Fill form","actions":[
+                {"kind":"fill","ref":"r1","text":"a"},
+                {"kind":"click","ref":"r2"}
+            ]}),
+        };
+        let old = Fixture::new();
+        let agent = old.admission("batch", json!({})).authority.agent;
+        assert_eq!(old.relay.plan(&agent, &command).err().unwrap().code, "browser_action_batch_unavailable");
+        let capable = Fixture::with_capabilities(vec![ACTION_BATCH_V1.into()]);
+        let plan = capable.relay.plan(&agent, &command).unwrap();
+        assert_eq!(plan.operation["kind"], "tab.actBatch");
+        capable.relay.enqueue(capable.admission("batch", plan.operation)).unwrap();
+        let frame = capable.dispatch();
+        let result = capable.result(&frame, "succeeded", Some(json!({"kind":"tab.actBatch","steps":[
+            {"status":"done"},{"status":"failed","code":"approval_required"}
+        ]})));
+        capable.relay.accept_result(&capable.binding(), "batch", result).unwrap();
+        let receipt = capable.relay.receipt("batch").unwrap();
+        assert_eq!(receipt.status, Status::Succeeded);
+        assert!(receipt.content.is_some());
+    }
+
     #[test]
     fn browser_command_model_refs_only_activate_on_successful_delivery() {
         let f = Fixture::new();

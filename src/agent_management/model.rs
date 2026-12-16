@@ -619,6 +619,10 @@ pub struct ProjectAuthorityRequest {
     pub expected_authorized_director_session: Option<CutexSessionId>,
     #[serde(default)]
     pub expected_authority_epoch: Option<u64>,
+    /// Required when this binding creates a project. Historical requests and
+    /// binds that update existing authority can omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
 }
 
 /// Root-only one-time migration request for a Director whose project authority
@@ -1126,6 +1130,7 @@ pub enum AgentManagementError {
     ReconciliationPresent(String),
     ReconciliationAmbiguous(String),
     ReconciliationUnavailable(String),
+    ProjectMemberProbeFailed { probe: &'static str, code: String, message: String },
     /// The operation or tool was removed (wire code `tool_removed`).
     Removed(&'static str),
     /// r271: the host authority fence was busy and the caller may not wait
@@ -1153,6 +1158,7 @@ impl AgentManagementError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::CreatorPathsChanged(_) => "creator_paths_changed",
+            Self::InvalidRequest(super::PROJECT_WORKSPACE_ROOT_REQUIRED) => super::PROJECT_WORKSPACE_ROOT_REQUIRED,
             Self::InvalidRequest(_) | Self::InvalidRequestDetail(_) => "invalid_request",
             Self::Unauthorized => "unauthorized",
             Self::NotAuthorizedDirector => "not_authorized_director",
@@ -1168,6 +1174,7 @@ impl AgentManagementError {
             Self::ReconciliationPresent(_) => "reservation_evidence_present",
             Self::ReconciliationAmbiguous(_) => "reservation_evidence_ambiguous",
             Self::ReconciliationUnavailable(_) => "reservation_evidence_unavailable",
+            Self::ProjectMemberProbeFailed { .. } => "project_member_probe_failed",
             Self::Removed(_) => "tool_removed",
             Self::HostBusy(_) => crate::asks::pause_admission::ADMISSION_BUSY_CODE,
         }
@@ -1185,6 +1192,7 @@ impl AgentManagementError {
     pub fn wire(&self) -> (String, String) {
         let class = self.code();
         match self {
+            Self::InvalidRequest(super::PROJECT_WORKSPACE_ROOT_REQUIRED) => (class.into(), self.to_string()),
             Self::CreatorPathsChanged(id) => (self.code().into(), format!("{}: {}", id, super::creator_paths::CHANGED)),
             Self::NameConflict(error) => (error.code.to_string(), error.message.clone()),
             Self::InvalidRequest(reason) | Self::NotFound(reason) | Self::Conflict(reason)
@@ -1227,6 +1235,9 @@ fn is_reason_token(value: &str) -> bool {
 impl fmt::Display for AgentManagementError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidRequest(super::PROJECT_WORKSPACE_ROOT_REQUIRED) => {
+                formatter.write_str("Choose a workspace directory for the project.")
+            }
             Self::CreatorPathsChanged(id) => write!(formatter, "{}: {}: {}", self.code(), id, super::creator_paths::CHANGED),
             Self::NameConflict(error) => fmt::Display::fmt(error, formatter),
             Self::InvalidRequest(reason)
@@ -1245,6 +1256,8 @@ impl fmt::Display for AgentManagementError {
             | Self::HostBusy(reason) => {
                 write!(formatter, "{}: {reason}", self.code())
             }
+            Self::ProjectMemberProbeFailed { probe, code, .. } =>
+                write!(formatter, "{}: {probe}: {code}", self.code()),
             _ => formatter.write_str(self.code()),
         }
     }

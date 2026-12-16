@@ -222,8 +222,29 @@ impl PermissionExceedsCreator {
             "status": "no_write",
             "code": Self::CODE,
             "detail": self.detail(),
-            "fields": self.violations,
+            "fields": self.fields(),
         })
+    }
+
+    pub(crate) fn fields(&self) -> Vec<Value> {
+        self.violations.iter().map(|violation| {
+            let mut field = json!(violation);
+            match violation.field {
+                "sandbox_mode" => {
+                    let limit = violation.limit.as_str().and_then(SandboxLevel::parse);
+                    field["choices"] = json!([SandboxLevel::ReadOnly, SandboxLevel::WorkspaceWrite, SandboxLevel::FullAccess]
+                        .into_iter().filter(|level| Some(*level) <= limit).map(SandboxLevel::as_str).collect::<Vec<_>>());
+                }
+                "approval_policy" => {
+                    let limit = violation.limit.as_str().and_then(ApprovalStrictness::parse);
+                    field["choices"] = json!([ApprovalStrictness::Never, ApprovalStrictness::OnRequest, ApprovalStrictness::Untrusted]
+                        .into_iter().filter(|level| limit.is_some_and(|limit| *level >= limit)).map(ApprovalStrictness::as_str).collect::<Vec<_>>());
+                }
+                "network_access" => field["choices"] = json!([false]),
+                _ => {}
+            }
+            field
+        }).collect()
     }
 }
 
@@ -562,6 +583,9 @@ mod tests {
         assert_eq!(fields, vec!["sandbox_mode", "approval_policy"]);
         assert_eq!(error.to_json()["code"], "permission_exceeds_creator");
         assert_eq!(error.to_json()["fields"][0]["limit"], "workspace-write");
+        assert_eq!(error.to_json()["fields"][0]["choices"], json!(["read-only", "workspace-write"]));
+        assert_eq!(error.to_json()["fields"][1]["requested"], "never");
+        assert_eq!(error.to_json()["fields"][1]["choices"], json!(["on-request", "untrusted"]));
 
         let mut networked = request("workspace-write", "on-request", "/work/project/sub");
         networked.network_access = Some(true);

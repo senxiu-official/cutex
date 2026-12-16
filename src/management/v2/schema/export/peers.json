@@ -235,6 +235,10 @@
             "type": "string"
           }
         },
+        "relayUrl": {
+          "type": "string",
+          "description": "Optional first-choice HTTP relay on a literal loopback address."
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -537,6 +541,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "relayUrl": {
+          "type": ["string", "null"],
+          "description": "Full local owner only. Set an HTTP URL with a literal loopback address and an explicit non-default port, or clear with null. While set, try the relay followed by urls in configured order."
         },
         "enabled": {
           "type": "boolean"

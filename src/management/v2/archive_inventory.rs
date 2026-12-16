@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
@@ -117,7 +118,7 @@ pub(super) fn inventory_rollout(
             "rollout path is linked"
         );
         if metadata.is_dir() {
-            for entry in fs::read_dir(&path)?.take(budget + 1) {
+            for entry in checked_operation!(DirectoryScan, fs::read_dir(&path))?.take(budget + 1) {
                 pending.push(entry?.path());
                 ensure!(pending.len() <= budget, "rollout inventory limit exceeded");
             }

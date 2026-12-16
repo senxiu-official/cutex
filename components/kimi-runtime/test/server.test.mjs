@@ -47,7 +47,7 @@ test('a turn streams text, completes, and its history and token usage are kept',
   const started = await client.request('thread/start', {});
   assert.equal(started.modelProvider, 'kimi');
   assert.equal(started.model, 'mock/k');
-  const turnId = await send(client, threadId, 'hello there');
+  const turnId = await send(client, threadId, 'hello there', { clientUserMessageId: 'owner-one' });
   const done = await turnDone(client, turnId);
   assert.equal(done.params.turn.status, 'completed');
   const deltas = client.notifications.filter(n => n.method === 'item/agentMessage/delta' && n.params.turnId === turnId).map(n => n.params.delta).join('');
@@ -55,6 +55,7 @@ test('a turn streams text, completes, and its history and token usage are kept',
   const read = await client.request('thread/read', { threadId, includeTurns: true });
   const turn = read.thread.turns.find(entry => entry.id === turnId);
   assert.deepEqual(turn.items.map(item => item.type), ['userMessage', 'agentMessage']);
+  assert.equal(turn.items[0].clientId, 'owner-one');
   assert.equal(turn.items[1].text, 'echo: hello there');
   const usage = await poll(() => client.notifications.filter(n => n.method === 'thread/tokenUsage/updated'), list => list.length >= 1, 'token usage');
   assert.equal(usage.at(-1).params.tokenUsage.last.inputTokens, 100);
@@ -96,6 +97,22 @@ test('Bash waits for the owner; the pinned Kimi uses different workspace edit po
   const bash = items.find(item => item.type === 'commandExecution' && item.commandActions[0].type === 'unknown');
   assert.equal(bash.status, 'completed');
   assert.match(bash.aggregatedOutput, /done/);
+});
+
+test('workspace-write never approves a Kimi edit and refuses a shell request without asking', { skip: !install, timeout: 120000 }, async t => {
+  const kimi = await privateKimi(t, { label: 'workspace-never' });
+  const { client, threadId } = await adapter(t, kimi, { approvalPolicy: 'never', sandboxMode: 'workspace-write' });
+  await client.request('thread/start', {});
+  const notes = join(kimi.dirs.cwd, 'notes.txt');
+  writeFileSync(notes, 'alpha\nbeta\n');
+  const edit = await send(client, threadId, 'CALL Edit {"path":"notes.txt","old_string":"beta","new_string":"gamma"}');
+  await turnDone(client, edit);
+  const edited = (await client.request('thread/read', { threadId, includeTurns: true })).thread.turns.find(turn => turn.id === edit);
+  assert.equal(readFileSync(notes, 'utf8'), 'alpha\ngamma\n', JSON.stringify(edited.items));
+  const shell = await send(client, threadId, 'CALL Bash {"command":"echo x > shell.txt"}');
+  await turnDone(client, shell);
+  assert.equal(existsSync(join(kimi.dirs.cwd, 'shell.txt')), false);
+  assert.equal(client.requests.length, 0);
 });
 
 test('read-only: Write, Edit and any shell command are refused before they run, nobody is asked; reads still work', { skip: !install, timeout: 120000 }, async t => {
@@ -209,7 +226,7 @@ const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAY
 test('cutex MCP tools run without an ask; approval policy never refuses without asking; reasoning streams', { skip: !install, timeout: 120000 }, async t => {
   const kimi = await privateKimi(t, { label: 'mcp', models: [{ alias: 'mock/k', model: 'mock-kimi', capabilities: ['tool_use', 'thinking'] }] });
   const mcp = { name: 'cutex', command: process.execPath, args: [fileURLToPath(new URL('./fake-cutex-mcp.mjs', import.meta.url))], env: [] };
-  const { client, threadId } = await adapter(t, kimi, { mcpServers: [mcp], approvalPolicy: 'never' });
+  const { client, threadId } = await adapter(t, kimi, { mcpServers: [mcp], approvalPolicy: 'never', sandboxMode: 'workspace-write' });
   await client.request('thread/start', {});
   const turnId = await send(client, threadId, 'CALL cutex:agent_list {}');
   const done = await turnDone(client, turnId);
@@ -225,6 +242,8 @@ test('cutex MCP tools run without an ask; approval policy never refuses without 
   await turnDone(client, refused);
   assert.equal(client.requests.length, 0);
   assert.equal(existsSync(join(kimi.dirs.cwd, 'never.txt')), false);
+  const denied = (await client.request('thread/read', { threadId, includeTurns: true })).thread.turns.find(turn => turn.id === refused).items;
+  assert.equal(denied.find(item => item.type === 'commandExecution').error.code, 'acp_policy_workspace_tool');
   const think = await send(client, threadId, 'THINK');
   await turnDone(client, think);
   const reasoning = client.notifications.filter(n => n.method === 'item/reasoning/textDelta' && n.params.turnId === think).map(n => n.params.delta).join('');

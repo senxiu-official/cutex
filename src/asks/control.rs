@@ -268,7 +268,7 @@ pub fn quota_reset_reopen_default(session: &str) {
     };
     match store.with_state(|state| quota_reset_reopen(state, session, Utc::now())) {
         Ok(_) => crate::management::v2::asks::publish_pending_notices(&store),
-        Err(error) => eprintln!("asks: could not reopen the gate of {session} after its usage limit reset: {error:#}"),
+        Err(error) => eprintln!("delegation: could not reopen the gate of {session} after its usage limit reset: {error:#}"),
     }
 }
 
@@ -445,7 +445,7 @@ pub fn release_stop_hold_default(session: &str) -> bool {
             released
         }
         Err(error) => {
-            eprintln!("asks: could not release the stop hold of {session}: {error:#}");
+            eprintln!("delegation: could not release the stop hold of {session}: {error:#}");
             false
         }
     }
@@ -492,7 +492,7 @@ fn runtime_gate_event_default(session: &str, retained_generation: Option<u64>) -
             crate::management::v2::asks::publish_pending_notices(&store);
             changed
         }
-        Err(error) => { eprintln!("asks: runtime gate event of {session} not recorded: {error:#}"); false }
+        Err(error) => { eprintln!("delegation: runtime gate event of {session} not recorded: {error:#}"); false }
     }
 }
 
@@ -514,10 +514,16 @@ pub fn owner_resume_in_store(store: &AskStore, session: &str, now: DateTime<Utc>
 }
 
 /// The owner submitted a message to `session` (`disposition`: started,
-/// steered or queued): a delegation pause ends ([`owner_message`]). Cheap
-/// when there is none; never creates the store. Returns whether a pause was
-/// cleared.
+/// steered or queued). Record the owner's interaction for the wake guard,
+/// and end an eligible delegation pause. Returns whether a pause was cleared.
 pub fn owner_message_default(session: &str, disposition: &str) -> bool {
+    super::wake::note_owner_activity(session);
+    owner_message_release_pause(session, disposition)
+}
+
+/// Release the pause after an owner message whose wake marker was recorded at
+/// admission, before the runtime could act on the message.
+pub(crate) fn owner_message_release_pause(session: &str, disposition: &str) -> bool {
     let Ok(store) = AskStore::open_default() else {
         return false;
     };
@@ -529,24 +535,16 @@ pub fn owner_message_default(session: &str, disposition: &str) -> bool {
             cleared
         }
         Err(error) => {
-            eprintln!("asks: could not clear the delegation pause of {session}: {error:#}");
+            eprintln!("delegation: could not clear the delegation pause of {session}: {error:#}");
             false
         }
     }
 }
 
 fn owner_message_in_store(store: &AskStore, session: &str, disposition: &str) -> anyhow::Result<bool> {
-    // Most submissions have no pause to release. Inspect only the relevant
-    // pause, without cloning the full ask history under the shared lock.
-    // A queued message also cannot release a stop hold, so avoid an exclusive
-    // transaction (and its full-state work) for that known no-op.
-    let needs_resume = store
-        .inspect(|state| state.pauses.contains_key(session) && !(disposition == "queued" && stop_held(state, session)))?;
-    if !needs_resume {
+    if !store.inspect(|state| state.pauses.contains_key(session) && !(disposition == "queued" && stop_held(state, session)))? {
         return Ok(false);
     }
-    // Recheck the current stop hold inside the mutation: another process may
-    // have stopped the session since the read above.
     store.with_state(|state| owner_message(state, session, disposition, Utc::now()))
 }
 

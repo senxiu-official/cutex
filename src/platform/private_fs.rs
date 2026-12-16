@@ -420,16 +420,7 @@ fn validate_private_acl(file: &File, directory: bool) -> Result<(), PrivateFsErr
     let sid_pointer = sid.as_ptr() as PSID;
     let (owner, dacl, descriptor) = security_info(file)?;
     validate_token_owner(owner)?;
-    if dacl.is_null() {
-        return Err(PrivateFsError::DaclNotPrivate);
-    }
-    let mut control = 0;
-    let mut revision = 0;
-    let control_ok =
-        unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) };
-    if control_ok == 0 || control & SE_DACL_PROTECTED == 0 {
-        return Err(PrivateFsError::DaclNotPrivate);
-    }
+    validate_protected_dacl(dacl, &descriptor)?;
     let mut size: ACL_SIZE_INFORMATION = unsafe { zeroed() };
     let acl_info_ok = unsafe {
         GetAclInformation(
@@ -464,6 +455,45 @@ fn validate_private_acl(file: &File, directory: bool) -> Result<(), PrivateFsErr
     }
     if !effective_full_access || !inheritable_full_access {
         return Err(PrivateFsError::DaclNotPrivate);
+    }
+    Ok(())
+}
+
+fn validate_protected_dacl(
+    dacl: *mut ACL,
+    descriptor: &SecurityDescriptor,
+) -> Result<(), PrivateFsError> {
+    let mut control = 0;
+    let mut revision = 0;
+    if dacl.is_null()
+        || unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0
+        || control & SE_DACL_PROTECTED == 0
+    {
+        return Err(PrivateFsError::DaclNotPrivate);
+    }
+    Ok(())
+}
+
+/// Validate a registered PA's directory without excluding its sandbox ACEs.
+/// PA workspaces contain agent files and are created with a protected DACL.
+pub(crate) fn validate_pa_workspace_directory(path: &Path) -> Result<(), PrivateFsError> {
+    let file = open_path(
+        path,
+        READ_CONTROL | FILE_READ_ATTRIBUTES,
+        OPEN_EXISTING,
+        true,
+        true,
+    )?;
+    validate_type(&file, true)?;
+    let (owner, dacl, descriptor) = security_info(&file)?;
+    validate_current_user_owner(owner)?;
+    validate_protected_dacl(dacl, &descriptor)
+}
+
+fn validate_current_user_owner(owner: PSID) -> Result<(), PrivateFsError> {
+    let user = current_user_sid()?;
+    if owner.is_null() || unsafe { EqualSid(owner, user.as_ptr() as PSID) } == 0 {
+        return Err(PrivateFsError::OwnerMismatch);
     }
     Ok(())
 }
@@ -814,6 +844,17 @@ mod tests {
         }
         open_validated_directory(&fixture.0).unwrap();
         validate_private_file(&child).unwrap();
+    }
+
+    #[test]
+    fn pa_workspace_requires_the_token_user_as_owner() {
+        let user = current_user_sid().unwrap();
+        let other = administrators_sid().unwrap();
+        validate_current_user_owner(user.as_ptr() as PSID).unwrap();
+        assert!(matches!(
+            validate_current_user_owner(other.as_ptr() as PSID),
+            Err(PrivateFsError::OwnerMismatch)
+        ));
     }
 
     fn security_writes() -> usize {

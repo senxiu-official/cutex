@@ -1,5 +1,6 @@
+use crate::platform::lock_accounting::checked_operation;
 use chrono::Utc;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::app_server::client::AppServerEvent;
 use crate::app_server::protocol::correlations;
@@ -203,7 +204,47 @@ pub fn append_observed_event(pending: PendingEvent) -> anyhow::Result<Option<sup
     }
     let mut pending = pending;
     if let Some(generation) = generation { resolve_stop_terminal(&mut pending, generation); }
+    let final_reply = final_reply_id(&pending)?.filter(|_| crate::maintenance::is_configured());
+    let _reply_permit = match final_reply {
+        Some(event_id) => match crate::maintenance::reserve_background_dispatch()? {
+            Some(permit) => Some(permit),
+            None => {
+                use crate::maintenance::inbox::{hold, Input, Source};
+                let now = Utc::now();
+                pending.correlation.management_request_id = Some(event_id.clone());
+                let stored = hold(&Input {
+                    source: Source::FinalReply, event_id,
+                    recipient: pending.cutex_session_id.clone(),
+                    created_at: now, due_at: None, quota_window: None,
+                    payload: serde_json::to_value(&pending)?,
+                })?;
+                if stored.is_some() {
+                    return Ok(None);
+                }
+                Some(crate::maintenance::reserve_dispatch()?)
+            }
+        },
+        None => None,
+    };
     super::repository::management_v2_repository()?.append(pending).map(Some)
+}
+
+pub(super) fn final_reply_id(pending: &PendingEvent) -> anyhow::Result<Option<String>> {
+    let Some(native) = &pending.native else { return Ok(None) };
+    if native.kind != NativeMessageKind::Notification
+        || native.message["method"] != "item/completed"
+        || native.message.pointer("/params/item/type").and_then(Value::as_str) != Some("agentMessage")
+        || native.message.pointer("/params/item/phase").and_then(Value::as_str) != Some("final_answer")
+    {
+        return Ok(None);
+    }
+    let correlation = &pending.correlation;
+    let (Some(generation), Some(thread), Some(turn), Some(item)) = (
+        correlation.runtime_generation, &correlation.thread_id, &correlation.turn_id, &correlation.item_id,
+    ) else { return Ok(None) };
+    Ok(Some(format!("maintenance-reply-{}", crate::asks::sha256_hex(&serde_json::to_vec(
+        &(&pending.host_id, &pending.cutex_session_id, generation, thread, turn, item),
+    )?))))
 }
 
 // One worker, fixed-size batches and SQLite cache. Overflow stays on disk.
@@ -315,23 +356,21 @@ pub fn start_stop_observer() -> anyhow::Result<()> {
 static STOP_OBSERVER_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn stop_observer() -> anyhow::Result<&'static std::sync::Arc<StopObserverQueue>> {
-    static OBSERVER: std::sync::Mutex<Option<&'static std::sync::Arc<StopObserverQueue>>> = std::sync::Mutex::new(None);
-    let mut slot = OBSERVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(observer) = *slot { return Ok(observer); }
-    let repository = super::repository::management_v2_repository()?;
-    let observer = std::sync::Arc::new(StopObserverQueue::open(&repository.root().join("pending-stops.sqlite"))?);
-    let worker = observer.clone();
-    std::thread::Builder::new().name("runtime-stop-observer".into()).spawn(move || loop {
-        if let Err(error) = worker.tick(repository, Utc::now().timestamp_millis()) {
-            eprintln!("runtime stop observer will retry durable backlog: {error:#}");
-        }
-        std::thread::sleep(STOP_OBSERVER_TICK);
-    })?;
-    #[cfg(test)]
-    STOP_OBSERVER_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let observer = Box::leak(Box::new(observer));
-    *slot = Some(observer);
-    Ok(observer)
+    static OBSERVER: once_cell::sync::OnceCell<std::sync::Arc<StopObserverQueue>> = once_cell::sync::OnceCell::new();
+    OBSERVER.get_or_try_init(|| {
+        let repository = super::repository::management_v2_repository()?;
+        let observer = std::sync::Arc::new(StopObserverQueue::open(&repository.root().join("pending-stops.sqlite"))?);
+        let worker = observer.clone();
+        std::thread::Builder::new().name("runtime-stop-observer".into()).spawn(move || loop {
+            if let Err(error) = worker.tick(repository, Utc::now().timestamp_millis()) {
+                eprintln!("runtime stop observer will retry durable backlog: {error:#}");
+            }
+            checked_operation!(RetrySleep, std::thread::sleep(STOP_OBSERVER_TICK));
+        })?;
+        #[cfg(test)]
+        STOP_OBSERVER_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(observer)
+    })
 }
 
 /// Any snapshot which exposes closing also arranges its terminal event, even
@@ -454,6 +493,31 @@ mod tests {
                 extensions: vec!["cutex-inter-agent-v2".to_string()],
             },
         }
+    }
+
+    #[test]
+    fn native_413_status_and_recovery_message_survive_projection() {
+        let error = json!({
+            "message": "The request is too large. Compact the conversation or remove images from this turn.",
+            "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 413}},
+            "additionalDetails": null,
+        });
+        let params = json!({
+            "threadId": "thread-1",
+            "turn": {"id": "turn-1", "status": "failed", "items": [], "error": error},
+        });
+        let raw = json!({"method": "turn/completed", "params": params});
+        let notification = AppServerEvent::Notification(RpcNotification {
+            method: "turn/completed".into(),
+            params: Some(params),
+            raw: raw.clone(),
+        });
+        let NativeEventDisposition::Publish(event) =
+            pending_event_from_app_server(&context(), &notification).unwrap()
+        else {
+            panic!("terminal notification must publish to the owning session");
+        };
+        assert_eq!(event.native.unwrap().message, raw);
     }
 
     #[test]

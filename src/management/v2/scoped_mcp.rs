@@ -185,8 +185,7 @@ fn project_exists(project_id: &str) -> anyhow::Result<bool> {
 fn session_record(
     cutex_session_id: &str,
 ) -> anyhow::Result<Option<crate::session::model::CutexSessionRecord>> {
-    let store = crate::session::store::load_cutex_session_store()?;
-    Ok(store.sessions.get(cutex_session_id).cloned())
+    crate::session::store::session_record_at(&crate::session::store::cutex_sessions_path()?, cutex_session_id)
 }
 
 fn not_found(stream: &mut TcpStream, code: &str, message: &str, details: Value) -> anyhow::Result<()> {
@@ -326,8 +325,7 @@ fn registered_audit(path: &str) -> Result<Value, core::UpdateError> {
             _ => return Err(invalid()),
         }
     }
-    let store = core::load_store().map_err(core::UpdateError::Store)?;
-    Ok(store.registered.audit_page(cursor, limit.unwrap_or(50)))
+    core::registered::read_audit_page(cursor, limit.unwrap_or(50))
 }
 
 fn delete_registered(
@@ -368,10 +366,7 @@ pub(super) fn handle(
     };
     match route {
         ScopedMcpRoute::RegisteredMcp => match method {
-            "GET" => registered_result(stream, core::load_store().map_err(core::UpdateError::Store).map(|store| {
-                let items = store.registered.services.iter().map(|(id, service)| service.view(id)).collect::<Vec<_>>();
-                json!({"contractVersion": 1, "revision": store.registered.revision, "items": items})
-            })),
+            "GET" => registered_result(stream, core::registered::services_view()),
             "PUT" => registered_result(stream, decode_registered::<RegisterBody>(&request.body).and_then(|body| {
                 core::register_service(&body.id, body.definition, body.expected_revision)
                     .map(|service| service.view(&body.id))
@@ -387,9 +382,7 @@ pub(super) fn handle(
             registered_result(stream, registered_audit(&request.path))
         }
         ScopedMcpRoute::RegisteredService(id) if id == "grants" => match method {
-            "GET" => registered_result(stream, core::load_store().map_err(core::UpdateError::Store).map(|store| {
-                json!({"revision": store.registered.revision, "items": store.registered.grants})
-            })),
+            "GET" => registered_result(stream, core::registered::grants_view()),
             "PUT" => registered_result(stream, decode_registered::<RegisteredGrantsBody>(&request.body).and_then(|body| {
                 core::replace_registered_grants(body.grants, body.expected_revision)
                     .map(|revision| json!({"revision": revision}))

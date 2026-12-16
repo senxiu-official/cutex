@@ -274,11 +274,21 @@ pub struct Snapshot {
     pub remote_state: Option<super::wire::WireSnapshotV1>,
 }
 impl Snapshot {
+    // A wording change alone must not notify the requester a second time.
+    pub(super) fn matches_legacy_unknown_state(&self, raw: &str) -> bool {
+        self.remote_state.as_ref().is_some_and(|state| {
+            let states = state.unknown_states();
+            !states.is_empty() && raw == sanitize_diagnostic(&format!(
+                "对端状态：{}（本机版本不认识）", states.join(", ")
+            ))
+        })
+    }
+
     pub fn unknown_state_message(&self) -> Option<String> {
         let states = self.remote_state.as_ref()?.unknown_states();
         (!states.is_empty()).then(|| {
             sanitize_diagnostic(&format!(
-                "对端状态：{}（本机版本不认识）",
+                "[remoteStateUnknown] This version does not recognize the peer states: {}",
                 states.join(", ")
             ))
         })

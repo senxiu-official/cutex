@@ -2,12 +2,13 @@
 // ordinary Management v2 methods (cutex/session/history/revert, cutex/session/fork,
 // cutex/session/delete) against real DSH 0.2.1-rc.3 and a keyless offline LLM.
 // Explicit opt-in only: DSH_PRODUCT_INSTALL=<install root> DSH_PRODUCT_DAEMON=<debug cutex>.
+// The review fixture also needs DSH_PRODUCT_ADAPTER_DIRECTORY=<packaged adapter with receipt>.
 // The private home is created under $HOME/.cutex-dsh-spike; run with HOME set to a scratch directory.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync, readdirSync, readlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync, readdirSync, readlinkSync, cpSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const install = process.env.DSH_PRODUCT_INSTALL ?? process.env.DSH_SPIKE_INSTALL;
 const binary = process.env.DSH_PRODUCT_DAEMON ?? process.env.DSH_SPIKE_DAEMON;
+const packagedAdapter = process.env.DSH_PRODUCT_ADAPTER_DIRECTORY;
 const delay = ms => new Promise(done => setTimeout(done, ms));
 const uuid = () => crypto.randomUUID();
 
@@ -73,7 +75,13 @@ async function setup(t, { real = false } = {}) {
   mkdirSync(configDir); mkdirSync(cwd);
   const deploymentDir = join(configDir, 'runtime', 'dsh');
   mkdirSync(deploymentDir, { recursive: true });
-  writeFileSync(join(deploymentDir, 'deployment.json'), JSON.stringify({ node: process.execPath, adapter: fileURLToPath(new URL('../src/server.mjs', import.meta.url)),
+  const adapterRoot = join(home, 'adapter');
+  if (packagedAdapter) {
+    assert.ok(existsSync(join(packagedAdapter, 'receipt.json')), 'DSH adapter component needs a payload receipt');
+    cpSync(packagedAdapter, adapterRoot, { recursive: true });
+  }
+  const adapter = packagedAdapter ? join(adapterRoot, 'src/server.mjs') : fileURLToPath(new URL('../src/server.mjs', import.meta.url));
+  writeFileSync(join(deploymentDir, 'deployment.json'), JSON.stringify({ node: process.execPath, adapter,
     dsh_cli: join(installRoot, 'node_modules/@deepseek-ai/dsh/lib/bin.js'), install_root: installRoot, version: metadata.version }), { mode: 0o600 });
   // Offline LLM that answers in text and records the user prompts it was given.
   const audit = join(home, 'provider-audit.jsonl');
@@ -125,7 +133,9 @@ export function apply(ctx) { ctx.llm.registerAdapter(['cutex-offline'], new Offl
   const secret = real ? readFileSync(realKeyFile, 'utf8').trim() : `dummy-structure-api-key-${uuid()}`;
   assert.ok(secret.length > 8);
   writeFileSync(join(configDir, 'config.json'), JSON.stringify({ agent_bus_enabled: true, agent_bus_port: busPort, agent_bus_token: busToken, management_port: managementPort }));
-  const env = Object.fromEntries(['PATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'].filter(name => process.env[name]).map(name => [name, process.env[name]]));
+  const env = Object.fromEntries([
+    'PATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT',
+  ].filter(name => process.env[name]).map(name => [name, process.env[name]]));
   Object.assign(env, { HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home, CUTEX_TEST_PRIVATE_HOME: home, CUTEX_TEST_FORBID_REAL_HOME: '1',
     CUTEX_DSH_SPIKE: '1', ...(real ? {} : { CUTEX_DSH_TEST_PATCH: patch }), [secretName]: secret });
   const children = [], logs = [];
@@ -214,6 +224,53 @@ export function apply(ctx) { ctx.llm.registerAdapter(['cutex-offline'], new Offl
   return { state, api, call, cutex, cutexOk, stored, tracked, online, close, historyTurns, prompt, quickPrompt, lastPrompts, profile, cwd, sessionPath };
 }
 
+test('DSH prepares, confirms and resumes a revert review through Management v2', {
+  skip: !install || !binary || !packagedAdapter, timeout: 600000,
+}, async t => {
+  const { state, api, cutex, cutexOk, stored, tracked, online, historyTurns, prompt, lastPrompts, profile, cwd, sessionPath } = await setup(t);
+  const { cutexSessionId: id } = await api('/v2/human/agents', {
+    requestId: uuid(), name: 'revert-review-dsh', cwd, profile: profile.id, start: false,
+  });
+  tracked.add(id);
+  await online(id);
+  await prompt(id, 'REVIEW_KEEP', 1);
+  await prompt(id, 'REVIEW_REMOVE', 2);
+  const nativeId = stored(id).dsh_session.native_session_id;
+  const turns = (await historyTurns(id)).map(turn => turn.id);
+  const session = await api(sessionPath(id));
+  const prepare = { beforeTurnId: turns[1], expectedRevision: session.revision, actionId: uuid() };
+  const prepared = await cutexOk(id, 'cutex/session/history/prepareRevert', prepare);
+  const again = await cutexOk(id, 'cutex/session/history/prepareRevert', prepare);
+  assert.equal(again.revertReviewId, prepared.revertReviewId);
+  const page = () => api(sessionPath(id) + '/incoming-review');
+  const { review } = await poll(page, result => result.review?.preview?.removedTurnIds?.length === 1, 'revert review preview');
+  assert.equal(review.agentPause.phase, 'paused');
+  assert.deepEqual(review.preview.removedTurnIds, [turns[1]]);
+  const legacyWhileOpen = await cutex(id, 'cutex/session/history/revert', { beforeTurnId: turns[1] });
+  assert.equal(legacyWhileOpen.body.error.code, 'revert_review_active');
+  const resumeWhileOpen = await cutex(id, 'cutex/agent/resume');
+  assert.equal(resumeWhileOpen.body.error.code, 'revert_review_active');
+  assert.deepEqual((await historyTurns(id)).map(turn => turn.id), turns);
+  const confirm = {
+    revertReviewId: review.revertReviewId, expectedRevision: review.revision,
+    actionId: uuid(), retainInputIds: [],
+  };
+  const reverted = await cutexOk(id, 'cutex/session/history/confirmRevert', confirm);
+  const repeated = await cutexOk(id, 'cutex/session/history/confirmRevert', confirm);
+  assert.deepEqual(repeated, reverted);
+  assert.deepEqual(reverted.removedTurnIds, [turns[1]]);
+  assert.equal(stored(id).dsh_session.native_session_id, nativeId);
+  const committed = (await page()).review;
+  const close = { revertReviewId: committed.revertReviewId, expectedRevision: committed.revision, actionId: uuid() };
+  const closed = await cutexOk(id, 'cutex/session/history/closeRevertReview', close);
+  assert.equal(closed.resumed, true);
+  assert.deepEqual(await cutexOk(id, 'cutex/session/history/closeRevertReview', close), closed);
+  assert.equal((await page()).review, null);
+  await prompt(id, 'REVIEW_CONTINUE', 2);
+  assert.deepEqual(lastPrompts(), ['REVIEW_KEEP', 'REVIEW_CONTINUE']);
+  state.passed = true;
+});
+
 test('DSH revert, fork and delete through Management v2 on a private daemon', { skip: !install || !binary, timeout: 600000 }, async t => {
   const { state, api, call, cutex, cutexOk, stored, tracked, online, close, historyTurns, prompt, lastPrompts, profile, cwd, sessionPath } = await setup(t);
 
@@ -253,6 +310,7 @@ test('DSH revert, fork and delete through Management v2 on a private daemon', { 
   assert.ok(reverted.runtimeGeneration > generation);
   const afterRevert = await online(id);
   assert.equal(afterRevert.native.threadId, created.session.native.threadId);
+  assert.equal(afterRevert.agentPause, null, 'legacy revert keeps the direct r334 behavior');
   assert.equal(stored(id).dsh_session.native_session_id, native, 'same native session');
   assert.deepEqual((await historyTurns(id)).map(turn => turn.id), [original[0]], 'kept turn keeps its ID');
   await prompt(id, 'AFTER_REVERT', 2);

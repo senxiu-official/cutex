@@ -3,6 +3,283 @@ use super::*;
 use std::time::{Duration, Instant};
 use std::sync::mpsc;
 use fs2::FileExt;
+use crate::asks::store::tests::TARGET;
+
+#[test]
+fn complete_ids_pin_and_conflict_without_either_name_fence() {
+    super::tests::context("full-name-id", |ctx| {
+        crate::config::store::update_codez_config(|config| {
+            config.agent_security.cross_project =
+                crate::config::agent_security::CrossProjectAccess::Host;
+            Ok(())
+        })
+        .unwrap();
+        let authority = crate::agent_management::AgentManagementStore::open_default().unwrap();
+        drop(authority.try_lock_delivery_mutations().unwrap().unwrap());
+        let session_path = crate::session::store::cutex_sessions_path().unwrap();
+        crate::session::store::with_locked_session_rows(&session_path, |rows| {
+            for (id, name) in [(ctx.caller, "Caller"), (TARGET, "Kimi")] {
+                let mut row = crate::session::model::CutexSessionRecord::new(
+                    id.into(),
+                    None,
+                    "host".into(),
+                    "/workspace".into(),
+                    None,
+                )?;
+                row.formal_agent_name = Some(name.into());
+                row.agent_enabled = true;
+                rows.insert_session(id, row);
+            }
+            rows.commit()
+        })
+        .unwrap();
+        let world = crate::asks::scheduler::HostWorld::load();
+        let ctx = ToolContext {
+            world: &world,
+            facade: super::super::tools::FACADE_AGENT_NAMES,
+            ..*ctx
+        };
+        let (release_a, hold_a) = locked(
+            authority.root().join("agent-management-mutation-v1.lock"),
+            None,
+        );
+        let (release_s, hold_s) = locked(
+            session_path.parent().unwrap().join("cutex-sessions.lock"),
+            None,
+        );
+        let done = [
+            ("agent_tell", json!({"to": TARGET,"text":"pin once","action_id":"exact-tell"}), "to"),
+            ("agent_delegate", json!({"target": TARGET,"text":"pin once","action_id":"exact-ask"}), "target"),
+            ("alarm_set", json!({"to":TARGET,"message":"pin once","alarm_id":"exact-alarm","delay_seconds":30}), "to"),
+        ].map(|(tool, args, field)| {
+            let invoke = |arguments: Value| handle(&ctx, json!({"tool":tool,"arguments":arguments}).to_string().as_bytes());
+            let first = invoke(args.clone());
+            let again = invoke(args.clone());
+            let mut changed = args;
+            changed[field] = json!("Kimi");
+            (first, again, invoke(changed), field)
+        });
+        release_s.send(()).unwrap();
+        release_a.send(()).unwrap();
+        hold_s.join().unwrap();
+        hold_a.join().unwrap();
+        for (first, again, conflict, field) in done {
+            assert_eq!(first["arguments"][field], TARGET, "{first}");
+            assert_eq!(again, first);
+            assert_eq!(conflict["code"], "idempotency_conflict", "{conflict}");
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum DuringFolder {
+    Wait,
+    Rename,
+    RemoveSeat,
+    Archive,
+    Timeout,
+    ChangePage,
+}
+
+fn loopback_folder_case(during: DuringFolder) {
+    use crate::personal_assistants::project_contacts::preflight_fixture as fixture;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+    super::tests::context("remote-folder-preflight", |ctx| {
+        let ctx = ToolContext {
+            facade: super::super::tools::FACADE_AGENT_NAMES,
+            ..*ctx
+        };
+        let root = crate::config::paths::config_dir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut peer = crate::peers::tests::peer();
+        peer.urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+        peer.owner_pair_epoch = Some("name-fence-test".into());
+        peer.owner_pair_confirmed = true;
+        peer.negotiated_features
+            .push(crate::peers::pa_scope::FEATURE.into());
+        let _ = crate::config::store::update_codez_config(|config| {
+            config.peers.enabled = true;
+            config.peers.connect_timeout_secs = 1;
+            config.peers.read_timeout_secs = if matches!(during, DuringFolder::Timeout) {
+                1
+            } else {
+                7
+            };
+            Ok(())
+        })
+        .unwrap();
+        crate::peers::store::Store::open()
+            .unwrap()
+            .insert(peer.clone(), &crate::peers::token::generate())
+            .unwrap();
+        let (assistant, target) = fixture::install(ctx.caller, &peer.peer_id);
+        let receiver = std::thread::spawn(move || {
+            let _instance = crate::config::instance::scoped_test_selection(
+                crate::config::instance::Selection::Custom(root.clone()),
+            );
+            let count = if matches!(during, DuringFolder::ChangePage) {
+                2
+            } else {
+                1
+            };
+            for page in 0..count {
+                let until = Instant::now() + Duration::from_secs(10);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < until =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(e) => panic!("no loopback folder request: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let request = {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(line.starts_with("POST /peer/v1/pa/folder "), "{line}");
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    assert!((1..=2048).contains(&length));
+                    let mut body = vec![0u8; length];
+                    reader.read_exact(&mut body).unwrap();
+                    serde_json::from_slice::<Value>(&body).unwrap()
+                };
+                // The real network read is already in flight. Prove both
+                // global fences are free and another named preflight succeeds.
+                let authority =
+                    crate::agent_management::AgentManagementStore::open_default().unwrap();
+                let fence = authority
+                    .try_lock_delivery_mutations()
+                    .unwrap()
+                    .expect("RPC held name authority");
+                let session_path = crate::session::store::cutex_sessions_path().unwrap();
+                assert!(
+                    crate::session::store::try_with_session_store_lock(&session_path, || Ok(()))
+                        .unwrap()
+                        .is_some(),
+                    "RPC held the session writer fence"
+                );
+                drop(fence);
+                if matches!(during, DuringFolder::Wait) {
+                    super::tests::context("independent-name-preflight", |base| {
+                        let _instance = crate::config::instance::scoped_test_selection(
+                            crate::config::instance::Selection::Custom(root.clone()),
+                        );
+                        let other = ToolContext {
+                            facade: super::super::tools::FACADE_AGENT_NAMES,
+                            ..*base
+                        };
+                        let result = handle(&other, json!({"tool":"agent_tell",
+                            "arguments":{"to":"Kimi","text":"independent", "action_id":"other-name"}}).to_string().as_bytes());
+                        assert_eq!(result["ok"], true, "{result}");
+                    });
+                    std::thread::sleep(Duration::from_millis(2250));
+                }
+                match during {
+                    DuringFolder::Rename => fixture::rename(&assistant),
+                    DuringFolder::RemoveSeat => fixture::remove_seat(),
+                    DuringFolder::Archive => fixture::archive_project(),
+                    DuringFolder::Timeout => {
+                        std::thread::sleep(Duration::from_millis(1225));
+                        return;
+                    }
+                    _ => {}
+                }
+                let next = (count == 2 && page == 0).then_some(fixture::PROJECT);
+                let projects = if page == 0 {
+                    vec![fixture::PROJECT]
+                } else {
+                    vec![]
+                };
+                let body = json!({"catalogInstanceId":request["catalogInstanceId"],
+                    "groupId":request["groupId"], "memberInstanceId":request["memberInstanceId"],
+                    "epoch":request["epoch"],"exists":true,"revision":page+1,"projects":projects,"next":next}).to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let raw = json!({"to":fixture::NAME,"text":"do not bind stale scope"});
+        let args = json!({"tool":"agent_tell","arguments":{"to":fixture::NAME,"text":raw["text"],"action_id":"folder-preflight"}});
+        let actual = handle(&ctx, args.to_string().as_bytes());
+        assert!(
+            receiver.join().is_ok(),
+            "loopback peer failed; preflight result: {actual}"
+        );
+        let digest = crate::approvals::request_digest(&raw);
+        let key = crate::name_target_pins::Key {
+            caller: ctx.caller,
+            tool: "agent_tell",
+            action: "folder-preflight",
+            digest: &digest,
+        };
+        if matches!(during, DuringFolder::Wait) {
+            assert_eq!(actual["arguments"]["to"], target, "{actual}");
+            assert_eq!(
+                crate::name_target_pins::lookup(&key)
+                    .unwrap()
+                    .unwrap()
+                    .cutex_session_id,
+                target
+            );
+            // No peer server is left to answer a second lookup.
+            assert_eq!(handle(&ctx, args.to_string().as_bytes()), actual);
+        } else {
+            assert_eq!(actual["status"], "no_write", "{actual}");
+            assert_ne!(actual["code"], "admission_busy", "{actual}");
+            if matches!(
+                during,
+                DuringFolder::Rename | DuringFolder::RemoveSeat | DuringFolder::Archive
+            ) {
+                assert_eq!(actual["code"], "name_index_changed", "{actual}");
+            }
+            assert!(crate::name_target_pins::lookup(&key).unwrap().is_none());
+        }
+    });
+}
+
+#[test]
+fn slow_loopback_pa_folder_query_leaves_unrelated_name_admission_available() {
+    loopback_folder_case(DuringFolder::Wait);
+}
+
+#[test]
+fn pa_rename_or_seat_loss_during_peer_read_refuses_without_pinning() {
+    loopback_folder_case(DuringFolder::Rename);
+    loopback_folder_case(DuringFolder::RemoveSeat);
+    loopback_folder_case(DuringFolder::Archive);
+}
+
+#[test]
+fn folder_timeout_or_changed_page_refuses_without_pinning() {
+    loopback_folder_case(DuringFolder::Timeout);
+    loopback_folder_case(DuringFolder::ChangePage);
+}
 
 #[test]
 fn named_tell_waits_for_authority_then_pins_once_or_refuses_without_pin() {
@@ -154,6 +431,101 @@ impl Drop for PreflightLockChild {
             let _ = self.child.wait();
         }
     }
+}
+
+const CRASH_PIN_ACTION: &str = "pin-before-business";
+
+fn crash_pin_payload() -> Value {
+    json!({"tool":"agent_tell","arguments":{"to":"Kimi","text":"test crash replay","action_id":CRASH_PIN_ACTION}})
+}
+
+#[test]
+#[ignore = "private subprocess fixture for committed_name_pin_survives_preflight_process_death"]
+fn committed_name_pin_child() {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("CUTEX_NAME_PIN_TEST_ROOT").expect("private test root"),
+    );
+    assert!(root.join("private-name-pin-test").is_file());
+    super::tests::context("child-name-pin", |base| {
+        let _instance = crate::config::instance::scoped_test_selection(
+            crate::config::instance::Selection::Custom(root.clone()),
+        );
+        let ctx = ToolContext {
+            facade: super::super::tools::FACADE_AGENT_NAMES,
+            ..*base
+        };
+        let first = handle(&ctx, crash_pin_payload().to_string().as_bytes());
+        assert_eq!(first["arguments"]["to"], TARGET, "{first}");
+        std::fs::write(
+            root.join("pin-committed"),
+            b"preflight complete; no business dispatched",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        panic!("test parent did not terminate the child");
+    });
+}
+
+#[test]
+fn committed_name_pin_survives_preflight_process_death() {
+    let private_home =
+        std::env::var_os("CUTEX_TEST_PRIVATE_HOME").expect("marked private test home");
+    assert_eq!(std::env::var_os("HOME").as_ref(), Some(&private_home));
+    super::tests::context("parent-name-pin", |base| {
+        let root = crate::config::paths::config_dir().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("private-name-pin-test"),
+            b"private subprocess fixture",
+        )
+        .unwrap();
+        let mut child = PreflightLockChild {
+            child: std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "asks::short_ids::preflight_tests::committed_name_pin_child",
+                    "--exact",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env("CUTEX_NAME_PIN_TEST_ROOT", &root)
+                .env("HOME", &private_home)
+                .env("CUTEX_TEST_PRIVATE_HOME", &private_home)
+                .env("CUTEX_TEST_FORBID_REAL_HOME", "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+            reaped: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !root.join("pin-committed").is_file() {
+            assert!(
+                child.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "child did not commit the target pin"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.terminate_and_reap();
+        let (mut world, _directory) = crate::asks::scheduler::tests::world("name-restart");
+        let replacement = format!("cutex.{}", uuid::Uuid::new_v4());
+        world.directory = crate::asks::directory::tests::directory(&[
+            (base.caller, "Eva", Some("alpha")),
+            (TARGET, "Renamed Kimi", Some("alpha")),
+            (&replacement, "Kimi", Some("alpha")),
+        ]);
+        let ctx = ToolContext {
+            world: &world,
+            facade: super::super::tools::FACADE_AGENT_NAMES,
+            ..*base
+        };
+        let raw = crash_pin_payload();
+        let replay = handle(&ctx, raw.to_string().as_bytes());
+        assert_eq!(replay["arguments"]["to"], TARGET, "{replay}");
+        let mut fresh = raw;
+        fresh["arguments"]["action_id"] = json!("new-action-after-restart");
+        let resolved = handle(&ctx, fresh.to_string().as_bytes());
+        assert_eq!(resolved["arguments"]["to"], replacement, "{resolved}");
+    });
 }
 
 #[test]

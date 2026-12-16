@@ -138,18 +138,18 @@ fn large_pa_workspace_raw_download_checks_producer_location_and_hardlinks() {
         prepare(&host, &path).err().unwrap().code,
         "artifact_source_changed"
     );
-    let (_, version) = host
+    let (artifact, version) = host
         .store()
         .unwrap()
         .version(&id, Which::Latest)
         .unwrap()
         .unwrap();
     assert!(
-        crate::artifacts::read::locate(&host.store().unwrap(), &version)
+        crate::artifacts::read::locate(&host.store().unwrap(), &version, &artifact.scope)
             .path
             .is_none()
     );
-    assert!(crate::artifacts::read::window_for_version(&file, 0, 1, &version).is_err());
+    assert!(crate::artifacts::read::window_for_version(&file, 0, 1, &version, &artifact.scope).is_err());
     std::fs::remove_file(alias).unwrap();
     assert!(prepare(&host, &path).is_ok());
 }

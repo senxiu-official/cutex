@@ -4,7 +4,10 @@
   "title": "Host identity",
   "description": "GET /v2/host (identity fields: capability host-identity): which daemon this is, in one call for a host switcher.",
   "anyOf": [
-    { "$ref": "#/$defs/host" }
+    { "$ref": "#/$defs/host" },
+    { "$ref": "#/$defs/projectWorkspaceRootSetting" },
+    { "$ref": "#/$defs/setProjectWorkspaceRoot" },
+    { "$ref": "#/$defs/projectWorkspaceRootNetworkError" }
   ],
   "$defs": {
     "nullableString": { "type": ["string", "null"] },
@@ -35,15 +38,39 @@
         "features": {
           "type": "object",
           "description": "Selected additive features for the host switcher. Older hosts may omit the map.",
-          "properties": { "projectColorHex": { "type": "boolean" } }
+          "properties": { "projectColorHex": { "type": "boolean" }, "projectWorkspaceRoot": { "type": "boolean" } }
         },
         "featureList": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "projectWorkspaceRoot": { "$ref": "#/$defs/nullableString", "description": "Effective absolute host default for new project workspaces. Null when it cannot be read." },
         "executable": { "$ref": "#/$defs/nullableString", "description": "Path of the running cutex executable." },
         "serviceManager": { "$ref": "#/$defs/serviceManager" },
         "owner": { "$ref": "#/$defs/owner" },
         "runtimes": {
           "description": "Owner only (null for other principals or when the stores cannot be read): runtimes selected for new agents and how many agents use each.",
           "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/runtimes" }]
+        }
+      }
+    },
+    "projectWorkspaceRootSetting": {
+      "type": "object", "required": ["root", "configuredRoot"], "additionalProperties": false,
+      "properties": { "root": { "type": "string" }, "configuredRoot": { "$ref": "#/$defs/nullableString" } }
+    },
+    "setProjectWorkspaceRoot": {
+      "type": "object", "required": ["root"], "additionalProperties": false,
+      "properties": { "root": { "$ref": "#/$defs/nullableString", "description": "Absolute folder path on a local filesystem, or null to restore the host default. PUT rejects UNC paths and network mounts with HTTP 400 project_workspace_root_network." } }
+    },
+    "projectWorkspaceRootNetworkError": {
+      "type": "object",
+      "required": ["contractVersion", "error"],
+      "properties": {
+        "contractVersion": { "const": 2 },
+        "error": {
+          "type": "object",
+          "required": ["code", "retryable"],
+          "properties": {
+            "code": { "const": "project_workspace_root_network" },
+            "retryable": { "const": false }
+          }
         }
       }
     },

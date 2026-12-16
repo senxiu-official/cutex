@@ -16,6 +16,29 @@ pub fn save_store(store: &AccountsStore) -> anyhow::Result<()> {
     write_pretty_json_atomic(&path, store, "accounts file")
 }
 
+/// Read profile names from any version that uses the accounts array. Profile
+/// options and credentials are not deserialized.
+pub(crate) fn read_profile_names() -> anyhow::Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Name {
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Names {
+        accounts: Vec<Name>,
+    }
+
+    let path = accounts_path()?;
+    let input = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("profile store could not be opened"),
+    };
+    let names: Names = serde_json::from_reader(std::io::BufReader::new(input))
+        .with_context(|| format!("Failed to parse accounts file: {}", path.display()))?;
+    Ok(names.accounts.into_iter().map(|account| account.name).collect())
+}
+
 pub fn canonicalize_store(
     mut store: AccountsStore,
     mut detect_source: impl FnMut(&StoredAccount) -> Option<String>,
@@ -183,12 +206,15 @@ mod keyed_tests {
         store.version = STORE_VERSION - 1;
         save_store(&store).unwrap();
         assert!(account_by_key("id-0").is_err());
+        let collision = crate::agent_names::check_profile_collision("PROFILE-0", || Ok(Vec::new())).unwrap_err();
+        assert_eq!(collision.downcast_ref::<crate::agent_names::NameError>().unwrap().code, "name_is_profile");
         fs::write(
             &path,
             format!("{} trailing", String::from_utf8(before.clone()).unwrap()),
         )
         .unwrap();
         assert!(account_by_key("id-0").is_err());
+        assert!(crate::agent_names::check_profile_collision("profile-0", || Ok(Vec::new())).is_ok());
         // A malformed later row must not be hidden by an earlier match.
         fs::write(
             &path,

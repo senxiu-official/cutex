@@ -14,7 +14,7 @@
     },
     "ownerInputErrorCode": {
       "description": "Error `code` of an owner input request or cutex/userInput/failed.",
-      "enum": ["admission_busy", "steer_unavailable", "turn_conflict", "session_offline", "outcome_unknown", "request_outcome_unknown", "revision_conflict", "queue_item_not_found", "queue_input_already_submitted", "user_input_in_progress", "event_persistence_unavailable", "invalid_input", "app_server_unavailable", "interrupt_timeout", "owner_required", "admission_timeout"]
+      "enum": ["admission_busy", "steer_unavailable", "turn_conflict", "session_offline", "outcome_unknown", "request_outcome_unknown", "revision_conflict", "queue_item_not_found", "queue_input_already_submitted", "user_input_in_progress", "event_persistence_unavailable", "invalid_input", "app_server_unavailable", "interrupt_timeout", "owner_required", "admission_timeout", "attachment_message_conflict", "queue_input_held"]
     },
     "ownerAdmissionState": {
       "description": "queue/list `ownerAdmission.state`.",

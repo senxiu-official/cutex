@@ -1,5 +1,6 @@
 //! Best-effort *observation* ingress. Commands still use strict repository
 //! append: accepting an observation into RAM is never a durable acknowledgment.
+use crate::platform::lock_accounting::checked_operation;
 use super::model::{EventEnvelope, PendingEvent};
 use std::{
     collections::VecDeque,
@@ -278,7 +279,7 @@ fn journal() -> anyhow::Result<&'static Arc<RuntimeJournal>> {
                 // 32-events/second ceiling that could perpetuate overflow.
                 std::thread::yield_now();
             } else {
-                std::thread::sleep(RETRY_INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(RETRY_INTERVAL));
             }
         })?;
     let _ = JOURNAL.set(journal);

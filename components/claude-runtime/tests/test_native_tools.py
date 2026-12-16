@@ -48,10 +48,28 @@ async def test_disabled_native_tools_and_diagnostics(ph):
     assert 'WebSearch' not in exclusions(ph.settings)
     # Cross-session messaging stays off even with full write / exec.
     full=replace(ph.settings,allow_write=True,allow_exec=True)
-    assert {'SendMessage','ListAgents','SendFile'} <= set(exclusions(full))
+    assert {'ListAgents','SendFile'} <= set(exclusions(full))
+    assert 'SendMessage' not in exclusions(full)  # Each destination is checked in PreToolUse.
     assert 'Bash' not in exclusions(replace(ph.settings,allow_exec=True))
     result=await ph.call('claude/tools/list',{'threadId':tid})
     assert result['preset']=='claude_code' and result['observedTools'] is None
+
+
+async def test_disabled_subagent_resume_is_hidden_and_denied(ph):
+    ph.engine.settings = replace(ph.settings, subagent_resume=False)
+    _, _, bridge = await begin(ph)
+    options = ph.sdk.clients[0].options
+    assert 'SendMessage' in options.disallowed_tools
+    prompt = ph.engine.settings.preset_append('')
+    assert 'SendMessage' not in prompt
+    assert 'cannot be resumed after it restarts' in prompt
+    decision = await bridge.pre_tool(
+        {'session_id': bridge.sid, 'tool_name': 'SendMessage', 'tool_input': {}}, 'send-disabled', {})
+    assert decision['hookSpecificOutput']['permissionDecisionReason'] == 'Tool is not enabled by this runtime configuration'
+    legacy = await bridge.pre_tool(
+        {'session_id': bridge.sid, 'tool_name': 'Agent', 'tool_input': {'resume': 'old-child'}}, 'agent-resume', {})
+    assert legacy['hookSpecificOutput']['permissionDecisionReason'] == (
+        'Agent cannot resume a subagent in this configuration. Start a new subagent.')
 
 
 def test_preview_bounds_large_native_outputs_and_omits_binary():

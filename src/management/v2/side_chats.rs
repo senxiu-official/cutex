@@ -51,7 +51,9 @@ fn write_error(stream: &mut TcpStream, error: &SideChatError) -> anyhow::Result<
         error.status,
         reason,
         &json!({"contractVersion":2,"error":{
-            "source":"cutex","code":error.code,"message":error.message,"retryable":error.code == "side_runtime_unreachable","details":error.details
+            "source":"cutex","code":error.code,"message":error.message,
+            "retryable":matches!(error.code, "side_runtime_unreachable" | "maintenance_in_progress" | "maintenance_supervisor_unavailable"),
+            "details":error.details
         }}),
     )
 }
@@ -132,6 +134,17 @@ pub fn handle(
             }
         }
     }
+    let _dispatch = if matches!(action, "open" | "send") {
+        match crate::maintenance::reserve_recipient_dispatch(session) {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                let (status, _, code, message, details) = super::server::maintenance_dispatch_refusal(&error);
+                return write_error(stream, &SideChatError::new(status, code, message).with_details(details));
+            }
+        }
+    } else {
+        None
+    };
     match (context.side_chat)(session, action, params) {
         Ok(value) => write_json_response(stream, 200, "OK", &value),
         Err(error) => write_error(stream, &error),

@@ -1,5 +1,6 @@
 //! cute-alden runtime adapter helpers.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::Path;
 use std::process::Command;
 
@@ -166,9 +167,9 @@ pub fn wrap_launch_with_cute_alden_server_only(
 
 pub fn cute_alden_sessions() -> anyhow::Result<Vec<CuteAldenSession>> {
     let program = cute_alden_program()?;
-    let output = Command::new(&program)
+    let output = checked_operation!(ProcessStart, Command::new(&program)
         .arg("--list")
-        .output()
+        .output())
         .with_context(|| format!("Failed to start {program} --list"))?;
     if !output.status.success() {
         anyhow::bail!("{program} --list exited with status {}", output.status);

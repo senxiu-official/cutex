@@ -1,4 +1,5 @@
 //! Stop the proven native occurrence, independently of next-launch settings.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{Context, ensure};
 use cutex::platform::process::ProcessTerminateOutcome;
 use cutex::session::model::CutexSessionRecord;
@@ -30,22 +31,31 @@ pub(super) fn stop_and_commit(
     record: &CutexSessionRecord,
     force: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
+    stop_and_commit_with_scope_policy(record, force, force)
+}
+
+pub(super) fn stop_and_commit_with_scope_policy(
+    record: &CutexSessionRecord,
+    force: bool,
+    force_scope: bool,
+) -> anyhow::Result<ProcessTerminateOutcome> {
     let lane = cutex::management::v2::user_input::session_input_lock(&record.cutex_session_id)?;
     // r273 (051 §2): a lifecycle entry that registered the host fence does
     // not wait for this lane under it (the "host lock, then session lock"
     // order); the stop re-reads and compares the occurrence under the lane.
     if cutex::agent_management::host_fence_registered() && !lane.held_by_current_thread() {
         return cutex::agent_management::outside_host_fence("native stop", || {
-            stop_and_commit_under_lane(&lane, record, force)
+            stop_and_commit_under_lane(&lane, record, force, force_scope)
         })?;
     }
-    stop_and_commit_under_lane(&lane, record, force)
+    stop_and_commit_under_lane(&lane, record, force, force_scope)
 }
 
 fn stop_and_commit_under_lane(
     lane: &cutex::management::v2::session_coordination::OperationLane,
     record: &CutexSessionRecord,
     force: bool,
+    force_scope: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
     let _operation = lane.reserve()?;
     let current = cutex::session::store::load_cutex_session_store()?;
@@ -54,7 +64,7 @@ fn stop_and_commit_under_lane(
     ensure!(current.runtime_generation == record.runtime_generation
         && current.app_server_runtime == record.app_server_runtime,
         "native owner changed before stop; owner unchanged");
-    let outcome = stop_processes(record, force)?;
+    let outcome = stop_processes_inner(record, force, force_scope)?;
     if outcome.stopped {
         let _ = super::app_server_runtime::disconnect_runtime(&record.cutex_session_id);
         cutex::agent_management::commit_stock_runtime_stop(
@@ -73,13 +83,16 @@ pub(super) fn stop_processes(
 ) -> anyhow::Result<ProcessTerminateOutcome> {
     // This primitive also serves crash recovery and failed-launch cleanup.
     // Only the explicit lifecycle entry may record requested-stop evidence.
-    stop_processes_inner(record, force)
+    stop_processes_inner(record, force, force)
 }
 
 fn stop_processes_inner(
     record: &CutexSessionRecord,
     force: bool,
+    force_scope: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = force_scope;
     ensure!(
         cutex::runtime::lifecycle::cutex_session_host_is_local(
             &record.host_id,
@@ -98,6 +111,9 @@ fn stop_processes_inner(
             detail: "already_offline".into(),
         });
     };
+    cutex::platform::lock_accounting::check_slow_operation(
+        cutex::platform::lock_accounting::SlowOperation::RuntimeStop,
+    );
     // An occurrence recorded before this boot cannot be running. Its PIDs and
     // a captured stop scope (pid + birth ticks restart at boot) may now match
     // unrelated processes: never signal anything for it.
@@ -113,7 +129,7 @@ fn stop_processes_inner(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        stop_linux(record, binding, force)
+        stop_linux(record, binding, force, force_scope)
     }
     #[cfg(windows)]
     {
@@ -386,7 +402,10 @@ fn stop_linux(
     record: &CutexSessionRecord,
     binding: &cutex::session::model::CutexAppServerRuntimeBinding,
     force: bool,
+    force_scope: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = force_scope;
     let pid = binding.pid;
     ensure!(
         pid > 1 && pid <= i32::MAX as u32,
@@ -399,7 +418,7 @@ fn stop_linux(
     };
     #[cfg(target_os = "linux")]
     if let Some(scope) = super::stock_lifecycle::stock_runtime_scope(record, binding) {
-        return stop_systemd_publication(binding, &scope, force);
+        return stop_systemd_publication(binding, &scope, force, force_scope);
     }
     let mut scope = load_scope(record, binding)?;
     let expected = chrono::DateTime::parse_from_rfc3339(&binding.started_at)?;
@@ -457,6 +476,7 @@ fn stop_systemd_publication(
     binding: &cutex::session::model::CutexAppServerRuntimeBinding,
     scope: &cutex::runtime::process_scope::LinuxRuntimeScope,
     force: bool,
+    force_scope: bool,
 ) -> anyhow::Result<ProcessTerminateOutcome> {
     // The receipt is durable before the gate opens. If the creator died in
     // that interval, the exact child can still be outside the recorded scope.
@@ -484,11 +504,11 @@ fn stop_systemd_publication(
                 if std::time::Instant::now() >= deadline {
                     return Ok(ProcessTerminateOutcome { stopped: false, forced, detail: "stock_scope_gate_stop_timeout".into() });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50)));
             }
         }
     }
-    let outcome = scope.terminate(force)?;
+    let outcome = scope.terminate(force_scope)?;
     Ok(ProcessTerminateOutcome { stopped: outcome.stopped, forced: forced || outcome.forced, detail: outcome.detail })
 }
 
@@ -540,7 +560,7 @@ fn stop_captured_scope(
             if std::time::Instant::now() >= until {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(20)));
         }
     }
     Ok(ProcessTerminateOutcome {
@@ -638,7 +658,7 @@ mod tests {
                 & 0o777,
             0o600
         );
-        let final_result = stop_linux(&record, &captured.binding, true).unwrap();
+        let final_result = stop_linux(&record, &captured.binding, true, true).unwrap();
         assert!(final_result.stopped && final_result.forced);
         verify_stopped(&record).unwrap();
         assert!(live_scope(&mut restored, &process_snapshot().unwrap()).is_empty());
@@ -654,7 +674,7 @@ mod tests {
         assert_eq!(guard.0.len(), 2);
         c.0.kill().unwrap();
         c.0.wait().unwrap();
-        assert!(stop_linux(&record, &captured.binding, true).is_err());
+        assert!(stop_linux(&record, &captured.binding, true, true).is_err());
         assert_eq!(members(c.0.id()).unwrap().len(), 1);
     }
     #[test]
@@ -665,7 +685,7 @@ mod tests {
         c.0.kill().unwrap();
         c.0.wait().unwrap();
         assert!(
-            stop_linux(&record, &captured.binding, false)
+            stop_linux(&record, &captured.binding, false, false)
                 .unwrap()
                 .stopped
         );
@@ -698,7 +718,7 @@ mod tests {
         .unwrap();
         let binding:cutex::session::model::CutexAppServerRuntimeBinding=serde_json::from_value(serde_json::json!({"transport":"unix_socket","endpoint":"unix:///missing","pid":c.0.id(),"runtime_dir":"/missing","diagnostic_journal_path":"/missing/log","schema_version":"test","schema_sha256":"0".repeat(64),"started_at":"2000-01-01T00:00:00Z"})).unwrap();
         record.app_server_runtime = Some(binding.clone());
-        let result = stop_linux(&record, &binding, true).unwrap();
+        let result = stop_linux(&record, &binding, true, true).unwrap();
         assert!(result.stopped);
         assert_eq!(result.detail, "stale_native_pid_reused_preserved");
         assert!(cutex::platform::process::process_is_running(c.0.id()));
@@ -730,6 +750,10 @@ mod tests {
 /// Kernel observation after stop; never emits a signal.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn verify_stopped(record: &CutexSessionRecord) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    cutex::platform::lock_accounting::check_slow_operation(
+        cutex::platform::lock_accounting::SlowOperation::RuntimeVerify,
+    );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(binding) = &record.app_server_runtime {
         #[cfg(target_os = "linux")]

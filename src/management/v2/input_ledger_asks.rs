@@ -53,15 +53,14 @@ pub(crate) fn lease_release(session: &str, expected_lease: &Value) -> Option<Res
     )
 }
 
-/// 054 §2.6 `SessionDelivery.lease` of a session (for C5): `{holder,
-/// turnId, since, runtimeGeneration, inputIds, reconcile{state,
-/// lastCheckedAt, nextCheckAt, lastResult}}`, or `None` without a lease.
-/// Reads the shared ask snapshot (no lock, no copy). The reconcile state is
-/// the scheduler's, so it is only filled in the management process.
-#[allow(dead_code)] // C5 builds SessionDelivery from it.
-pub(crate) fn lease_view(session: &str) -> Option<Value> {
-    let store = store().ok()?;
-    crate::asks::ledger::lease_view(&store, session).ok().flatten()
+/// Read the pause and §2.6 lease projection from the same committed snapshot.
+pub(crate) fn delivery_facts(session: &str) -> (bool, Option<Value>) {
+    let Ok(store) = store() else { return (false, None) };
+    store.project_snapshot(|state| {
+        let paused = crate::asks::agent_pause::is_paused(state, session)
+            || state.pauses.get(session).is_some_and(|pause| pause.stop_hold);
+        (paused, crate::asks::ledger::lease_view_in(&store, state, session))
+    }).unwrap_or_default()
 }
 
 /// r274.2 (owner 2026-11-03): passive result / question / status records

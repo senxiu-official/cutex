@@ -20,6 +20,7 @@
 //! - `GET|PATCH /v2/upgrade/settings`: `{settings}` (the source URL is
 //!   CLI-only: `cutex upgrade config --source`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -514,7 +515,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                 // (and never a stand-in path to read or act on).
                 let Some(layout) = layout() else {
                     first = false;
-                    std::thread::sleep(WATCH_INTERVAL);
+                    checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
                     continue;
                 };
                 let current = std::fs::metadata(layout.state_path())
@@ -533,7 +534,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                 if take_schedule_tick(&mut last_schedule, Instant::now()) {
                     scheduled(&layout);
                 }
-                std::thread::sleep(WATCH_INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
             }
         })?;
     Ok(())

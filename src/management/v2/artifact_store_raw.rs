@@ -153,7 +153,7 @@ fn prepare(host: &dyn ArtifactHost, path: &str) -> Result<Download, RouteError> 
     }
     let which = Which::parse(which).ok_or_else(|| invalid("version: a number from 1 or latest"))?;
     let store = host.store().map_err(unavailable_any)?;
-    let (_, version) = store
+    let (artifact, version) = store
         .version(id, which)
         .map_err(unavailable_any)?
         .ok_or_else(not_found)?;
@@ -162,7 +162,7 @@ fn prepare(host: &dyn ArtifactHost, path: &str) -> Result<Download, RouteError> 
         .clone()
         .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
     let external = version.storage == "external";
-    let workspace = external.then(|| crate::artifacts::paths::PrivateWorkspace::published(&version)).flatten();
+    let workspace = external.then(|| crate::artifacts::paths::PrivateWorkspace::published(&version, &artifact.scope)).flatten();
     let path = if external {
         PathBuf::from(&version.source_path)
     } else if version.storage == "blob" {

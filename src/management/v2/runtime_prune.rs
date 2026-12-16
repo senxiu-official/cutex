@@ -1,4 +1,5 @@
 //! Owner-only, explicit, per-version runtime deletion. GET is advisory; POST rechecks under fences.
+use crate::platform::lock_accounting::checked_operation;
 use super::runtime_prune_inventory::{self as inventory, Version};
 #[path = "runtime_prune_plan.rs"]
 mod plan;
@@ -36,7 +37,7 @@ fn layout() -> Option<crate::upgrade::layout::Layout> {
 
 fn remove(path: &Path) -> anyhow::Result<()> {
     if std::fs::symlink_metadata(path)?.is_dir() {
-        std::fs::remove_dir_all(path)?;
+        checked_operation!(BulkDelete, std::fs::remove_dir_all(path))?;
     } else {
         std::fs::remove_file(path)?;
     }
@@ -192,7 +193,7 @@ fn before_deadline<T>(
             inventory::budget::check()?;
             return Ok(result);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(20)));
     }
 }
 

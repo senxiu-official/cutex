@@ -19,7 +19,7 @@ use std::time::SystemTime;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::profiles::model::AccountsStore;
+use crate::profiles::model::{AccountsStore, StoredAccount};
 
 pub const NAME_HISTORY_FILE: &str = "profile-name-history.json";
 const MAX_HISTORY_ENTRIES: usize = 2000;
@@ -29,6 +29,9 @@ struct Snapshot {
     stamp: Option<(u64, Option<SystemTime>)>,
     by_id: HashMap<String, String>,
     by_name: HashMap<String, String>,
+    by_reference: HashMap<String, usize>,
+    accounts: Vec<StoredAccount>,
+    name_keys: std::collections::HashSet<String>,
 }
 
 static SNAPSHOT: Mutex<Option<(PathBuf, Snapshot)>> = Mutex::new(None);
@@ -49,12 +52,21 @@ fn with_snapshot<R>(read: impl FnOnce(&Snapshot) -> R) -> R {
             return read(cached);
         }
     }
-    let store = crate::profiles::settings_api::load_store().unwrap_or_default();
+    let Ok(store) = crate::profiles::settings_api::load_store() else {
+        // A transient read failure may occur without a change to the file stamp.
+        return read(&Snapshot::default());
+    };
     let mut fresh = Snapshot { stamp: current, ..Snapshot::default() };
-    for account in &store.accounts {
+    for (index, account) in store.accounts.iter().enumerate() {
         fresh.by_id.insert(account.id.clone(), account.name.clone());
         fresh.by_name.insert(account.name.clone(), account.id.clone());
+        for reference in [&account.id, &account.name] {
+            // Match settings_api::find when references collide.
+            fresh.by_reference.entry(reference.clone()).or_insert(index);
+        }
+        fresh.name_keys.insert(crate::agent_names::profile_name_key(&account.name));
     }
+    fresh.accounts = store.accounts;
     let result = read(&fresh);
     *guard = Some((path, fresh));
     result
@@ -68,6 +80,24 @@ pub fn current_name_for_id(id: &str) -> Option<String> {
 /// Id of the profile currently called `name`.
 pub fn id_for_name(name: &str) -> Option<String> {
     with_snapshot(|snapshot| snapshot.by_name.get(name.trim()).cloned())
+}
+
+/// Provider label for a current account name or ID. Resolve the provider
+/// after releasing the identity cache, since Claude can consult its own registry.
+pub(crate) fn provider_label_for_reference(reference: &str) -> Option<String> {
+    let account = with_snapshot(|snapshot| {
+        let index = *snapshot.by_reference.get(reference.trim())?;
+        snapshot.accounts.get(index).cloned()
+    })?;
+    Some(super::providers::provider_family(&account).1)
+}
+
+/// Resolve a current account ID or name through the cached identity index.
+pub(crate) fn id_for_reference(reference: &str) -> Option<String> {
+    with_snapshot(|snapshot| {
+        let index = *snapshot.by_reference.get(reference.trim())?;
+        snapshot.accounts.get(index).map(|account| account.id.clone())
+    })
 }
 
 /// The profile a runtime was launched on, resolved to its current name.
@@ -135,12 +165,28 @@ pub fn current_profile_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn has_profile_name(name: &str) -> bool {
+    with_snapshot(|snapshot| snapshot.name_keys.contains(&crate::agent_names::profile_name_key(name)))
+}
+
+pub(crate) fn profile_name_keys() -> std::collections::HashSet<String> {
+    with_snapshot(|snapshot| snapshot.name_keys.clone())
+}
+
 /// `Profile not found: X. Available profiles: a, b` (names only; an id is
 /// accepted too).
 pub fn unknown_profile_message(requested: &str, available: &[String]) -> String {
+    unknown_name_message("Profile", "profiles", requested, available)
+}
+
+pub(crate) fn unknown_account_message(requested: &str, available: &[String]) -> String {
+    unknown_name_message("Account", "accounts", requested, available)
+}
+
+fn unknown_name_message(label: &str, plural: &str, requested: &str, available: &[String]) -> String {
     let list = if available.is_empty() { "(none)".to_string() } else { available.join(", ") };
     format!(
-        "Profile not found (by name or id): {}. Available profiles: {list}",
+        "{label} not found (by name or id): {}. Available {plural}: {list}",
         requested.trim()
     )
 }
@@ -361,6 +407,41 @@ mod tests {
 
     fn at(value: &str) -> Option<DateTime<Utc>> {
         Some(DateTime::parse_from_rfc3339(value).unwrap().with_timezone(&Utc))
+    }
+
+    #[test]
+    fn provider_label_resolves_current_account_name_and_id() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let mut accounts = store(&[("dsh-account", "Relay")]);
+        accounts.accounts[0].cli_kind = crate::profiles::model::CliKind::Dsh;
+        crate::config::atomic::write_private_pretty_json_atomic(
+            &crate::config::paths::accounts_path().unwrap(),
+            &accounts,
+            "identity provider label test",
+        ).unwrap();
+        for reference in ["dsh-account", "Relay"] {
+            assert_eq!(provider_label_for_reference(reference).as_deref(), Some("DeepSeek"));
+            assert_eq!(id_for_reference(reference).as_deref(), Some("dsh-account"));
+        }
+        assert_eq!(provider_label_for_reference("Unknown"), None);
+    }
+
+    #[test]
+    fn identity_retries_a_failed_read_at_the_same_stamp() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let path = crate::config::paths::accounts_path().unwrap();
+        let valid = serde_json::to_vec(&store(&[("p1", "Alpha")])).unwrap();
+        let mut invalid = valid.clone();
+        invalid[0] = b'[';
+        std::fs::write(&path, invalid).unwrap();
+        let initial = stamp(&path).unwrap();
+        assert_eq!(id_for_name("Alpha"), None);
+
+        std::fs::write(&path, valid).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(initial.1.unwrap()).unwrap();
+        assert_eq!(stamp(&path), Some(initial));
+        assert_eq!(id_for_name("Alpha").as_deref(), Some("p1"));
     }
 
     #[test]

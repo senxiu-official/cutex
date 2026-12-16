@@ -151,7 +151,7 @@ pub fn definitions() -> Vec<Value> {
         definition("pa_schedule_read","Read one of your own recurring tasks by id.",object(json!({"id":text()}), &["id"])),
         definition("pa_schedule_history","Read a bounded page of your task's runs. Submission receipts do not prove model execution or owner receipt; submissionEvidence keeps unknown facts separate. Transient submission failures get at most three attempts per occurrence; owner pause holds do not consume that budget. Continue using nextCursor as before.",object(json!({"id":text(),"before":revision(),"limit":count}), &["id"])),
         definition("pa_brief_schedule_set","Set or clear your brief times on the owner's conversation instruction. times is a list of HH:MM strings; [] clears. timezone is an IANA zone, or omit for the host zone. Use expectedBriefRevision from pa_schedule_list or pa_brief_read.",object(json!({"actionId":text(),"source":source(),"expectedBriefRevision":revision(),"times":{"type":"array","items":{"type":"string","pattern":"^[0-2][0-9]:[0-5][0-9]$"},"maxItems":24},"timezone":{"type":"string"}}), &["actionId","source","expectedBriefRevision","times"])),
-        definition("pa_self_action","Carry out an owner conversation request for your notes, calendar, name, avatar, default preference, reminders or settings. Uses current revisions from pa_self and the relevant read tool. Notes and Memos remain PA-authored with the owner source. confirmRequest uses the genuine owner reply source to confirm only that requestId/expectedRevision, including coordinate or needsOwner=true; reread the current Director seat first. Changes within your own current grant execute directly; widening, shared folder edits and profile changes return a concrete owner decision card. Full owner authority, credentials and identity still require their specific owner proof. Read status after an uncertain result; never invent owner message references.",object(json!({"actionId":text(),"expectedAssistantRevision":revision(),"source":source(),"operation":self_operation()}), &["actionId","expectedAssistantRevision","source","operation"])),
+        definition("pa_self_action","Carry out an owner conversation request for your notes, calendar, name, avatar, default preference, reminders or settings. Uses current revisions from pa_self and the relevant read tool. Notes and Memos remain PA-authored with the owner source. confirmRequest uses the genuine owner reply source to confirm only that requestId/expectedRevision, including coordinate or needsOwner=true; reread the current Director seat first. Changes within your own current grant execute directly; widening, shared folder edits and account changes return a concrete owner decision card. Full owner authority, credentials and identity still require their specific owner proof. Read status after an uncertain result; never invent owner message references.",object(json!({"actionId":text(),"expectedAssistantRevision":revision(),"source":source(),"operation":self_operation()}), &["actionId","expectedAssistantRevision","source","operation"])),
         definition("pa_self_action_read","Read your own saved self-action status by actionId. This does not execute or resume it. notFound is not proof that an earlier operation did nothing.",object(json!({"actionId":text()}), &["actionId"])),
     ]
 }
@@ -256,7 +256,7 @@ pub(crate) fn call(
                     Ok(json!(reply))
                 } else {
                     host(&reply)
-                };
+                }.map(agent_self_action_reply);
             }
             let source = super::owner_instruction::verify(caller, &request.source)?;
             let resolved = if let super::self_actions::Operation::Default {
@@ -311,12 +311,48 @@ pub(crate) fn call(
             require(false, "unknown_tool")?;
             unreachable!()
         }
+    }.map(|mut reply| {
+        if matches!(name, "pa_self_action" | "pa_self_action_read") {
+            reply = agent_self_action_reply(reply);
+        }
+        reply
+    })
+}
+
+fn agent_self_action_reply(reply: Value) -> Value {
+    let mut reply = without_owner_session_note(reply);
+    if let Some(message) = reply["lastError"]["code"].as_str().and_then(super::account_error_message) {
+        reply["lastError"]["message"] = json!(message);
     }
+    reply
+}
+
+// Older settled avatar actions may still contain the owner's note in an
+// immutable receipt. Remove it only on the agent-facing path.
+fn without_owner_session_note(mut reply: Value) -> Value {
+    for path in ["/receipt/result", "/result", "/ownerSettlement/receipt/result"] {
+        if let Some(fields) = reply.pointer_mut(path).and_then(Value::as_object_mut)
+            .filter(|fields| fields.contains_key("cutexSessionId") && fields.contains_key("avatar"))
+        {
+            fields.remove("note");
+        }
+    }
+    reply
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn member_scope_private_note_stays_out_of_legacy_avatar_receipt() {
+        let value = json!({"receipt":{"result":{"cutexSessionId":"cutex.test","avatar":"avatar","note":"private"}},
+            "other":{"note":"ordinary result note"}});
+        let projected = without_owner_session_note(value);
+        assert!(projected["receipt"]["result"].get("note").is_none());
+        assert_eq!(projected["receipt"]["result"]["avatar"], "avatar");
+        assert_eq!(projected["other"]["note"], "ordinary result note");
+    }
+
     #[test]
     fn tool_contracts_have_current_identity_source_and_explicit_default_target() {
         let tools = definitions();

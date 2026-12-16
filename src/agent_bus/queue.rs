@@ -216,12 +216,7 @@ pub fn poll_agent_messages(
     let mut state = state
         .lock()
         .map_err(|_| anyhow!("agent bus state lock poisoned"))?;
-    let agent_name = if let Some(agent) = state.agents.get_mut(agent_id) {
-        agent.last_seen_epoch_secs = now;
-        agent.name.clone()
-    } else {
-        agent_id.to_string()
-    };
+    let agent_name = touch_polling_agent(&mut state, agent_id, now);
     let messages = if ack_mode {
         state
             .messages
@@ -232,10 +227,19 @@ pub fn poll_agent_messages(
         state
             .messages
             .remove(agent_id)
-            .map(|queue| queue.into_iter().collect::<Vec<_>>())
+            .map(super::store::AgentBusInbox::into_messages)
             .unwrap_or_default()
     };
     Ok((agent_name, messages))
+}
+
+pub(super) fn touch_polling_agent(state: &mut AgentBusState, agent_id: &str, now: u64) -> String {
+    if let Some(agent) = state.agents.get_mut(agent_id) {
+        agent.last_seen_epoch_secs = now;
+        agent.name.clone()
+    } else {
+        agent_id.to_string()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

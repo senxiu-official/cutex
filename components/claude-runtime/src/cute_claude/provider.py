@@ -11,7 +11,6 @@ from urllib.parse import urlsplit
 import httpx
 
 from .config import Settings
-from .store import dump
 
 Delta = Callable[[int, str], Awaitable[None]]
 
@@ -90,11 +89,14 @@ class AnthropicMessages:
         if self._owns_client:
             await self.client.aclose()
 
-    async def sample(self, messages: list[dict], tools: list[dict], model: str, on_text: Delta, system: str | None = None) -> Completion:
+    async def sample(self, messages: list[dict], tools: list[dict], model: str, on_text: Delta,
+                     system: str | None = None, *, observe_request: Callable[[dict], None] | None = None) -> Completion:
         body = {"model": model, "max_tokens": self.settings.max_tokens, "stream": True,
                 "system": system or self.settings.system, "messages": messages}
         if tools:
             body["tools"] = tools
+        if observe_request is not None:
+            observe_request(body)
         headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         blocks: dict[int, dict] = {}
         fragments: dict[int, list[str]] = {}

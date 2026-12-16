@@ -20,6 +20,7 @@
 //! Claude: the selected adapter's shared reference catalog, filtered by its
 //! CLI version; older adapters retain the legacy alias fallback.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -103,6 +104,7 @@ pub(crate) enum StockCatalogRead<'a> {
 enum StockProbeKind {
     BundledRows,
     ModelContext,
+    Version,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +124,7 @@ impl StockCatalogSource {
         let bundle: StockBundle = serde_json::from_slice(&std::fs::read(&manifest)?)?;
         let executable = match kind {
             StockProbeKind::BundledRows => bundle.cli.clone().context("the selected native bundle has no CLI to list bundled models")?,
-            StockProbeKind::ModelContext => bundle.executable.clone(),
+            StockProbeKind::ModelContext | StockProbeKind::Version => bundle.executable.clone(),
         };
         let executable_stamp = executable.launch_stamp()?;
         anyhow::ensure!(
@@ -171,6 +173,20 @@ impl std::fmt::Display for StockCatalogChanged {
 impl std::error::Error for StockCatalogChanged {}
 
 #[derive(Debug)]
+pub(crate) struct OverlayCacheVersionMismatch {
+    pub(crate) client: String,
+    expected: String,
+}
+
+impl std::fmt::Display for OverlayCacheVersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "shared model cache is from Native {}; selected public version is {}", self.client, self.expected)
+    }
+}
+
+impl std::error::Error for OverlayCacheVersionMismatch {}
+
+#[derive(Debug)]
 pub(crate) struct StockCatalogRequired(StockCatalogSource);
 
 impl std::fmt::Display for StockCatalogRequired {
@@ -178,6 +194,7 @@ impl std::fmt::Display for StockCatalogRequired {
         match self.0.kind {
             StockProbeKind::BundledRows => f.write_str("stock native catalog requires preparation outside the host fence"),
             StockProbeKind::ModelContext => f.write_str("stock model-context capability requires preparation outside the host fence"),
+            StockProbeKind::Version => f.write_str("stock model-cache version requires preparation outside the host fence"),
         }
     }
 }
@@ -188,6 +205,7 @@ pub(crate) struct PreparedStockCatalog {
     // Existing offline fallback is preserved when the native CLI fails.
     rows: Option<(StockCatalogSource, Result<Vec<Value>, String>)>,
     context: Option<(StockCatalogSource, bool)>,
+    version: Option<(StockCatalogSource, Result<String, String>)>,
 }
 
 impl StockCatalogRequired {
@@ -202,6 +220,10 @@ impl StockCatalogRequired {
                 let supported = super::model_variants::bundle_context_supported(&bundle, &self.0.home).unwrap_or(false);
                 prepared.context = Some((self.0.clone(), supported));
             }
+            StockProbeKind::Version => {
+                let version = native_version(&self.0.executable, &self.0.home).map_err(|error| error.to_string());
+                prepared.version = Some((self.0.clone(), version));
+            }
         }
         self.0.recheck_selected()?;
         Ok(())
@@ -209,6 +231,46 @@ impl StockCatalogRequired {
 }
 
 impl StockCatalogRead<'_> {
+    /// Match the public client version sent to the catalog endpoint; private
+    /// build suffixes do not participate in that request.
+    pub(crate) fn selected_overlay_cache(self) -> anyhow::Result<NativeModels> {
+        let deployment = LocalDeployment::selected()?.context("no Native deployment selected")?;
+        let bytes = std::fs::read(deployment.native_home.join(NATIVE_MODELS_CACHE_FILE))
+            .context("shared Native model cache unavailable")?;
+        let cache = parse_cache_rows(&bytes, Rows::All).context("shared Native model cache has no usable rows")?;
+        let client = cache.source["clientVersion"].as_str().context("shared Native model cache has no client version")?;
+        let bundle: StockBundle = serde_json::from_slice(&std::fs::read(&deployment.bundle_manifest)?)?;
+        let version = crate::launch::version_registry::load_relaxed()
+            .and_then(|registry| registry.runtime_version(bundle.executable.sha256.as_str()).map(str::to_owned));
+        let version = match version {
+            Some(version) => version,
+            None => {
+                let (source, _) = StockCatalogSource::selected(&deployment, StockProbeKind::Version)?;
+                let version = match self {
+                    Self::Direct => native_version(&source.executable, &source.home)?,
+                    Self::Locked(prepared) => {
+                        if let Some((probe, version)) = prepared.and_then(|prepared| prepared.version.as_ref()) {
+                            probe.recheck_selected()?;
+                            version.clone().map_err(anyhow::Error::msg)?
+                        } else if let Some(version) = cached_native_version(&source.executable)? {
+                            version
+                        } else {
+                            return Err(StockCatalogRequired(source).into());
+                        }
+                    }
+                };
+                source.recheck_selected()?;
+                version
+            }
+        };
+        let version = semver::Version::parse(&version).context("selected Native has no usable public version")?;
+        let expected = format!("{}.{}.{}", version.major, version.minor, version.patch);
+        if client != expected {
+            return Err(OverlayCacheVersionMismatch { client: client.into(), expected }.into());
+        }
+        Ok(cache)
+    }
+
     pub(crate) fn rows(self, which: Rows<'_>) -> anyhow::Result<Vec<Value>> {
         let Self::Locked(prepared) = self else {
             return codex_rows(which).map_err(anyhow::Error::msg);
@@ -342,6 +404,21 @@ pub fn shown_in_picker(row: &Value, selected: Option<&str>) -> bool {
         || row.get("slug").and_then(Value::as_str).is_some_and(|slug| Some(slug) == selected)
 }
 
+/// Match Native's model/list default: filter by auth, then prefer the first
+/// picker-visible model in priority order, with the first hidden model as fallback.
+pub(crate) fn default_model(rows: &[Value], chatgpt: bool) -> Option<String> {
+    rows.iter()
+        .filter(|row| chatgpt || row["supported_in_api"].as_bool() == Some(true))
+        .filter_map(|row| {
+            let slug = row["slug"].as_str()?;
+            let priority = row["priority"].as_i64()?;
+            let visible = row["visibility"].as_str()? == "list";
+            (!slug.trim().is_empty()).then_some((!visible, priority, slug))
+        })
+        .min_by_key(|(hidden, priority, _)| (*hidden, *priority))
+        .map(|(_, _, slug)| slug.to_owned())
+}
+
 fn select_rows(rows: Vec<Value>, which: Rows<'_>) -> Vec<Value> {
     let mut rows: Vec<Value> = rows
         .into_iter()
@@ -388,20 +465,27 @@ pub fn parse_cli_version(output: &str) -> Option<String> {
         .then(|| version.to_string())
 }
 
-static VERSION: Mutex<Option<(String, String)>> = Mutex::new(None);
+static VERSION: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn cached_native_version(binary: &VerifiedFile) -> anyhow::Result<Option<String>> {
+    let memo = VERSION.lock().map_err(|_| anyhow::anyhow!("native version cache poisoned"))?;
+    Ok(memo.iter().find(|(sha, _)| sha == binary.sha256.as_str()).map(|(_, version)| version.clone()))
+}
 
 /// `<cli> --version`, memoized per CLI digest.
 pub fn native_version(cli: &VerifiedFile, native_home: &Path) -> anyhow::Result<String> {
     let key = cli.sha256.as_str().to_string();
-    if let Some((cached, version)) = VERSION.lock().map_err(|_| anyhow::anyhow!("native version cache poisoned"))?.as_ref() {
-        if *cached == key {
-            return Ok(version.clone());
-        }
+    if let Some(version) = cached_native_version(cli)? {
+        return Ok(version);
     }
     cli.validate()?;
     let out = run_cli(cli, &["--version"], native_home, std::time::Duration::from_secs(10))?;
     let version = parse_cli_version(&String::from_utf8_lossy(&out)).context("native CLI printed no version")?;
-    *VERSION.lock().map_err(|_| anyhow::anyhow!("native version cache poisoned"))? = Some((key, version.clone()));
+    let mut memo = VERSION.lock().map_err(|_| anyhow::anyhow!("native version cache poisoned"))?;
+    if memo.len() >= 16 {
+        memo.remove(0);
+    }
+    memo.push((key, version.clone()));
     Ok(version)
 }
 
@@ -443,13 +527,13 @@ pub(crate) fn run_cli(cli: &VerifiedFile, args: &[&str], native_home: &Path, tim
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             anyhow::bail!("native CLI did not finish `{}` within {}s", args.join(" "), timeout.as_secs());
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    let out = reader.join().map_err(|_| anyhow::anyhow!("native CLI reader panicked"))??;
+    let out = checked_operation!(ThreadWait, reader.join()).map_err(|_| anyhow::anyhow!("native CLI reader panicked"))??;
     if !status.success() {
         return Err(NativeCliExit { status, args: args.join(" ") }.into());
     }
@@ -525,6 +609,20 @@ pub fn claude_models(selected: Option<&str>) -> NativeModels {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_default_matches_picker_order_and_auth() {
+        let rows = serde_json::json!([
+            {"slug":"hidden", "visibility":"hide", "priority":0, "supported_in_api":true},
+            {"slug":"api", "visibility":"list", "priority":3, "supported_in_api":true},
+            {"slug":"subscription", "visibility":"list", "priority":1, "supported_in_api":false}
+        ]);
+        let rows = rows.as_array().unwrap();
+        assert_eq!(super::default_model(rows, true).as_deref(), Some("subscription"));
+        assert_eq!(super::default_model(rows, false).as_deref(), Some("api"));
+        assert_eq!(super::default_model(&rows[..1], true).as_deref(), Some("hidden"));
+        assert_eq!(super::default_model(&rows[2..], false), None);
+    }
+
     use super::*;
 
     #[test]

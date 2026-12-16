@@ -56,8 +56,9 @@
 //! before clearing the pointer: it gets the empty marker and the pointer is
 //! cleared (never re-migrated).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::{bail, ensure, Context};
 use fs2::FileExt;
@@ -72,6 +73,7 @@ use crate::profiles::model::{CliKind, StoredAccount};
 use crate::profiles::settings_api::{self, ProfileApiPatch};
 
 pub const OVERLAY_FILE: &str = "model-overlay.json";
+const UPSTREAM_MODELS: &str = "cutex_overlay_upstream";
 /// Per-profile lock file (exclusive OS file lock, cross-process).
 pub const LOCK_FILE: &str = "model-overlay.lock";
 pub const OVERLAY_VERSION: u32 = 1;
@@ -456,11 +458,69 @@ fn save(account: &StoredAccount, overlay: &Overlay) -> anyhow::Result<()> {
     write_private_pretty_json_atomic(&overlay_path(account)?, overlay, "profile model overlay")
 }
 
-/// The live upstream rows, hidden ones included.
-pub fn upstream_rows(account: &StoredAccount) -> anyhow::Result<Vec<Value>> {
-    crate::profiles::native_models::upstream_for_profile(account)
-        .map(|models| models.rows)
-        .map_err(anyhow::Error::msg)
+fn first_cache_version_warning(profile: &str, version: &str) -> bool {
+    static REPORTED: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+    REPORTED.lock().unwrap_or_else(|error| error.into_inner()).insert((profile.into(), version.into()))
+}
+
+fn report_retained_upstream(account: &StoredAccount, error: &anyhow::Error) {
+    use super::native_models::OverlayCacheVersionMismatch;
+    if error.downcast_ref::<OverlayCacheVersionMismatch>()
+        .is_none_or(|mismatch| first_cache_version_warning(&account.id, &mismatch.client))
+    {
+        eprintln!("cutex-catalog-overlay: profile {} retains its catalog upstream: {error:#}", account.id);
+    }
+}
+
+/// Every reader of an existing overlay uses the same upstream. The retained
+/// rows travel with the immutable catalog and its pointer, so a partial write
+/// or a copied Profile cannot pair the effective rows with another upstream.
+pub(crate) fn upstream(
+    account: &StoredAccount,
+    state: &catalog_api::CatalogState,
+    overlay: &Overlay,
+    read: super::native_models::StockCatalogRead<'_>,
+) -> anyhow::Result<super::native_models::NativeModels> {
+    use super::native_models::{NativeModels, Rows, stock_catalog_boundary_error};
+    let Some(catalog) = state.catalog.as_ref() else {
+        return Ok(NativeModels { rows: read.rows(Rows::All)?, source: json!({"kind": "native"}) });
+    };
+    match read.selected_overlay_cache() {
+        Ok(cache) => return Ok(cache),
+        Err(error) if stock_catalog_boundary_error(&error) => return Err(error),
+        Err(error) => report_retained_upstream(account, &error),
+    }
+    if let Some(rows) = retained_upstream(catalog)? {
+        return Ok(NativeModels { rows, source: json!({"kind": "retainedCatalog"}) });
+    }
+    // Older effective files recorded only the resolved rows. Preserve the
+    // available base rows while waiting for a matching cache; never promote
+    // an owner configuration to an upstream model of its own.
+    let effective = catalog["models"].as_array().context("retained catalog has no models")?;
+    let rows: Vec<_> = effective.iter()
+        .filter(|row| slug(row).is_some_and(|id| !reserved(overlay, id))).cloned().collect();
+    ensure!(!effective.iter().any(|row| {
+        slug(row).and_then(|id| overlay.entries.iter().find(|entry| entry.id == id))
+            .and_then(|entry| entry.request_model.as_deref())
+            .is_some_and(|target| upstream_base(&rows, target).is_none())
+    }), "the older catalog has no saved upstream rows for hidden models used by its configurations; retry after the selected Native refreshes its model list");
+    Ok(NativeModels { rows, source: json!({"kind": "retainedCatalog"}) })
+}
+
+fn edit_upstream(account: &StoredAccount, overlay: &Overlay, edited_model: Option<&str>) -> anyhow::Result<Vec<Value>> {
+    let state = catalog_api::load(account)?;
+    ensure!(!state.path.as_deref().is_some_and(legacy_snapshot),
+        "legacy model catalog retained until the selected Native refreshes its model list");
+    let native = upstream(account, &state, overlay, super::native_models::StockCatalogRead::Direct)?;
+    let legacy_fallback = native.source["kind"] == "retainedCatalog"
+        && state.catalog.as_ref().is_some_and(|catalog| catalog.get(UPSTREAM_MODELS).is_none());
+    if let Some(id) = edited_model.filter(|id| {
+        legacy_fallback && overlay.entries.iter().any(|entry| entry.id == *id && entry.hidden)
+    }) {
+        ensure!(upstream_base(&native.rows, id).is_some(),
+            "cannot restore model {id} yet: the older catalog did not retain hidden models' upstream rows; retry after the selected Native refreshes its model list");
+    }
+    Ok(native.rows)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -499,7 +559,12 @@ fn materialize(account: &StoredAccount, overlay: &Overlay, upstream: &[Value]) -
         }
         return Ok(None);
     }
-    let catalog = json!({ "models": if settings_api::codex_snapshot(account).model_context_settings_v1 {resolve_context(upstream, overlay).rows} else {resolve(upstream,overlay).rows}, "reserved_model_ids":overlay.entries.iter().filter(|entry|entry.request_model.is_some()).map(|entry|entry.id.clone()).collect::<Vec<_>>() });
+    let rows = if settings_api::codex_snapshot(account).model_context_settings_v1 {
+        resolve_context(upstream, overlay).rows
+    } else {
+        resolve(upstream, overlay).rows
+    };
+    let catalog = effective_catalog(rows, overlay, upstream);
     catalog_api::validate_catalog(&catalog)?;
     let path = write_effective_file(&catalog_api::profile_dir(account)?, &catalog)?;
     let pointer = path.to_string_lossy().into_owned();
@@ -507,6 +572,31 @@ fn materialize(account: &StoredAccount, overlay: &Overlay, upstream: &[Value]) -
         set_pointer(account, ConfigValueUpdate::Set(pointer))?;
     }
     Ok(Some(path))
+}
+
+fn retained_upstream(catalog: &Value) -> anyhow::Result<Option<Vec<Value>>> {
+    let Some(stored) = catalog.get(UPSTREAM_MODELS) else { return Ok(None) };
+    let effective = catalog["models"].as_array().context("retained catalog has no models")?;
+    let stored = stored.as_array().context("retained upstream is not an array")?;
+    stored.iter().map(|entry| match entry.as_str() {
+        Some(id) => upstream_base(effective, id).cloned().context("retained upstream references an absent model"),
+        None => Ok(entry.clone()),
+    }).collect::<anyhow::Result<Vec<Value>>>().map(Some)
+}
+
+fn effective_catalog(rows: Vec<Value>, overlay: &Overlay, upstream: &[Value]) -> Value {
+    let reserved = overlay.entries.iter().filter(|entry| entry.request_model.is_some())
+        .map(|entry| &entry.id).collect::<Vec<_>>();
+    // Omit duplicate model bodies. Hidden or edited rows retain their
+    // original fields, and unchanged rows can be read directly by slug.
+    let retained: Vec<_> = upstream.iter().map(|row| {
+        if let Some(id) = slug(row).filter(|id| upstream_base(&rows, id) == Some(row)) {
+            json!(id)
+        } else {
+            row.clone()
+        }
+    }).collect();
+    json!({"models": rows, "reserved_model_ids": reserved, (UPSTREAM_MODELS): retained})
 }
 
 fn catalog_stem(path: &Path) -> Option<&str> {
@@ -556,10 +646,13 @@ fn migrate_locked_with_catalog(
         return Ok(false);
     }
     let Some(catalog) = state.catalog.as_ref() else { return Ok(false) };
-    let upstream = match catalog_read.rows(super::native_models::Rows::All) {
-        Ok(rows) => rows,
+    let upstream = match catalog_read.selected_overlay_cache() {
+        Ok(cache) => cache.rows,
         Err(error) if super::native_models::stock_catalog_boundary_error(&error) => return Err(error),
-        Err(_) => return Ok(false),
+        Err(error) => {
+            report_retained_upstream(account, &error);
+            return Ok(false);
+        }
     };
     let rows = catalog.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut overlay = diff(&upstream, &rows, &Overlay::default(), false);
@@ -652,10 +745,11 @@ fn migrate_context_locked(
     let state=catalog_api::load(account)?;
     if state.snapshot.model_context_settings_v1 {return Ok(false);}
     let stored=if uses_overlay(account) {load(account)?}else{None};
-    let upstream=if uses_overlay(account)&&(stored.is_some()||state.catalog.is_none()){
-        Some(catalog.rows(super::native_models::Rows::All)?)
-    }else{None};
+    let resolve_upstream=uses_overlay(account)&&(stored.is_some()||state.catalog.is_none());
     let previous=stored.unwrap_or_default();
+    let upstream=if resolve_upstream {
+        Some(upstream(account, &state, &previous, catalog)?.rows)
+    }else{None};
     let catalog=if let Some(upstream)=&upstream {
         ensure!(resolve(upstream,&previous).unavailable.is_empty(),"restore unavailable models before migrating their effective limits");
         let mut visible=previous.clone();for entry in &mut visible.entries {entry.hidden=false;}
@@ -672,7 +766,7 @@ fn migrate_context_locked(
                 entry.context_preserved=row["context_settings"]["preserved"].as_object().cloned().unwrap_or_default();
             }
         }
-        let effective=json!({"models":resolve_context(upstream,&next).rows,"reserved_model_ids":next.entries.iter().filter(|entry|entry.request_model.is_some()).map(|entry|entry.id.clone()).collect::<Vec<_>>()});
+        let effective=effective_catalog(resolve_context(upstream,&next).rows,&next,upstream);
         catalog_api::validate_catalog(&effective)?;save(account,&next)?;effective
     }else{migrated};
     catalog_api::validate_catalog(&effective)?;
@@ -710,8 +804,8 @@ pub fn edit<T>(
 ) -> anyhow::Result<T> {
     let _guard = lock(account)?;
     migrate_locked(account)?;
-    let upstream = upstream_rows(account)?;
     let previous = load(account)?.unwrap_or_default();
+    let upstream = edit_upstream(account, &previous, Some(id))?;
     // The stored entry decides, not the resolved rows: an unavailable entry
     // keeps its binding and its ID.
     if let Some(stored) = previous.entries.iter().find(|entry| entry.id == id) {
@@ -766,10 +860,10 @@ pub fn edit<T>(
 pub fn restore_preserved(account: &StoredAccount,id: &str,window: bool,auto: bool) -> anyhow::Result<()> {
     let _guard=lock(account)?;
     let mut overlay=load(account)?.context("model overlay missing")?;
+    let upstream=edit_upstream(account,&overlay,None)?;
     let entry=overlay.entries.iter_mut().find(|entry|entry.id==id).context("model override missing")?;
     if window {entry.context_preserved.remove("context_window");}
     if auto {entry.context_preserved.remove("auto_compact_percent");entry.context_preserved.remove("auto_compact_token_limit");}
-    let upstream=upstream_rows(account)?;
     save(account,&overlay)?;materialize(account,&overlay,&upstream)?;Ok(())
 }
 
@@ -778,7 +872,7 @@ pub fn remove_unavailable(account: &StoredAccount, id: &str) -> anyhow::Result<b
     let _guard = lock(account)?;
     migrate_locked(account)?;
     let Some(mut overlay) = load(account)? else { return Ok(false) };
-    let upstream = upstream_rows(account)?;
+    let upstream = edit_upstream(account, &overlay, None)?;
     let Some(index) = overlay.entries.iter().position(|entry| entry.id == id) else { return Ok(false) };
     let entry = &overlay.entries[index];
     if entry.hidden || !orphaned(entry, &upstream, &overlay) {
@@ -813,7 +907,16 @@ pub(crate) fn refresh_for_stock_launch(
         let upstream = if overlay.entries.is_empty() {
             Vec::new()
         } else {
-            catalog.rows(super::native_models::Rows::All)?
+            let state = catalog_api::load(account)?;
+            let native = upstream(account, &state, &overlay, catalog)?;
+            if native.source["kind"] == "retainedCatalog" &&
+                state.catalog.as_ref().is_some_and(|value| value.get(UPSTREAM_MODELS).is_none())
+            {
+                // The old catalog lacks exact original rows; keep its path
+                // until a compatible upstream can seed the retained snapshot.
+                return Ok(());
+            }
+            native.rows
         };
         materialize(account, &overlay, &upstream)?;
         Ok(())

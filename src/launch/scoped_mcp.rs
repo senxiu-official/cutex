@@ -434,6 +434,16 @@ pub fn load_store() -> anyhow::Result<ScopedMcpStore> {
     load_store_at(&store_path()?)
 }
 
+fn read_projection<T: serde::de::DeserializeOwned + Default>() -> anyhow::Result<T> {
+    let path = store_path()?;
+    match fs::File::open(&path) {
+        Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))
+            .with_context(|| format!("invalid scoped MCP store: {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
 #[derive(Debug)]
 pub enum UpdateError {
     Invalid(String),

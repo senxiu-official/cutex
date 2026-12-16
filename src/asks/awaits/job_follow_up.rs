@@ -34,7 +34,7 @@ pub fn job_follow_up_ended_default(job_id:&str,revision:u64) {
         crate::management::v2::asks::publish_pending_notices(&store);
         Ok(())
     })();
-    if let Err(error)=result {eprintln!("asks: job follow-up settlement failed: {error:#}");}
+    if let Err(error)=result {eprintln!("delegation: job follow-up settlement failed: {error:#}");}
 }
 
 type PollKey=(PathBuf,String,String);

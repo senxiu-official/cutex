@@ -2,22 +2,37 @@
 //! Artifact IO is outside the transaction; answer, receipt and cancellation
 //! commit together and serialize with continuation admission.
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use super::{model::*, store::{AskError, AskState}, tools::{ToolContext, DELEGATION_DELIVER}};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
     delegation: String,
     text: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct Deferred {
+    args: Args,
+    action: String,
+    caller: String,
+    attempt: u32,
+    attempt_turn: Option<String>,
+    source: DeliveryProvenance,
+    answer_id: String,
+}
+
+fn action_identity(caller: &str, action: &str) -> String {
+    super::sha256_hex(format!("{caller}\u{1f}{action}").as_bytes())
+}
+
 fn persistence(error: anyhow::Error) -> AskError {
     AskError::new("persistence_unavailable", super::truncate_chars(&format!("{error:#}"), 300))
 }
 
-fn validate(state: &AskState, caller: &str, id: &str) -> Result<(AskRecord, DeliveryProvenance), AskError> {
+fn waiting_attempt<'a>(state: &'a AskState, caller: &str, id: &str) -> Result<(&'a AskRecord, &'a AttemptRecord), AskError> {
     use super::continuation::{Phase, Submission};
     let ask = state.asks.get(id).filter(|ask| ask.remote.is_none() && ask.target_cutex_session_id == caller)
         .ok_or_else(|| AskError::new("ask_not_found", "no such delegation to you"))?;
@@ -32,6 +47,11 @@ fn validate(state: &AskState, caller: &str, id: &str) -> Result<(AskRecord, Deli
     {
         return Err(AskError::new("ask_not_waiting", "deliver requires an open yielded delegation whose continuation has not been submitted"));
     }
+    Ok((ask, attempt))
+}
+
+fn validate(state: &AskState, caller: &str, id: &str) -> Result<(AskRecord, DeliveryProvenance), AskError> {
+    let (ask, attempt) = waiting_attempt(state, caller, id)?;
     let presence = state.presence.get(caller).filter(|presence| presence.online && presence.busy
         && presence.runtime_generation == Some(attempt.runtime_generation))
         .ok_or_else(|| AskError::new("ask_not_current_handler", "delivery requires a turn of the current handler generation"))?;
@@ -40,7 +60,7 @@ fn validate(state: &AskState, caller: &str, id: &str) -> Result<(AskRecord, Deli
     // from handing in work; whole-agent tool fences remain in force upstream.
     let turn = presence.turn_id.as_ref().filter(|turn| !turn.is_empty() && Some(turn.as_str()) != attempt.turn_id.as_deref())
         .ok_or_else(|| AskError::new("ask_not_current_handler", "delivery requires a current turn after the yielded turn"))?;
-    Ok(((**ask).clone(), DeliveryProvenance {turn_id:turn.clone(), runtime_generation:attempt.runtime_generation, at:String::new()}))
+    Ok((ask.clone(), DeliveryProvenance {turn_id:turn.clone(), runtime_generation:attempt.runtime_generation, at:String::new()}))
 }
 
 pub fn handle(ctx: &ToolContext<'_>, args: Value, action: &str) -> Result<Value, AskError> {
@@ -65,6 +85,13 @@ pub(crate) fn handle_with(ctx: &ToolContext<'_>, args: Value, action: &str, befo
     }
     let (ask, source) = validate(&snapshot, ctx.caller, &args.delegation)?;
     drop(snapshot);
+    let _completion = match crate::maintenance::reserve_completion_write() {
+        Ok(lease) => lease,
+        Err(error) if error.is::<crate::maintenance::Hold>() => {
+            return defer(ctx, args, action, &ask, source);
+        }
+        Err(error) => return Err(persistence(error)),
+    };
     let artifact = ctx.store.put_artifact(args.text.as_bytes(), "text/markdown; charset=utf-8",
         &AskState::ask_sessions(&ask), Some(&ask.ask_id), ctx.now).map_err(persistence)?;
     before_commit();
@@ -77,16 +104,142 @@ pub(crate) fn handle_with(ctx: &ToolContext<'_>, args: Value, action: &str, befo
                 return Err(AskError::new("ask_delivery_conflict", "the handler turn or waiting attempt changed before delivery"));
             }
             checked_source.at = super::now_rfc3339(ctx.now);
-            let result = commit(next, &current, checked_source, &artifact, &args.text, ctx.now);
+            let id = action_identity(ctx.caller, action);
+            let result = commit(next, &current, checked_source, &artifact, &args.text, ctx.now,
+                format!("ans-{}", &id[..32]));
             Ok((result, super::operations::EffectState::Committed))
         })
     }).map_err(persistence)?
 }
 
-fn commit(state: &mut AskState, ask: &AskRecord, source: DeliveryProvenance,
-    artifact: &str, text: &str, now: DateTime<Utc>) -> Value {
+fn defer(
+    ctx: &ToolContext<'_>, args: Args, action: &str, ask: &AskRecord, source: DeliveryProvenance,
+) -> Result<Value, AskError> {
+    use crate::maintenance::inbox::{self, Input, Source};
     let attempt = ask.current_attempt().expect("validated waiting attempt");
-    let answer_id = super::new_id("ans");
+    let digest = action_identity(ctx.caller, action);
+    let answer_id = format!("ans-{}", &digest[..32]);
+    let deferred = Deferred {
+        args, action: action.into(), caller: ctx.caller.into(), attempt: attempt.n,
+        attempt_turn: attempt.turn_id.clone(), source, answer_id: answer_id.clone(),
+    };
+    let payload = serde_json::to_value(deferred).map_err(|error| persistence(error.into()))?;
+    let input = Input {
+        source: Source::DelegationWrite, event_id: digest, recipient: ctx.caller.into(),
+        created_at: ctx.now, due_at: None, quota_window: None, payload,
+    };
+    if inbox::hold(&input).map_err(persistence)?.is_none() {
+        return Err(AskError::new("maintenance_in_progress", "The write fence changed. Retry the same action ID."));
+    }
+    Ok(json!({"ok":true, "ask_id":ask.ask_id, "answer_id":answer_id, "state":ExecutionState::Answered,
+        "detail":"The answer is recorded."}))
+}
+
+/// Replays only a detached write whose handler and earlier attempt were
+/// authenticated before the snapshot, even if that runtime has since exited.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeferredOutcome {
+    Applied,
+    ExpiredAttempt,
+    DelegationUnavailable,
+}
+
+pub(crate) fn apply_deferred(item: &crate::maintenance::inbox::Item) -> anyhow::Result<DeferredOutcome> {
+    apply_deferred_on(&super::store::AskStore::open_default()?, item)
+}
+
+pub(super) fn apply_deferred_on(
+    store: &super::store::AskStore,
+    item: &crate::maintenance::inbox::Item,
+) -> anyhow::Result<DeferredOutcome> {
+    let deferred: Deferred = serde_json::from_value(item.input.payload.clone())?;
+    anyhow::ensure!(deferred.caller == item.input.recipient, "deferred delegation recipient mismatch");
+    let args = &deferred.args;
+    let now = item.input.created_at;
+    let request = json!({"delegation":args.delegation,"text":args.text});
+    let snapshot = store.shared()?;
+    let key = format!("{}\u{1f}{}", deferred.caller, deferred.action);
+    if let Some(action) = snapshot.actions.get(&key) {
+        if action.tool == format!("{}{}", super::operations::PREFIX, DELEGATION_DELIVER)
+            && action.request_sha256 == crate::approvals::request_digest(&request) {
+            return Ok(deferred_outcome(action.result.as_ref()));
+        }
+        return Ok(DeferredOutcome::DelegationUnavailable);
+    }
+    let ask = snapshot.asks.get(&args.delegation).filter(|ask| ask.remote.is_none());
+    let Some(ask) = ask else {
+        return Ok(DeferredOutcome::DelegationUnavailable);
+    };
+    let artifact = store.put_artifact(args.text.as_bytes(), "text/markdown; charset=utf-8",
+        &AskState::ask_sessions(ask), Some(&ask.ask_id), now)?;
+    drop(snapshot);
+    let result = store.with_records(&[&args.delegation], |state| {
+        super::operations::execute(state, &deferred.caller, DELEGATION_DELIVER, &deferred.action, &request, now, |next| {
+            let current = waiting_attempt(next, &deferred.caller, &args.delegation)
+                .ok().filter(|(_, attempt)| attempt.n == deferred.attempt
+                    && attempt.turn_id == deferred.attempt_turn
+                    && attempt.runtime_generation == deferred.source.runtime_generation);
+            let Some((ask, _)) = current else {
+                let Some(ask) = next.asks.get(&args.delegation).filter(|ask| ask.remote.is_none()).cloned() else {
+                    let refusal = AskError::new("ask_not_found", "The delegation record is unavailable.");
+                    return Ok((refusal.to_json(), super::operations::EffectState::None));
+                };
+                let result = record_expired_answer(next, &ask, &deferred, &artifact, now);
+                return Ok((result, super::operations::EffectState::Committed));
+            };
+            let ask = ask.clone();
+            let mut source = deferred.source.clone();
+            source.at = super::now_rfc3339(now);
+            let result = commit(next, &ask, source, &artifact, &args.text, now, deferred.answer_id.clone());
+            Ok((result, super::operations::EffectState::Committed))
+        })
+    })?;
+    match result {
+        Ok(result) => Ok(deferred_outcome(Some(&result))),
+        Err(error) if error.code == "idempotency_conflict" => Ok(DeferredOutcome::DelegationUnavailable),
+        Err(error) => Err(anyhow::anyhow!("deferred delegation settlement: {}", error.code)),
+    }
+}
+
+fn deferred_outcome(result: Option<&Value>) -> DeferredOutcome {
+    match result {
+        Some(result) if result["expiredAttempt"] == true => DeferredOutcome::ExpiredAttempt,
+        Some(result) if result["ok"] == true => DeferredOutcome::Applied,
+        _ => DeferredOutcome::DelegationUnavailable,
+    }
+}
+
+fn record_expired_answer(state: &mut AskState, ask: &AskRecord, deferred: &Deferred, artifact: &str,
+    now: DateTime<Utc>) -> Value {
+    let detail = format!("Result from expired attempt {}. The delegation advanced while this answer was held for maintenance. Its current attempt is unchanged.", deferred.attempt);
+    let revision = state.answers.values().filter(|answer| answer.ask_id == ask.ask_id)
+        .map(|answer| answer.revision).max().unwrap_or(0) + 1;
+    let mut source = deferred.source.clone();
+    source.at = super::now_rfc3339(now);
+    let metadata = AnswerMetadata {
+        turn_id: deferred.attempt_turn.clone(), delivered_from: Some(source), last_error: Some(detail.clone()),
+        ..Default::default()
+    };
+    let answer = AnswerRecord {
+        answer_id: deferred.answer_id.clone(), ask_id: ask.ask_id.clone(), attempt: deferred.attempt,
+        revision, status: AnswerStatus::Interrupted, artifact_id: Some(artifact.into()),
+        bytes: deferred.args.text.len(), metadata, created_at: super::now_rfc3339(now),
+        preview: super::views::preview(&deferred.args.text),
+    };
+    state.answers.insert(answer.answer_id.clone(), answer.clone());
+    super::delivery::record_expired_answer_delivery(state, ask, &answer.answer_id, now);
+    state.notice("cutex/ask/answered", AskState::ask_sessions(ask), json!({
+        "askId": ask.ask_id, "answerId": answer.answer_id, "revision": revision,
+        "status": answer.status, "bytes": answer.bytes, "metadata": answer.metadata,
+        "preview": answer.preview,
+    }));
+    json!({"ok": true, "ask_id": ask.ask_id, "answer_id": answer.answer_id, "revision": revision,
+        "expiredAttempt": true, "detail": detail})
+}
+
+fn commit(state: &mut AskState, ask: &AskRecord, source: DeliveryProvenance,
+    artifact: &str, text: &str, now: DateTime<Utc>, answer_id: String) -> Value {
+    let attempt = ask.current_attempt().expect("validated waiting attempt");
     let revision = state.answers.values().filter(|answer| answer.ask_id == ask.ask_id).count() as u32 + 1;
     let answer = AnswerRecord {
         answer_id:answer_id.clone(), ask_id:ask.ask_id.clone(), attempt:attempt.n, revision,

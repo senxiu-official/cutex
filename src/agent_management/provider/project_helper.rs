@@ -1327,6 +1327,9 @@ impl AgentManagementProvider {
         if let Some(result) = helper.recover_archive_receipt(self, &snapshot, &path, &archive)? {
             return Ok(result);
         }
+        let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(
+            crate::agent_bus::operation_notices::Actor::PersonalAssistant { session: caller.session_id().as_str().into() },
+        );
         let receipt = self.execute_authorized_agent_archive_rechecked(
             &path,
             &archive,

@@ -1,5 +1,6 @@
 //! Agent Bus owns Claude presence independently of observer transports.
 //! Durable, process and file reads happen outside the Bus state mutex.
+use crate::platform::lock_accounting::checked_operation;
 use super::{
     groups::agent_from_register_request, model::AgentBusRegisterRequest, store::AgentBusState,
 };
@@ -97,7 +98,7 @@ fn schedule_verification(
         if let Err(error) = std::thread::Builder::new()
             .name("cutex-claude-verify".into())
             .spawn(move || {
-                while let Ok(work) = rx.recv() {
+                while let Ok(work) = checked_operation!(ThreadWait, rx.recv()) {
                     let _permit = EndCheckPermit(work.record.cutex_session_id.clone());
                     if let Err(error) = verify(work) {
                         eprintln!("Claude occurrence verification unavailable: {error:#}");

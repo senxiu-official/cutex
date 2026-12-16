@@ -3,6 +3,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+use std::cell::RefCell;
 
 pub const SOURCE: &str = "cutex-services";
 pub const CONTROL: &str = "cutex.services.changed.v1";
@@ -27,6 +28,20 @@ enum ActorKind {
     PersonalAssistant,
 }
 
+thread_local! {
+    static ACTOR: RefCell<Option<Actor>> = const { RefCell::new(None) };
+}
+
+pub(super) fn with_actor<T>(caller: &Caller, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Actor>);
+    impl Drop for Restore {
+        fn drop(&mut self) { ACTOR.with(|slot| *slot.borrow_mut() = self.0.take()); }
+    }
+    let actor = Actor::for_caller(caller);
+    let _restore = Restore(ACTOR.with(|slot| slot.replace(Some(actor))));
+    run()
+}
+
 impl Actor {
     pub(super) fn for_caller(caller: &Caller) -> Self {
         let Caller::Agent {
@@ -37,9 +52,13 @@ impl Actor {
             return Self {
                 kind: ActorKind::Owner,
                 id: None,
-                name: "Owner".into(),
+                name: "Owner (UI)".into(),
             };
         };
+        if let Some(actor) = ACTOR.with(|slot| slot.borrow().as_ref()
+            .filter(|actor| actor.id.as_ref() == Some(id)).cloned()) {
+            return actor;
+        }
         let (kind, name) = crate::personal_assistants::Store::open_default()
             .ok()
             .and_then(|store| store.for_session(id).ok())
@@ -82,6 +101,8 @@ pub enum Action {
 pub struct Change {
     pub action: Action,
     pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization: Option<String>,
     before: Map<String, Value>,
     after: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,9 +112,12 @@ pub struct Change {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Service {
     slug: String,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,9 +134,7 @@ pub struct Notice {
 
 impl Notice {
     pub fn wake(&self) -> bool {
-        self.changes
-            .iter()
-            .any(|change| change.action == Action::Unregister)
+        false
     }
 
     pub fn payload(&self) -> Value {
@@ -311,6 +333,7 @@ pub(super) fn record(
     action: Action,
     reason: Option<&str>,
     now: DateTime<Utc>,
+    director: Option<&str>,
 ) {
     let Some(recipient) = before.owner_cutex_session_id.as_ref() else {
         return;
@@ -322,16 +345,30 @@ pub(super) fn record(
     let mut change = Change {
         action,
         at: now,
+        authorization: Some(match actor.kind {
+            ActorKind::Owner => "owner",
+            _ if actor.id.as_deref() == director => "director",
+            ActorKind::PersonalAssistant => "personalAssistantTier",
+            _ => "projectAuthority",
+        }.into()),
         before: old,
         after: new,
         withheld_fields: Vec::new(),
         reason: reason.map(|text| redacted(text.to_owned(), before, after)),
     };
-    if after.is_some_and(|after| before.env != after.env || !recipient_may_manage(after, recipient))
-        || !recipient_may_manage(before, recipient)
-    {
+    if after.is_some_and(|after| before.env != after.env) {
         change.withhold_launch_fields();
     }
+    for recipient in std::iter::once(recipient.as_str()).chain(director.filter(|id| {
+        *id != recipient.as_str() && Some(*id) != actor.id.as_deref()
+    })) {
+        enqueue_notice(registry, before, after, actor, now, recipient, change.clone());
+    }
+}
+
+fn enqueue_notice(registry: &mut Registry, before: &ServiceRecord, after: Option<&ServiceRecord>,
+    actor: &Actor, now: DateTime<Utc>, recipient: &str, change: Change) {
+    let action = change.action;
     if let Some(group) = registry
         .pending_service_notices
         .iter_mut()
@@ -354,7 +391,7 @@ pub(super) fn record(
     }
     registry.pending_service_notices.push(Notice {
         id: format!("service-change-{}", uuid::Uuid::new_v4()),
-        recipient: recipient.clone(),
+        recipient: recipient.into(),
         ready_at: if action == Action::Unregister {
             now
         } else {
@@ -364,6 +401,7 @@ pub(super) fn record(
         service: Service {
             slug: before.slug.clone(),
             name: redacted(before.display_name.clone(), before, after),
+            project_id: before.project_id.clone(),
         },
         actor: actor.clone(),
         changes: vec![change],
@@ -595,7 +633,7 @@ mod tests {
         assert_eq!(snapshot.state, "pending");
         assert_eq!(snapshot.to_cutex_session_id, REGISTRANT);
         assert_eq!(snapshot.from_cutex_session_id, None);
-        assert_eq!(snapshot.delivery_mode, "after_turn");
+        assert_eq!(snapshot.delivery_mode, "passive");
         assert_eq!(
             reopened
                 .canonical_message(&notice.id)
@@ -750,6 +788,7 @@ mod tests {
             Action::Restart,
             None,
             first,
+            None,
         );
         record(
             &mut registry,
@@ -759,6 +798,7 @@ mod tests {
             Action::Wake,
             None,
             first + TimeDelta::seconds(29),
+            None,
         );
         record(
             &mut registry,
@@ -768,6 +808,7 @@ mod tests {
             Action::Restart,
             None,
             first + WINDOW,
+            None,
         );
         record(
             &mut registry,
@@ -777,6 +818,7 @@ mod tests {
             Action::Restart,
             None,
             first + WINDOW,
+            None,
         );
         assert_eq!(registry.pending_service_notices.len(), 3);
         let groups = &registry.pending_service_notices;

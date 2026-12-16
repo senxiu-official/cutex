@@ -338,6 +338,17 @@ pub enum GateOutcome {
     DeniedEarlier(ApprovalRecord),
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkflowApprovalPending;
+
+impl std::fmt::Display for WorkflowApprovalPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This agent already has a workflow awaiting owner approval. Wait for the owner to decide before submitting another.")
+    }
+}
+
+impl std::error::Error for WorkflowApprovalPending {}
+
 impl GateOutcome {
     /// The model-facing tool result when the action may not proceed yet.
     pub fn refusal(&self) -> Option<Value> {
@@ -759,7 +770,10 @@ impl ApprovalStore {
         // an approval↔Agent Management lock inversion while still re-checking
         // the current Director seat for every request.
         let director_grant = crate::approval_rules::current_director_for(&request);
-        self.edit_request(&request.requester_cutex_session_id.clone(), &request.request_sha256.clone(), now, |store| {
+        let agent_workflow = request.kind == ApprovalKind::WorkflowRun && request.requester_cutex_session_id != "owner";
+        let requester = request.requester_cutex_session_id.clone();
+        let digest = request.request_sha256.clone();
+        let gate = |store: &mut StoreFile| {
             expire_and_prune(&mut store.approvals, now);
             let latest = store.approvals.iter().rposition(|record| {
                 record.requester_cutex_session_id == request.requester_cutex_session_id
@@ -797,6 +811,11 @@ impl ApprovalStore {
                     _ => {}
                 }
             }
+            if agent_workflow && store.approvals.iter().any(|record| {
+                record.kind == ApprovalKind::WorkflowRun && record.state == ApprovalState::Pending
+            }) {
+                return Err(WorkflowApprovalPending.into());
+            }
             if matches!(
                 request.kind,
                 ApprovalKind::BrowserClaim | ApprovalKind::BrowserOpen
@@ -815,7 +834,30 @@ impl ApprovalStore {
                 record,
                 created: true,
             })
-        })?
+        };
+        if agent_workflow {
+            self.edit_workflow_request(&requester, &digest, now, gate)?
+        } else {
+            self.edit_request(&requester, &digest, now, gate)?
+        }
+    }
+
+    pub(crate) fn withdraw_workflow(
+        &self,
+        approval_id: &str,
+        run_id: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<ApprovalRecord>> {
+        self.edit_id(approval_id, now, |store| {
+            let record = store.approvals.iter_mut().find(|record| {
+                record.approval_id == approval_id
+                    && record.kind == ApprovalKind::WorkflowRun
+                    && record.details["runId"].as_str() == Some(run_id)
+                    && record.state == ApprovalState::Pending
+            })?;
+            record.state = ApprovalState::Expired;
+            Some(record.clone())
+        })
     }
 
     /// Claim requests never consume approval through an agent retry. Only

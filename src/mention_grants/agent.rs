@@ -136,15 +136,8 @@ pub(crate) fn handle(
             now,
         )
         .map_err(|e| {
-            let code = match e.to_string().as_str() {
-                "roleChanged" => "roleChanged",
-                "grantNotFound" => "grantNotFound",
-                "actionConflict" => "actionConflict",
-                "targetOutsideManagement" => "targetOutsideManagement",
-                "invalidIntent" => "invalidIntent",
-                _ => "persistenceUnavailable",
-            };
-            AskError::new(code, code)
+            let failure = super::peer::failure(&e);
+            AskError::new(failure.code, failure.code).with(json!({"cause":failure.cause}))
         })
     })
 }

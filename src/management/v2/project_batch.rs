@@ -30,7 +30,7 @@ enum Action {
 impl Action {
     fn operation(self) -> HumanManagementProjectMutationKind {
         match self {
-            Self::Archive => HumanManagementProjectMutationKind::Archive,
+            Self::Archive => HumanManagementProjectMutationKind::Archive { archive_members: false },
             Self::Restore => HumanManagementProjectMutationKind::Restore,
         }
     }
@@ -358,7 +358,7 @@ mod tests {
                     assert!(request.expected_authority_epoch.is_none());
                     assert!(matches!(
                         request.operation,
-                        HumanManagementProjectMutationKind::Archive
+                        HumanManagementProjectMutationKind::Archive { .. }
                     ));
                     if request.project_id.as_str() == "blocked" {
                         Err(AgentManagementError::Conflict("project_revision_conflict"))

@@ -2,8 +2,11 @@
 pub mod model;
 pub mod runtime;
 pub mod store;
+mod message;
 pub use model::*;
 pub use store::Store;
+pub use message::alarm_view;
+pub(crate) use message::alarm_maintenance_proof;
 
 pub const CAPABILITY: &str = "recurring-schedules-v1";
 pub const SYSTEM_OWNER: &str = "cutex.schedules";

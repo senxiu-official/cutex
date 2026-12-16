@@ -115,6 +115,9 @@ class ToolRegistry:
     def __init__(self, settings: Settings, *, include_builtins: bool = True):
         self.settings = settings
         self.tools: dict[str, Tool] = {}
+        self.live_catalog = None
+        self.live_catalog_changes = None
+        self.live_tool_names: frozenset[str] = frozenset()
         self._clients: list[httpx.AsyncClient] = []
         if include_builtins:
             self._builtins()

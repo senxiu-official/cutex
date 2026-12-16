@@ -17,6 +17,7 @@
 //! - At most [`MAX_ENTRIES`] entries, sorted case-insensitively;
 //!   `truncated: true` when more exist.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -132,7 +133,7 @@ pub fn list_dirs(raw: Option<&str>, home: Option<&Path>, max_entries: usize) -> 
     if !canonical.is_dir() {
         return Err(DirError::new(400, "Bad Request", "not_a_directory", "the path is not a directory"));
     }
-    let read = std::fs::read_dir(&canonical).map_err(|error| match error.kind() {
+    let read = checked_operation!(DirectoryScan, std::fs::read_dir(&canonical)).map_err(|error| match error.kind() {
         std::io::ErrorKind::PermissionDenied => {
             DirError::new(403, "Forbidden", "permission_denied", "the directory cannot be read")
         }

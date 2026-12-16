@@ -7,6 +7,10 @@ const { configFromEnv, startServer } = await import(existsSync(packaged) ? packa
 
 try {
   const config = configFromEnv();
+  if (!config.readOnly && process.argv[2] !== '--cutex-daemon-pipe') {
+    console.error('acp_daemon_transport_required: Antigravity needs a Cutex daemon with private ACP transport.');
+    process.exit(78);
+  }
   if (config.redaction || config.secretEnvMappings?.length || config.kimiHome) {
     throw new Error('Antigravity accepts no provider credential files or mappings');
   }
@@ -22,7 +26,8 @@ try {
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 } catch (error) {
-  const code = error?.code === -32000 ? 'antigravity_signed_out' : 'antigravity_start_failed';
+  const code = error?.approvalCode === 'acp_approval_mode_unknown' ? 'acp_approval_mode_unknown'
+    : error?.code === -32000 ? 'antigravity_signed_out' : 'antigravity_start_failed';
   // Do not print untrusted provider diagnostics or credentials.
   console.error(code);
   process.exitCode = 1;

@@ -255,7 +255,7 @@ pub fn refresh_row(row: &mut Value, pinned: &[String], tracked: bool) -> Vec<Fie
         if let (Some(window), true) = (model.max_context_window, free("max_context_window")) {
             set(row, "max_context_window", json!(window), &mut changes);
         }
-        if free("input_modalities") {
+        if free("input_modalities") && row["input_modalities"] != json!([]) {
             set(row, "input_modalities", input_modalities(model.image), &mut changes);
         }
     }

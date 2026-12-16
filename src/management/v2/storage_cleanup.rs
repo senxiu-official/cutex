@@ -324,10 +324,18 @@ fn preview_with_limits(
             break;
         }
         selected.insert(path.clone());
-        let snapshot = if let (Some(inspector), Some(end)) = (&mut inspector, deadline) {
-            inspector.fingerprint(&candidate.relative, end)
-        } else {
-            files::fingerprint(home, &candidate.relative)
+        let external = if request.action == "stock-tmp" {
+            super::stock_temp::external_shell(home,&candidate.relative)
+        } else { Ok(None) };
+        let snapshot = match &external {
+            Ok(Some(shell)) => files::PreviewInspector::new(&shell.root.path)
+                .and_then(|mut inspector|inspector.fingerprint(&shell.relative,deadline.expect("stock temp deadline"))),
+            Ok(None) => if let (Some(inspector), Some(end)) = (&mut inspector, deadline) {
+                inspector.fingerprint(&candidate.relative, end)
+            } else {
+                files::fingerprint(home, &candidate.relative)
+            },
+            Err(error) => Err(anyhow::anyhow!(error.to_string())),
         };
         if snapshot
             .as_ref()
@@ -344,6 +352,7 @@ fn preview_with_limits(
                 candidate.reason,
                 candidate.code,
             ),
+            Err(_) if !candidate.eligible && external.is_err() => (None,false,candidate.reason,candidate.code),
             Err(error) => (
                 None,
                 false,
@@ -432,6 +441,13 @@ fn preview_with_limits(
         }
         let mut item = json!({"id":uuid::Uuid::new_v4().to_string(),"path":path,"bytes":bytes,"files":count,"mtime":mtime,"eligible":eligible,"reason":reason,"code":code,"fingerprint":snapshot,"sidecars":sidecars});
         if request.action == "stock-tmp" {
+            if let Some(id) = super::stock_temp::external_label_root(&candidate.relative) {
+                item["rootId"] = json!(id);
+            }
+            if let Ok(Some(shell)) = &external {
+                item["externalRootIdentity"] = json!(shell.root.identity);
+                item["absolutePath"] = json!(super::storage_directories::strip(&shell.root.path.join(&shell.relative)));
+            }
             if let Some((session, generation)) = candidate.stock_owner {
                 item["sessionId"] = json!(session);
                 item["generation"] = json!(generation);
@@ -469,6 +485,7 @@ fn public_preview(mut value: Value) -> Value {
         for item in items {
             item.as_object_mut().unwrap().remove("fingerprint");
             item.as_object_mut().unwrap().remove("sidecars");
+            item.as_object_mut().unwrap().remove("externalRootIdentity");
         }
     }
     value
@@ -487,6 +504,8 @@ pub(super) fn public_run(mut value: Value) -> Value {
                 "files",
                 "mtime",
                 "retryPhase",
+                "externalRootIdentity",
+                "stockOccurrenceIdentity",
             ] {
                 item.as_object_mut().unwrap().remove(key);
             }
@@ -921,7 +940,7 @@ pub(super) fn move_stock_scratch(
 }
 
 fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()> {
-    let relative = PathBuf::from(
+    let logical = PathBuf::from(
         run["items"][index]["path"]
             .as_str()
             .context("cleanup path")?,
@@ -929,6 +948,16 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
     let expected: files::Fingerprint =
         serde_json::from_value(run["items"][index]["fingerprint"].clone())?;
     let request: PreviewRequest = serde_json::from_value(run["previewRequest"].clone())?;
+    let external = if request.action == "stock-tmp" {
+        super::stock_temp::external_shell(home,&logical)?
+    } else { None };
+    let (root, relative) = if let Some(shell) = &external {
+        anyhow::ensure!(
+            run["items"][index]["externalRootIdentity"] == json!(shell.root.identity),
+            "the external temporary root changed since preview"
+        );
+        (shell.root.path.as_path(), &shell.relative)
+    } else { (home, &logical) };
     let item_state = run["items"][index]["state"]
         .as_str()
         .context("item state")?
@@ -939,6 +968,7 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
         .context("item ID")?
         .to_owned();
     let trash = files::trash_relative(&run_id, &item_id)?;
+    let display_path = |relative: PathBuf| if external.is_some() { root.join(relative) } else { relative };
 
     if request.action == "vacuum" {
         let store_lock =
@@ -982,8 +1012,31 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
         return state::save_run(home, run, false);
     }
 
-    let trash_exists = std::fs::symlink_metadata(home.join(&trash)).is_ok();
+    struct PruneTrashRun<'a>(&'a Path, &'a str);
+    impl Drop for PruneTrashRun<'_> {
+        fn drop(&mut self) {
+            files::prune_empty_trash_run(self.0, self.1);
+        }
+    }
+    let _prune_trash = PruneTrashRun(root, &run_id);
+
+    let prune_occurrence = |item: &Value| {
+        if let (Some(parent), Ok(identity)) = (
+            relative.parent(),
+            serde_json::from_value::<(u64, u64)>(item["stockOccurrenceIdentity"].clone()),
+        ) {
+            let _ = files::remove_empty_directory(root, parent, identity);
+        }
+    };
+    let trash_exists = match std::fs::symlink_metadata(root.join(&trash)) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
     if item_state == "deleting" && !trash_exists {
+        if request.action == "stock-tmp" {
+            prune_occurrence(&run["items"][index]);
+        }
         move_changed(
             run,
             index,
@@ -995,10 +1048,10 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
     if item_state != "deleting" {
         let outcome = if trash_exists {
             if item_state != "moving" {
-                move_changed(run, index, "unexpected existing trash path", Some(trash));
+                move_changed(run, index, "unexpected existing trash path", Some(display_path(trash)));
                 return state::save_run(home, run, false);
             }
-            files::verify_renamed(home, &relative, &trash, &expected)?
+            files::verify_renamed(root, relative, &trash, &expected)?
         } else {
             // All discovery, database reads, fingerprints and durable receipt
             // writes happen before the lifecycle/session lock acquisition.
@@ -1006,25 +1059,30 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
                 crate::session::store::cleanup_lock_file(&home.join("cutex-sessions.json"))?;
             let evidence = SessionEvidence::prepare(home)?;
             let eligibility =
-                PreparedEligibility::prepare(home, &request, &relative, &evidence.protected)?;
+                PreparedEligibility::prepare(home, &request, &logical, &evidence.protected)?;
             if !eligibility.eligible() {
                 move_changed(run, index, "eligibility or references changed", None);
                 return state::save_run(home, run, false);
             }
             let Some(prepared) =
-                files::prepare_rename(home, &relative, &run_id, &item_id, &expected)?
+                files::prepare_rename(root, relative, &run_id, &item_id, &expected)?
             else {
                 move_changed(run, index, "contents metadata or identity changed", None);
                 return state::save_run(home, run, false);
             };
+            if request.action == "stock-tmp" {
+                let parent = relative.parent().context("stock occurrence directory")?;
+                run["items"][index]["stockOccurrenceIdentity"] =
+                    json!(files::stock_directory_identity(root, parent)?);
+            }
             run["items"][index]["state"] = json!("moving");
-            run["items"][index]["retainedPath"] = json!(trash.to_string_lossy().replace('\\', "/"));
+            run["items"][index]["retainedPath"] = json!(display_path(trash.clone()).to_string_lossy().replace('\\', "/"));
             state::save_run(home, run, false)?;
             let renamed = with_cleanup_gate(|| -> anyhow::Result<Option<files::MoveOutcome>> {
                 fs2::FileExt::try_lock_exclusive(&store_lock)?;
                 let deadline = std::time::Instant::now() + LOCK_CHECK_BUDGET;
                 if !evidence.unchanged(home, deadline)?
-                    || !eligibility.unchanged(home, &request, &relative, deadline)?
+                    || !eligibility.unchanged(root, &request, relative, deadline)?
                 {
                     return Ok(None);
                 }
@@ -1035,7 +1093,7 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
             drop(store_lock);
             match renamed {
                 Ok(Some(files::MoveOutcome::Moved { .. })) => {
-                    files::verify_renamed(home, &relative, &trash, &expected)?
+                    files::verify_renamed(root, relative, &trash, &expected)?
                 }
                 Ok(Some(changed)) => changed,
                 Ok(None) => {
@@ -1059,10 +1117,10 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
             }
         };
         if let files::MoveOutcome::Changed { retained } = outcome {
-            move_changed(run, index, "path changed during trash move", retained);
+            move_changed(run, index, "path changed during trash move", retained.map(display_path));
             return state::save_run(home, run, false);
         }
-        run["items"][index]["retainedPath"] = json!(trash.to_string_lossy().replace('\\', "/"));
+        run["items"][index]["retainedPath"] = json!(display_path(trash.clone()).to_string_lossy().replace('\\', "/"));
         run["items"][index]["state"] = json!("deleting");
         run["items"][index]["retryPhase"] = json!("deleting");
         state::save_run(home, run, false)?;
@@ -1070,7 +1128,7 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
     run["items"][index]["retryPhase"] = json!("deleting");
     #[cfg(test)]
     before_delete_hook(home, &trash)?;
-    let deletion = files::delete_trash(home, &trash, &expected);
+    let deletion = files::delete_trash(root, &trash, &expected);
     if matches!(deletion, Ok(false)) {
         changed(
             run,
@@ -1089,6 +1147,9 @@ fn process_item(home: &Path, run: &mut Value, index: usize) -> anyhow::Result<()
             return state::save_run(home, run, false);
         }
         return Err(error);
+    }
+    if request.action == "stock-tmp" {
+        prune_occurrence(&run["items"][index]);
     }
     remove_internal(&mut run["items"][index], "retainedPath");
     remove_internal(&mut run["items"][index], "retryPhase");

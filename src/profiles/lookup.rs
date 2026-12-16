@@ -51,5 +51,11 @@ pub fn ensure_unique_name(
     }) {
         anyhow::bail!("An account with name '{}' already exists", name);
     }
+    let keeps_own_key = ignore_account_id.is_some_and(|id| store.accounts.iter().any(|account| {
+        account.id == id && crate::agent_names::profile_name_key(&account.name) == crate::agent_names::profile_name_key(name)
+    }));
+    if !keeps_own_key {
+        super::lifecycle::refuse_agent_name(store, name)?;
+    }
     Ok(())
 }

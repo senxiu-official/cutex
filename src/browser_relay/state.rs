@@ -34,6 +34,7 @@ pub(crate) struct Device {
     key: String,
     pub seen: Instant,
     pub owner_activity: Option<Instant>,
+    pub tab_observations: Option<(Instant, HashMap<String, TabObservation>)>,
     registered: Instant,
     identity_due: Instant,
     claimed: bool,
@@ -135,7 +136,8 @@ impl Relay {
         offline_ms: u64,
     ) -> Result<Value> {
         registration.validate()?;
-        registration.capabilities.retain(|value| value == super::model::IDENTITIES_V1);
+        registration.capabilities.retain(|value| matches!(value.as_str(),
+            IDENTITIES_V1 | ACTION_BATCH_V1 | ACTION_BATCH_READBACK_V1 | TAB_OBSERVATION_V1 | OPEN_VISIBILITY_V1));
         identity.check()?;
         let mut state = self
             .state
@@ -171,6 +173,7 @@ impl Relay {
                 key,
                 seen: Instant::now(),
                 owner_activity: None,
+                tab_observations: None,
                 registered: Instant::now(),
                 identity_due: Instant::now(),
                 claimed: false,
@@ -227,6 +230,15 @@ impl Relay {
         offline: Duration,
         owner_activity: bool,
     ) -> Result<()> {
+        self.heartbeat_observation(binding, offline, owner_activity, None)
+    }
+    pub fn heartbeat_observation(
+        &self,
+        binding: &Binding<'_>,
+        offline: Duration,
+        owner_activity: bool,
+        tabs: Option<Vec<TabObservation>>,
+    ) -> Result<()> {
         binding.identity.check()?;
         let mut state = self
             .state
@@ -238,7 +250,27 @@ impl Relay {
             self.changed.notify_all();
             return Err(RelayError::new("browser_unavailable"));
         }
+        let observations = if let Some(tabs) = tabs.filter(|tabs| tabs.len() <= 256
+            && device.registration.capabilities.iter().any(|cap| cap == TAB_OBSERVATION_V1)) {
+            let mut observations = HashMap::new();
+            for mut tab in tabs {
+                if !identifier(&tab.lease_id) || tab.title.chars().count() > 200 || tab.title.chars().any(char::is_control)
+                    || tab.page_generation == 0 || tab.page_generation > 9_007_199_254_740_991 {
+                    continue;
+                }
+                if state.leases.get(&tab.lease_id).is_none_or(|lease| lease.view.target.device_id != binding.device_id
+                    || lease.generation != binding.generation || lease.view.state != "active") {
+                    continue; // Release and heartbeat can cross. A stale sample grants no authority.
+                }
+                let safe = |value: String| (value.len() <= 4096).then(|| safe_url(&value)).filter(|url| !url.is_empty());
+                tab.committed_url = tab.committed_url.and_then(safe);
+                tab.pending_url = tab.pending_url.and_then(safe);
+                observations.insert(tab.lease_id.clone(), tab);
+            }
+            Some(observations)
+        } else { None };
         let device = state.devices.get_mut(binding.device_id).unwrap();
+        if let Some(observations) = observations { device.tab_observations = Some((Instant::now(), observations)); }
         device.seen = Instant::now();
         if owner_activity {
             device.owner_activity = Some(device.seen);
@@ -617,6 +649,9 @@ pub(crate) fn revoke_lease(state: &mut State, id: &str, reason: &str) {
     );
     if let Some(lease) = state.leases.remove(id) {
         let device_id = &lease.view.target.device_id;
+        if let Some((_, tabs)) = state.devices.get_mut(device_id).and_then(|device| device.tab_observations.as_mut()) {
+            tabs.remove(id);
+        }
         let delivered = state
             .devices
             .get(device_id)

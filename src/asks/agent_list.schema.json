@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent list tool result",
+  "type": "object",
+  "properties": {
+    "agents": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/directoryRow" }
+    },
+    "otherHosts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": { "agents": { "type": "array", "items": { "$ref": "#/$defs/directoryRow" } } }
+      }
+    }
+  },
+  "$defs": {
+    "directoryRow": {
+      "type": "object",
+      "required": ["id", "name", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": ["string", "null"] },
+        "status": { "type": "string" },
+        "queue": { "type": ["integer", "null"], "minimum": 0 },
+        "profile": { "type": "string" },
+        "model": { "type": "string" },
+        "reasoning": { "type": "string", "minLength": 1, "description": "Known reasoning effort in the caller's security domain." },
+        "serviceTier": { "type": "string", "minLength": 1, "not": { "enum": ["default", "standard", "priority"] }, "description": "Known non-default service tier in the caller's security domain. Native priority is shown as fast." },
+        "scope": { "type": "string", "description": "Assigned responsibility visible within the project." },
+        "scopeMissing": { "const": true, "description": "Current Director reminder to set the member's scope." },
+        "profileOutsideProjectScope": { "const": true, "description": "The existing member's Profile is outside the project's available Profile scope." },
+        "is_director": { "const": true },
+        "director_of": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "agent_pause": { "type": "object" },
+        "pauseReasons": { "type": "array", "minItems": 1 },
+        "activityStatus": { "type": "string" },
+        "lastActivityAt": { "type": ["string", "null"] },
+        "busySince": { "type": "string" },
+        "avatar": false,
+        "avatarPicture": false,
+        "idleThresholdSeconds": false,
+        "observedAt": false
+      }
+    }
+  }
+}

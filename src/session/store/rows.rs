@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
-use fs2::FileExt;
+use crate::platform::lock_accounting::{FileGuard, Lock};
 
 use super::sqlite;
 use super::sqlite::ReceiptMap;
@@ -129,6 +129,10 @@ impl<'a> SessionRows<'a> {
         M::map_mut(&mut self.touched.values).insert(key, value);
     }
 
+    pub(crate) fn operation_fact(&mut self, fact: crate::agent_bus::operation_notices::Fact) {
+        self.touched.operation_facts.push(fact);
+    }
+
     #[allow(dead_code)] // API completeness; tests use it.
     pub(crate) fn remove_receipt<M: ReceiptMap>(&mut self, key: &str) {
         self.touched.receipts.insert((M::NAME, key.to_string()));
@@ -205,6 +209,7 @@ impl<'a> SessionRows<'a> {
 /// writers serialise with each other across processes. `operation` runs
 /// outside any database transaction; changes not committed when it returns
 /// are discarded.
+#[track_caller]
 pub fn with_locked_session_rows<T>(
     path: &Path,
     operation: impl FnOnce(&mut SessionRows<'_>) -> anyhow::Result<T>,
@@ -213,7 +218,7 @@ pub fn with_locked_session_rows<T>(
     std::fs::create_dir_all(parent)?;
     sqlite::ensure_ready(path, true, false)?;
     let lock = super::open_store_lock(&parent.join(super::CUTEX_SESSIONS_LOCK_FILE))?;
-    FileExt::lock_exclusive(&lock).context("Failed to lock cutex session store")?;
+    let _lock = FileGuard::acquire(lock, Lock::SessionStore).context("Failed to lock cutex session store")?;
     let base = sqlite::shared(path)?;
     let mut rows = SessionRows {
         path,
@@ -222,6 +227,55 @@ pub fn with_locked_session_rows<T>(
         touched: TouchedRows::default(),
     };
     operation(&mut rows)
+}
+
+/// An import can warm its row snapshot before taking authority. The fence
+/// then uses a prepared revision reader and never waits for the session lock.
+pub(crate) struct PreparedSessionRows<'a> {
+    path: &'a Path,
+    file_lock: std::fs::File,
+    reader: sqlite::SessionRevisionProbe,
+    base: Arc<CutexSessionStore>,
+}
+
+pub(crate) enum PreparedSessionAccess<T> {
+    Current(T),
+    WriterBusy,
+    RevisionChanged,
+}
+
+impl<'a> PreparedSessionRows<'a> {
+    pub(crate) fn read(path: &'a Path) -> anyhow::Result<Self> {
+        let parent = path.parent().context("session store has no parent")?;
+        std::fs::create_dir_all(parent)?;
+        sqlite::ensure_ready(path, true, false)?;
+        let file_lock = super::open_store_lock(&parent.join(super::CUTEX_SESSIONS_LOCK_FILE))?;
+        let base = sqlite::shared(path)?;
+        let reader = sqlite::SessionRevisionProbe::open(path)?;
+        Ok(Self { path, file_lock, reader, base })
+    }
+
+    pub(crate) fn snapshot(&self) -> &CutexSessionStore {
+        &self.base
+    }
+
+    #[track_caller]
+    pub(crate) fn try_with_current<T>(
+        self, operation: impl FnOnce(&mut SessionRows<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<PreparedSessionAccess<T>> {
+        use PreparedSessionAccess::{Current, RevisionChanged, WriterBusy};
+        let Some(_lock) = FileGuard::try_acquire(self.file_lock, Lock::SessionStore)? else { return Ok(WriterBusy) };
+        let expected = self.base.store_revision.get();
+        match self.reader.read() {
+            Ok(current) if current == expected => {}
+            Ok(_) => return Ok(RevisionChanged),
+            Err(error) if crate::store::sqlite_contention::describe(&error).is_some() => return Ok(WriterBusy),
+            Err(error) => return Err(error),
+        }
+        let mut rows = SessionRows { path: self.path, revision: expected, base: Some(self.base), touched: TouchedRows::default() };
+        operation(&mut rows).map(Current)
+    }
+
 }
 
 /// One session read straight from the database by store key, or else by

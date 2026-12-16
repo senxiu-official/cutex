@@ -16,6 +16,7 @@ pub mod integrity;
 pub mod state;
 pub mod supervisor;
 pub mod service;
+pub mod uninstall;
 pub mod launchd;
 pub mod backup;
 pub mod older_stores;
