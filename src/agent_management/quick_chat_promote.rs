@@ -73,6 +73,29 @@ impl AgentManagementProvider {
         session: &str,
         request: &QuickChatPromoteRequest,
     ) -> anyhow::Result<QuickChatPromoteResult> {
+        use super::durable_import::{DIRECTORY_SCAN_ATTEMPTS, SESSION_DIRECTORY_CHANGED};
+        for attempt in 1..=DIRECTORY_SCAN_ATTEMPTS {
+            let result = self.promote_quick_chat_once(principal, path, session, request);
+            let changed = result.as_ref().err().and_then(|error| error.downcast_ref::<AgentManagementError>())
+                .is_some_and(|error| matches!(error, AgentManagementError::Conflict(SESSION_DIRECTORY_CHANGED)));
+            if !changed {
+                return result;
+            }
+            if attempt == DIRECTORY_SCAN_ATTEMPTS {
+                return Err(fail("admission_busy", "session directory changed; retry the same request"));
+            }
+        }
+        unreachable!("at least one directory scan")
+    }
+
+    fn promote_quick_chat_once(
+        &self,
+        principal: &HumanManagementPrincipal,
+        path: &Path,
+        session: &str,
+        request: &QuickChatPromoteRequest,
+    ) -> anyhow::Result<QuickChatPromoteResult> {
+        use super::durable_import::SESSION_DIRECTORY_CHANGED;
         request.validate()?;
         let id = CutexSessionId::new(session.to_owned())
             .map_err(|_| fail("invalid_request", "a full cutex session ID is required"))?;
@@ -82,6 +105,7 @@ impl AgentManagementProvider {
             .as_str()
             .to_owned();
         let _reference = crate::runtime::reference_guard::acquire_shared()?;
+        let mut native_evidence = super::durable_import::scan_native_identity(path, session)?;
         let lane = crate::management::v2::session_coordination::session_lane(session)?;
         // Use the established fence-first protocol: never wait for authority
         // while holding a lane. Keep these guards through roster/project import.
@@ -106,7 +130,13 @@ impl AgentManagementProvider {
                             "requestId already has a different promotion payload",
                         ));
                     }
+                    if !prior.result.complete && rows.revision() != native_evidence.revision {
+                        return Err(AgentManagementError::Conflict(SESSION_DIRECTORY_CHANGED).into());
+                    }
                     return Ok(prior.clone());
+                }
+                if rows.revision() != native_evidence.revision {
+                    return Err(AgentManagementError::Conflict(SESSION_DIRECTORY_CHANGED).into());
                 }
                 let source = rows
                     .session(session)
@@ -159,6 +189,9 @@ impl AgentManagementProvider {
                     }
                 }
                 // Current names live on session rows; old names live in the scoped ledger.
+                crate::agent_names::check_profile_collision(&request.name, || {
+                    Ok(rows.sessions().filter_map(|(_, row)| row.formal_agent_name.clone()).collect())
+                })?;
                 assert_formal_name_available_at(path, &scope, &request.name, Some(session))?;
                 for (other_id, other) in rows.sessions() {
                     let other_project = CutexSessionId::new(other_id.clone()).ok().and_then(|id| {
@@ -181,14 +214,9 @@ impl AgentManagementProvider {
                             "formal name is already in use in the target scope",
                         ));
                     }
-                    if other_id != session
-                        && other.app_server_thread_id() == source.app_server_thread_id()
-                    {
-                        return Err(fail(
-                            "ambiguous_native_identity",
-                            "another session uses the same native identity",
-                        ));
-                    }
+                }
+                if native_evidence.ambiguous {
+                    return Err(fail("ambiguous_native_identity", "another session uses the same native identity"));
                 }
                 if rows
                     .committed()
@@ -256,6 +284,8 @@ impl AgentManagementProvider {
                 rows.insert_receipt::<QuickChatPromotionReceipts>(&key, receipt.clone());
                 rows.insert_session(session, record);
                 rows.commit()?;
+                // Promotion changes metadata and leaves every native identity intact.
+                native_evidence.revision = rows.revision();
                 Ok(receipt)
             })?
         };
@@ -271,12 +301,13 @@ impl AgentManagementProvider {
         }
         // Both fences remain held. The shared import core journals and replays
         // the exact roster and project operations without acquiring them again.
-        let outcome = self.import_durable_agent_locked(principal, path, &receipt.import_request);
+        let outcome = self.import_durable_agent_locked(principal, path, &receipt.import_request, &native_evidence);
         match outcome {
             Ok(imported) => {
                 receipt.result.complete = imported.complete;
                 receipt.result.error = imported.error;
             }
+            Err(error @ AgentManagementError::Conflict(SESSION_DIRECTORY_CHANGED)) => return Err(error.into()),
             Err(error) => receipt.result.error = Some(error.to_string()),
         }
         with_locked_session_rows(path, |rows| {

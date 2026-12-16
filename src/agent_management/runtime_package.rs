@@ -91,6 +91,7 @@ impl AgentManagementProvider {
             crate::launch::stock::current_configuration_with_catalog(&candidate, catalog).map(drop)
         })?;
         let catalog = StockCatalogRead::Locked(prepared.as_ref());
+        let project = super::archive::runtime_guard(&self.store().snapshot()?, id)?;
         revert_locked(path, id, expected, restore, |candidate, sessions| {
             let state = self_runtime_guard_state(self)?;
             package_upgrade_subject(candidate, &state)?;
@@ -98,6 +99,10 @@ impl AgentManagementProvider {
                 .context("previous runtime package is unavailable")?;
             crate::launch::stock::validate_native_with_catalog(candidate, sessions, restore, catalog)
                 .context("previous runtime home is invalid")?;
+            Ok(())
+        }, || {
+            ensure!(super::archive::runtime_guard(&self.store().snapshot()?, id)? == project,
+                "runtime package authority changed; retry the revert");
             Ok(())
         })
     }
@@ -110,22 +115,25 @@ impl AgentManagementProvider {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         // r271.1: only tries the fence when the caller holds a lane.
         let _locks = self.fence_locks("runtime package review")?.register(self.store());
-        let state = self.store().snapshot()?;
-        let sessions = crate::session::store::load_cutex_session_store_from_path(path)?;
-        let record = sessions
-            .sessions
-            .get(id.as_str())
-            .ok_or_else(|| anyhow::anyhow!("stock durable record missing"))?;
-        let subject = package_upgrade_subject(record, &state)?;
-        let prepared = self.prepare_stock_catalog(path, id, record)?;
+        let state = self.store().directory_snapshot_shared()?;
+        let record = crate::session::store::session_record_at(path, id.as_str())?
+            .context("stock durable record missing")?;
+        let subject = package_upgrade_subject(&record, &state)?;
+        let prepared = self.prepare_stock_catalog(path, id, &record)?;
         let catalog = StockCatalogRead::Locked(prepared.as_ref());
-        let sessions = if prepared.is_some() {
-            super::stock_runtime::stock_launch_evidence_at(path, record, None, false)?
-        } else {
-            sessions
-        };
-        let record = sessions.sessions.get(id.as_str()).context("stock durable record missing")?;
-        build_review(subject, record, &sessions, catalog)
+        let current = explicit_contract(&record)?;
+        let (review, evidence) = super::host_hold::outside_host_fence("runtime package review", || -> anyhow::Result<_> {
+            let sessions = package_evidence(path, &record, current)?;
+            Ok((build_review(subject, &record, &sessions, catalog)?, sessions))
+        })??;
+        if !super::host_hold::host_fence_registered() {
+            return Err(crate::asks::pause_admission::Deferred.into());
+        }
+        let current_directory = self.store().directory_snapshot_shared()?;
+        ensure!(package_upgrade_subject(&record, &current_directory)? == review.subject,
+            "runtime package authority changed; review again");
+        verify_package_evidence(path, &record, current, &evidence)?;
+        Ok(review)
     }
 
     pub fn apply_runtime_package_upgrade(
@@ -135,118 +143,164 @@ impl AgentManagementProvider {
         action_id: &AgentActionId,
         review: &RuntimePackageUpgradeReview,
     ) -> anyhow::Result<RuntimePackageUpgradeReceipt> {
+        self.apply_runtime_package_with(path, action_id, review, || Ok(()))
+    }
+
+    fn apply_runtime_package_with(
+        &self,
+        path: &Path,
+        action_id: &AgentActionId,
+        review: &RuntimePackageUpgradeReview,
+        before_package_io: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<RuntimePackageUpgradeReceipt> {
         let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
         // r271 (051 §2): fence-first when the owner route opted in.
         let lane = super::fence_first::fence_first_session_lane(Some(review.subject.cutex_session_id.as_str()))?;
         let _locks = self.entry_locks(lane.as_deref(), true, "runtime package upgrade")?.register(self.store());
         let id = &review.subject.cutex_session_id;
-        let record = crate::session::store::shared_session_row_at(path, id.as_str())?
+        let _flight = super::host_hold::InFlight::try_register(vec![format!("agent:{}", id.as_str())])?
+            .context("another runtime action is in progress for this agent")?;
+        let record = crate::session::store::session_record_at(path, id.as_str())?
             .context("stock durable record missing")?;
         let prepared = if record.explicit_launch.as_ref() == Some(&review.target_contract) {
-            // Exact committed replays return before inspecting a profile.
             None
         } else {
-            let mut target = (*record).clone();
+            let mut target = record.clone();
             target.explicit_launch = Some(review.target_contract.clone());
             self.prepare_stock_candidate(path, id, &record, |catalog| {
                 crate::launch::stock::current_configuration_with_catalog(&record, catalog)?;
                 crate::launch::stock::current_configuration_with_catalog(&target, catalog).map(drop)
             })?
         };
-        let catalog = StockCatalogRead::Locked(prepared.as_ref());
-        crate::session::store::with_locked_session_store(path, |sessions| {
-            let record = sessions
-                .sessions
-                .get(review.subject.cutex_session_id.as_str())
-                .ok_or_else(|| anyhow::anyhow!("stock durable record missing"))?;
-            let receipt_path =
-                package_receipt_path(&review.target_contract.native_home, action_id)?;
-            if receipt_path.try_exists()? {
-                let saved: RuntimePackageUpgradeReceipt =
-                    serde_json::from_slice(&std::fs::read(&receipt_path)?)
-                        .context("runtime package receipt missing or invalid")?;
-                ensure!(
-                    saved.action_id == *action_id && &saved.review == review,
-                    "runtime_package_action_payload_conflict"
-                );
+        let subject_state = self.store().directory_snapshot_shared()?;
+        let (receipt, evidence) = super::host_hold::outside_host_fence("runtime package materialization", || -> anyhow::Result<_> {
+            before_package_io()?;
+            let receipt_path = package_receipt_path(&review.target_contract.native_home, action_id)?;
+            let saved = match std::fs::read(&receipt_path) {
+                Ok(bytes) => Some(serde_json::from_slice::<RuntimePackageUpgradeReceipt>(&bytes)
+                    .context("runtime package receipt is invalid")?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let catalog = StockCatalogRead::Locked(prepared.as_ref());
+            if let Some(saved) = &saved {
+                ensure!(saved.action_id == *action_id && &saved.review == review,
+                    "runtime_package_action_payload_conflict");
                 if record.explicit_launch.as_ref() == Some(&review.target_contract)
-                    && record.revision == saved.activated_revision
-                {
-                    return Ok(saved);
+                    && record.revision == saved.activated_revision {
+                    return Ok((saved.clone(), None));
                 }
                 ensure!(
                     record.explicit_launch.as_ref() == Some(&review.current_contract)
-                        && record.durable_revision().checked_add(1)
-                            == Some(saved.activated_revision),
+                        && record.durable_revision().checked_add(1) == Some(saved.activated_revision),
                     "interrupted runtime package action state changed; review recovery"
                 );
-            } else {
-                let state = self_runtime_guard_state(self)?;
-                let subject = package_upgrade_subject(record, &state)?;
-                let recomputed = build_review(subject, record, sessions, catalog)?;
-                ensure!(
-                    review.version == 1 && &recomputed == review,
-                    "runtime package review is stale; review again"
-                );
+            }
+            let sessions = package_evidence(path, &record, &review.target_contract)?;
+            if saved.is_none() {
+                let subject = package_upgrade_subject(&record, &subject_state)?;
+                let recomputed = build_review(subject, &record, &sessions, catalog)?;
+                ensure!(review.version == 1 && &recomputed == review,
+                    "runtime package review is stale; review again");
             }
 
             ensure!(
-                record.app_server_launch_claim_id.is_none()
-                    && !crate::session::archive::record_has_runtime_claim(record)
+                !crate::session::archive::record_has_runtime_claim(&record)
                     && record.pending_launch_id.is_none(),
                 "runtime package upgrade requires offline/no claim"
             );
             if review.current_contract.version == 3 {
                 LocalDeployment::materialize_v3_upgrade(
-                    record,
-                    sessions,
-                    &review.current_contract,
-                    &review.target_contract,
-                    catalog,
+                    &record, &sessions, &review.current_contract, &review.target_contract, catalog,
                 )?;
             }
-            install_target_manifest(
-                &review.target_contract,
-                &review.selected_manifest,
-                &review.selected_manifest_sha256,
-            )?;
+            install_target_manifest(&review.target_contract, &review.selected_manifest,
+                &review.selected_manifest_sha256)?;
             super::stock_runtime::sanitize_shared_projection_marker(&review.target_contract)?;
-            crate::launch::stock::StockBundle::load(&review.target_contract)?;
+            StockBundle::load(&review.target_contract)?;
             let mut candidate = record.clone();
             candidate.explicit_launch = Some(review.target_contract.clone());
             crate::launch::stock::validate_native_with_catalog(
-                &candidate,
-                sessions,
-                &review.target_contract,
-                catalog,
+                &candidate, &sessions, &review.target_contract, catalog,
             )?;
-
-            let record = sessions
-                .sessions
-                .get_mut(review.subject.cutex_session_id.as_str())
-                .ok_or_else(|| anyhow::anyhow!("stock durable record missing"))?;
-            let activated_revision = record
-                .durable_revision()
-                .checked_add(1)
-                .context("cutex session durable revision exhausted")?;
-            let receipt = RuntimePackageUpgradeReceipt {
-                action_id: action_id.clone(),
-                review: review.clone(),
-                activated_revision,
-                committed_at: chrono::Utc::now().to_rfc3339(),
+            let receipt = match saved {
+                Some(saved) => saved,
+                None => {
+                    let receipt = RuntimePackageUpgradeReceipt {
+                        action_id: action_id.clone(),
+                        review: review.clone(),
+                        activated_revision: record.durable_revision().checked_add(1)
+                            .context("cutex session durable revision exhausted")?,
+                        committed_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    // The same receipt can resume after a crash before the
+                    // session changes. Materialization is provenance-checked.
+                    write_package_receipt(&receipt_path, &receipt)?;
+                    receipt
+                }
             };
-            write_package_receipt(&receipt_path, &receipt)?;
-            let bumped = record.bump_durable_revision()?;
-            ensure!(
-                bumped == activated_revision,
-                "durable revision changed during upgrade"
-            );
-            record.updated_at = receipt.committed_at.clone();
-            record.explicit_launch = Some(review.target_contract.clone());
-            crate::session::store::save_locked_session_store(path, sessions)?;
-            Ok(receipt)
-        })
+            Ok((receipt, Some(sessions)))
+        })??;
+        if !super::host_hold::host_fence_registered() {
+            return Err(crate::asks::pause_admission::Deferred.into());
+        }
+        if let Some(evidence) = evidence {
+            let current = self.store().directory_snapshot_shared()?;
+            ensure!(package_upgrade_subject(&record, &current)? == package_upgrade_subject(&record, &subject_state)?,
+                "runtime package authority changed; retry the same action");
+            commit_package_projection(path, &record, &evidence, &receipt)?;
+        } else {
+            ensure!(crate::session::store::session_record_at(path, id.as_str())?.as_ref() == Some(&record),
+                "runtime package subject changed during replay");
+        }
+        Ok(receipt)
     }
+}
+
+fn commit_package_projection(
+    path: &Path,
+    record: &CutexSessionRecord,
+    evidence: &crate::session::model::CutexSessionStore,
+    receipt: &RuntimePackageUpgradeReceipt,
+) -> anyhow::Result<()> {
+    let id = receipt.review.subject.cutex_session_id.as_str();
+    crate::session::store::with_locked_session_rows(path, |rows| {
+        verify_package_evidence(path, record, &receipt.review.target_contract, evidence)?;
+        let row = rows.session_mut(id).context("stock durable record missing")?;
+        ensure!(row.bump_durable_revision()? == receipt.activated_revision,
+            "durable revision changed during upgrade");
+        row.updated_at = receipt.committed_at.clone();
+        row.explicit_launch = Some(receipt.review.target_contract.clone());
+        rows.commit()?;
+        Ok(())
+    })
+}
+
+fn package_evidence(
+    path: &Path,
+    record: &CutexSessionRecord,
+    other: &ExplicitLaunchContract,
+) -> anyhow::Result<crate::session::model::CutexSessionStore> {
+    let actions: Vec<_> = record.explicit_launch.as_ref().and_then(|contract| contract.migration_action_id.as_ref())
+        .into_iter().chain(other.migration_action_id.as_ref()).map(AgentActionId::as_str).collect();
+    crate::session::store::stock_evidence_at(path, record, &actions, None)
+}
+
+fn verify_package_evidence(
+    path: &Path,
+    record: &CutexSessionRecord,
+    other: &ExplicitLaunchContract,
+    prepared: &crate::session::model::CutexSessionStore,
+) -> anyhow::Result<()> {
+    // Indexed queries select only the target's native identity and migration
+    // receipts. An unrelated heartbeat cannot invalidate package preparation.
+    let current = package_evidence(path, record, other)?;
+    ensure!(current.sessions.len() == prepared.sessions.len()
+        && current.sessions.iter().all(|(id, row)| prepared.sessions.get(id) == Some(row))
+        && current.explicit_launch_receipts.iter().eq(prepared.explicit_launch_receipts.iter())
+        && current.explicit_launch_tombstones.iter().eq(prepared.explicit_launch_tombstones.iter()),
+        "runtime package evidence changed; retry the same action");
+    Ok(())
 }
 
 /// The store half of [`AgentManagementProvider::revert_runtime_package_upgrade`]:
@@ -260,6 +314,7 @@ fn revert_locked(
         &CutexSessionRecord,
         &crate::session::model::CutexSessionStore,
     ) -> anyhow::Result<()>,
+    recheck_authority: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<RuntimePackageRevertReceipt> {
     ensure!(expected != restore, "revert target equals the current contract");
     ensure!(
@@ -270,11 +325,10 @@ fn revert_locked(
         matches!(restore.version, 3 | 4),
         "only local explicit-launch packages can be reverted"
     );
-    crate::session::store::with_locked_session_store(path, |sessions| {
-        let record = sessions
-            .sessions
-            .get(id.as_str())
-            .ok_or_else(|| anyhow::anyhow!("stock durable record missing"))?;
+    let fenced = super::host_hold::host_fence_registered();
+    let (observed, evidence) = super::host_hold::outside_host_fence("runtime package revert", || -> anyhow::Result<_> {
+        let record = crate::session::store::session_record_at(path, id.as_str())?
+            .context("stock durable record missing")?;
         ensure!(
             record.explicit_launch.as_ref() == Some(expected),
             "runtime_package_contract_changed: the agent's launch contract is no longer the one the upgrade wrote"
@@ -297,23 +351,26 @@ fn revert_locked(
         );
         ensure!(
             record.app_server_launch_claim_id.is_none()
-                && !crate::session::archive::record_has_runtime_claim(record)
+                && !crate::session::archive::record_has_runtime_claim(&record)
                 && record.pending_launch_id.is_none(),
             "runtime package revert requires offline/no claim"
         );
+        let sessions = package_evidence(path, &record, restore)?;
         let mut candidate = record.clone();
         candidate.explicit_launch = Some(restore.clone());
-        validate_restore(&candidate, sessions)?;
-
-        let record = sessions
-            .sessions
-            .get_mut(id.as_str())
-            .ok_or_else(|| anyhow::anyhow!("stock durable record missing"))?;
+        validate_restore(&candidate, &sessions)?;
+        Ok((record, sessions))
+    })??;
+    ensure!(!fenced || super::host_hold::host_fence_registered(), "runtime package authority is busy; retry the revert");
+    recheck_authority()?;
+    crate::session::store::with_locked_session_rows(path, |rows| {
+        verify_package_evidence(path, &observed, restore, &evidence)?;
+        let record = rows.session_mut(id.as_str()).context("stock durable record missing")?;
         let activated_revision = record.bump_durable_revision()?;
         let committed_at = chrono::Utc::now().to_rfc3339();
         record.updated_at = committed_at.clone();
         record.explicit_launch = Some(restore.clone());
-        crate::session::store::save_locked_session_store(path, sessions)?;
+        rows.commit()?;
         Ok(RuntimePackageRevertReceipt {
             cutex_session_id: id.clone(),
             replaced_contract: expected.clone(),
@@ -481,6 +538,7 @@ fn validate_upgrade_source(
     contract: &ExplicitLaunchContract,
     catalog: StockCatalogRead<'_>,
 ) -> anyhow::Result<Option<RuntimePackageRepair>> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::RuntimeVerify);
     ensure!(
         crate::runtime::lifecycle::cutex_session_host_is_local(
             &record.host_id,
@@ -590,6 +648,7 @@ fn install_target_manifest(
     selected_manifest: &Path,
     selected_manifest_sha256: &Sha256,
 ) -> anyhow::Result<()> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::RuntimeVerify);
     ensure!(
         file_sha256(selected_manifest)? == *selected_manifest_sha256,
         "selected runtime package changed during review"
@@ -621,7 +680,11 @@ fn install_target_manifest(
         "target runtime package digest changed"
     );
     if config != raw {
-        crate::config::atomic::write_private_bytes_atomic(&config_path, config.as_bytes())?;
+        crate::config::text::update_codex_config(&config_path, "runtime_package", |current| {
+            ensure!(current == Some(raw.as_str()) || current == Some(config.as_str()),
+                "target runtime package digest changed");
+            Ok(Some(config.clone()))
+        })?;
         ensure!(
             file_sha256(&config_path)? == bytes_sha256(config.as_bytes())?,
             "target runtime config write changed"
@@ -808,6 +871,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prepared_package_receipt_survives_projection_gap_and_replay_read_is_unlocked() {
+        let fixture = upgrade_fixture("model = 'gpt-5'\n");
+        let path = fixture.root.join("cutex-sessions.json");
+        let provider = AgentManagementProvider::open(fixture.root.join("provider")).unwrap();
+        let id = CutexSessionId::new("cutex.package-recovery").unwrap();
+        let mut record = CutexSessionRecord::new(
+            id.as_str().into(), Some(fixture.current.native_id.clone()),
+            crate::platform::host::current_host_name(), fixture.root.display().to_string(), None,
+        ).unwrap();
+        record.explicit_launch = Some(fixture.current.clone());
+        record.formal_agent_name = Some("Package recovery".into());
+        crate::session::store::with_locked_session_rows(&path, |rows| {
+            rows.insert_session(id.as_str(), record.clone());
+            rows.commit()
+        }).unwrap();
+        let target = target_contract(&fixture.current, &fixture.selected).unwrap();
+        let review = RuntimePackageUpgradeReview {
+            version: 1,
+            subject: package_upgrade_subject(&record, &provider.store().snapshot().unwrap()).unwrap(),
+            current_contract: fixture.current.clone(), target_contract: target,
+            selected_manifest: fixture.selected_manifest.clone(), selected_manifest_sha256: fixture.selected_sha256.clone(),
+            current_runtime_version: None, target_runtime_version: None, latest_runtime_version: None, repair: None,
+        };
+        let receipt = RuntimePackageUpgradeReceipt {
+            action_id: AgentActionId::new("package-recovery").unwrap(), review,
+            activated_revision: record.durable_revision() + 1, committed_at: "2026-12-05T00:00:00Z".into(),
+        };
+        let receipt_path = package_receipt_path(&receipt.review.target_contract.native_home, &receipt.action_id).unwrap();
+        write_package_receipt(&receipt_path, &receipt).unwrap();
+        let evidence = package_evidence(&path, &record, &receipt.review.target_contract).unwrap();
+        crate::session::store::with_locked_session_rows(&path, |rows| {
+            let other = CutexSessionRecord::new(
+                "cutex.package-unrelated".into(), None, record.host_id.clone(),
+                fixture.root.display().to_string(), None,
+            )?;
+            rows.insert_session(&other.cutex_session_id.clone(), other);
+            rows.commit()
+        }).unwrap();
+        let resumed: RuntimePackageUpgradeReceipt = serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(crate::session::store::session_record_at(&path, id.as_str()).unwrap(), Some(record.clone()));
+        commit_package_projection(&path, &record, &evidence, &resumed).unwrap();
+        let replay = provider.apply_runtime_package_with(&path, &receipt.action_id, &receipt.review, || {
+            let _unrelated = provider.store().try_lock_delivery_mutations()?.expect("authority fence released");
+            assert!(crate::session::store::try_with_session_store_lock(&path, || Ok(()))?.is_some());
+            Ok(())
+        }).unwrap();
+        assert_eq!(replay, receipt);
+        std::fs::remove_dir_all(fixture.root).unwrap();
+    }
+
     /// Review then apply; afterwards the launch-time checks must accept it.
     fn review_apply_and_verify_launch(fixture: &UpgradeFixture) -> ExplicitLaunchContract {
         let target = target_contract(&fixture.current, &fixture.selected).unwrap();
@@ -951,17 +1065,18 @@ mod tests {
         let ok = |_: &CutexSessionRecord, _: &crate::session::model::CutexSessionStore| Ok(());
 
         // The contract changed since the upgrade (e.g. another upgrade): refuse, no write.
-        let error = revert_locked(&path, &id, &other, &old, ok).unwrap_err();
+        let authority_unchanged = || Ok(());
+        let error = revert_locked(&path, &id, &other, &old, ok, authority_unchanged).unwrap_err();
         assert!(error.to_string().contains("contract_changed"), "{error:#}");
         assert_eq!(crate::session::store::session_store_json_bytes(&path).unwrap(), before);
         // A different native identity is never a revert.
         let mut foreign = old.clone();
         foreign.native_id = uuid::Uuid::new_v4().to_string();
-        assert!(revert_locked(&path, &id, &upgraded, &foreign, ok).is_err());
+        assert!(revert_locked(&path, &id, &upgraded, &foreign, ok, authority_unchanged).is_err());
         // The restored package must validate.
         let error = revert_locked(&path, &id, &upgraded, &old, |_, _| {
             anyhow::bail!("previous runtime package is unavailable")
-        })
+        }, authority_unchanged)
         .unwrap_err();
         assert!(error.to_string().contains("unavailable"), "{error:#}");
         assert_eq!(crate::session::store::session_store_json_bytes(&path).unwrap(), before);
@@ -974,12 +1089,12 @@ mod tests {
             .unwrap()
         };
         set_pid(Some(42));
-        let error = revert_locked(&path, &id, &upgraded, &old, ok).unwrap_err();
+        let error = revert_locked(&path, &id, &upgraded, &old, ok, authority_unchanged).unwrap_err();
         assert!(error.to_string().contains("offline/no claim"), "{error:#}");
         set_pid(None);
 
         let revision = store.sessions[id.as_str()].durable_revision();
-        let receipt = revert_locked(&path, &id, &upgraded, &old, ok).unwrap();
+        let receipt = revert_locked(&path, &id, &upgraded, &old, ok, authority_unchanged).unwrap();
         assert_eq!(receipt.restored_contract, old);
         assert_eq!(receipt.replaced_contract, upgraded);
         assert_eq!(receipt.activated_revision, revision + 1);
@@ -988,7 +1103,7 @@ mod tests {
         assert_eq!(saved.explicit_launch.as_ref(), Some(&old));
         assert_eq!(saved.durable_revision(), revision + 1);
         // Replaying the same revert finds the restored contract: refused.
-        let error = revert_locked(&path, &id, &upgraded, &old, ok).unwrap_err();
+        let error = revert_locked(&path, &id, &upgraded, &old, ok, authority_unchanged).unwrap_err();
         assert!(error.to_string().contains("contract_changed"), "{error:#}");
         std::fs::remove_dir_all(&root).unwrap();
     }

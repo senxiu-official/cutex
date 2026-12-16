@@ -84,6 +84,23 @@ fn direction_compares_release_numbers() {
 }
 
 #[test]
+fn claude_r70_selection_retains_existing_r68_and_r69_pins() {
+    let f = fixture();
+    let login = f.root.join("shared-login");
+    let target = install_runtime(&f.root, "claude-r70", &login);
+    for previous in ["claude-r68", "claude-r69"] {
+        let existing = install_runtime(&f.root, previous, &login);
+        existing.install().unwrap();
+        let id = agent(&f, previous).cutex_session_id;
+        let shown = view(&record(&id), &Ok(target.clone()));
+        assert_eq!(shown["current"]["release"], previous);
+        assert_eq!(shown["selected"]["release"], "claude-r70");
+        assert_eq!(shown["direction"], "upgrade");
+        assert_eq!(pin(&id), existing);
+    }
+}
+
+#[test]
 fn offline_agent_upgrades_now_and_then_reports_nothing_to_do() {
     let f = fixture();
     let id = agent(&f, "offline-upgrade").cutex_session_id;

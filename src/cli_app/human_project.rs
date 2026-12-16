@@ -2,6 +2,7 @@
 //! Management control plane (capability `owner-rotation`,
 //! `/v2/director-rotations`).
 
+use cutex::platform::lock_accounting::checked_operation;
 use super::management_control_plane::ManagementControlClient;
 use anyhow::Context;
 use cutex::cli::args::HumanProjectCommand;
@@ -131,7 +132,7 @@ fn follow(client: &ManagementControlClient, id: &str) -> anyhow::Result<()> {
             print_rotation(rotation);
             return Ok(());
         }
-        std::thread::sleep(Duration::from_secs(2));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(2)));
     }
 }
 

@@ -189,6 +189,52 @@ fn reconcile_bindings(
 
 const MAX_AUDIT_RECORDS: usize = 2048;
 
+#[derive(Default, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de> + Default"))]
+struct CatalogProjection<T> {
+    #[serde(default)]
+    registered: T,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ServicesProjection {
+    revision: u64,
+    services: BTreeMap<String, Service>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GrantsProjection {
+    revision: u64,
+    grants: Vec<Grant>,
+}
+
+#[derive(Default, Deserialize)]
+struct AuditProjection {
+    #[serde(default)]
+    audit: VecDeque<AuditRecord>,
+}
+
+pub(crate) fn services_view() -> Result<Value, UpdateError> {
+    let projection = super::read_projection::<CatalogProjection<ServicesProjection>>()
+        .map_err(UpdateError::Store)?.registered;
+    let items: Vec<_> = projection.services.iter().map(|(id, service)| service.view(id)).collect();
+    Ok(json!({"contractVersion": 1, "revision": projection.revision, "items": items}))
+}
+
+pub(crate) fn grants_view() -> Result<Value, UpdateError> {
+    let projection = super::read_projection::<CatalogProjection<GrantsProjection>>()
+        .map_err(UpdateError::Store)?.registered;
+    Ok(json!({"revision": projection.revision, "items": projection.grants}))
+}
+
+pub(crate) fn read_audit_page(before: Option<u64>, limit: usize) -> Result<Value, UpdateError> {
+    let projection = super::read_projection::<CatalogProjection<AuditProjection>>()
+        .map_err(UpdateError::Store)?.registered;
+    Ok(Catalog { audit: projection.audit, ..Catalog::default() }.audit_page(before, limit))
+}
+
 impl Catalog {
     pub fn is_empty(&self) -> bool {
         self.revision == 0

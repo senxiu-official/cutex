@@ -24,13 +24,60 @@ pub const AGENT_BUS_DEDUPE_WINDOW_SECS: u64 = 30;
 pub const AGENT_BUS_STALE_HEARTBEAT_SECS: u64 = 120;
 pub const AGENT_BUS_PID_PRUNE_GRACE_SECS: u64 = 15;
 
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub struct AgentBusInbox {
+    messages: VecDeque<AgentBusMessage>,
+    revision: Option<uuid::Uuid>,
+}
+
+impl AgentBusInbox {
+    pub fn push_back(&mut self, message: AgentBusMessage) {
+        self.messages.push_back(message);
+        self.revision = Some(uuid::Uuid::new_v4());
+    }
+
+    pub fn retain(&mut self, keep: impl FnMut(&AgentBusMessage) -> bool) {
+        let before = self.messages.len();
+        self.messages.retain(keep);
+        if self.messages.len() != before {
+            self.revision = (!self.messages.is_empty()).then(uuid::Uuid::new_v4);
+        }
+    }
+
+    pub(super) fn watermark(&self) -> String {
+        self.revision.map_or_else(|| "empty".into(), |revision| revision.to_string())
+    }
+
+    pub(super) fn into_messages(self) -> Vec<AgentBusMessage> {
+        self.messages.into()
+    }
+}
+
+impl std::ops::Deref for AgentBusInbox {
+    type Target = VecDeque<AgentBusMessage>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.messages
+    }
+}
+
+impl<'a> IntoIterator for &'a AgentBusInbox {
+    type Item = &'a AgentBusMessage;
+    type IntoIter = std::collections::vec_deque::Iter<'a, AgentBusMessage>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.messages.iter()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AgentBusState {
     /// Runtime-only, owned by this Bus process rather than an observer CLI.
     pub claude_occurrences: HashMap<String, super::claude_occurrence::Owner>,
     pub(crate) claude_registered: Option<fn(&Arc<Mutex<AgentBusState>>) -> anyhow::Result<usize>>,
     pub agents: HashMap<String, AgentBusAgent>,
-    pub messages: HashMap<String, VecDeque<AgentBusMessage>>,
+    pub messages: HashMap<String, AgentBusInbox>,
     pub recent_sends: HashMap<String, AgentBusRecentSend>,
     /// In-flight durable ordinary sends keyed by the ordinary dedupe key.
     ///

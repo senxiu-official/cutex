@@ -2,6 +2,7 @@
 //! explicitly probe dependencies without installing packages or starting a vendor CLI.
 //! Callers serialize mutations with the component operation/upgrade lock.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -1235,8 +1236,8 @@ impl Exec for RealExec {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command
-            .spawn()
+        let mut child = checked_operation!(ProcessStart, command
+            .spawn())
             .with_context(|| format!("start {program}"))?;
         let (sender, receiver) = std::sync::mpsc::channel();
         for (index, pipe) in [
@@ -1287,8 +1288,8 @@ impl Exec for RealExec {
             }
         })();
         if result.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
         }
         result
     }

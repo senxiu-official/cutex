@@ -164,7 +164,7 @@ pub fn record_reviewed_relaunch_default(target: &str, requester: &str, ask_id: &
     let result = AskStore::open_default()
         .and_then(|store| store.with_state(|state| record_reviewed_relaunch(state, target, requester, ask_id, reviewed_action)));
     if let Err(error) = result {
-        eprintln!("asks: could not record the reviewed relaunch of {target}: {error:#}");
+        eprintln!("delegation: could not record the reviewed relaunch of {target}: {error:#}");
     }
 }
 
@@ -313,7 +313,7 @@ pub fn record_owner_action_default(target: &str, reason: &str, detail: &str) {
     let result = AskStore::open_default()
         .and_then(|store| store.with_state(|state| record_owner_action(state, target, reason, Some(detail), Utc::now())));
     if let Err(error) = result {
-        eprintln!("asks: could not record that {target} needs the owner: {error:#}");
+        eprintln!("delegation: could not record that {target} needs the owner: {error:#}");
     }
 }
 
@@ -345,6 +345,22 @@ pub fn note_owner_runtime_action(state: &mut AskState, session: &str, offline: b
     }
 }
 
+pub(crate) fn record_owner_activity(state: &mut AskState, session: &str, now: DateTime<Utc>) {
+    let presence = state.presence.entry(session.into()).or_default();
+    presence.last_owner_activity_at = Some(presence.last_owner_activity_at.map_or(now, |last| last.max(now)));
+}
+
+pub fn note_owner_activity(session: &str) {
+    note_owner_activity_at(session, Utc::now());
+}
+
+pub(crate) fn note_owner_activity_at(session: &str, at: DateTime<Utc>) {
+    let Ok(store) = AskStore::open_default() else { return; };
+    if let Err(error) = store.note_owner_activity(session, at) {
+        eprintln!("agent wake: owner activity for {session} was not recorded: {error:#}");
+    }
+}
+
 pub fn note_owner_runtime_action_default(session: &str, offline: bool) {
     let Ok(store) = AskStore::open_default() else {
         return;
@@ -353,8 +369,11 @@ pub fn note_owner_runtime_action_default(session: &str, offline: bool) {
     if !offline && !matches!(store.peek(), Ok(Some(_))) {
         return;
     }
-    if let Err(error) = store.with_state(|state| note_owner_runtime_action(state, session, offline)) {
-        eprintln!("asks: could not record the owner runtime action for {session}: {error:#}");
+    if let Err(error) = store.with_state(|state| {
+        note_owner_runtime_action(state, session, offline);
+        record_owner_activity(state, session, Utc::now());
+    }) {
+        eprintln!("delegation: could not record the owner runtime action for {session}: {error:#}");
     }
 }
 
@@ -435,10 +454,10 @@ pub fn prune_stale_owner_marks_at_startup() {
     match result {
         Ok(stale) => {
             for (id, why) in stale {
-                eprintln!("asks: cleared the stale owner-stop mark of {id} ({why:?})");
+                eprintln!("delegation: cleared the stale owner-stop mark of {id} ({why:?})");
             }
         }
-        Err(error) => eprintln!("asks: owner-stop mark cleanup warning: {error:#}"),
+        Err(error) => eprintln!("delegation: owner-stop mark cleanup warning: {error:#}"),
     }
 }
 
@@ -459,6 +478,24 @@ mod tests {
 
     /// Acceptance §12.3 item 10 (part): auto-wake respects the policy, an
     /// owner-stopped target and the runtime budget.
+    #[test]
+    fn wake_pair_uses_each_endpoints_latest_owner_activity() {
+        use crate::asks::store::tests::{REQUESTER, TARGET, temp_store};
+
+        let (store, path) = temp_store("wake-owner-activity");
+        let first = Utc::now();
+        let second = first + chrono::Duration::milliseconds(1);
+        let unrelated = second + chrono::Duration::milliseconds(1);
+        assert_eq!(store.latest_pair_owner_activity(REQUESTER, TARGET).unwrap(), None);
+        store.note_owner_activity(REQUESTER, first).unwrap();
+        assert_eq!(store.latest_pair_owner_activity(REQUESTER, TARGET).unwrap(), Some(first));
+        store.note_owner_activity(TARGET, second).unwrap();
+        store.note_owner_activity(TARGET, first).unwrap();
+        store.note_owner_activity("unrelated", unrelated).unwrap();
+        assert_eq!(store.latest_pair_owner_activity(TARGET, REQUESTER).unwrap(), Some(second));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn auto_wake_policy() {
         let mut state = AskState::default();

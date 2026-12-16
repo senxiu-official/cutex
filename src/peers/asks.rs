@@ -340,6 +340,7 @@ pub fn receive(store: &AskStore, peer: &Peer, id: &str, request: Create) -> Resu
     let mut options = request.options.clone();
     options.questions = QuestionRoute::Owner;
     let mut new = NewAsk {
+        owner_project: None,
         ask_id: Some(id.into()),
         action_id: format!("peer:{}:{id}", peer.peer_id),
         requester: Requester::Peer {
@@ -579,7 +580,8 @@ pub fn apply(store: &AskStore, peer: &Peer, mut snapshot: Snapshot) -> Result<()
         }
         if let Some(raw) = snapshot.unknown_state_message() {
             let hold = Hold::PeerUnknown { raw: raw.clone() };
-            let changed = ask.hold.as_ref() != Some(&hold);
+            let changed = ask.hold.as_ref() != Some(&hold)
+                && !matches!(&ask.hold, Some(Hold::PeerUnknown { raw }) if snapshot.matches_legacy_unknown_state(raw));
             state.update_ask(&snapshot.ask_id, now, |a| {
                 a.hold = Some(hold);
                 let r = a.remote.as_mut().unwrap();
@@ -843,6 +845,7 @@ pub fn delegate_scoped_fenced(
         request.request_sha256 = request.digest();
         let name = super::wire::sanitize_name(target["name"].as_str().unwrap_or(&target_id));
         let new = NewAsk {
+            owner_project: None,
             ask_id: None,
             action_id: action_id.into(),
             requester: Requester::Agent {
@@ -866,6 +869,13 @@ pub fn delegate_scoped_fenced(
             parent_ask: parent,
             gate: None,
         };
+        let mut new=new;
+        if crate::project_agendas::selection::selected_creation() {
+            new.ask_id=Some(crate::asks::new_id("ask"));
+            crate::project_agendas::selection::capture_candidate(
+                &crate::platform::host::current_host_name(),&crate::asks::store::AskState::provisional(&new,ctx.now))
+                .map_err(|e|from_ask(crate::project_agendas::selection::error(e)))?;
+        }
         let (ask, created) = ctx.store.with_new_ask_state(&new,|s| -> Result<(AskRecord, bool)> {
             if s.asks
                 .values()
@@ -893,7 +903,10 @@ pub fn delegate_scoped_fenced(
             crate::asks::routing_policy::integration::check_peer_source(authority,s,&directory,ctx.caller,
                 &crate::asks::routing_policy::integration::local_host_id())
                 .map_err(|_| super::receipt::RoutingRefusal::Source.peer_error())?;
+            let mut provisional=crate::asks::store::AskState::provisional(&new,ctx.now);
+            crate::asks::routing_policy::integration::stamp_requester_project(authority,&mut provisional,None).map_err(from_ask)?;
             let (mut a, created) = s.create_ask(new.clone(), ctx.now).map_err(from_ask)?;
+            a.requester_project_id=provisional.requester_project_id;
             a.hops = hops;
             a.hold = Some(Hold::PeerUnreachable);
             a.remote = Some(Remote {

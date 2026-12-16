@@ -340,7 +340,7 @@ pub(crate) fn start_for_delegation(
             "receipt":response}),
         Err(error) => {
             let (_, code) = super::error_status(&error);
-            json!({"status":"blocked","director":seat,"code":code,"detail":super::error_message(code)})
+            json!({"status":"blocked","director":seat,"code":code,"detail":super::agent_error_message(code)})
         }
     };
     Ok(Some(outcome))

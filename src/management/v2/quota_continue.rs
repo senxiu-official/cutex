@@ -621,6 +621,10 @@ impl Store {
 
 /// Publish `cutex/quotaAutoContinue/changed` for `session`.
 pub fn publish(state: &StateFile, session: &str, reason: &str) {
+    publish_view(state.view(session), session, reason);
+}
+
+fn publish_view(view: Value, session: &str, reason: &str) {
     let Ok(repository) = super::repository::management_v2_repository() else {
         return;
     };
@@ -632,11 +636,24 @@ pub fn publish(state: &StateFile, session: &str, reason: &str) {
         json!({
             "cutexSessionId": session,
             "reason": reason,
-            "quotaAutoContinue": state.view(session),
+            "quotaAutoContinue": view,
             "hostId": crate::platform::host::current_host_name(),
         }),
     ) {
         eprintln!("quota auto-continue: could not publish event: {error:#}");
+    }
+}
+
+impl Store {
+    pub fn update_and_publish(&self, session: &str, reason: &str,
+        mutate: impl FnOnce(&mut StateFile) -> bool) -> anyhow::Result<bool> {
+        let view = self.with_state(|state| mutate(state).then(|| state.view(session)))?;
+        if let Some(view) = view {
+            publish_view(view, session, reason);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -650,12 +667,8 @@ pub fn update_default(session: &str, reason: &str, mutate: impl FnOnce(&mut Stat
             return false;
         }
     };
-    match store.with_state(|state| mutate(state).then(|| state.clone())) {
-        Ok(Some(state)) => {
-            publish(&state, session, reason);
-            true
-        }
-        Ok(None) => false,
+    match store.update_and_publish(session, reason, mutate) {
+        Ok(changed) => changed,
         Err(error) => {
             eprintln!("quota auto-continue: {session}: {error:#}");
             false
@@ -707,6 +720,10 @@ pub fn cancels_pending(method: &str) -> Option<&'static str> {
 /// `automation`, never starting an offline runtime).
 fn submit_request(reset_at: i64) -> super::server::ValidatedCutexRequest {
     let client_id = format!("quota-continue-{reset_at}-{}", uuid::Uuid::new_v4().simple());
+    submit_with_identity(client_id)
+}
+
+fn submit_with_identity(client_id: String) -> super::server::ValidatedCutexRequest {
     super::server::ValidatedCutexRequest {
         request_id: client_id.clone(),
         method: "cutex/userInput/submit".into(),
@@ -717,6 +734,151 @@ fn submit_request(reset_at: i64) -> super::server::ValidatedCutexRequest {
             "input": [{"type": "text", "text": CONTINUE_TEXT, "text_elements": []}],
         }),
     }
+}
+
+pub enum MaintenanceAction {
+    Submit,
+    Skip(&'static str),
+    Defer,
+}
+
+/// Resume due continuations through the same session admission after the
+/// maintenance barrier. The callback consumes the exact quota occurrence
+/// under its existing pause and workflow policy before a native submit.
+pub fn maintenance_tick(
+    context: crate::management::server::ManagementRequestContext,
+    quota: &Store,
+    state: &StateFile,
+    now: DateTime<Utc>,
+    cursor: &mut i64,
+    prepare: impl Fn(&Store, &str, &Pending, DateTime<Utc>) -> anyhow::Result<MaintenanceAction>,
+) -> anyhow::Result<()> {
+    use crate::maintenance::{inbox::{Input, Source}, Phase, Store as Maintenance};
+    let Some(maintenance) = Maintenance::configured()? else { return Ok(()) };
+    let Some((scan, op)) = maintenance.begin_source_scan()? else { return Ok(()) };
+    for session in state.due(now) {
+        let Some(pending) = state.sessions.get(&session).and_then(|entry| entry.pending.as_ref())
+            else { continue };
+        let payload = serde_json::to_value(pending)?;
+        let digest = crate::asks::sha256_hex(&serde_json::to_vec(&(&session, &payload))?);
+        maintenance.hold_input(&Input {
+            source: Source::QuotaContinuation,
+            event_id: format!("quota-continue-{digest}"),
+            recipient: session,
+            created_at: crate::asks::parse_time(&pending.scheduled_at).unwrap_or(now),
+            due_at: crate::asks::parse_time(&pending.at),
+            quota_window: None,
+            payload,
+        }, now)?;
+    }
+    if op.phase != Phase::Releasing { return Ok(()) }
+    maintenance.mark_release_scan(op.operation_id, crate::maintenance::ReleaseScan::QuotaContinuations)?;
+    drop(scan);
+    maintenance.return_offline_source(Source::QuotaContinuation)?;
+    let claims = maintenance.unsettled_claims(op.operation_id, *cursor, 16)?;
+    *cursor = claims.last().map_or(0, |claim| claim.item.ordinal);
+    for claim in claims.iter().filter(|claim| claim.item.input.source == Source::QuotaContinuation) {
+        release_claim(context, &maintenance, quota, claim, &prepare)?;
+    }
+    let now = Utc::now();
+    let Some((item, status)) = maintenance.ready_release_head(
+        &op, now, &[Source::QuotaContinuation],
+        |item| Ok((context.load_runtime_status)(&item.input.recipient)?
+            .filter(|status| status.connected && !status.thread_id.is_empty())),
+    )? else { return Ok(()) };
+    if let Some(claim) = maintenance.claim_head(item, status.runtime_generation, now)? {
+        release_claim(context, &maintenance, quota, &claim, &prepare)?;
+    }
+    Ok(())
+}
+
+fn release_claim(
+    context: crate::management::server::ManagementRequestContext,
+    maintenance: &crate::maintenance::Store,
+    quota: &Store,
+    claim: &crate::maintenance::inbox::Claim,
+    prepare: &impl Fn(&Store, &str, &Pending, DateTime<Utc>) -> anyhow::Result<MaintenanceAction>,
+) -> anyhow::Result<()> {
+    use super::user_input::{user_input_repository, InputDelivery};
+    use crate::maintenance::inbox::{Settlement, Source};
+    let input = &claim.item.input;
+    let id = input.recipient.as_str();
+    let request = submit_with_identity(input.event_id.clone());
+    let user_inputs = user_input_repository()?;
+    let now = Utc::now();
+    match user_inputs.delivery(id, &input.event_id)? {
+        Some(InputDelivery::Accepted { .. }) =>
+            return maintenance.settle_head(claim, Settlement::Delivered, now),
+        Some(InputDelivery::Sending { .. } | InputDelivery::Unknown { .. }) => return Ok(()),
+        None => {}
+    }
+    if user_inputs.list(id)?.1.iter().any(|row| {
+        row.client_user_message_id == input.event_id
+            && request.params["input"].as_array() == Some(&row.input)
+    }) {
+        return maintenance.settle_head(claim, Settlement::Transferred, now);
+    }
+    let pending: Pending = serde_json::from_value(input.payload.clone())?;
+    let state = quota.snapshot()?;
+    let entry = state.sessions.get(id);
+    if entry.and_then(|entry| entry.pending.as_ref()) != Some(&pending) {
+        let taken = entry.is_some_and(|entry| entry.fired_reset_at == Some(pending.reset_at));
+        let skipped = entry.and_then(|entry| entry.last.as_ref()).is_some_and(|last| {
+            last.reset_at == Some(pending.reset_at) && last.result == "skipped"
+        });
+        let settlement = if taken && !skipped {
+            Settlement::OutcomeUnknown
+        } else {
+            Settlement::Transferred
+        };
+        return maintenance.settle_head(claim, settlement, now);
+    }
+    let Some(status) = (context.load_runtime_status)(id)?
+        .filter(|status| status.connected && !status.thread_id.is_empty()) else { return Ok(()) };
+    let Some(_permit) = maintenance.reserve_claimed_bus_message(
+        Source::QuotaContinuation, id, status.runtime_generation, &input.event_id, None,
+    )? else {
+        return maintenance.settle_head(claim, Settlement::ConfirmedNoWrite, now);
+    };
+    let Some(record) = crate::session::store::shared_session_row(id)?.filter(|record| {
+        record.runtime_generation == status.runtime_generation
+            && record.app_server_thread_id() == Some(status.thread_id.as_str())
+            && !crate::agent_management::agent_execution_blocked(record)
+    }) else { return Ok(()) };
+    let action = match prepare(quota, id, &pending, now)? {
+        MaintenanceAction::Submit if !(context.load_runtime_status)(id).ok().flatten().is_some_and(|current| {
+            current.connected && current.runtime_generation == status.runtime_generation
+                && current.thread_id == status.thread_id
+        }) => MaintenanceAction::Skip("runtimeRestarted"),
+        action => action,
+    };
+    let (outcome, reason, settlement) = match action {
+        MaintenanceAction::Defer => return maintenance.settle_head(claim, Settlement::ConfirmedNoWrite, now),
+        MaintenanceAction::Skip(reason) => ("skipped", reason.into(), Settlement::Transferred),
+        MaintenanceAction::Submit => {
+            let resource = json!({"native":{"threadId": status.thread_id},
+                "runtime":{"backend": record.runtime_backend}});
+            let repository = super::repository::management_v2_repository()?;
+            let result = super::server::dispatch_user_input_submit_inner(
+                repository, context.handle_user_input, id, &resource, &request, true,
+            );
+            match result {
+                Ok(result) if result["appServerAccepted"] == true =>
+                    ("fired", result["disposition"].as_str().unwrap_or("accepted").into(), Settlement::Delivered),
+                Ok(result) if result["disposition"] == "queued" =>
+                    ("fired", "queued".into(), Settlement::Transferred),
+                Err(error) if !error.outcome_unknown && !error.retryable =>
+                    ("failed", error.code, Settlement::Transferred),
+                Err(error) => ("failed", error.code, Settlement::OutcomeUnknown),
+                _ => ("failed", "receiptUnavailable".into(), Settlement::OutcomeUnknown),
+            }
+        }
+    };
+    quota.update_and_publish(id, outcome, |state| {
+        state.record(id, outcome, Some(&reason), Some(pending.reset_at), Utc::now());
+        true
+    })?;
+    maintenance.settle_head(claim, settlement, Utc::now())
 }
 
 /// Send the continuation through the ordinary submit path (management

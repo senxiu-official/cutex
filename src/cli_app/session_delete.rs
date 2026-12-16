@@ -182,6 +182,10 @@ fn recovery_directory(key: &str) -> anyhow::Result<PathBuf> {
     let directory = cutex::config::paths::runtime_dir()?
         .join("session-deletes")
         .join(format!("{}-{safe}", chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")));
+    prepare_recovery_directory(directory)
+}
+
+fn prepare_recovery_directory(directory: PathBuf) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&directory)?;
     #[cfg(windows)]
     cutex::platform::private_fs::secure_directory(&directory)?;
@@ -643,6 +647,20 @@ pub(crate) fn delete_for_management(
     let _operation = lane.reserve().map_err(|error| failed("reserving session deletion", error))?;
     let _guard = super::management_context::lock_session_mutations()?;
     let (key, record) = load(cutex_session_id)?;
+    if cutex::management::v2::workspace_migrations::ensure_lifecycle_unheld(&record).is_err() {
+        return Err(super::management_context::workspace_migration_pending());
+    }
+    if request.project_recovery.is_none() {
+        let id = cutex::role_revision::CutexSessionId::new(key.clone())
+            .map_err(|_| failed("checking project deletion", "invalid cutex session id"))?;
+        let snapshot = cutex::agent_management::archive_authority_snapshot_shared()
+            .map_err(|error| failed("checking project deletion", error))?;
+        cutex::agent_management::ensure_agent_project_delete_inactive(&snapshot, &id)
+            .map_err(|error| {
+                let (code, message) = error.wire();
+                self::error(&code, message, false, json!({ "cutexSessionId": key }))
+            })?;
+    }
     if cutex::personal_assistants::lifecycle::protects_session(&key,Some(&record))
         .map_err(|e|failed("checking Personal Assistant binding",e))? {
         if request.only_if_empty {
@@ -706,7 +724,14 @@ pub(crate) fn delete_for_management(
         ));
     }
 
-    let directory = recovery_directory(&key).map_err(|error| failed("creating the recovery directory", error))?;
+    let directory = match &request.project_recovery {
+        Some(recovery) => {
+            check_project_delete_storage(&record, recovery)
+                .and_then(prepare_recovery_directory)
+        }
+        None => recovery_directory(&key),
+    }
+    .map_err(|error| failed("creating the recovery directory", error))?;
     let receipt_path = directory.join("receipt.json");
     let mut receipt = json!({
         "cutexSessionId": key,
@@ -760,6 +785,10 @@ pub(crate) fn delete_for_management(
     receipt["nativeDelete"] = json!(native);
     receipt["status"] = json!("native_deleted");
     let _ = write_json(&receipt_path, &receipt);
+    if let (Some(recovery), Some(archive)) = (&request.project_recovery, &archive_recovery) {
+        archive.finish_project_delete(&record, &recovery.retained_paths)
+            .map_err(|error| failed("removing the owned archive copy", error))?;
+    }
 
     clear_project_service_registrant(&key, &receipt_path, &mut receipt)?;
 
@@ -841,6 +870,17 @@ pub(crate) fn delete_for_management(
     }))
 }
 
+fn check_project_delete_storage(
+    record: &CutexSessionRecord,
+    recovery: &cutex::management::v2::session_delete::ProjectRecovery,
+) -> anyhow::Result<PathBuf> {
+    use cutex::management::v2::project_delete::ensure_record_storage_separate;
+    let directory = cutex::management::v2::session_delete::project_recovery_path(&recovery.key)?;
+    ensure_record_storage_separate(&directory, &recovery.retained_paths)?;
+    cutex::management::v2::session_delete::check_project_member_storage(record, &recovery.retained_paths)?;
+    Ok(directory)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -872,6 +912,7 @@ mod tests {
             project_id:cutex::agent_management::ProjectId::new("test-archive-project").unwrap(),
             authorized_director_session:cutex::role_revision::CutexSessionId::new(director.cutex_session_id.clone()).unwrap(),
             expected_authorized_director_session:None, expected_authority_epoch:None,
+            workspace_root: Some(std::env::temp_dir().to_string_lossy().into_owned()),
         }).unwrap();
         for record in [&mut director,&mut racing] {
             // Old data can still contain an archived Director. The actual
@@ -1189,7 +1230,7 @@ mod tests {
             Ok(())
         }).unwrap();
         let request = SessionDeleteRequest {
-            expected_revision: Some(target.durable_revision()), only_if_empty: false,
+            expected_revision: Some(target.durable_revision()), only_if_empty: false, project_recovery: None,
         };
         assert_eq!(delete_for_management(&target.cutex_session_id, &request).unwrap_err().code, "session_referenced");
         services.remove("personal", &cutex::services::store::Caller::Owner).unwrap();
@@ -1245,7 +1286,7 @@ mod tests {
 
         let receipt = delete_for_management(
             &target.cutex_session_id,
-            &SessionDeleteRequest { expected_revision: Some(target.durable_revision()), only_if_empty: false },
+            &SessionDeleteRequest { expected_revision: Some(target.durable_revision()), only_if_empty: false, project_recovery: None },
         )
         .unwrap();
         assert_eq!(receipt["deleted"], true);
@@ -1281,7 +1322,7 @@ mod tests {
         cutex::session::store::save_cutex_session_store(&store).unwrap();
         let receipt = delete_for_management(
             &target.cutex_session_id,
-            &SessionDeleteRequest { expected_revision: None, only_if_empty: false },
+            &SessionDeleteRequest { expected_revision: None, only_if_empty: false, project_recovery: None },
         )
         .unwrap();
         assert_eq!(receipt["nativeDelete"], "storageMove");
@@ -1304,7 +1345,7 @@ mod tests {
         let mut store = cutex::session::model::CutexSessionStore::default();
         store.sessions.insert(key.clone(), target);
         cutex::session::store::save_cutex_session_store(&store).unwrap();
-        let request = SessionDeleteRequest { expected_revision: None, only_if_empty: false };
+        let request = SessionDeleteRequest { expected_revision: None, only_if_empty: false, project_recovery: None };
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {

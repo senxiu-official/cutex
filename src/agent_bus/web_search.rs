@@ -25,6 +25,7 @@
 //!   added to the usage ledger under the profile (turn id = the calling turn when known).
 //! - Search results are untrusted web content; the result says so.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -353,16 +354,16 @@ fn provider_message(body: &str) -> Option<String> {
 pub fn search(target: &SearchTarget, query: &str, timeout: Duration) -> Result<SearchAnswer, SearchFailure> {
     let failure = |code: &'static str, detail: String, provider_status: Option<u16>| SearchFailure { code, detail, provider_status };
     if target.key.is_empty() || target.key.chars().any(char::is_control) {
-        return Err(failure("profile_unavailable", "The profile has no usable API key.".into(), None));
+        return Err(failure("profile_unavailable", "The account has no usable API key.".into(), None));
     }
     let agent = crate::profiles::model_discovery::provider_agent(timeout, &target.proxy)
-        .map_err(|_| failure("profile_unavailable", "The profile's proxy setting is invalid (an http:// or https:// proxy URL is needed).".into(), None))?;
+        .map_err(|_| failure("profile_unavailable", "The account's proxy setting is invalid (an http:// or https:// proxy URL is needed).".into(), None))?;
     let body = request_body(&target.wire_model, query);
-    let response = agent
+    let response = checked_operation!(Http, agent
         .post(target.responses_url.as_str())
         .header("Authorization", &format!("Bearer {}", target.key))
         .header("Accept", "application/json")
-        .send_json(&body);
+        .send_json(&body));
     let mut response = match response {
         Ok(response) => response,
         Err(ureq::Error::Timeout(_)) => {
@@ -442,7 +443,7 @@ pub fn validate_query(args: &Value) -> Result<String, String> {
 
 /// Resolve the request target of a session's profile.
 pub fn target_for(record: &crate::session::model::CutexSessionRecord, account: &StoredAccount) -> anyhow::Result<SearchTarget> {
-    let base = crate::profiles::inspect::account_model_api_base(account).context("the profile has no API base URL")?;
+    let base = crate::profiles::inspect::account_model_api_base(account).context("the account has no API base URL")?;
     let key = crate::profiles::catalog_api::api_key(account)?;
     let snapshot = crate::profiles::settings_api::codex_snapshot(account);
     let model = record
@@ -452,7 +453,7 @@ pub fn target_for(record: &crate::session::model::CutexSessionRecord, account: &
         .filter(|model| !model.is_empty())
         .map(str::to_string)
         .or_else(|| snapshot.model.clone())
-        .context("neither the session nor the profile names a model")?;
+        .context("neither the session nor the account names a model")?;
     // A named model configuration sends its catalog `request_model`.
     let wire_model = crate::profiles::catalog_api::load(account)
         .ok()
@@ -537,11 +538,11 @@ pub fn handle(caller: &str, thread_id: &str, generation: u64, body: &[u8]) -> Va
         return refusal("unauthorized", "web_search requires the current persistent runtime.");
     };
     let Ok(store) = crate::profiles::settings_api::load_store() else {
-        return refusal("persistence_unavailable", "Nothing was sent: the profile store is unavailable; retry later.");
+        return refusal("persistence_unavailable", "Nothing was sent: the account directory is unavailable; retry later.");
     };
     let account = enabled_profile(&record, &store);
     let Some(account) = account.cloned() else {
-        return refusal("search_tool_disabled", "Nothing was sent: web_search is not enabled for your profile (owner setting searchTool).");
+        return refusal("search_tool_disabled", "Nothing was sent: web_search is not enabled for your account (owner setting searchTool).");
     };
     let target = match target_for(&record, &account) {
         Ok(target) => target,

@@ -50,6 +50,8 @@ pub struct SparseAgentSpec {
     #[serde(default = "crate::session::model::default_memory_injection", rename = "memoryInjection", alias = "memory_injection", skip_serializing_if = "crate::session::model::is_memory_injection_default")]
     pub memory_injection: bool,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::member_scope::deserialize_update")]
+    pub scope: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,7 +85,7 @@ impl Default for SparseAgentSpec {
     fn default() -> Self {
         Self {
             memory_injection: true,
-            name: String::new(), profile: None, model: None, reasoning: None,
+            name: String::new(), scope: None, profile: None, model: None, reasoning: None,
             sandbox: None, approval_policy: None, cwd: None,
             expose_to_im: false, pin: false, variant: None, allow_unlisted: false,
         }
@@ -113,6 +115,8 @@ pub enum SparseOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         task_mode: Option<TaskMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bootstrap_intent: Option<AgentActionId>,
@@ -135,6 +139,13 @@ impl SparseOperation {
         match self {
             Self::Create { agent, .. } => agent,
             Self::Replace { successor, .. } => successor,
+        }
+    }
+
+    pub(crate) fn delegation_title(&self) -> Option<&str> {
+        match self {
+            Self::Create { title, .. } => title.as_deref(),
+            Self::Replace { .. } => None,
         }
     }
 
@@ -212,7 +223,7 @@ impl<'de> Deserialize<'de> for SparseAgentManagementRequest {
             .as_object()
             .ok_or_else(|| serde::de::Error::custom("sparse request must be an object"))?;
         let fields: &[&str] = match object.get("operation").and_then(serde_json::Value::as_str) {
-            Some("create") => &["agent", "task", "task_mode", "bootstrap_intent"],
+            Some("create") => &["agent", "task", "title", "task_mode", "bootstrap_intent"],
             Some("replace") => &[
                 "predecessor_cutex_session_id",
                 "policy",
@@ -333,7 +344,7 @@ pub fn resolve_spec(
         .ok_or_else(|| {
             refuse(
                 "profile_required",
-                "You have no profile to inherit; pass profile (agent_list shows the profiles of your project's agents).",
+                "You have no account to inherit. Set `profile` to a provider account available to you. Use agent_list to see the accounts of your project's agents.",
             )
         })?;
     let facts = profile(requested_profile)?;
@@ -344,7 +355,7 @@ pub fn resolve_spec(
             refuse(
                 "model_required",
                 format!(
-                    "Profile '{}' has no default model; pass model.",
+                    "Account '{}' has no default model. Pass model.",
                     facts.name
                 ),
             )
@@ -369,7 +380,7 @@ pub fn resolve_spec(
             Some(effort) => {
                 return Err(refuse(
                     "invalid_reasoning",
-                    format!("DSH reasoning '{effort}' is not one of: {}. Omit it for the profile's default.", crate::profiles::dsh::EFFORTS.join(", ")),
+                    format!("DSH reasoning '{effort}' is not one of: {}. Omit it for the account's default.", crate::profiles::dsh::EFFORTS.join(", ")),
                 ))
             }
             None => facts.default_reasoning.clone().unwrap_or_default(),
@@ -667,6 +678,7 @@ fn reviewed_request(
 /// A sparse request bound to its full resolution.
 #[derive(Clone, Debug)]
 pub struct ResolvedSparse {
+    initial_scope: Option<Option<String>>,
     pub request: AgentManagementRequest,
     pub sparse_sha256: Sha256,
     /// False when an earlier call of the same action already stored it.
@@ -693,6 +705,7 @@ pub fn admit(
     sparse: &SparseAgentManagementRequest,
 ) -> Result<AdmittedSparse, SparseRefusal> {
     let store = super::AgentManagementStore::open_default().map_err(|_| unavailable())?;
+    let snapshot = store.snapshot_shared().map_err(|_| unavailable())?;
     // Design 041: "auto:<provider>" picks the profile when the request is
     // first resolved; the stored resolution (and so every retry) carries the
     // picked name, the explanation is kept beside it.
@@ -714,8 +727,16 @@ pub fn admit(
             })
         },
         |requested| {
+            let policy = project_profile_policy(&snapshot, caller, sparse.project_id.as_ref())?;
+            if policy.restricted() {
+                let concrete = crate::profiles::identity::id_for_reference(requested).is_some()
+                    || crate::management::v2::profile_auto_pick::requested(requested) == crate::management::v2::profile_auto_pick::Requested::Profile;
+                if concrete && !policy.allows_current(Some(requested)) {
+                    return Err(refuse(super::profile_scope::OUTSIDE, policy.current_refusal()));
+                }
+            }
             let resolve = |requested: &str| {
-                crate::management::v2::profile_auto_pick::resolve_live(requested, &spend, true)
+                crate::management::v2::profile_auto_pick::resolve_live_scoped_for_agent(requested, &spend, true, &policy)
             };
             auto_profile_facts(requested, resolve, &mut pick, |name| live_profile_facts_variant(name, variant))
         },
@@ -731,6 +752,12 @@ pub fn admit(
         crate::management::v2::profile_auto_pick::record(sparse.action_id.as_str(), &pick);
     }
     Ok(admitted)
+}
+
+fn project_profile_policy(state: &super::AgentManagementSnapshot, caller: &CutexSessionId, selector: Option<&super::ProjectId>) -> Result<super::profile_scope::Policy, SparseRefusal> {
+    super::provider::managed_project_for(state, caller, selector)
+        .map(|project| super::profile_scope::read(state, &project)).transpose()
+        .map(|policy| policy.unwrap_or_default()).map_err(|_| unavailable())
 }
 
 /// `profile` facts of `requested`, picking the profile first when it is
@@ -763,7 +790,7 @@ fn admit_with(
     caller: &CutexSessionId,
     sparse: &SparseAgentManagementRequest,
     caller_record: impl FnOnce() -> Result<crate::session::model::CutexSessionRecord, SparseRefusal>,
-    profile: impl FnOnce(&str) -> Result<ProfileFacts, SparseRefusal>,
+    profile: impl FnMut(&str) -> Result<ProfileFacts, SparseRefusal>,
 ) -> Result<AdmittedSparse, SparseRefusal> {
     let resolved = resolve_with(store, caller, sparse, caller_record, profile)?;
     let sparse_sha256 = resolved.sparse_sha256.clone();
@@ -779,7 +806,7 @@ fn resolve_with(
     caller: &CutexSessionId,
     sparse: &SparseAgentManagementRequest,
     caller_record: impl FnOnce() -> Result<crate::session::model::CutexSessionRecord, SparseRefusal>,
-    profile: impl FnOnce(&str) -> Result<ProfileFacts, SparseRefusal>,
+    profile: impl FnMut(&str) -> Result<ProfileFacts, SparseRefusal>,
 ) -> Result<ResolvedSparse, SparseRefusal> {
     let sparse_sha256 = sparse
         .digest()
@@ -789,6 +816,7 @@ fn resolve_with(
         return if &stored.caller_cutex_session == caller && stored.sparse_sha256 == sparse_sha256 {
             Ok(ResolvedSparse {
                 request: stored.request.clone(),
+                initial_scope: None,
                 sparse_sha256,
                 new: false,
             })
@@ -798,6 +826,15 @@ fn resolve_with(
     }
     if snapshot.actions.contains_key(&sparse.action_id) {
         return Err(payload_conflict(&sparse.action_id));
+    }
+    let initial_scope = sparse.operation.agent().scope.as_ref().map(|scope| {
+        super::member_scope::clean(scope.as_deref()).map_err(|_| refuse("invalid_scope", "Scope must be a single line of at most 80 characters."))
+    }).transpose()?;
+    if sparse.operation.delegation_title().is_some()
+        && (sparse.operation.task().0.as_deref().is_none_or(|task| task.trim().is_empty())
+            || sparse.operation.task().1 != TaskMode::Delegation || sparse.operation.bootstrap_intent().is_some())
+    {
+        return Err(refuse("title_requires_delegation", "Title requires a non-empty delegated task."));
     }
     // A Human-reviewed intent fixes the exact request: what the call gives
     // must match it, omitted fields take the reviewed values (R1).
@@ -817,6 +854,7 @@ fn resolve_with(
         let request = reviewed_request(sparse, &intent.request, profile)?;
         return Ok(ResolvedSparse {
             request,
+            initial_scope,
             sparse_sha256,
             new: true,
         });
@@ -828,8 +866,10 @@ fn resolve_with(
         Err(error) => (None, None, Some(error)),
     };
     let project = super::provider::managed_project_for(&snapshot, caller, sparse.project_id.as_ref());
-    let defaults = CallerDefaults {
-        profile: record.profile.clone().filter(|profile| !profile.trim().is_empty()),
+    let inherited = record.profile.clone().filter(|profile| !profile.trim().is_empty());
+    let agent = sparse.operation.agent();
+    let mut defaults = CallerDefaults {
+        profile: inherited,
         cwd: crate::session::metadata::cutex_session_launch_cwd(record).to_string(),
         groups: record.agent_groups.clone(),
         sandbox,
@@ -839,12 +879,51 @@ fn resolve_with(
             .and_then(|project| snapshot.project_states.get(&project))
             .and_then(|state| state.workspace_root.clone()),
     };
-    let request = resolve_request(sparse, &defaults, profile)?;
+    let policy = if given(&agent.profile).is_none() {
+        project_profile_policy(&snapshot, caller, sparse.project_id.as_ref())?
+    } else {
+        super::profile_scope::Policy::default()
+    };
+    let request = if policy.restricted() || policy.default_profile_id.is_some() {
+        let (reference, facts) = project_profile_facts(
+            &policy, defaults.profile.as_deref(), given(&agent.variant).is_some(), profile,
+        )?;
+        defaults.profile = Some(reference);
+        resolve_request(sparse, &defaults, |_| Ok(facts))?
+    } else {
+        resolve_request(sparse, &defaults, profile)?
+    };
     Ok(ResolvedSparse {
         request,
+        initial_scope,
         sparse_sha256,
         new: true,
     })
+}
+
+fn project_profile_facts(
+    policy: &super::profile_scope::Policy,
+    inherited: Option<&str>,
+    explicit_variant: bool,
+    mut profile: impl FnMut(&str) -> Result<ProfileFacts, SparseRefusal>,
+) -> Result<(String, ProfileFacts), SparseRefusal> {
+    let inherited = inherited.filter(|reference| policy.allows_current(Some(reference)));
+    for reference in policy.current_default().into_iter().chain(inherited) {
+        match profile(reference) {
+            Ok(facts) => return Ok((reference.to_owned(), facts)),
+            Err(error) if matches!(
+                error.code,
+                "antigravity_owner_only" | "unknown_profile"
+                    | crate::management::v2::feature_profiles::AGENT_REFUSAL_CODE
+            ) => continue,
+            Err(error) if error.code == "variant_runtime_unavailable" && !explicit_variant => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(refuse(
+        "project_profile_selection_required",
+        "Neither the project default nor your account is available to you. Choose an account you can use in this project.",
+    ))
 }
 
 /// Bind a new resolution to its action id (after authorizing the caller, in
@@ -879,6 +958,18 @@ fn record_with(
                 super::provider::authorize_sparse_binding(&state, caller, &resolved.request)
             {
                 return Ok((state, Err(authorization_refusal(&error)), false));
+            }
+            let project = super::provider::managed_project_for(&state, caller, resolved.request.project_id.as_ref());
+            if let Some((project, spec)) = project.as_ref().zip(resolved.request.operation.bootstrap_spec()) {
+                if let Some(reason) = super::profile_scope::check_assignment(&state, project, spec.profile.as_deref())? {
+                    return Ok((state, Err(refuse(super::profile_scope::OUTSIDE, reason)), false));
+                }
+            }
+            if let Some(scope) = &resolved.initial_scope {
+                if !project.is_some_and(|project| super::member_scope::is_director(&state, &project, caller.as_str())) {
+                    return Ok((state, Err(refuse("director_required", "Only the current Director can set a member's scope.")), false));
+                }
+                super::member_scope::remember_initial(&mut state, &action_id, scope.as_deref());
             }
             state.sparse_requests.insert(
                 action_id.clone(),
@@ -938,7 +1029,7 @@ pub fn name_hint(name: &str, profiles: &[String], models: &[(String, String)]) -
         return None;
     }
     if let Some(profile) = profiles.iter().find(|profile| profile.eq_ignore_ascii_case(name)) {
-        return Some(format!("the name '{name}' is also a profile ({profile}); did you mean profile '{profile}'?"));
+        return Some(format!("the name '{name}' is also an account ({profile}). Did you mean to use '{profile}' in the `profile` field?"));
     }
     let mut matched: Vec<&(String, String)> = models.iter().filter(|(_, slug)| slug.eq_ignore_ascii_case(name)).collect();
     if matched.is_empty() {
@@ -963,13 +1054,13 @@ pub fn name_hint(name: &str, profiles: &[String], models: &[(String, String)]) -
                 }
             }
             return Some(format!(
-                "the name '{name}' is also a model on this host ({slug}, profile {}); did you mean model '{slug}'?",
+                "the name '{name}' is also a model on this host ({slug}, account {}). Did you mean model '{slug}'?",
                 profiles.join(", ")
             ));
         }
         several => several.iter().take(5).copied().collect::<Vec<_>>().join(", "),
     };
-    Some(format!("the name '{name}' is also a model on this host ({on}); did you mean model '{name}'?"))
+    Some(format!("the name '{name}' is also a model on this host ({on}). Did you mean model '{name}'?"))
 }
 
 /// The profile names and the native-list models of this host for [`name_hint`].
@@ -1034,13 +1125,13 @@ fn live_profile_facts_variant(requested: &str, variant: Option<&str>) -> Result<
     let account = crate::profiles::settings_api::find(&store, requested.trim()).ok_or_else(|| {
         refuse(
             "unknown_profile",
-            crate::profiles::identity::unknown_profile_message(
+            crate::profiles::identity::unknown_account_message(
                 requested,
                 &crate::profiles::identity::available_profile_names(&store),
             ),
         )
     })?;
-    let plan = crate::profiles::runtime_variants::plan(account, variant)
+    let plan = crate::profiles::runtime_variants::plan_for_agent(account, variant)
         .map_err(|refusal| refuse(refusal.code, refusal.message))?;
     if plan.runtime() == &crate::profiles::model::CliKind::Antigravity {
         return Err(refuse("antigravity_owner_only", "Antigravity uses the host owner’s personal subscription; the owner creates these agents."));
@@ -1220,21 +1311,21 @@ mod tests {
         let names = || (profiles.clone(), models.clone());
         assert_eq!(
             name_hint("astra", &profiles, &models).unwrap(),
-            "the name 'astra' is also a model on this host (gpt-6-astra, profile Ada, Jasmine); did you mean model 'gpt-6-astra'?"
+            "the name 'astra' is also a model on this host (gpt-6-astra, account Ada, Jasmine). Did you mean model 'gpt-6-astra'?"
         );
-        assert_eq!(name_hint("ceobe", &profiles, &models).unwrap(), "the name 'ceobe' is also a profile (Ceobe); did you mean profile 'Ceobe'?");
-        assert!(name_hint("sol", &profiles, &models).unwrap().contains("(gpt-6.1-sol, gpt-6.1-sol-mini); did you mean model 'sol'?"));
+        assert_eq!(name_hint("ceobe", &profiles, &models).unwrap(), "the name 'ceobe' is also an account (Ceobe). Did you mean to use 'Ceobe' in the `profile` field?");
+        assert!(name_hint("sol", &profiles, &models).unwrap().contains("(gpt-6.1-sol, gpt-6.1-sol-mini). Did you mean model 'sol'?"));
         assert_eq!(name_hint("sol-review", &profiles, &models), None);
         assert_eq!(name_hint("astr", &profiles, &models), None);
 
         let mut created = serde_json::json!({"outcome": {"status": "complete", "receipt": {"result": {"kind": "created"}}}});
         attach_name_hint_with(&mut created, "astra", names);
-        assert!(created["outcome"]["receipt"]["result"]["name_warning"].as_str().unwrap().contains("did you mean model 'gpt-6-astra'?"));
+        assert!(created["outcome"]["receipt"]["result"]["name_warning"].as_str().unwrap().contains("Did you mean model 'gpt-6-astra'?"));
         let mut taken = serde_json::json!({"outcome": {"status": "no_write", "code": "active_agent_name_taken", "detail": "the name 'astra' is held."}});
         attach_name_hint_with(&mut taken, "astra", names);
         assert_eq!(
             taken["outcome"]["detail"],
-            "the name 'astra' is held. Note: the name 'astra' is also a model on this host (gpt-6-astra, profile Ada, Jasmine); did you mean model 'gpt-6-astra'?"
+            "the name 'astra' is held. Note: the name 'astra' is also a model on this host (gpt-6-astra, account Ada, Jasmine). Did you mean model 'gpt-6-astra'?"
         );
         let mut other = serde_json::json!({"outcome": {"status": "no_write", "code": "invalid_model", "detail": "d"}});
         attach_name_hint_with(&mut other, "astra", || unreachable!("not read for other refusals"));
@@ -1547,6 +1638,64 @@ mod tests {
             })
             .unwrap();
         (root, store, project)
+    }
+
+    #[test]
+    fn project_profile_scope_skips_unusable_defaults_only_when_profile_is_omitted() {
+        use crate::agent_management::profile_scope::{self, Update};
+
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let mut profiles = crate::profiles::model::AccountsStore::default();
+        profiles.accounts = [
+            json!({"id":"owner-id", "name":"Owner subscription"}),
+            json!({"id":"zephyr-id", "name":"Zephyr"}),
+        ].into_iter().map(|account| serde_json::from_value(account).unwrap()).collect();
+        crate::config::atomic::write_private_pretty_json_atomic(
+            &crate::config::paths::accounts_path().unwrap(), &profiles, "Profile default test",
+        ).unwrap();
+
+        let director = session("d1");
+        let (root, store, project) = project_store(&director);
+        let update = |revision, allowed: &[&str]| Update {
+            expected_revision: revision,
+            allowed_profile_ids: allowed.iter().map(|id| (*id).to_owned()).collect(),
+            default_profile_id: Some("owner-id".into()),
+        };
+        profile_scope::save(&store, &project, update(0, &["owner-id", "zephyr-id"])).unwrap();
+        let owner_store = super::super::AgentManagementStore::open_default().unwrap();
+        profile_scope::save(&owner_store, &project, update(0, &["owner-id", "zephyr-id"])).unwrap();
+        assert_eq!(profile_scope::owner_default(&project).unwrap().as_deref(), Some("owner-id"));
+
+        let facts = |reference: &str| {
+            if reference == "owner-id" {
+                return Err(refuse("antigravity_owner_only", "Owner subscription"));
+            }
+            assert_eq!(reference, "Zephyr");
+            codex(reference)
+        };
+        let create = sparse(json!({"operation":"create", "agent":{"name":"new-agent"}}));
+        let replace = sparse(json!({"operation":"replace", "predecessor_cutex_session_id":"cutex.old",
+            "policy":"close_before_create", "successor":{"name":"new-agent"}}));
+        for request in [&create, &replace] {
+            let resolved = resolve_with(&store, &director, request, || Ok(creator(&director)), facts).unwrap();
+            assert_eq!(resolved.request.operation.bootstrap_spec().unwrap().profile.as_deref(), Some("Zephyr"));
+        }
+        let explicit = sparse(json!({"operation":"create", "agent":{"name":"new-agent", "profile":"owner-id"}}));
+        assert_eq!(resolve_with(&store, &director, &explicit, || Ok(creator(&director)), facts)
+            .unwrap_err().code, "antigravity_owner_only");
+
+        let variant = sparse(json!({"operation":"create", "agent":{"name":"new-agent", "variant":"dsh"}}));
+        let unavailable_variant = |reference: &str| {
+            assert_eq!(reference, "owner-id", "an explicit variant failure must not try another Profile");
+            Err(refuse("variant_runtime_unavailable", "Variant unavailable"))
+        };
+        assert_eq!(resolve_with(&store, &director, &variant, || Ok(creator(&director)), unavailable_variant)
+            .unwrap_err().code, "variant_runtime_unavailable");
+
+        profile_scope::save(&store, &project, update(1, &["owner-id"])).unwrap();
+        assert_eq!(resolve_with(&store, &director, &create, || Ok(creator(&director)), facts)
+            .unwrap_err().code, "project_profile_selection_required");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Store a Human-reviewed v2 intent for `request` (its action id).

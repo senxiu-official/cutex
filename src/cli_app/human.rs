@@ -75,6 +75,10 @@ pub(super) fn run_command(command: HumanCommand) -> anyhow::Result<()> {
                     Some(json!({"url":url,"code":code,"label":label})),
                 ),
                 PeerCommand::List => ("GET", "/v2/peers".to_string(), None),
+                PeerCommand::Relay { peer_id, url, clear: _ } => {
+                    ensure!(cutex::peers::valid_id(&peer_id), "invalid peer ID");
+                    ("PATCH", format!("/v2/peers/{peer_id}"), Some(json!({"relayUrl":url})))
+                }
                 PeerCommand::Remove { peer_id } => ("DELETE", format!("/v2/peers/{peer_id}"), None),
             };
             let bytes = body.map(|b| serde_json::to_vec(&b)).transpose()?;

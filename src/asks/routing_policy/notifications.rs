@@ -9,6 +9,7 @@ pub struct ReviewNotice {
     pub key: String,
     pub to: String,
     pub text: String,
+    pub data: serde_json::Value,
 }
 
 pub fn pending(
@@ -40,7 +41,10 @@ pub fn pending(
             "delegationId":approval.delegation_ref.id(),"requester":requester,
             "target":request.target_ref,"briefPreview":ask.body.text.chars().take(400).collect::<String>()});
         let text = format!("[Project routing approval requested]\n{facts}\nReview this local project member delegation with delegation_routing. Read the current approval before deciding; use its exact revision and digest. Approving completes only this rooted one-use review route. Capability approvals remain the owner's, and pause/stop checks still apply.");
-        Some(ReviewNotice { key, to, text })
+        let mut data = facts;
+        data["kind"] = "routingApprovalRequest".into();
+        data["code"] = "routing_approval_request".into();
+        Some(ReviewNotice { key, to, text, data })
     }).collect()
 }
 
@@ -67,17 +71,18 @@ pub fn publish(dir: &std::path::Path, notices: Vec<ReviewNotice>) {
         .take(8)
         .collect();
     for notice in candidates {
-        match crate::agent_bus::alarms::set_system_notice(
+        match crate::agent_bus::alarms::set_system_notice_with_data(
             crate::agent_bus::alarms::APPROVAL_NOTICE_OWNER,
             &notice.key,
             &notice.to,
             &notice.text,
+            Some(&notice.data),
         ) {
             Ok(_) => {
                 let mut cache = sent.lock().unwrap_or_else(|e| e.into_inner());
                 cache.insert((dir.to_path_buf(), notice.key));
             }
-            Err(error) => eprintln!("asks: Director routing notice deferred: {error:#}"),
+            Err(error) => eprintln!("delegation: Director routing notice deferred: {error:#}"),
         }
     }
 }

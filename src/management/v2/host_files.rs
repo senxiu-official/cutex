@@ -229,6 +229,12 @@ mod secret_path_cache;
 #[path = "credential_locations.rs"]
 mod credential_locations;
 
+pub(super) fn cutex_credential_paths() -> impl Iterator<Item = &'static str> {
+    credential_locations::CUTEX_TREES.iter()
+        .chain(credential_locations::CUTEX_FILES)
+        .copied()
+}
+
 pub(crate) fn prime_secret_path_cache() { secret_path_cache::prime(); }
 pub(crate) fn refresh_secret_path_cache() { secret_path_cache::refresh(); }
 

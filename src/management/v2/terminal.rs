@@ -5,6 +5,7 @@
 //! Output is kept in a bounded scrollback ring and streamed over SSE with
 //! byte-offset event IDs so a client can reattach without gaps.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::Read;
@@ -81,6 +82,7 @@ struct Terminal {
     /// Held by the waiter while it records the shell's exit and reaps it, and
     /// by the kill escalation while it signals: the escalation never signals a
     /// reaped (possibly reused) pid.
+    #[cfg(unix)]
     child_exited: Mutex<bool>,
     state: Mutex<TerminalState>,
 }
@@ -344,6 +346,7 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
         writer: Mutex::new(writer),
         master: Mutex::new(Some(pair.master)),
         killer: Mutex::new(killer),
+        #[cfg(unix)]
         child_exited: Mutex::new(false),
         state: Mutex::new(TerminalState {
             scrollback: VecDeque::new(),
@@ -376,17 +379,22 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
             if let Some(pid) = pid {
                 wait_exited_no_reap(pid);
             }
+            #[cfg(unix)]
             let code = {
                 let mut exited = waiter_terminal
                     .child_exited
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let code = child.wait().ok().map(|status| status.exit_code());
+                let code = checked_operation!(ProcessWait, child.wait()).ok().map(|status| status.exit_code());
                 *exited = true;
                 code
             };
+            // The Windows killer owns a process handle. PID reuse cannot
+            // redirect it, so wait without the Unix reaping interlock.
+            #[cfg(not(unix))]
+            let code = checked_operation!(ProcessWait, child.wait()).ok().map(|status| status.exit_code());
             // Give the reader a moment to drain what the shell wrote last.
-            std::thread::sleep(Duration::from_millis(150));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(150)));
             stop_reading.store(true, Ordering::SeqCst);
             // ConPTY keeps the output pipe open until the pseudoconsole is
             // closed: close it first there. Unix: the reader polls the master
@@ -396,7 +404,7 @@ pub fn create(root: &ResolvedRoot, body: &[u8]) -> WorkspaceResult<Value> {
                     master.take();
                 }
             }
-            let _ = reader_thread.join();
+            let _ = checked_operation!(ThreadWait, reader_thread.join());
             if let Ok(mut master) = waiter_terminal.master.lock() {
                 master.take();
             }
@@ -607,7 +615,7 @@ fn escalate_kill(terminal: &Terminal, pid: u32) {
                 return;
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(50)));
     }
 }
 
@@ -688,7 +696,7 @@ pub fn stream(
                 crate::management::listeners::write_revoked_frame(stream, &token_id)?;
                 return Ok(());
             }
-            match receiver.recv_timeout(crate::management::listeners::STREAM_TICK) {
+            match checked_operation!(ThreadWait, receiver.recv_timeout(crate::management::listeners::STREAM_TICK)) {
                 Ok(TerminalEvent::Output(end, bytes)) => {
                     write_output(stream, end, &engine.encode(bytes.as_slice()), false, false)?;
                     last_write = std::time::Instant::now();

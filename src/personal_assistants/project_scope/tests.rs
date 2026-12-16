@@ -54,6 +54,45 @@ fn fixture() -> (
     let row = store.bind(&row.id, "cutex.scope-fixture").unwrap();
     (home, store, row, AgentManagementSnapshot::empty())
 }
+
+#[test]
+fn unconfirmed_catalog_projection_rolls_back_its_staged_changes() {
+    let (_home, store, _row, mut roster) = fixture();
+    add(&mut roster, "prepared-project");
+    let result = store.reconcile_project_catalog_with(&roster, false, |tx| {
+        let staged: BTreeSet<ProjectRef> = state(&tx, "projects")?;
+        assert!(staged.iter().any(|project| project.project_id == "prepared-project"));
+        Ok(false)
+    }).unwrap();
+    assert!(result.is_none());
+    let committed: BTreeSet<ProjectRef> = state(&store.connection().unwrap(), "projects").unwrap();
+    assert!(!committed.iter().any(|project| project.project_id == "prepared-project"));
+    store.reconcile_project_catalog(&roster).unwrap();
+    let committed: BTreeSet<ProjectRef> = state(&store.connection().unwrap(), "projects").unwrap();
+    assert!(committed.iter().any(|project| project.project_id == "prepared-project"));
+}
+
+#[test]
+fn pa_tool_uses_committed_catalog_during_another_write_and_retries() {
+    let (_home, store, row, mut roster) = fixture();
+    add(&mut roster, "stale-project");
+    store.reconcile_project_catalog(&roster).unwrap();
+
+    let mut writer = store.connection().unwrap();
+    let write = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let caller = row.session_id.as_deref().unwrap();
+    let reply = super::super::tools::call(&store, caller, "pa_self", &json!({})).unwrap();
+    assert_eq!(reply["id"], row.id);
+    assert!(!refresh_committed(&store).unwrap());
+    let projects: BTreeSet<ProjectRef> = state(&store.connection().unwrap(), "projects").unwrap();
+    assert!(projects.iter().any(|project| project.project_id == "stale-project"));
+    drop(write);
+
+    assert!(refresh_committed(&store).unwrap());
+    let projects: BTreeSet<ProjectRef> = state(&store.connection().unwrap(), "projects").unwrap();
+    assert!(!projects.iter().any(|project| project.project_id == "stale-project"));
+}
+
 #[test]
 fn scope_matches_future_projects_and_paginates_without_the_old_256_limit() {
     let (_home, store, row, mut roster) = fixture();

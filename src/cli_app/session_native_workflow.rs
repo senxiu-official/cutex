@@ -1,4 +1,5 @@
 //! Native-only application boundary. No durable identity, roster or activation.
+use cutex::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -179,7 +180,7 @@ impl NativeLaunch {
                 return Ok(id);
             }
             anyhow::ensure!(std::time::Instant::now() < deadline, "native identity {id} persistence unknown; inspect native history, do not create again");
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(25)));
         }
     }
 }

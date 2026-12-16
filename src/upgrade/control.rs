@@ -4,6 +4,7 @@
 //! (`cutex upgrade run <runId>`, executed by the TARGET release's binary
 //! for an apply and by the running release's for a rollback).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -395,11 +396,11 @@ pub fn spawn_runner(layout: &Layout, exe: &Path, run_id: &str) -> anyhow::Result
         };
         command.env_remove(super::service_manager::SERVICE_MANAGER_ENV);
         command.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        let child = command.spawn().with_context(|| format!("start the upgrade runner {}", exe.display()))?;
+        let child = checked_operation!(ProcessStart, command.spawn()).with_context(|| format!("start the upgrade runner {}", exe.display()))?;
         let pid = child.id();
         std::thread::spawn(move || {
             let mut child = child;
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessWait, child.wait());
         });
         Ok(pid)
     }

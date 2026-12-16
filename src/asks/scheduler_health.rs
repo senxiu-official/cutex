@@ -8,7 +8,7 @@ const HOUSEKEEPING_STALL_THRESHOLD: Duration = Duration::from_secs(15 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const FAILURE_THRESHOLD: u32 = 3;
 
-pub static SCHEDULER: Worker = Worker::new("cutex-asks");
+pub static SCHEDULER: Worker = Worker::new("delegation");
 pub static ADMISSION: Worker = Worker::new("cutex-admission");
 
 #[derive(Clone, Copy)]

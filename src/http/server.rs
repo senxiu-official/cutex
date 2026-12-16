@@ -90,6 +90,24 @@ pub fn read_next_http_request(
     body_limit: usize,
     idle_timeout: Option<Duration>,
 ) -> anyhow::Result<Option<SimpleHttpRequest>> {
+    read_next_http_head(stream, buffer, idle_timeout)?
+        .map(|head| head.read_body(stream, buffer, body_limit))
+        .transpose()
+}
+
+pub(crate) struct HttpRequestHead {
+    pub request: SimpleHttpRequest,
+    pub content_length: usize,
+    pub strict_framing: bool,
+    pub header_bytes: usize,
+    valid_content_length: bool,
+}
+
+pub(crate) fn read_next_http_head(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+    idle_timeout: Option<Duration>,
+) -> anyhow::Result<Option<HttpRequestHead>> {
     let request_timeout = Some(Duration::from_secs(5));
     let header_end = loop {
         if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -148,47 +166,69 @@ pub fn read_next_http_request(
         .ok_or_else(|| anyhow::anyhow!("Missing HTTP path"))?
         .to_string();
     let mut headers = HashMap::new();
+    let mut strict_framing = request_parts.next() == Some("HTTP/1.1")
+        && request_parts.next().is_none();
     for line in lines {
+        if line.is_empty() {
+            continue;
+        }
         if let Some((key, value)) = line.split_once(':') {
-            headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+            let name = key.trim().to_ascii_lowercase();
+            let single = matches!(name.as_str(),
+                "content-length" | "authorization" | "content-type" | "x-cutex-chunk-sha256" | "expect");
+            strict_framing &= key == key.trim() && name != "transfer-encoding";
+            let previous = headers.insert(name, value.trim().to_string());
+            if single && previous.is_some() {
+                strict_framing = false;
+            }
+        } else {
+            strict_framing = false;
         }
     }
-    let content_length = headers
+    let length = headers
         .get("content-length")
-        .map(|value| {
-            value
-                .parse::<usize>()
-                .context("Invalid HTTP Content-Length")
-        })
-        .transpose()?
-        .unwrap_or(0);
-    if content_length > body_limit {
-        return Err(HttpRequestBodyTooLarge {
-            method,
-            path,
-            content_length,
-            limit: body_limit,
-        }
-        .into());
-    }
-    while buffer.len() < header_end + content_length {
-        let mut chunk = [0_u8; 4096];
-        let n = stream
-            .read(&mut chunk)
-            .context("Failed to read HTTP body")?;
-        if n == 0 {
-            anyhow::bail!("Connection closed before HTTP body");
-        }
-        buffer.extend_from_slice(&chunk[..n]);
-    }
-    let body = buffer[header_end..header_end + content_length].to_vec();
-    buffer.drain(..header_end + content_length);
-    Ok(Some(SimpleHttpRequest {
-        method,
-        path,
-        headers,
-        body,
+        .map(|value| value.parse::<usize>())
+        .transpose();
+    let valid_content_length = length.is_ok();
+    let content_length = length.unwrap_or_default().unwrap_or_default();
+    buffer.drain(..header_end);
+    Ok(Some(HttpRequestHead {
+        request: SimpleHttpRequest { method, path, headers, body: Vec::new() },
+        content_length,
+        strict_framing: strict_framing && valid_content_length,
+        header_bytes: header_end,
+        valid_content_length,
     }))
+}
+
+impl HttpRequestHead {
+    pub(crate) fn read_body(
+        mut self,
+        stream: &mut TcpStream,
+        buffer: &mut Vec<u8>,
+        body_limit: usize,
+    ) -> anyhow::Result<SimpleHttpRequest> {
+        anyhow::ensure!(self.valid_content_length, "Invalid HTTP Content-Length");
+        if self.content_length > body_limit {
+            return Err(HttpRequestBodyTooLarge {
+                method: self.request.method,
+                path: self.request.path,
+                content_length: self.content_length,
+                limit: body_limit,
+            }.into());
+        }
+        while buffer.len() < self.content_length {
+            let mut chunk = [0_u8; 4096];
+            let n = stream.read(&mut chunk).context("Failed to read HTTP body")?;
+            if n == 0 {
+                anyhow::bail!("Connection closed before HTTP body");
+            }
+            buffer.extend_from_slice(&chunk[..n]);
+        }
+        self.request.body = buffer[..self.content_length].to_vec();
+        buffer.drain(..self.content_length);
+        Ok(self.request)
+    }
 }
 
 /// Per-connection response behaviour, set by a server loop that supports
@@ -336,6 +376,27 @@ pub fn write_http_response(
     if keep {
         set_keep_alive(KeepAlive::Kept);
         stream.flush().ok();
+    } else {
+        close_after_response(stream);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_http_head_response(
+    stream: &mut TcpStream, status: u16, reason: &str, content_type: &str, length: usize,
+) -> anyhow::Result<()> {
+    let keep = keep_alive() == KeepAlive::Requested;
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\n{}Connection: {}\r\n\r\n",
+        extra_response_headers(), if keep { "keep-alive" } else { "close" },
+    );
+    crate::management::v2::control_capacity::response_body_ready();
+    if let Err(error) = write_response_parts(stream, &[response.as_bytes()], RESPONSE_WRITE_TIMEOUT) {
+        close_after_response(stream);
+        return Err(error).context("Failed to write HTTP response");
+    }
+    if keep {
+        set_keep_alive(KeepAlive::Kept);
     } else {
         close_after_response(stream);
     }

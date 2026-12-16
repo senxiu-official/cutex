@@ -1,7 +1,7 @@
 {
   "schema": "cutex/component/v1",
   "name": "kimi-runtime",
-  "version": "kimi-r5",
+  "version": "kimi-r14",
   "platforms": [
     "linux-x64",
     "windows-x64"

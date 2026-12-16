@@ -33,6 +33,7 @@ pub struct ClientLeaseKey<'a> {
 struct Memory {
     leases: HashMap<String, BTreeMap<String, Lease>>,
     released: HashMap<String, DateTime<Utc>>,
+    pending_releases: HashMap<String, DateTime<Utc>>,
 }
 pub struct Lifecycle {
     pub started_at: DateTime<Utc>,
@@ -145,6 +146,7 @@ impl Lifecycle {
             .is_some_and(|leases| leases.remove(id).is_some());
         if released && memory.leases.get(slug).is_some_and(BTreeMap::is_empty) {
             memory.released.insert(slug.into(), now);
+            memory.pending_releases.insert(slug.into(), now);
         }
         if released {
             self.changed();
@@ -155,9 +157,25 @@ impl Lifecycle {
         let mut memory = self.memory.lock().expect("service leases");
         memory.leases.remove(slug);
         memory.released.remove(slug);
+        memory.pending_releases.remove(slug);
         self.changed();
     }
     /// Lease expiry can make a service idle even without an explicit release.
+    pub(super) fn take_releases(&self, now: DateTime<Utc>) -> HashMap<String, DateTime<Utc>> {
+        let mut memory = self.memory.lock().expect("service leases");
+        let slugs: Vec<_> = memory.leases.keys().cloned().collect();
+        for slug in slugs { expire(&mut memory, &slug, now); }
+        std::mem::take(&mut memory.pending_releases)
+    }
+
+    pub(super) fn retry_releases(&self, releases: impl IntoIterator<Item = (String, DateTime<Utc>)>) {
+        let mut memory = self.memory.lock().expect("service leases");
+        for (slug, at) in releases {
+            let newest = memory.pending_releases.entry(slug).or_insert(at);
+            *newest = (*newest).max(at);
+        }
+    }
+
     pub(super) fn next_lease_expiry(&self, slug: &str) -> Option<DateTime<Utc>> {
         self.memory
             .lock()
@@ -203,12 +221,12 @@ impl Lifecycle {
         Some(last + idle_duration(record, settings))
     }
     /// Persistent managed sleep is independent of ephemeral reclamation/deletion.
-    pub fn idle_stop_at(&self, record: &ServiceRecord, last_traffic: Option<&str>, process_started_at: Option<&str>, active: usize, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn idle_stop_at(&self, record: &ServiceRecord, last_use: Option<&str>, active: usize, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         if !super::idle::eligible(record) || record.stopped || record.archived || record.stopped_idle_at.is_some() || active > 0 { return None; }
         let seconds = record.idle_stop_preset.seconds()?;
         let (leases, released) = self.facts(&record.slug, now);
         if leases > 0 { return None; }
-        let base = [parse_time(&record.created_at), last_traffic.and_then(parse_time), process_started_at.and_then(parse_time), Some(self.started_at), released].into_iter().flatten().max()?;
+        let base = [parse_time(&record.created_at), last_use.and_then(parse_time), released].into_iter().flatten().max()?;
         Some(base + Duration::seconds(seconds))
     }
     pub fn reason(
@@ -220,22 +238,11 @@ impl Lifecycle {
         scope_archived: bool,
         now: DateTime<Utc>,
     ) -> Option<&'static str> {
-        if record.lifetime != ServiceLifetime::Ephemeral {
+        if record.lifetime != ServiceLifetime::Ephemeral || record.archived {
             return None;
         }
-        // Owner archive is reversible organisation, not deletion/reclaim.
-        if record.archived {
-            return None;
-        }
-        // The supervisor resolves the scope's lifecycle: the registering
-        // session for session services, the project for project services.
-        // This also applies to pinned ephemeral services (before TTL/idle).
-        if settings.reclaim_on_owner_archive && scope_archived {
-            return Some(if record.owner_scope.is_session() {
-                "owner_archived"
-            } else {
-                "project_archived"
-            });
+        if let Some(reason) = archive_reclaim_reason(record, settings, scope_archived) {
+            return Some(reason);
         }
         if expires_at(record, settings).is_some_and(|at| now >= at) {
             return Some("ttl");
@@ -254,14 +261,26 @@ impl Lifecycle {
         settings: &ServicesSettings,
         last_traffic: Option<&str>,
         active: usize,
+        activity_current: bool,
         view: &mut Value,
     ) {
         let now = Utc::now();
-        view["leases"] = json!(self.facts(&record.slug, now).0);
-        let idle_traffic = last_traffic.map(str::to_owned).or_else(|| view["lastTrafficAt"].as_str().map(str::to_owned));
-        view["idleStopAt"] = json!(self.idle_stop_at(record, idle_traffic.as_deref(), view["process"]["startedAt"].as_str(), active, now));
+        let leases = self.facts(&record.slug, now).0.max(view["leases"].as_u64().unwrap_or(0) as usize);
+        let active = active.max(view["activeConnections"].as_u64().unwrap_or(0) as usize);
+        view["leases"] = json!(leases);
+        if let Some(reason) = idle_blocked_reason(record, settings, activity_current) {
+            view["idleBlockedReason"] = json!(reason);
+        } else if let Some(object) = view.as_object_mut() {
+            object.remove("idleBlockedReason");
+        }
+        let idle_traffic = last_traffic.or_else(|| view["lastTrafficAt"].as_str());
+        let last_use = super::usage::latest(idle_traffic, view["lastUsedAt"].as_str());
+        let estimate = activity_current && leases == 0;
+        let stop = estimate.then(|| self.idle_stop_at(record, last_use, active, now)).flatten();
+        let reclaim = estimate.then(|| self.idle_at(record, settings, last_use, active, now)).flatten();
+        view["idleStopAt"] = json!(stop);
         view["expiresAt"] = json!(expires_at(record, settings));
-        view["idleReclaimAt"] = json!(self.idle_at(record, settings, last_traffic, active, now));
+        view["idleReclaimAt"] = json!(reclaim);
         view["effectiveIdleTtlMinutes"] = if record.lifetime == ServiceLifetime::Ephemeral
             && !keep_until_archive(record, settings)
         {
@@ -282,6 +301,25 @@ impl Lifecycle {
             };
     }
 }
+pub(super) fn archive_reclaim_reason(
+    record: &ServiceRecord,
+    settings: &ServicesSettings,
+    scope_archived: bool,
+) -> Option<&'static str> {
+    // Service archive is reversible organisation. Scope archive still applies
+    // to pinned ephemeral services, before checking their timed retention.
+    (record.lifetime == ServiceLifetime::Ephemeral && !record.archived
+        && settings.reclaim_on_owner_archive && scope_archived)
+        .then_some(if record.owner_scope.is_session() { "owner_archived" } else { "project_archived" })
+}
+
+pub(super) fn idle_blocked_reason(record: &ServiceRecord, settings: &ServicesSettings, current: bool) -> Option<&'static str> {
+    let can_sleep = super::idle::eligible(record) && record.idle_stop_preset.seconds().is_some()
+        && !record.stopped && record.stopped_idle_at.is_none();
+    let can_reclaim = record.lifetime == ServiceLifetime::Ephemeral && !keep_until_archive(record, settings);
+    (!current && !record.archived && (can_sleep || can_reclaim)).then_some(super::usage::UNREADABLE)
+}
+
 fn idle_duration(record: &ServiceRecord, settings: &ServicesSettings) -> Duration {
     // Private debug smoke only; the API range and release behavior stay intact.
     #[cfg(debug_assertions)]
@@ -332,6 +370,7 @@ fn expire(memory: &mut Memory, slug: &str, now: DateTime<Utc>) {
         if leases.is_empty() {
             if let Some(at) = last_expired {
                 memory.released.insert(slug.into(), at);
+                memory.pending_releases.insert(slug.into(), at);
             }
         }
     }

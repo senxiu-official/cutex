@@ -40,6 +40,9 @@ pub struct Peer {
     pub host_id: String,
     pub platform: String,
     pub urls: Vec<String>,
+    /// Owner-configured, literal loopback endpoint for an external relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     pub enabled: bool,
     pub inbound_token_sha256: String,
     pub policy: Policy,
@@ -135,6 +138,26 @@ pub struct Store {
     configured: bool,
 }
 impl Store {
+    pub(crate) fn forget_project_exports(&self, project: &str) -> Result<()> {
+        if !self.dir.join("peers.json").try_exists()? {
+            return Ok(());
+        }
+        self.with(|state| {
+            for peer in state.peers.values_mut() {
+                let exports = &mut peer.policy.inbound.exports;
+                let count = exports.len();
+                exports.retain(|item| {
+                    !matches!(item, super::policy::Export::Project { project: id } if id == project)
+                });
+                if exports.len() != count {
+                    peer.policy_revision = peer.policy_revision.checked_add(1)
+                        .ok_or_else(|| Error::new("revision_exhausted", 409))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn open() -> Result<Self> {
         Ok(Self {
             dir: crate::config::paths::config_dir()?.join("runtime/peers"),
@@ -274,6 +297,15 @@ impl Store {
         })
     }
     pub fn authenticate(&self, token: &str, instance: &str) -> Result<Peer> {
+        let peer = self.authenticatable(instance)?;
+        if super::token::verify(token, &peer.inbound_token_sha256) {
+            Ok(peer)
+        } else {
+            Err(Error::new("peer_credential_required", 401))
+        }
+    }
+
+    pub(super) fn authenticatable(&self, instance: &str) -> Result<Peer> {
         let s = self.snapshot()?;
         let peer = s.peers.get(instance).filter(|p| {
             crate::management::users::valid_user_id(&p.user_id)
@@ -285,7 +317,7 @@ impl Store {
                     .and_then(crate::asks::parse_time)
                     .is_none_or(|t| t > chrono::Utc::now())
         });
-        match peer.filter(|p| super::token::verify(token, &p.inbound_token_sha256)) {
+        match peer {
             Some(peer) => Ok(peer.clone()),
             _ => Err(Error::new("peer_credential_required", 401)),
         }

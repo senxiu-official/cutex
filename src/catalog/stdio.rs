@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
@@ -180,7 +181,7 @@ impl OwnedStdioEndpoint {
             // The child must never inherit another session's selected home.
             .env("CODEX_HOME", &options.codex_home);
         configure_no_window(&mut command);
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = checked_operation!(ProcessStart, command.spawn()).map_err(|error| {
             CatalogError::Launch(format!(
                 "failed to start app-server program {}: {}",
                 PathBuf::from(&options.program).display(),
@@ -281,7 +282,7 @@ impl OwnedStdioEndpoint {
                     method: method.to_string(),
                 });
             };
-            let event = match self.inbound.recv_timeout(remaining) {
+            let event = match checked_operation!(ThreadWait, self.inbound.recv_timeout(remaining)) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.failed = true;
@@ -396,10 +397,10 @@ impl OwnedStdioEndpoint {
         }
         let _ = self.child.wait();
         if let Some(thread) = self.stdout_thread.take() {
-            let _ = thread.join();
+            let _ = checked_operation!(ThreadWait, thread.join());
         }
         if let Some(thread) = self.stderr_thread.take() {
-            let _ = thread.join();
+            let _ = checked_operation!(ThreadWait, thread.join());
         }
     }
 }
@@ -478,7 +479,7 @@ impl CatalogEndpoint for OwnedStdioEndpoint {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let event = match self.inbound.recv_timeout(remaining.min(NOTIFICATION_POLL)) {
+            let event = match checked_operation!(ThreadWait, self.inbound.recv_timeout(remaining.min(NOTIFICATION_POLL))) {
                 Ok(event) => event,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -566,8 +567,8 @@ fn validate_options(options: &StdioAppServerOptions) -> Result<(), CatalogError>
 }
 
 fn cleanup_incomplete_child(child: &mut Child, stream: &str) -> CatalogError {
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = checked_operation!(ProcessStop, child.kill());
+    let _ = checked_operation!(ProcessWait, child.wait());
     CatalogError::Launch(format!("app-server child {stream} was not piped"))
 }
 

@@ -115,11 +115,12 @@ async def test_post_tool_use_hook_reads_notes_into_the_running_turn(ph):
 
 
 NOTE_TEXT = 'Message Type: MESSAGE\nSender: cutex.lead\nPayload:\nlog is in @/tmp/run.log'
-WAKE_TEXT = 'Read and handle the unread notes other agents left for you.'
+WAKE_TEXT = ('The owner triggered this wake-up without writing a message. '
+             'Handle any notes from agents or services delivered here, without looking for more.')
 
 
 async def test_owner_wake_reads_pending_notes_in_its_first_input(ph):
-    """secondary 2026-10-19: the owner's 唤醒 (cutex/agentBus/wake) started a turn
+    """a prior deployment 2026-10-19: the owner's 唤醒 (cutex/agentBus/wake) started a turn
     whose first request lacked the notes; they came only after the first tool call
     (PostToolUse), and a turn without tools never saw them."""
     tid = await ph.thread()

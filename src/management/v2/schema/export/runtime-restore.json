@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:cutex:management-v2:runtime-restore",
   "title": "RuntimeRestoreCandidates",
-  "description": "GET /v2/runtimes/restore-candidates → restoreCandidates; DELETE /v2/runtimes/restore-candidates → restoreDismissed (capability runtime-restore-candidates). Agents whose runtime was online (owner intent, kept until a requested offline / close) when the previous Management run or host stopped uncleanly. Restore = cutex/runtime/online per agent; nothing starts automatically.",
+  "description": "GET /v2/runtimes/restore-candidates includes agents intended online before an unclean stop or whose boot auto-online failed. Restore with cutex/runtime/online. DELETE dismisses pending restore candidates.",
   "anyOf": [{ "$ref": "#/$defs/restoreCandidates" }, { "$ref": "#/$defs/restoreDismissed" }],
   "$defs": {
     "restoreCandidate": {
@@ -11,7 +11,8 @@
       "properties": {
         "cutexSessionId": { "type": "string" },
         "displayName": { "type": "string" },
-        "lastOnlineAt": { "type": "string", "description": "When the runtime last went online, RFC 3339." }
+        "lastOnlineAt": { "type": ["string", "null"], "description": "When the runtime last went online, RFC 3339, or null when unknown." },
+        "autoOnlineFailure": { "type": "string", "description": "Machine-readable reason boot auto-online did not complete or same-boot ACP startup recovery timed out." }
       }
     },
     "restoreCandidates": {

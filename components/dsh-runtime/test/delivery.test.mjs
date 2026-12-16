@@ -18,6 +18,19 @@ function setup(t) {
 const message = (id, extra = {}) => ({ threadId: 'facade', messageId: id, author: '/root/sender', authorMetadata: { displayName: 'sender', cutexSessionId: 'cutex.sender' },
   recipient: '/root', content: `Message Type: MESSAGE\nTask name: dsh\nSender: sender\nPayload:\nhello ${id}`, deliveryMode: 'after_turn', ...extra });
 const query = params => ({ messageId: params.messageId, semanticSha256: semanticSha256(params) });
+
+test('ACP accepts both delegation service sources without rewriting their receipt identity', () => {
+  for (const sourceId of ['cutex-asks', 'cutex-delegations']) {
+    const queue = new DeliveryQueue();
+    const params = { threadId: 'facade', messageId: 'result-1', source: { kind: 'service', id: sourceId },
+      eventType: 'ANSWER', text: 'a result', admission: 'exclusive_turn' };
+    const { entry } = queue.submitInput(params, false);
+    assert.ok(entry);
+    assert.equal(queue.submitInput(params, false).duplicate, true);
+    const other = sourceId === 'cutex-asks' ? 'cutex-delegations' : 'cutex-asks';
+    assert.throws(() => queue.submitInput({ ...params, source: { kind: 'service', id: other } }, false), /different semantic content/);
+  }
+});
 async function until(predicate, what) {
   for (let attempt = 0; attempt < 200; attempt++) { if (predicate()) return; await delay(10); }
   assert.fail(`timed out: ${what}`);

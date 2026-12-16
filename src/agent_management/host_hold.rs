@@ -29,6 +29,7 @@
 //! entry for the same key waits for it outside every lock, then replays.
 //! The keys are memory only: after a crash the durable phase / claim is what
 //! the existing replay and launch-claim sweep recover from.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use crate::platform::lock_accounting::FileGuard;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -107,6 +108,7 @@ pub fn host_fence_releases() -> u64 {
 /// them. See the module docs for the reacquire rules. The closure must not
 /// commit an outcome that needs the fence; callers re-validate their claim
 /// after this returns.
+#[track_caller]
 pub fn outside_host_fence<T>(
     what: &str,
     effect: impl FnOnce() -> T,
@@ -140,6 +142,7 @@ pub fn outside_host_fence<T>(
 /// generation that landed in the window fails the entry instead of letting
 /// it publish a reconnect to a stale claim). Without a registered hold this
 /// is a plain call of `verify`.
+#[track_caller]
 pub fn verify_claim_outside_host_fence<C: PartialEq + std::fmt::Debug, T>(
     what: &str,
     mut claim: impl FnMut() -> anyhow::Result<C>,
@@ -162,6 +165,7 @@ pub fn verify_claim_outside_host_fence<C: PartialEq + std::fmt::Debug, T>(
     Ok(value)
 }
 
+#[track_caller]
 fn reacquire(
     store: &AgentManagementStore,
     execution: bool,
@@ -207,7 +211,7 @@ fn reacquire(
                 break None;
             }
             let jitter = (uuid::Uuid::new_v4().as_u128() % 151) as u64;
-            std::thread::sleep(std::time::Duration::from_millis(50 + jitter));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(50 + jitter)));
         }
     };
     if let Some((guard, fence)) = locks {

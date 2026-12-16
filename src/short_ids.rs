@@ -480,6 +480,8 @@ pub fn render_value(value: &mut Value, index: &Index, settings: Settings) {
                         | "answers"
                         | "preview"
                         | "title"
+                        | "scope"
+                        | "targetScope"
                         | "name"
                         | "note"
                         | "questions"

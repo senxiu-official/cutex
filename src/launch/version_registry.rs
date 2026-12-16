@@ -13,6 +13,20 @@ use serde::{Deserialize, Serialize};
 const MAX_REGISTRY_BYTES: usize = 64 * 1024;
 pub const REGISTRY_SCHEMA: &str = "cutex/native-version-registry/v1";
 
+// r48-reviewed Native release 2293bed1a5fc8331144e5345c6097b9bac2b946e.
+// These are the CLI and app-server members of the published x86_64 archives.
+const R77_VERSION: &str = "0.177.3-r77";
+const R77_ARTIFACTS: &[&str] = &[
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    "403d291caf62a9882e7b669c61080facc5ff1b69292d25123ce347c292d6acdc", // Linux CLI
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    "d5ea8140520a5c8a4ea5acaa42649e6ce286c0c5d81271a408492a61e819f0d9", // Linux app-server
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    "4d9a35d18a1f214070815161f61f942630f8bec84d0bdd2bb19af1f26f8570c9", // Windows CLI
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    "20fc65319cced4eb16f856b8c95f98de1b6a636b16069cac1b160317e1058646", // Windows app-server
+];
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeVersionRegistry {
@@ -137,7 +151,77 @@ pub fn load(path: &Path) -> anyhow::Result<Option<NativeVersionRegistry>> {
 
 pub fn load_relaxed() -> Option<NativeVersionRegistry> {
     let path = registry_path().ok()?;
-    load(&path).ok().flatten()
+    read_with_release_versions(&path)
+}
+
+pub(crate) fn lock_writer(path: &Path) -> anyhow::Result<std::fs::File> {
+    let lock = crate::platform::file_lock::open_private(&path.with_extension("lock"), true)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+/// Persist version metadata after the caller has verified the corresponding
+/// binary bytes. The lock is shared with the release and managed-copy writers.
+pub(crate) fn record_bundle(
+    server: (&super::stock::VerifiedFile, &str),
+    cli: Option<(&super::stock::VerifiedFile, &str)>,
+    selected: bool,
+) -> anyhow::Result<()> {
+    let path = registry_path()?;
+    let _lock = lock_writer(&path)?;
+    let existing = load(&path)?;
+    if existing.is_none() && !selected {
+        return Ok(());
+    }
+    let observed = |version: &str| NativeVersionRecord {
+        version: version.into(),
+        recorded_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    };
+    let mut registry = existing.clone().unwrap_or_else(|| NativeVersionRegistry {
+        schema: REGISTRY_SCHEMA.into(),
+        latest_runtime: observed(server.1),
+        latest_cli: observed(cli.map_or(server.1, |(_, version)| version)),
+        runtime_artifacts: BTreeMap::new(),
+        runtime_paths: BTreeMap::new(),
+    });
+    let mut register = |(file, version): (&super::stock::VerifiedFile, &str)| -> anyhow::Result<_> {
+        let record = registry.runtime_artifacts.entry(file.sha256.as_str().into())
+            .or_insert_with(|| observed(version)).clone();
+        validate_record(&record)?;
+        let path = file.path.to_str().context("native executable path is not UTF-8")?;
+        registry.runtime_paths.insert(path.into(), record.clone());
+        Ok(record)
+    };
+    let runtime = register(server)?;
+    let cli = cli.map(&mut register).transpose()?;
+    if selected {
+        registry.latest_runtime = runtime;
+        if let Some(cli) = cli {
+            registry.latest_cli = cli;
+        }
+    }
+    if existing.as_ref() != Some(&registry) {
+        let bytes = serde_json::to_vec_pretty(&registry)?;
+        anyhow::ensure!(bytes.len() <= MAX_REGISTRY_BYTES, "native version registry is too large");
+        crate::config::atomic::write_private_bytes_atomic(&path, &bytes)?;
+    }
+    Ok(())
+}
+
+fn read_with_release_versions(path: &Path) -> Option<NativeVersionRegistry> {
+    let mut registry = load(path).ok()??;
+    // A reviewed release can already be selected or pinned on this host.
+    // Resolve its SHA in the read view without changing the installed latest
+    // pointers or the registry bytes the installer and rollback manage.
+    for sha in R77_ARTIFACTS {
+        if registry.runtime_version(sha) != Some(R77_VERSION) {
+            registry.runtime_artifacts.insert((*sha).into(), NativeVersionRecord {
+                version: R77_VERSION.into(),
+                recorded_at: "2026-12-12T10:11:00Z".into(),
+            });
+        }
+    }
+    Some(registry)
 }
 
 fn validate_record(record: &NativeVersionRecord) -> anyhow::Result<()> {
@@ -156,6 +240,36 @@ fn validate_record(record: &NativeVersionRecord) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_r77_hashes_resolve_with_an_r76_host_registry() {
+        let root = std::env::temp_dir().join(format!("cutex-reviewed-versions-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("native-version-registry-v1.json");
+        let before = NativeVersionRegistry {
+            schema: REGISTRY_SCHEMA.into(),
+            latest_cli: NativeVersionRecord {
+                version: "0.172.0-r76".into(), recorded_at: "2026-12-09T00:00:00Z".into(),
+            },
+            latest_runtime: NativeVersionRecord {
+                version: "0.172.0-r76".into(), recorded_at: "2026-12-09T00:00:00Z".into(),
+            },
+            runtime_artifacts: BTreeMap::new(),
+            runtime_paths: BTreeMap::new(),
+        };
+        let bytes = serde_json::to_vec(&before).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let registry = read_with_release_versions(&path).unwrap();
+        assert_eq!(registry.runtime_artifacts.len(), R77_ARTIFACTS.len());
+        for sha in R77_ARTIFACTS {
+            assert_eq!(registry.runtime_version(sha), Some("0.177.3-r77"));
+        }
+        assert!(registry.runtime_version(&"0".repeat(64)).is_none());
+        assert_eq!(registry.latest_runtime, before.latest_runtime);
+        assert_eq!(registry.latest_cli, before.latest_cli);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn registry_maps_runtime_hash_to_version() {

@@ -9,6 +9,7 @@
 //! releases the free pages of every arena (glibc >= 2.8); it does not touch
 //! live allocations.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::time::Duration;
 
 /// Releases free heap pages of all malloc arenas to the OS. Returns whether
@@ -74,7 +75,7 @@ pub fn spawn_periodic_trim(interval: Duration) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("cutex-heap-trim".into())
         .spawn(move || loop {
-            std::thread::sleep(interval);
+            checked_operation!(RetrySleep, std::thread::sleep(interval));
             let started = std::time::Instant::now();
             release_free_memory();
             let took = started.elapsed();

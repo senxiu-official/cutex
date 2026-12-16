@@ -48,6 +48,7 @@ mod instance_cli;
 mod management;
 mod management_archive;
 mod management_context;
+mod native_history_forward;
 mod pa_self;
 mod pa_self_profile;
 mod terminal_qr;

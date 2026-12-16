@@ -1,8 +1,9 @@
 import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync, unlinkSync, lstatSync, chmodSync, statSync } from 'node:fs';
+import { readFileSync, readSync, writeFileSync, renameSync, unlinkSync, lstatSync, chmodSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { KimiRuntime, capabilities, antigravityCapabilities } from './runtime.mjs';
@@ -84,6 +85,34 @@ function readImage(item) {
 
 /** One native Kimi Code session per independent server; peer lifetime never owns runtime lifetime. */
 export async function startServer(config) {
+  const daemonPipe = process.argv[2] === '--cutex-daemon-pipe';
+  const pipeName = daemonPipe ? process.argv[3] : undefined;
+  let lease;
+  if (daemonPipe) {
+    const secret = Buffer.alloc(64);
+    if (pipeName) {
+      check(process.platform === 'win32' && pipeName.startsWith('\\\\.\\pipe\\cutex-acp-'), 'invalid ACP bootstrap pipe');
+      lease = createConnection(pipeName);
+      let offset = 0;
+      for await (const chunk of lease.iterator({ destroyOnReturn: false })) {
+        check(offset + chunk.length <= secret.length, 'invalid ACP daemon credential length');
+        offset += chunk.copy(secret, offset);
+        if (offset === secret.length) break;
+      }
+      check(offset === secret.length, 'missing ACP daemon credential');
+    } else {
+      // fd 0 is inherited on Linux. The daemon retains its write end.
+      lease = process.stdin;
+      for (let offset = 0; offset < secret.length;) {
+        const read = readSync(0, secret, offset, secret.length - offset);
+        check(read > 0, 'missing ACP daemon credential');
+        offset += read;
+      }
+    }
+    const token = secret.toString('ascii');
+    check(/^[a-f0-9]{64}$/.test(token), 'invalid ACP daemon credential');
+    config = { ...config, token, socketPath: undefined };
+  }
   const antigravity = config.provider === 'antigravity';
   const runtimeCapabilities = antigravity ? antigravityCapabilities : capabilities;
   const modelProvider = antigravity ? 'antigravity' : 'kimi';
@@ -93,6 +122,48 @@ export async function startServer(config) {
   check(config.threadId === undefined || (typeof config.threadId === 'string' && config.threadId.length > 0), 'invalid facade threadId');
   check(config.runtimeId === undefined || (typeof config.runtimeId === 'string' && /^[a-zA-Z0-9._-]{1,256}$/.test(config.runtimeId)), 'invalid runtimeId');
   const runtimeId = config.runtimeId ?? randomUUID();
+  if (config.agyApprovalSettingsFile !== undefined) {
+    check(antigravity && !config.readOnly && isAbsolute(config.agyApprovalSettingsFile), 'invalid Antigravity approval settings path');
+  }
+  const readAgyApproval = config.agyApprovalSettingsFile ? () => {
+    let raw;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try { raw = readFileSync(config.agyApprovalSettingsFile, 'utf8'); break; }
+      catch (error) {
+        if (error.code === 'ENOENT') return { authority: 'cutex' };
+        if (attempt === 3 || !['EPERM', 'EACCES', 'EBUSY', 'EAGAIN'].includes(error.code)) {
+          throw Object.assign(fault('Antigravity approval settings temporarily unavailable'), {
+            approvalCode: 'acp_approval_settings_unavailable',
+          });
+        }
+        // A Windows file replacement or scanner can hold a brief sharing lock.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+    }
+    try {
+      const settings = JSON.parse(raw);
+      check(object(settings) && (settings.authority === undefined || ['cutex', 'native'].includes(settings.authority))
+        && (settings.nativeMode == null || typeof settings.nativeMode === 'string')
+        && (settings.authorityChosen === undefined || typeof settings.authorityChosen === 'boolean')
+        && (settings.skipPermissions === undefined || typeof settings.skipPermissions === 'boolean'), 'invalid Antigravity approval settings');
+      return { authority: 'cutex', ...settings, code: undefined };
+    } catch {
+      return { authority: 'cutex', code: 'acp_approval_settings_corrupt' };
+    }
+  } : undefined;
+  if (config.agyApprovalObservedFile !== undefined) {
+    check(antigravity && !config.readOnly && isAbsolute(config.agyApprovalObservedFile), 'invalid Antigravity approval report path');
+  }
+  const onAgyApproval = config.agyApprovalObservedFile ? report => {
+    const path = config.agyApprovalObservedFile;
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify({ runtimeId, ...report }), { mode: 0o600, flag: 'wx' });
+      renameSync(temporary, path);
+    } finally {
+      try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+  } : undefined;
   const peers = new Set();
   const pending = new Map();
   const secretName = name => /TOKEN|SECRET|PASSWORD|API_KEY/i.test(name);
@@ -152,9 +223,9 @@ export async function startServer(config) {
     });
   }
   const reader = config.readOnly ? new HistoryReader(config) : null;
-  const advertised = reader ? { ...runtimeCapabilities, resume: false, interrupt: false, readOnly: true, tokenUsage: false, threadSettingsUpdate: false } : { ...runtimeCapabilities, tokenUsage: !antigravity, interAgentMessages: true, inputAdmissions: ['exclusive_turn'] };
+  const advertised = reader ? { ...runtimeCapabilities, resume: false, interrupt: false, readOnly: true, tokenUsage: false, threadSettingsUpdate: false } : { ...runtimeCapabilities, tokenUsage: !antigravity, interAgentMessages: true, inputAdmissions: ['exclusive_turn'], externalInputDelegationSourceV1: true };
   runtime = reader ? { sessionId: config.threadId, cwd: config.cwd, replay: () => reader.events(), close: async () => reader.close(), rpc: {} }
-    : new KimiRuntime({ ...config, secrets, kimiHome: config.kimiHome ?? config.env?.KIMI_CODE_HOME, approve, emit: event => {
+    : new KimiRuntime({ ...config, secrets, kimiHome: config.kimiHome ?? config.env?.KIMI_CODE_HOME, approve, readAgyApproval, onAgyApproval, emit: event => {
     // Adapter facts (`kimi/*`) stay internal except the selection record.
     if (antigravity && event.method === 'kimi/contextUsage/updated') {
       broadcast('antigravity/contextUsage/updated', event.params);
@@ -246,7 +317,7 @@ export async function startServer(config) {
       check(object(caps), 'capabilities must be an object');
       check(caps.optOutNotificationMethods === undefined || (Array.isArray(caps.optOutNotificationMethods) && caps.optOutNotificationMethods.every(x => typeof x === 'string')), 'invalid notification opt-outs');
       peer.initialized = true;
-      peer.interactive = caps.dshInteractiveApprovals === true || caps.kimiInteractiveApprovals === true;
+      peer.interactive = !unix && (caps.dshInteractiveApprovals === true || caps.kimiInteractiveApprovals === true);
       peer.optOut = new Set(caps.optOutNotificationMethods ?? []);
       return { userAgent: antigravity ? 'cutex-antigravity-app-server' : 'cutex-kimi-app-server/experimental', capabilities: advertised, runtimeId };
     }
@@ -276,14 +347,18 @@ export async function startServer(config) {
     }
     if (method === 'thread/read') return { thread: thread(params.includeTurns === true) };
     if (method === 'thread/turns/list' || method === 'thread/items/list') return history().handle(method, params);
-    if (method === 'thread/busy') return { busy: Boolean(runtime.turnId), turnId: runtime.turnId ?? null };
+    if (method === 'thread/busy') return { busy: Boolean(runtime.turnId || runtime.recovering || runtime.agyApprovalChanging || runtime.deliveries.wantsTurn()), turnId: runtime.turnId ?? null };
+    if (readAgyApproval && method === 'antigravity/approval/set') {
+      // A connected peer can ask for a refresh. Only the daemon's saved owner
+      // preference supplies the authority, mode and launch flag.
+      return runtime.updateAgyApproval().then(applied => ({ applied }));
+    }
     if (method === 'dsh/runtime/status' || method === 'kimi/runtime/status') return { runtimeId, threadId: runtime.sessionId, sessionId: runtime.sessionId,
       ...(config.threadId === undefined ? {} : { nativeSessionId: runtime.sessionId }),
       busy: Boolean(runtime.turnId), activeTurnId: runtime.turnId ?? null, pendingApprovals: pending.size,
       alive: !runtime.closed && !runtime.rpc.dead, lastError, capabilities: advertised, kimiVersion: runtime.agentVersion ?? null, mode: runtime.currentMode ?? null };
     if (method === 'turn/start') {
       check(!runtime.turnId, 'Kimi is busy; steer unsupported', -32009);
-      check(runtime.available, runtime.recovering ? 'Kimi is restarting; retry shortly' : 'runtime unavailable', -32009);
       check(Array.isArray(params.input) && params.input.length && params.input.every(i => object(i) && ((i.type === 'text' && typeof i.text === 'string') || i.type === 'image' || i.type === 'localImage')), 'only text and image input is supported');
       const images = params.input.filter(i => i.type !== 'text');
       check(!images.length || runtime.imagesAllowed, 'this Kimi model does not accept images', -32602);
@@ -291,19 +366,27 @@ export async function startServer(config) {
       // The owner's originals (a local file's path; a data URL only by digest, no bytes kept).
       const originals = images.map(i => i.type === 'localImage' ? { type: 'localImage', path: resolve(i.path) }
         : { type: 'image', sha256: createHash('sha256').update(i.url).digest('hex') });
-      subscribe(peer);
-      // prompt records turn/started synchronously before its first await.
-      const task = runtime.prompt(params.input.filter(i => i.type === 'text').map(i => i.text).join('\n'), decoded, originals);
-      const turn = { id: runtime.turnId, status: 'inProgress', items: [], error: null };
-      void task.catch(error => { lastError = redact(error.message); });
-      return { turn };
+      const begin = () => {
+        check(!runtime.turnId, 'Kimi is busy; steer unsupported', -32009);
+        check(runtime.available, 'runtime unavailable', -32009);
+        subscribe(peer);
+        const clientId = typeof params.clientUserMessageId === 'string' && params.clientUserMessageId ? params.clientUserMessageId : undefined;
+        const task = runtime.prompt(params.input.filter(i => i.type === 'text').map(i => i.text).join('\n'), decoded, originals, clientId);
+        const turn = { id: runtime.turnId, status: 'inProgress', items: [], error: null };
+        void task.catch(error => { lastError = redact(error.message); });
+        return { turn };
+      };
+      return antigravity ? runtime.prepareAgyPrompt().then(begin) : begin();
     }
     if (method === 'thread/inter_agent_message') {
       check(object(params), 'invalid inter-agent message');
       return runtime.deliver(params);
     }
     if (method === 'thread/inter_agent_message/status') return runtime.deliveries.status(wireThreadId(), params.messages);
-    if (method === 'dsh/input/submit' || method === 'kimi/input/submit') return { threadId: wireThreadId(), ...runtime.submitInput(params) };
+    if (method === 'dsh/input/submit' || method === 'kimi/input/submit') {
+      const submit = () => ({ threadId: wireThreadId(), ...runtime.submitInput(params) });
+      return antigravity && !runtime.turnId ? runtime.prepareAgyPrompt().then(submit) : submit();
+    }
     if (method === 'dsh/input/status' || method === 'kimi/input/status') {
       check(typeof params.messageId === 'string', 'messageId required');
       return { threadId: wireThreadId(), ...runtime.inputStatus(params.messageId) };
@@ -388,7 +471,12 @@ export async function startServer(config) {
   }
   async function close() {
     if (closing) return closing;
+    if (lease && runtime.turnId) {
+      try { runtime.store.append({ method: 'acp/daemonInterrupted', params: { threadId: runtime.sessionId, turnId: runtime.turnId } }); }
+      catch { console.error('acp_daemon_interruption_write_failed'); }
+    }
     closing = (async () => {
+      lease?.destroy();
       for (const id of pending.keys()) settle(id, null);
       for (const peer of peers) peer.ws.terminate();
       http.closeAllConnections?.();
@@ -411,6 +499,14 @@ export async function startServer(config) {
     } else {
       await new Promise((done, reject) => { http.once('error', reject); http.listen(0, '127.0.0.1', done); });
       endpoint = `ws://127.0.0.1:${http.address().port}`;
+    }
+    if (lease) {
+      const leaseEnded = () => { void close().catch(() => { process.exitCode = 1; }); };
+      lease.once('end', leaseEnded);
+      lease.once('close', leaseEnded);
+      lease.once('error', leaseEnded);
+      check(!lease.destroyed && !lease.readableEnded, 'ACP daemon lease ended during startup');
+      lease.resume();
     }
     const ready = { pid: process.pid, endpoint, threadId: wireThreadId(), runtimeId,
       ...(config.threadId === undefined ? {} : { nativeSessionId: config.readOnly ? reader.nativeSessionId ?? null : runtime.sessionId }) };
@@ -459,6 +555,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   let failureCode = 'kimi_start_config_failed';
   try {
     const config = configFromEnv();
+    if (!config.readOnly && process.argv[2] !== '--cutex-daemon-pipe') {
+      console.error('acp_daemon_transport_required: Kimi and Antigravity need a Cutex daemon with private ACP transport.');
+      process.exit(78);
+    }
     failureCode = 'kimi_start_server_failed';
     const server = await startServer(config);
     const stop = () => { void server.close().catch(() => { process.exitCode = 1; }); };

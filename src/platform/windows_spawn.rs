@@ -81,6 +81,7 @@ impl DetachedChild {
         Ok(ExitStatus::from_raw(code))
     }
     pub fn wait(&mut self) -> anyhow::Result<ExitStatus> {
+        crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessWait);
         ensure!(unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0,
             "failed to wait for detached runtime");
         self.status()
@@ -91,6 +92,7 @@ impl DetachedChild {
     }
     /// TerminateProcess on this exact process only (its children live on).
     pub fn terminate(&self) -> anyhow::Result<()> {
+        crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessStop);
         check(unsafe { TerminateProcess(self.process.as_raw_handle(), 1) })
     }
 }
@@ -132,6 +134,7 @@ pub fn spawn_detached_in_job(command: &Command, log: &File, job: &OwnedHandle) -
 }
 
 fn spawn_detached_with_job(command: &Command, log: &File, job: Option<&OwnedHandle>) -> anyhow::Result<DetachedChild> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessStart);
     ensure!(std::path::Path::new(command.get_program()).is_absolute(), "detached executable must be absolute");
     let program = wide(command.get_program())?;
     let mut commandline = Vec::new();

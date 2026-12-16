@@ -1,5 +1,6 @@
 //! Synthetic idle-loop benchmark only: no daemon, socket, credential or model.
 //! Run serially: cargo test --lib browser_idle_synthetic_before_after -- --ignored --nocapture --test-threads=1
+use crate::platform::lock_accounting::checked_operation;
 use super::{
     model::Registration,
     state::{Binding, DesktopIdentity, Relay},
@@ -150,7 +151,7 @@ fn browser_idle_synthetic_before_after() {
                 key: registration["connectionKey"].as_str().unwrap(),
             };
             let stream = relay.attach(&binding, None).unwrap();
-            stream.receiver.recv().unwrap();
+            checked_operation!(ThreadWait, stream.receiver.recv()).unwrap();
             streams.push(stream);
             registrations.push(registration);
             identities.push(identity);

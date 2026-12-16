@@ -219,6 +219,14 @@ struct OrderEntry {
 }
 
 impl StoredAdmission {
+    pub(super) fn park_owner(&mut self, id: &str) -> anyhow::Result<()> {
+        if let Some(item) = self.snapshot.items.iter_mut().find(|item| item.kind == "owner" && item.id == id && item.state != "held") {
+            item.state = "held".into();
+            self.snapshot.revision = super::user_input::next_revision(self.snapshot.revision)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn persisted_eq(&self, other: &Self) -> bool {
         let mut left = self.clone();
         let mut right = other.clone();
@@ -522,10 +530,25 @@ pub(crate) fn ask_next_step(state: &AskState, session: &str) -> Vec<AdmissionNex
 /// An owner stop holds every ride-along: neither the idle head start nor the
 /// 30 s owner liveness bound (`admission_wait`) releases it.
 pub fn delivery_may_start(session: &str, id: &str) -> anyhow::Result<bool> {
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(false);
+    }
     let queue = super::user_input::user_input_repository()?;
+    let store = queue.ask_store();
+    let snapshot = store.shared()?;
+    let Some(plan) = queue.prepare_scheduler_admission(session, &snapshot, true)? else {
+        return Ok(false);
+    };
+    // A timed-out owner lane can publish a held input while the Bus
+    // projection waits. Its durable queue is separate from this plan.
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(false);
+    }
     let owner_first = owner_first(session);
-    crate::asks::pause_admission::with_state_or(&queue.ask_store(), Ok(false), |state, _|
-        delivery_may_start_first(&queue, session, id, state, owner_first))?
+    crate::asks::pause_admission::with_state_or(&store, false, |state, _| {
+        queue.scheduler_admission_is_current(session, state, true, &plan)
+            && delivery_may_start_first(session, id, state, owner_first, &plan.snapshot)
+    })
 }
 
 pub(crate) fn project_result_window(
@@ -548,45 +571,54 @@ pub(crate) fn project_result_window(
 
 #[cfg(test)]
 pub(crate) fn delivery_may_start_with(queue: &super::user_input::UserInputRepository, session: &str, id: &str, state: &AskState) -> anyhow::Result<bool> {
-    delivery_may_start_first(queue, session, id, state, owner_first(session))
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(false);
+    }
+    let admission = queue.admission_with_state(session, state)?;
+    Ok(delivery_may_start_first(session, id, state, owner_first(session), &admission))
 }
 
 /// `owner_first` (decision 1, [`owner_first`]): a ride-along waits while the
 /// first waiting admission item is the owner's. Only then: an ask queued
 /// ahead of the owner keeps today's order (the ask may wait for ride-alongs,
 /// so blocking them too would deadlock all three).
-fn delivery_may_start_first(queue: &super::user_input::UserInputRepository, session: &str, id: &str, state: &AskState, owner_first: bool) -> anyhow::Result<bool> {
+fn delivery_may_start_first(
+    session: &str, id: &str, state: &AskState, owner_first: bool, admission: &AdmissionSnapshot,
+) -> bool {
+    if crate::asks::agent_pause::is_paused(state, session)
+        || state.leases.contains_key(session) || crate::asks::control::stop_held(state, session)
     {
-        if crate::asks::agent_pause::is_paused(state, session)
-            || state.leases.contains_key(session) || crate::asks::control::stop_held(state, session) { return Ok(false); }
-        let admission = queue.admission_with_state(session, state)?;
-        if owner_first && !owner_priority(session)
-            && admission.items.iter().find(|item| item.state == "waiting").is_some_and(|item| item.kind == "owner")
-        {
-            return Ok(false);
-        }
-        if owner_priority(session) {
-            if admission.items.iter().any(|item| item.kind == "owner" && item.state == "waiting") {
-                return Ok(false);
-            }
-            owner_started(session);
-        }
-        Ok(admission.next_step.iter().any(|item| item.id == id && item.eligible))
+        return false;
     }
+    if owner_first && !owner_priority(session)
+        && admission.items.iter().find(|item| item.state == "waiting").is_some_and(|item| item.kind == "owner")
+    {
+        return false;
+    }
+    if owner_priority(session) {
+        if admission.items.iter().any(|item| item.kind == "owner" && item.state == "waiting") {
+            return false;
+        }
+        owner_started(session);
+    }
+    admission.next_step.iter().any(|item| item.id == id && item.eligible)
 }
 
 /// Owner precedence used by an idle automatic batch's triggering member.
-pub fn owner_defers_delivery(session: &str, admission: &AdmissionSnapshot) -> bool {
+pub fn owner_defers_delivery(session: &str, admission: &AdmissionSnapshot) -> anyhow::Result<bool> {
+    if super::owner_held::blocks_delivery(session)? {
+        return Ok(true);
+    }
     let waiting = || admission.items.iter().filter(|item| item.state == "waiting");
     if owner_priority(session) {
         if waiting().any(|item| item.kind == "owner") {
-            return true;
+            return Ok(true);
         }
         owner_started(session);
     } else if owner_first(session) {
-        return waiting().next().is_some_and(|item| item.kind == "owner");
+        return Ok(waiting().next().is_some_and(|item| item.kind == "owner"));
     }
-    false
+    Ok(false)
 }
 
 // Notifications are coalesced per session and consumed outside source-store

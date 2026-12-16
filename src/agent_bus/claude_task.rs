@@ -275,6 +275,7 @@ pub fn view(
 ) -> anyhow::Result<crate::app_server::external_input::view::StructuredView> {
     use crate::app_server::external_input::view::StructuredView;
     let mut data = serde_json::json!({
+        "kind": "claudeTask", "code": EVENT_TYPE,
         "senderName": SOURCE_ID,
         "senderId": SOURCE_ID,
         "deliveryMode": message.delivery_mode.event_label(),
@@ -401,6 +402,8 @@ mod tests {
         let (notice, _) = model_text(&message("cutex.a")).unwrap();
         let view = view(&message("cutex.a"), &notice).unwrap();
         assert_eq!(view.schema, VIEW_SCHEMA);
+        assert_eq!(view.data["kind"], "claudeTask");
+        assert_eq!(view.data["code"], "claude_task");
         assert_eq!(view.data["senderName"], SOURCE_ID);
         assert_eq!(view.data["deliveryKind"], "wake");
         assert_eq!(view.data["status"], "completed");

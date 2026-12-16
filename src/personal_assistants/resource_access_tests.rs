@@ -159,11 +159,12 @@ impl Fixture {
         artifacts::publish::publish(
             &self.host,
             &artifacts::publish::PublishRequest {
+                notify_readers: false,
                 scope,
                 path: name.into(),
                 base: Some(root.clone()),
                 roots: vec![root.clone()],
-                pa_workspace: None,
+                private_workspaces: Vec::new(),
                 name_bases: vec![root],
                 name: None,
                 kind: None,
@@ -308,6 +309,71 @@ fn directory_link(target: &Path, link: &Path) {
     crate::platform::shared_assets::link_directory(target, link).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_sandbox_acl_allows_workspace_publication() {
+    if child("personal_assistants::resource_access::tests::windows_sandbox_acl_allows_workspace_publication") {
+        return;
+    }
+    let f = Fixture::new();
+    assert!(workspace(&f.session, false).is_some());
+    std::fs::write(f.root.join("note.md"), "PA note").unwrap();
+    use std::os::windows::process::CommandExt;
+    // Add a synthetic SID directly: icacls tries to resolve it as an account.
+    let result = std::process::Command::new("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            $directory = Get-Item -LiteralPath $env:CUTEX_TEST_PA_ACL_ROOT
+            $acl = $directory.GetAccessControl('Access')
+            $sid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1001-1002-1003-1004')
+            $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+            $directory.SetAccessControl($acl)
+        "#])
+        .env("CUTEX_TEST_PA_ACL_ROOT", &f.root)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(matches!(
+        crate::platform::private_fs::open_validated_directory(&f.root),
+        Err(crate::platform::private_fs::PrivateFsError::DaclNotPrivate)
+    ));
+    let caller = f.caller();
+    f.host.settings.borrow_mut().max_blob_bytes = 1;
+    let published = f.call(&caller, tools::ARTIFACT_PUBLISH, json!({"path":"note.md"}));
+    assert!(workspace(&f.session, false).is_some(), "{published}");
+    assert_eq!(published["ok"], true, "{published}");
+
+    let row = f.store.get(&f.row.id).unwrap();
+    f.store
+        .configure(
+            "owner",
+            &row.id,
+            "disable",
+            row.revision,
+            &Update::Enabled { enabled: false },
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert!(workspace(&f.session, false).is_none());
+    assert!(workspace(&f.session, true).is_some());
+    let existing = f.call(&caller, tools::ARTIFACT_READ, json!({"ref":published["ref"]}));
+    assert_eq!(existing["ok"], true, "{existing}");
+}
+
+#[cfg(windows)]
+fn windows_icacls(path: &Path, args: &[&str]) -> std::process::Output {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("C:/Windows/System32/icacls.exe")
+        .arg(path)
+        .args(args)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn only_the_registered_private_workspace_can_publish_in_the_cutex_home() {
     if child("personal_assistants::resource_access::tests::only_the_registered_private_workspace_can_publish_in_the_cutex_home") { return; }
@@ -427,6 +493,11 @@ fn only_the_registered_private_workspace_can_publish_in_the_cutex_home() {
     let saved = f.root.with_extension("saved");
     std::fs::rename(&f.root, &saved).unwrap();
     directory_link(&other_root, &f.root);
+    #[cfg(windows)]
+    assert!(matches!(
+        crate::platform::private_fs::validate_pa_workspace_directory(&f.root),
+        Err(crate::platform::private_fs::PrivateFsError::ReparsePoint)
+    ));
     assert_eq!(
         f.call(&caller, tools::ARTIFACT_PUBLISH, json!({"path":"other.md"}))["code"],
         "artifact_path_forbidden"
@@ -443,15 +514,8 @@ fn only_the_registered_private_workspace_can_publish_in_the_cutex_home() {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        assert!(std::process::Command::new("C:/Windows/System32/icacls.exe")
-            .arg(&f.root)
-            .arg("/inheritance:e")
-            .creation_flags(0x08000000)
-            .output()
-            .unwrap()
-            .status
-            .success());
+        let result = windows_icacls(&f.root, &["/inheritance:e"]);
+        assert!(result.status.success(), "{result:?}");
     }
     assert_eq!(
         f.call(&caller, tools::ARTIFACT_PUBLISH, json!({"path":"note.md"}))["code"],
@@ -581,7 +645,26 @@ fn service_scope_reads_revoke_immediately_without_operations_or_private_fields()
             .len(),
         1
     );
+    let roster = crate::agent_management::AgentManagementStore::open_default().unwrap();
+    roster.with_state(true, |mut snapshot| {
+        let project = crate::agent_management::ProjectId::new("covered").unwrap();
+        snapshot.projects.insert(project, serde_json::from_value(json!({
+            "project_id":"covered", "authorized_director_session":"cutex.00000000-0000-0000-0000-000000000099",
+            "authority_epoch":1,"updated_at":"2026-10-28T00:00:00Z"
+        })).unwrap());
+        Ok((snapshot, (), true))
+    }).unwrap();
+    let mut db = f.store.connection().unwrap();
+    let tx = db.transaction().unwrap();
+    let mut row = Store::by_session(&tx, &f.session).unwrap();
+    row.grants.tier = crate::personal_assistants::Tier::ProjectAdmin;
+    Store::save(&tx, &row).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(call(json!({"op":"update","args":{"slug":"covered-service","displayName":"PA update"}}))["ok"], true);
+    assert_eq!(call(json!({"op":"touch","args":{"slug":"covered-service"}}))["ok"], true);
+    assert_eq!(call(json!({"op":"touch","args":{"slug":"uncovered-service"}}))["ok"], false);
     f.select(&["uncovered"]);
+    assert_eq!(call(json!({"op":"touch","args":{"slug":"covered-service"}}))["ok"], false);
     let list = call(json!({"op":"list"}));
     let slugs: Vec<_> = list["services"]
         .as_array()

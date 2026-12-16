@@ -21,6 +21,7 @@ pub mod instance;
 pub mod notification_levels;
 pub mod owner_notify;
 pub mod paths;
+pub(crate) mod project_workspace_root;
 pub mod proxy;
 pub mod proxy_outbound;
 pub mod session_store;

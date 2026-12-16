@@ -36,7 +36,7 @@ const SCHEMA_VERSION: i64 = 1;
 /// Idempotency receipts of agent calls (not owner data) are kept this long.
 const ACTION_RETENTION_DAYS: i64 = 7;
 const OWNER_CREATE_HISTORY: i64 = 512;
-const COLUMNS: &str = "pin_id, pin_key, author, agent_id, agent_name, kind, title, detail, links, turn_id, state, resolved_by, resolution, created_at, updated_at, resolved_at, revision";
+const COLUMNS: &str = "pin_id, pin_key, author, agent_id, agent_name, kind, title, detail, links, turn_id, state, resolved_by, resolution, created_at, updated_at, resolved_at, revision, decision";
 
 /// What an agent asked for (already validated by the tool).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,6 +50,37 @@ pub struct AgentRequest {
     /// done / dropped: resolve the addressed pin.
     pub resolve: Option<State>,
     pub note: Option<String>,
+    pub options: Option<Vec<DecisionOption>>,
+    pub allow_custom: Option<bool>,
+}
+
+pub enum AnswerInput {
+    Option { index: usize, note: Option<String> },
+    Custom { text: String, note: Option<String> },
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingReply {
+    pub pin_id: String,
+    pub message_id: String,
+    pub agent_id: String,
+    pub text: String,
+    pub attempts: u32,
+}
+
+// Serialize reopening with the worker's final check and runtime handoff.
+// The worker holds no pin database transaction while submitting the reply.
+pub(crate) fn reply_lane(pin_id: &str) -> &'static std::sync::Mutex<()> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    static LANES: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+    &LANES[(BuildHasherDefault::<DefaultHasher>::default().hash_one(pin_id) as usize) % LANES.len()]
+}
+
+fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -> PinResult<()> {
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table,column], |row| row.get(0))?;
+    if !exists { db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?; }
+    Ok(())
 }
 
 /// The caller as the bus knows it.
@@ -132,6 +163,15 @@ impl OwnerPinsStore {
         }
         transaction.execute_batch("CREATE TABLE IF NOT EXISTS owner_create_actions (action_id TEXT PRIMARY KEY,digest TEXT NOT NULL,result TEXT NOT NULL);")?;
         transaction.execute_batch("CREATE INDEX IF NOT EXISTS pins_owner_notes ON pins(agent_id,author,state,pin_id);")?;
+        ensure_column(&transaction, "pins", "decision", "TEXT")?;
+        transaction.execute_batch("CREATE TABLE IF NOT EXISTS pin_reply_outbox (
+            pin_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, text TEXT NOT NULL, retry_at TEXT NOT NULL DEFAULT '',
+            message_id TEXT, attempts INTEGER NOT NULL DEFAULT 0, terminal_reason TEXT
+        );")?;
+        ensure_column(&transaction, "pin_reply_outbox", "message_id", "TEXT")?;
+        ensure_column(&transaction, "pin_reply_outbox", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&transaction, "pin_reply_outbox", "terminal_reason", "TEXT")?;
+        transaction.execute_batch("CREATE INDEX IF NOT EXISTS pin_reply_due ON pin_reply_outbox(retry_at,pin_id) WHERE terminal_reason IS NULL;")?;
         transaction.commit()?;
         Ok(store)
     }
@@ -175,7 +215,7 @@ impl OwnerPinsStore {
         let count:i64=tx.query_row("SELECT COUNT(*) FROM pins WHERE state='open'",[],|r|r.get(0))?;
         if count>=MAX_OPEN_PER_HOST as i64 {return Err(PinError::HostFull)}
         let at=stamp(now);
-        let pin=OwnerPin {pin_id:format!("pin-{}",uuid::Uuid::new_v4()),key:None,author:"owner".into(),agent_id:agent.unwrap_or("owner").into(),agent_name:None,kind:Kind::Note,title:checked_title,detail:checked_detail,links:vec![],turn_id:None,state:State::Open,resolved_by:None,resolution:None,created_at:at.clone(),updated_at:at,resolved_at:None,revision:1};
+        let pin=OwnerPin {pin_id:format!("pin-{}",uuid::Uuid::new_v4()),key:None,author:"owner".into(),agent_id:agent.unwrap_or("owner").into(),agent_name:None,kind:Kind::Note,title:checked_title,detail:checked_detail,links:vec![],turn_id:None,state:State::Open,resolved_by:None,resolution:None,created_at:at.clone(),updated_at:at,resolved_at:None,revision:1,decision:None};
         insert_pin(&tx,&pin)?;
         tx.execute("INSERT INTO owner_create_actions(action_id,digest,result) VALUES(?1,?2,?3)",params![action,digest,serde_json::to_string(&pin)?])?;
         tx.execute("DELETE FROM owner_create_actions WHERE rowid IN (SELECT rowid FROM owner_create_actions ORDER BY rowid DESC LIMIT -1 OFFSET ?1)",[OWNER_CREATE_HISTORY])?;
@@ -270,6 +310,7 @@ impl OwnerPinsStore {
             if let Some(kind) = request.kind {
                 pin.kind = kind;
             }
+            pin.decision = update_decision(pin.kind, pin.decision, &request)?;
             if let Some(title) = &request.title {
                 pin.title = title.clone();
             }
@@ -296,6 +337,7 @@ impl OwnerPinsStore {
             let (Some(kind), Some(title)) = (request.kind, request.title.clone()) else {
                 return Err(invalid("a new pin needs kind and title"));
             };
+            let decision = update_decision(kind, None, &request)?;
             // The same open title from the same agent is the same pin.
             if let Some(existing) = tx
                 .query_row(&format!("SELECT {COLUMNS} FROM pins WHERE agent_id=?1 AND author='agent' AND state='open' AND title=?2 LIMIT 1"), params![agent, title], read_pin)
@@ -333,6 +375,7 @@ impl OwnerPinsStore {
                 updated_at: at.clone(),
                 resolved_at: None,
                 revision: 1,
+                decision,
             };
             insert_pin(&tx, &pin)?;
             (pin, true)
@@ -391,6 +434,12 @@ impl OwnerPinsStore {
     /// The owner resolves (done / dropped) or reopens any pin. Reopening is
     /// not limited: the owner decides.
     pub fn owner_set_state(&self, pin_id: &str, state: State, expected_revision: Option<u64>, now: DateTime<Utc>) -> PinResult<OwnerPin> {
+        self.set_state_for_client(pin_id, state, expected_revision, now, true)
+    }
+
+    pub(crate) fn set_state_for_client(&self, pin_id: &str, state: State, expected_revision: Option<u64>, now: DateTime<Utc>, reply_authorized: bool) -> PinResult<OwnerPin> {
+        let _reply_lane = (state == State::Open && reply_authorized).then(|| reply_lane(pin_id).lock()
+            .map_err(|_| anyhow::anyhow!("owner pin reply lane poisoned"))).transpose()?;
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pin = tx
@@ -402,12 +451,26 @@ impl OwnerPinsStore {
                 return Err(PinError::RevisionConflict(pin.revision));
             }
         }
-        if pin.state == state {
+        let clear_answer = state == State::Open && reply_authorized && pin.decision.as_ref().is_some_and(|decision| decision.answer.is_some());
+        if pin.state == state && !clear_answer {
             return Ok(pin);
+        }
+        if clear_answer {
+            if let Some(decision) = &mut pin.decision { decision.answer = None; }
+            tx.execute("DELETE FROM pin_reply_outbox WHERE pin_id=?1", [pin_id])?;
+        }
+        let mut enqueue_reply = false;
+        if reply_authorized && pin.state == State::Open && state == State::Done && pin.author == "agent" {
+            if let Some(decision) = &mut pin.decision {
+                if decision.answer.is_none() {
+                    decision.answer = Some(Answer::None { answered_at: stamp(now) });
+                    enqueue_reply = true;
+                }
+            }
         }
         if state == State::Open && pin.key.is_some() {
             // Keys are unique among open pins: a reopened pin whose key is taken drops its key.
-            let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pins WHERE agent_id=?1 AND author='agent' AND pin_key=?2 AND state='open')", params![pin.agent_id, pin.key], |row| row.get(0))?;
+            let taken: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pins WHERE agent_id=?1 AND author='agent' AND pin_key=?2 AND state='open' AND pin_id<>?3)", params![pin.agent_id, pin.key, pin.pin_id], |row| row.get(0))?;
             if taken {
                 pin.key = None;
             }
@@ -425,17 +488,149 @@ impl OwnerPinsStore {
         pin.updated_at = at;
         pin.revision += 1;
         write_pin(&tx, &pin)?;
+        if enqueue_reply { queue_reply(&tx, &pin)?; }
         tx.commit()?;
         Ok(pin)
     }
 
-    pub fn owner_delete(&self, pin_id: &str) -> PinResult<()> {
-        let connection = self.connection()?;
-        if connection.execute("DELETE FROM pins WHERE pin_id=?1", [pin_id])? == 0 {
-            return Err(PinError::NotFound);
+    pub fn owner_answer(&self, pin_id: &str, revision: u64, answer: AnswerInput, now: DateTime<Utc>) -> PinResult<OwnerPin> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pin = tx.query_row(&format!("SELECT {COLUMNS} FROM pins WHERE pin_id=?1"), [pin_id], read_pin)
+            .optional()?.ok_or(PinError::NotFound)?;
+        let decision = pin.decision.as_mut().filter(|_| pin.author == "agent").ok_or(PinError::NotDecision)?;
+        if let Some(previous) = &decision.answer {
+            return if answer.matches(previous) { Ok(pin) } else { Err(PinError::AnswerConflict) };
         }
+        if pin.state != State::Open { return Err(PinError::NotOpen); }
+        if pin.revision != revision { return Err(PinError::RevisionConflict(pin.revision)); }
+        let at = stamp(now);
+        decision.answer = Some(answer.into_answer(decision, &at)?);
+        pin.state = State::Done;
+        pin.updated_at = at.clone();
+        pin.resolved_at = Some(at);
+        pin.resolved_by = Some("owner".into());
+        pin.revision += 1;
+        write_pin(&tx, &pin)?;
+        queue_reply(&tx, &pin)?;
+        tx.commit()?;
+        Ok(pin)
+    }
+
+    pub(crate) fn existing() -> PinResult<Option<Self>> {
+        let root = crate::config::paths::runtime_dir()?.join("owner-pins");
+        let path = root.join(DB_FILE);
+        if !path.try_exists().map_err(anyhow::Error::from)? { return Ok(None); }
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        let ready: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pin_reply_outbox') WHERE name='terminal_reason')", [], |row| row.get(0))?;
+        if ready { return Ok(Some(Self { root })); }
+        let needs_upgrade: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pin_reply_outbox' AND type='table')", [], |row| row.get(0))?;
+        drop(db);
+        if needs_upgrade { Self::open(root).map(Some) } else { Ok(None) }
+    }
+
+    pub(crate) fn pending_replies(&self, now: DateTime<Utc>) -> PinResult<Vec<PendingReply>> {
+        let db = Connection::open_with_flags(self.root.join(DB_FILE), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let mut statement = db.prepare("SELECT pin_id,COALESCE(message_id,'owner-pin-reply-'||pin_id),agent_id,text,attempts
+            FROM pin_reply_outbox WHERE terminal_reason IS NULL AND retry_at<=?1 ORDER BY retry_at,pin_id LIMIT 8")?;
+        let rows = statement.query_map([stamp(now)], |row| Ok(PendingReply {
+            pin_id: row.get(0)?, message_id: row.get(1)?, agent_id: row.get(2)?, text: row.get(3)?, attempts: row.get(4)?
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn reply_is_pending(&self, reply: &PendingReply) -> PinResult<bool> {
+        Ok(self.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM pin_reply_outbox WHERE pin_id=?1 AND terminal_reason IS NULL AND COALESCE(message_id,'owner-pin-reply-'||pin_id)=?2)",
+            params![reply.pin_id,reply.message_id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn finish_reply(&self, reply: &PendingReply) -> PinResult<()> {
+        self.connection()?.execute("DELETE FROM pin_reply_outbox WHERE pin_id=?1 AND COALESCE(message_id,'owner-pin-reply-'||pin_id)=?2",
+            params![reply.pin_id,reply.message_id])?;
         Ok(())
     }
+
+    pub(crate) fn postpone_reply(&self, reply: &PendingReply, now: DateTime<Utc>) -> PinResult<()> {
+        let seconds = (5 * (1_i64 << reply.attempts.min(9))).min(1800);
+        self.connection()?.execute("UPDATE pin_reply_outbox SET retry_at=?3,attempts=MIN(attempts+1,1000000) WHERE pin_id=?1 AND COALESCE(message_id,'owner-pin-reply-'||pin_id)=?2",
+            params![reply.pin_id,reply.message_id,stamp(now + ChronoDuration::seconds(seconds))])?;
+        Ok(())
+    }
+
+    pub(crate) fn terminate_reply(&self, reply: &PendingReply, reason: &str) -> PinResult<()> {
+        // The pin retains the answer. The outbox only needs the terminal reason.
+        self.connection()?.execute("UPDATE pin_reply_outbox SET terminal_reason=?3,text='' WHERE pin_id=?1 AND COALESCE(message_id,'owner-pin-reply-'||pin_id)=?2",
+            params![reply.pin_id,reply.message_id,reason])?;
+        Ok(())
+    }
+
+    pub fn owner_delete(&self, pin_id: &str) -> PinResult<()> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("DELETE FROM pins WHERE pin_id=?1", [pin_id])? == 0 {
+            return Err(PinError::NotFound);
+        }
+        tx.execute("DELETE FROM pin_reply_outbox WHERE pin_id=?1 AND terminal_reason IS NOT NULL", [pin_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn update_decision(kind: Kind, previous: Option<Decision>, request: &AgentRequest) -> PinResult<Option<Decision>> {
+    let editing_choices = request.options.is_some() || request.allow_custom.is_some();
+    if previous.as_ref().is_some_and(|d| d.answer.is_some()) && (kind != Kind::Decide || editing_choices) {
+        return Err(PinError::AnswerConflict);
+    }
+    if kind != Kind::Decide {
+        return if editing_choices { Err(PinError::OptionsRequireDecision) } else { Ok(None) };
+    }
+    let mut decision = previous.unwrap_or_default();
+    if let Some(options) = &request.options { decision.options = options.clone(); }
+    if let Some(allow_custom) = request.allow_custom { decision.allow_custom = allow_custom; }
+    if !decision.allow_custom && decision.options.is_empty() {
+        return Err(invalid("allowCustom: false requires options"));
+    }
+    Ok(Some(decision))
+}
+
+impl AnswerInput {
+    fn matches(&self, previous: &Answer) -> bool {
+        match (self, previous) {
+            (Self::Option { index, note }, Answer::Option { option_index, note: old, .. }) => index == option_index && note == old,
+            (Self::Custom { text, note }, Answer::Custom { text: old_text, note: old, .. }) => text == old_text && note == old,
+            _ => false,
+        }
+    }
+
+    fn into_answer(self, decision: &Decision, at: &str) -> PinResult<Answer> {
+        match self {
+            Self::Option { index, note } => {
+                let label = decision.options.get(index).ok_or_else(|| invalid("optionIndex: choose an offered option"))?.label.clone();
+                Ok(Answer::Option { option_index: index, label, note, answered_at: at.into() })
+            }
+            Self::Custom { text, note } if decision.allow_custom => Ok(Answer::Custom { text, note, answered_at: at.into() }),
+            Self::Custom { .. } => Err(PinError::CustomDisabled),
+        }
+    }
+}
+
+fn queue_reply(tx: &Connection, pin: &OwnerPin) -> PinResult<()> {
+    let Some(answer) = pin.decision.as_ref().and_then(|decision| decision.answer.as_ref()) else { return Ok(()); };
+    let address = pin.key.as_ref().map(|key| format!("key: {key}, ")).unwrap_or_default();
+    let mut text = format!("Owner reply to your owner_pin {} ({}\"{}\", revision {}):\n", pin.pin_id, address, pin.title, pin.revision);
+    let (answer, note) = match answer {
+        Answer::Option { label, note, .. } => (Some(label), note.as_ref()),
+        Answer::Custom { text, note, .. } => (Some(text), note.as_ref()),
+        Answer::None { .. } => (None, None),
+    };
+    if let Some(answer) = answer { text.push_str(&format!("Answer: {answer}")); }
+    else { text.push_str("Marked done by the owner without an answer."); }
+    if let Some(note) = note { text.push_str(&format!("\nNote: {note}")); }
+    let message_id = format!("owner-pin-reply-{}-r{}", pin.pin_id, pin.revision);
+    tx.execute("INSERT INTO pin_reply_outbox(pin_id,agent_id,text,message_id) VALUES (?1,?2,?3,?4)",
+        params![pin.pin_id,pin.agent_id,text,message_id])?;
+    Ok(())
 }
 
 fn get_own(tx: &Connection, agent: &str, pin_id: &str) -> PinResult<Option<OwnerPin>> {
@@ -458,11 +653,11 @@ fn remember(tx: &Connection, agent: &str, action_id: &str, digest: &str, result:
 
 fn insert_pin(tx: &Connection, pin: &OwnerPin) -> PinResult<()> {
     tx.execute(
-        &format!("INSERT INTO pins({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
+        &format!("INSERT INTO pins({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"),
         params![
             pin.pin_id, pin.key, pin.author, pin.agent_id, pin.agent_name, pin.kind.as_str(), pin.title, pin.detail,
             serde_json::to_string(&pin.links)?, pin.turn_id, pin.state.as_str(), pin.resolved_by, pin.resolution,
-            pin.created_at, pin.updated_at, pin.resolved_at, pin.revision as i64
+            pin.created_at, pin.updated_at, pin.resolved_at, pin.revision as i64, pin.decision.as_ref().map(serde_json::to_string).transpose()?
         ],
     )?;
     Ok(())
@@ -470,10 +665,10 @@ fn insert_pin(tx: &Connection, pin: &OwnerPin) -> PinResult<()> {
 
 fn write_pin(tx: &Connection, pin: &OwnerPin) -> PinResult<()> {
     tx.execute(
-        "UPDATE pins SET pin_key=?2, agent_name=?3, kind=?4, title=?5, detail=?6, links=?7, state=?8, resolved_by=?9, resolution=?10, updated_at=?11, resolved_at=?12, revision=?13 WHERE pin_id=?1",
+        "UPDATE pins SET pin_key=?2, agent_name=?3, kind=?4, title=?5, detail=?6, links=?7, state=?8, resolved_by=?9, resolution=?10, updated_at=?11, resolved_at=?12, revision=?13, decision=?14 WHERE pin_id=?1",
         params![
             pin.pin_id, pin.key, pin.agent_name, pin.kind.as_str(), pin.title, pin.detail, serde_json::to_string(&pin.links)?,
-            pin.state.as_str(), pin.resolved_by, pin.resolution, pin.updated_at, pin.resolved_at, pin.revision as i64
+            pin.state.as_str(), pin.resolved_by, pin.resolution, pin.updated_at, pin.resolved_at, pin.revision as i64, pin.decision.as_ref().map(serde_json::to_string).transpose()?
         ],
     )?;
     Ok(())
@@ -484,13 +679,15 @@ fn read_pin(row: &Row<'_>) -> rusqlite::Result<OwnerPin> {
     let state: String = row.get(10)?;
     let links: String = row.get(8)?;
     let bad = |index, what: &str| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, anyhow::anyhow!("bad {what}").into());
+    let kind = Kind::parse(&kind).ok_or_else(|| bad(5, "kind"))?;
+    let decision = row.get::<_, Option<String>>(17)?.as_deref().map(serde_json::from_str).transpose().map_err(|_| bad(17, "decision"))?;
     Ok(OwnerPin {
         pin_id: row.get(0)?,
         key: row.get(1)?,
         author: row.get(2)?,
         agent_id: row.get(3)?,
         agent_name: row.get(4)?,
-        kind: Kind::parse(&kind).ok_or_else(|| bad(5, "kind"))?,
+        kind,
         title: row.get(6)?,
         detail: row.get(7)?,
         links: serde_json::from_str(&links).map_err(|_| bad(8, "links"))?,
@@ -502,6 +699,7 @@ fn read_pin(row: &Row<'_>) -> rusqlite::Result<OwnerPin> {
         updated_at: row.get(14)?,
         resolved_at: row.get(15)?,
         revision: row.get::<_, i64>(16)? as u64,
+        decision: decision.or_else(|| (kind == Kind::Decide).then(Decision::default)),
     })
 }
 
@@ -564,6 +762,57 @@ mod tests {
     }
     fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-11-10T08:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn decision_answers_and_legacy_completion_commit_one_durable_reply_each() {
+        let (store, root) = store();
+        let agent = caller("cutex.decisions");
+        let choice = super::super::tool::request(json!({"kind":"decide","key":"release","title":"Release date",
+            "options":[{"label":"Friday","description":"Recommended"},{"label":"Monday"}],"allowCustom":false})).unwrap();
+        let pin = store.agent_write(&agent, choice, "choice", "d1", now()).unwrap().1.unwrap();
+        let select = || AnswerInput::Option { index: 0, note: Some("EVA first".into()) };
+        assert!(matches!(store.owner_answer(&pin.pin_id, 99, select(), now()), Err(PinError::RevisionConflict(1))));
+        assert!(matches!(store.owner_answer(&pin.pin_id, 1, AnswerInput::Custom { text: "Tuesday".into(), note: None }, now()), Err(PinError::CustomDisabled)));
+        let answered = store.owner_answer(&pin.pin_id, 1, select(), now()).unwrap();
+        assert_eq!(answered.state, State::Done);
+        assert_eq!(store.owner_answer(&pin.pin_id, 1, select(), now()).unwrap(), answered);
+        assert!(matches!(store.owner_answer(&pin.pin_id, 2, AnswerInput::Option { index: 1, note: None }, now()), Err(PinError::AnswerConflict)));
+        let legacy = store.agent_write(&agent, new(Kind::Decide, "Approve the draft?"), "legacy", "d2", now()).unwrap().1.unwrap();
+        let done = store.owner_set_state(&legacy.pin_id, State::Done, Some(1), now()).unwrap();
+        assert!(matches!(done.decision.unwrap().answer, Some(Answer::None { .. })));
+        let store = OwnerPinsStore::open(root.join("owner-pins")).unwrap();
+        let replies = store.pending_replies(now()).unwrap();
+        assert_eq!(replies.len(), 2);
+        assert!(replies.iter().all(|reply| reply.agent_id == agent.agent_id));
+        let selected = replies.iter().find(|reply| reply.pin_id == pin.pin_id).unwrap();
+        assert!(selected.text.contains("key: release, \"Release date\""));
+        assert!(selected.text.ends_with("Answer: Friday\nNote: EVA first"));
+        assert!(replies.iter().any(|reply| reply.text.ends_with("Marked done by the owner without an answer.")));
+        store.finish_reply(selected).unwrap();
+        assert_eq!(store.owner_answer(&pin.pin_id, 1, select(), now()).unwrap(), answered);
+        assert_eq!(store.pending_replies(now()).unwrap().len(), 1);
+        let listed = super::super::tool::handle_with(&store, &agent, true, "owner_pins", json!({"state":"all"}), "list", now());
+        assert!(listed["pins"].as_array().unwrap().iter().any(|row| row["pinId"] == pin.pin_id && row["answer"]["label"] == "Friday"));
+        let previous = replies.iter().find(|reply| reply.pin_id == legacy.pin_id).unwrap();
+        let reopened = store.owner_set_state(&legacy.pin_id, State::Open, Some(2), now()).unwrap();
+        assert_eq!(reopened.state, State::Open);
+        assert!(reopened.decision.unwrap().answer.is_none());
+        assert!(store.pending_replies(now()).unwrap().is_empty());
+        store.owner_answer(&legacy.pin_id, 3, AnswerInput::Custom { text: "Approved".into(), note: None }, now()).unwrap();
+        let updated = store.pending_replies(now()).unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_ne!(updated[0].message_id, previous.message_id);
+        assert!(updated[0].text.ends_with("revision 4):\nAnswer: Approved"));
+        store.finish_reply(previous).unwrap();
+        assert_eq!(store.pending_replies(now()).unwrap().len(), 1, "stale acknowledgement cannot remove the new generation");
+        store.postpone_reply(&updated[0], now()).unwrap();
+        assert!(store.pending_replies(now() + ChronoDuration::seconds(4)).unwrap().is_empty());
+        let deferred = store.pending_replies(now() + ChronoDuration::seconds(5)).unwrap();
+        assert_eq!(deferred[0].attempts, 1);
+        store.terminate_reply(&deferred[0], "recipient_deleted").unwrap();
+        assert!(store.pending_replies(now() + ChronoDuration::days(1)).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

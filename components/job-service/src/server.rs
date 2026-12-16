@@ -245,14 +245,18 @@ fn dispatch(
         "humanReadOutput" => {
             let id = string_param(&params, "jobId")?;
             let stream = string_param(&params, "stream")?;
-            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let offset = if params.get("tail").and_then(Value::as_bool) == Some(true) {
+                None
+            } else {
+                Some(params.get("offset").and_then(Value::as_u64).unwrap_or(0))
+            };
             let max = params
                 .get("maxBytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(8192)
                 .clamp(1, 8192) as usize;
             crate::mcp_adapter::readable_output(serde_json::to_value(
-                service.read_output(token, id, stream, offset, max)?,
+                service.read_output_page(token, id, stream, offset, max)?,
             )?)
         }
         "submit" => {

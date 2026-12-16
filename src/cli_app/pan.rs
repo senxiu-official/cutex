@@ -1,3 +1,4 @@
+use cutex::platform::lock_accounting::checked_operation;
 use cutex::cli::args::PanCommand;
 use serde_json::{json, Value};
 
@@ -43,9 +44,9 @@ pub(crate) fn run(command: PanCommand, as_json: bool) -> anyhow::Result<()> {
         )),
         cutex::pan::api::BUS_PATH
     );
-    let mut reply=ureq::Agent::config_builder().proxy(None).max_redirects(0).http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(90))).build().new_agent()
+    let mut reply=checked_operation!(Http, ureq::Agent::config_builder().proxy(None).max_redirects(0).http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(90))).build().new_agent()
         .post(&url).header("Authorization",format!("Bearer {token}")).header("x-cutex-agent-id",&agent.id)
-        .send_json(&body).map_err(|_|anyhow::anyhow!("Pan daemon request failed; a timed-out download may have started. Check status or retry with the same --request-id"))?;
+        .send_json(&body)).map_err(|_|anyhow::anyhow!("Pan daemon request failed; a timed-out download may have started. Check status or retry with the same --request-id"))?;
     let success = reply.status().is_success();
     let result: Value = reply
         .body_mut()

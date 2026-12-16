@@ -1,4 +1,4 @@
-use super::{Run, Store, SYSTEM_OWNER};
+use super::{message, Run, Store};
 use anyhow::{ensure, Context};
 use chrono::{DateTime, Local, Utc};
 
@@ -34,6 +34,8 @@ pub enum RuntimeOnlineFailure {
     RegistrationBusy,
     ConnectionTimeout,
     StartFailed,
+    PermissionProfileMismatch,
+    OwnerReviewRequired,
 }
 
 impl RuntimeOnlineFailure {
@@ -42,12 +44,25 @@ impl RuntimeOnlineFailure {
             Self::RegistrationBusy => "registration_busy",
             Self::ConnectionTimeout => "runtime_connection_timeout",
             Self::StartFailed => "runtime_start_failed",
+            Self::PermissionProfileMismatch => "runtime_permission_profile_mismatch",
+            Self::OwnerReviewRequired => "owner_start_required",
         }
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
-        [Self::RegistrationBusy, Self::ConnectionTimeout, Self::StartFailed]
-            .into_iter().find(|reason| reason.code() == code)
+        [
+            Self::RegistrationBusy,
+            Self::ConnectionTimeout,
+            Self::StartFailed,
+            Self::PermissionProfileMismatch,
+            Self::OwnerReviewRequired,
+        ]
+        .into_iter()
+        .find(|reason| reason.code() == code)
+    }
+
+    pub const fn retryable(self) -> bool {
+        !matches!(self, Self::PermissionProfileMismatch | Self::OwnerReviewRequired)
     }
 
     pub fn from_error(error: &anyhow::Error) -> Option<Self> {
@@ -98,51 +113,81 @@ pub fn tick<T: chrono::TimeZone>(
     zone: &T,
     runtime: &mut impl Runtime,
 ) -> anyhow::Result<usize> {
+    let Some(_dispatch) = crate::maintenance::reserve_background_dispatch()? else {
+        return Ok(0);
+    };
+    dispatch_due(store, now, zone, runtime)
+}
+
+fn dispatch_due<T: chrono::TimeZone>(
+    store: &Store,
+    now: DateTime<Utc>,
+    zone: &T,
+    runtime: &mut impl Runtime,
+) -> anyhow::Result<usize> {
     let runs = store.claim(now, zone, 8)?;
     let count = runs.len();
     for run in runs {
-        let pa_owned=store.pa_owned_run(&run)?;
-        let mut stage="targetCheck";
-        let result = (|| {
-            if crate::personal_assistants::lifecycle::holds_session(&run.target_session_id)? {
-                return Err(Paused.into());
-            }
-            if run.assistant_template.is_some() {
-                stage="templateAdmission";
-                return runtime.submit_template(store, &run);
-            }
-            runtime.check(&run)?;
-            stage="runtimeOnline";
-            runtime.online(&run)?;
-            stage="targetCheck";
-            runtime.check(&run)?;
-            stage="alarmPersist";
-            runtime.handoff(&run)
-        })();
-        let completed = runtime.completed_at().unwrap_or(now);
-        match result {
-            Ok(message) => {
-                store.finish_with_cause(&run, "handedOff", None, Some(message), completed,None,runtime.bus_queued_observed_at())?;
-            }
-            Err(error) => {
-                let held=if pa_owned {crate::personal_assistants::recurring_health::held(&error)}else{error.is::<Paused>() || error.is::<OwnerStopped>()};
-                let outcome = if held {
-                    "held"
-                } else if error.is::<CancelledTemplate>() {
-                    "cancelled"
-                } else if error.is::<Unavailable>()
-                    || error.is::<crate::personal_assistants::Fault>()
-                {
-                    "refused"
-                } else {
-                    "retrying"
-                };
-                let cause=crate::personal_assistants::recurring_health::cause(stage,&error);
-                store.finish_with_cause(&run, outcome, Some(format!("{error:#}")), None, completed,Some(&cause),None)?;
-            }
-        }
+        dispatch_run(store, &run, now, runtime, false)?;
     }
     Ok(count)
+}
+
+fn dispatch_run(
+    store: &Store,
+    run: &Run,
+    now: DateTime<Utc>,
+    runtime: &mut impl Runtime,
+    already_online: bool,
+) -> anyhow::Result<()> {
+    let pa_owned = store.pa_owned_run(run)?;
+    let mut stage = "targetCheck";
+    let result = (|| {
+        if crate::personal_assistants::lifecycle::holds_session_for_runtime_start(&run.target_session_id)? {
+            return Err(Paused.into());
+        }
+        if run.assistant_template.is_some() {
+            stage = "templateAdmission";
+            return runtime.submit_template(store, run);
+        }
+        runtime.check(run)?;
+        if !already_online {
+            stage = "runtimeOnline";
+            runtime.online(run)?;
+            stage = "targetCheck";
+            runtime.check(run)?;
+        }
+        stage = "alarmPersist";
+        runtime.handoff(run)
+    })();
+    let completed = runtime.completed_at().unwrap_or(now);
+    match result {
+        Ok(message) => {
+            store.finish_with_cause(run, "handedOff", None, Some(message), completed, None, runtime.bus_queued_observed_at())?;
+        }
+        Err(error) => {
+            let held = if pa_owned {
+                crate::personal_assistants::recurring_health::held(&error)
+            } else {
+                error.is::<Paused>() || error.is::<OwnerStopped>()
+            };
+            let outcome = if held {
+                "held"
+            } else if error.is::<CancelledTemplate>() {
+                "cancelled"
+            } else if error.is::<Unavailable>()
+                || error.is::<crate::personal_assistants::Fault>()
+                || RuntimeOnlineFailure::from_error(&error).is_some_and(|reason| !reason.retryable())
+            {
+                "refused"
+            } else {
+                "retrying"
+            };
+            let cause = crate::personal_assistants::recurring_health::cause(stage, &error);
+            store.finish_with_cause(run, outcome, Some(format!("{error:#}")), None, completed, Some(&cause), None)?;
+        }
+    }
+    Ok(())
 }
 #[derive(Debug)]
 pub(crate) struct CancelledTemplate;
@@ -154,6 +199,8 @@ impl std::fmt::Display for CancelledTemplate {
 impl std::error::Error for CancelledTemplate {}
 
 pub fn validate_target(target: &str) -> anyhow::Result<()> {
+    // Schedule edits can call this with the schedule writer lock and an
+    // open PA transaction. This validation uses the no-wait gate.
     if crate::personal_assistants::lifecycle::holds_session(target)? {
         return Err(Paused.into());
     }
@@ -217,32 +264,156 @@ impl<F: Fn(&str, &str) -> anyhow::Result<()>> Runtime for HostRuntime<F> {
         })
     }
     fn handoff(&mut self, run: &Run) -> anyhow::Result<String> {
-        let alarm = crate::agent_bus::alarms::set_system_notice(
-            SYSTEM_OWNER,
-            &run.id,
-            &run.target_session_id,
-            &delivery_message(run),
-        )?;
+        let alarm = message::handoff(run)?;
         self.bus_queued=(alarm.state=="queued").then(Utc::now);
         Ok(alarm.message_id)
     }
     fn bus_queued_observed_at(&self) -> Option<DateTime<Utc>> { self.bus_queued }
 }
-// Include the slot even for on-time deliveries: retries must use identical
-// transport content, including after a handoff receipt was lost.
-fn delivery_message(run: &Run) -> String {
-    format!(
-        "[定时任务] 原定时间：{}（UTC）。\n\n{}",
-        run.scheduled_at.to_rfc3339(),
-        run.message
-    )
+fn maintenance_tick(
+    store: &Store,
+    now: DateTime<Utc>,
+    runtime: &mut impl Runtime,
+    cursor: &mut i64,
+) -> anyhow::Result<()> {
+    use crate::maintenance::{inbox::{Input, Source}, Phase, Store as Maintenance};
+    let Some(maintenance) = Maintenance::configured()? else { return Ok(()) };
+    let Some((scan, op)) = maintenance.begin_source_scan()? else { return Ok(()) };
+    store.plan_while_held(now, &Local)?;
+    let mut after = 0;
+    loop {
+        let page = store.pending_occurrences(after)?;
+        if page.is_empty() {
+            break;
+        }
+        for (seq, run) in page {
+            after = seq;
+            let Some((source, recipient, payload)) = maintenance_destination(&run) else { continue };
+            maintenance.hold_input(&Input {
+                source,
+                event_id: run.id,
+                recipient,
+                created_at: run.scheduled_at,
+                due_at: Some(run.scheduled_at),
+                quota_window: None,
+                payload,
+            }, now)?;
+        }
+    }
+    if op.phase != Phase::Releasing { return Ok(()) }
+    maintenance.mark_release_scan(op.operation_id, crate::maintenance::ReleaseScan::Schedules)?;
+    drop(scan);
+    maintenance.return_offline_source(Source::Schedule)?;
+    maintenance.return_offline_source(Source::TemplateSchedule)?;
+    let claims = maintenance.unsettled_claims(op.operation_id, *cursor, 16)?;
+    *cursor = claims.last().map_or(0, |claim| claim.item.ordinal);
+    for claim in claims.iter().filter(|claim| {
+        matches!(claim.item.input.source, Source::Schedule | Source::TemplateSchedule)
+    }) {
+        release_occurrence(store, runtime, &maintenance, claim)?;
+    }
+    let Some((item, runtime_record)) = maintenance.ready_release_head(
+        &op, Utc::now(), &[Source::Schedule, Source::TemplateSchedule],
+        |item| crate::agent_bus::maintenance_delivery::live_recipient(&item.input.recipient),
+    )? else { return Ok(()) };
+    if let Some(claim) = maintenance.claim_head(item, runtime_record.runtime_generation, Utc::now())? {
+        release_occurrence(store, runtime, &maintenance, &claim)?;
+    }
+    Ok(())
 }
+
+fn maintenance_destination(run: &Run) -> Option<(crate::maintenance::inbox::Source, String, serde_json::Value)> {
+    use crate::maintenance::inbox::Source;
+    if let Some(template) = &run.assistant_template {
+        return template.confirmed_seat.session_id.as_ref().map(|recipient| (
+            Source::TemplateSchedule, recipient.clone(),
+            serde_json::json!({
+                "requestId": format!("dr-{}", run.id),
+                "scheduleId": run.schedule_id,
+                "template": template,
+            }),
+        ));
+    }
+    Some((Source::Schedule, run.target_session_id.clone(), serde_json::json!(message::maintenance_proof(run))))
+}
+
+fn release_occurrence(
+    store: &Store,
+    runtime: &mut impl Runtime,
+    maintenance: &crate::maintenance::Store,
+    claim: &crate::maintenance::inbox::Claim,
+) -> anyhow::Result<()> {
+    use crate::maintenance::inbox::Settlement;
+    let input = &claim.item.input;
+    let Some(run) = store.occurrence(&input.event_id)? else {
+        return maintenance.settle_head(claim, Settlement::Transferred, Utc::now());
+    };
+    if !maintenance_destination(&run).is_some_and(|(source, recipient, payload)| {
+        source == input.source && recipient == input.recipient && payload == input.payload
+    }) {
+        return maintenance.settle_head(claim, Settlement::OutcomeUnknown, Utc::now());
+    }
+    if let Some(message) = run.message_id.as_deref().filter(|_| run.outcome == "handedOff") {
+        return crate::agent_bus::alarms::release_alarm(
+            &crate::agent_bus::alarms::store_path()?, maintenance, claim, message,
+        );
+    }
+    if let Some(request_id) = run.request_id.as_deref().filter(|_| run.outcome == "handedOff") {
+        if input.payload["requestId"].as_str() != Some(request_id) {
+            return maintenance.settle_head(claim, Settlement::OutcomeUnknown, Utc::now());
+        }
+        let path = crate::agent_bus::alarms::store_path()?;
+        if let Some(alarm) = crate::agent_bus::alarms::linked_pa_alarm(&path, request_id, &input.recipient)? {
+            return crate::agent_bus::alarms::release_alarm(&path, maintenance, claim, &alarm.message_id);
+        }
+        let request = crate::personal_assistants::Store::open_default()?.request(request_id)?;
+        if request.revision != 1 || request.director.session_id.as_deref() != Some(input.recipient.as_str()) {
+            return maintenance.settle_head(claim, Settlement::Transferred, Utc::now());
+        }
+        return Ok(());
+    }
+    if matches!(run.outcome.as_str(), "cancelled" | "refused") {
+        return maintenance.settle_head(claim, Settlement::Transferred, Utc::now());
+    }
+    match store.get(&run.schedule_id) {
+        Ok(schedule) if schedule.enabled => {}
+        Ok(_) => return maintenance.settle_head(claim, Settlement::Transferred, Utc::now()),
+        Err(error) if matches!(error.downcast_ref::<super::Error>(), Some(super::Error::NotFound)) =>
+            return maintenance.settle_head(claim, Settlement::Transferred, Utc::now()),
+        Err(error) => return Err(error),
+    }
+    let Some(record) = crate::agent_bus::maintenance_delivery::live_recipient(&input.recipient)?
+        else { return Ok(()) };
+    let Some(_permit) = maintenance.reserve_claimed_bus_message(
+        input.source, &input.recipient, record.runtime_generation, &input.event_id, None,
+    )? else { return Ok(()) };
+    let now = Utc::now();
+    if let Some(run) = store.lease_occurrence(&run.id, now)? {
+        dispatch_run(store, &run, now, runtime, true)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn tick_host(
     store: &Store,
     now: DateTime<Utc>,
     online: impl Fn(&str, &str) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
-    let count = tick(store, now, &Local, &mut HostRuntime { online: &online, bus_queued:None })?;
+    tick_host_with_cursor(store, now, online, &mut 0)
+}
+
+fn tick_host_with_cursor(
+    store: &Store,
+    now: DateTime<Utc>,
+    online: impl Fn(&str, &str) -> anyhow::Result<()>,
+    cursor: &mut i64,
+) -> anyhow::Result<usize> {
+    let mut runtime = HostRuntime { online: &online, bus_queued:None };
+    let Some(_dispatch) = crate::maintenance::reserve_background_dispatch()? else {
+        maintenance_tick(store, now, &mut runtime, cursor)?;
+        return Ok(0);
+    };
+    let count = dispatch_due(store, now, &Local, &mut runtime)?;
     if let Err(error)=store.deliver_recurring_health_notices(now) {
         eprintln!("Personal Assistant recurring health notification pending: {error:#}");
     }
@@ -294,6 +465,7 @@ pub(crate) fn tick_host(
     Ok(count)
 }
 /// The Agent Bus process holds the worker lock across ticks and restart recovery.
+/// A busy PA admission read can delay later runs in the single-worker batch.
 pub fn spawn(
     online: impl Fn(&str, &str) -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -306,9 +478,10 @@ pub fn spawn(
                     let _worker = store.worker_lock()?;
                     store.recover_dispatching(Utc::now())?;
                     let mut cursor = String::new();
+                    let mut release_cursor = 0;
                     let mut maintenance = std::time::Instant::now();
                     loop {
-                        tick_host(&store, Utc::now(), &online)?;
+                        tick_host_with_cursor(&store, Utc::now(), &online, &mut release_cursor)?;
                         if std::time::Instant::now() >= maintenance {
                             let mut assistants = None;
                             match store.maintain_templates(
@@ -543,7 +716,7 @@ mod tests {
             .claim(now + chrono::Duration::hours(1), &Utc, 1)
             .unwrap()
             .remove(0);
-        let text = delivery_message(&first);
+        let text = message::delivery_message(&first);
         store
             .finish(
                 &first,
@@ -557,7 +730,8 @@ mod tests {
             .claim(now + chrono::Duration::days(7), &Utc, 1)
             .unwrap()
             .remove(0);
-        assert_eq!(delivery_message(&retry), text);
+        assert_eq!(message::delivery_message(&retry), text);
+        assert!(text.starts_with("[scheduled_task] Originally scheduled for "));
         assert!(text.contains("2026-01-01T01:00:00+00:00"));
         assert!(text.ends_with(&format!("\n\n{}", "x".repeat(65408))));
         assert!(text.len() <= 65536);

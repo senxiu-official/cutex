@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use super::store::{App, Auth, Secrets, Token};
 use super::*;
 use std::time::Duration;
@@ -52,11 +53,11 @@ impl Provider {
             .map_err(|_| Error::invalid("invalid provider address"))?;
         url.query_pairs_mut()
             .extend_pairs(args.iter().map(|(k, v)| (*k, v.as_str())));
-        let mut response = self
+        let mut response = checked_operation!(Http, self
             .agent()?
             .get(url.as_str())
             .header("User-Agent", "pan.baidu.com")
-            .call()
+            .call())
             .map_err(|_| {
                 Error::new(
                     "pan_network_error",

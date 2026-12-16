@@ -41,6 +41,17 @@ pub fn pause(
     by_session: Option<&str>,
     now: DateTime<Utc>,
 ) -> Value {
+    pause_with_id(state, session, by, by_session, now, None)
+}
+
+pub(crate) fn pause_with_id(
+    state: &mut AskState,
+    session: &str,
+    by: &str,
+    by_session: Option<&str>,
+    now: DateTime<Utc>,
+    pause_id: Option<&str>,
+) -> Value {
     if let Some(existing) = state.presence.get(session).and_then(|presence| presence.agent_pause.as_ref()) {
         return json!({"agentPause": view(Some(existing)), "changed": false});
     }
@@ -52,7 +63,7 @@ pub fn pause(
         phase: if busy { AgentPausePhase::Pausing } else { AgentPausePhase::Paused },
         requested_at: at.clone(),
         paused_at: (!busy).then_some(at),
-        pause_id: Some(uuid::Uuid::new_v4().to_string()),
+        pause_id: Some(pause_id.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string())),
         by: by.into(),
         by_cutex_session_id: by_session.map(str::to_string),
         at: None,
@@ -168,8 +179,19 @@ pub fn pause_in_store(
     by_session: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Value, AskError> {
+    pause_in_store_with_id(store, session, by, by_session, now, None)
+}
+
+pub(crate) fn pause_in_store_with_id(
+    store: &AskStore,
+    session: &str,
+    by: &str,
+    by_session: Option<&str>,
+    now: DateTime<Utc>,
+    pause_id: Option<&str>,
+) -> Result<Value, AskError> {
     store
-        .with_state(|state| pause(state, session, by, by_session, now))
+        .with_state(|state| pause_with_id(state, session, by, by_session, now, pause_id))
         .map_err(|error| AskError::new("persistence_unavailable", format!("{error:#}")))
 }
 
@@ -197,7 +219,7 @@ impl ExpectedPause {
 }
 
 pub fn resume_in_store(store: &AskStore, session: &str) -> Result<Value, AskError> {
-    resume_in_store_checked(store, session, None)
+    resume_in_store_checked(store, session, ResumeGuard::Manual(None))
 }
 
 pub fn resume_if_current(
@@ -205,16 +227,48 @@ pub fn resume_if_current(
     session: &str,
     expected: &ExpectedPause,
 ) -> Result<Value, AskError> {
-    resume_in_store_checked(store, session, Some(expected))
+    resume_in_store_checked(store, session, ResumeGuard::Manual(Some(expected)))
+}
+
+pub(crate) fn resume_review_pause_in_store(
+    store: &AskStore, session: &str, pause_id: &str,
+) -> Result<Value, AskError> {
+    resume_in_store_checked(store, session, ResumeGuard::Review(pause_id))
+}
+
+enum ResumeGuard<'a> {
+    Manual(Option<&'a ExpectedPause>),
+    Review(&'a str),
+}
+
+/// Review-owned pauses can also be cancelled while still settling. The
+/// durable id binds that operation to the single pause it adopted.
+fn resume_review_pause(state: &mut AskState, session: &str, pause_id: &str) -> Value {
+    let current = state.presence.get(session).and_then(|row| row.agent_pause.as_ref());
+    if current.and_then(|pause| pause.pause_id.as_deref()) == Some(pause_id) {
+        resume(state, session)
+    } else {
+        json!({"agentPause": view(current), "changed": false})
+    }
 }
 
 fn resume_in_store_checked(
     store: &AskStore,
     session: &str,
-    expected: Option<&ExpectedPause>,
+    guard: ResumeGuard<'_>,
 ) -> Result<Value, AskError> {
     store
         .with_state(|state| {
+            let expected = match guard {
+                ResumeGuard::Manual(expected) => expected,
+                ResumeGuard::Review(pause_id) => return Ok(resume_review_pause(state, session, pause_id)),
+            };
+            let active = crate::management::v2::incoming_review::Store::open_default()
+                .and_then(|review| review.read_review(session, None))
+                .map_err(|error| AskError::new("persistence_unavailable", format!("{error:#}")))?;
+            if active.is_some() {
+                return Err(AskError::new("revert_review_active", "close the active incoming review before resuming the agent"));
+            }
             if let Some(expected) = expected {
                 let current = state.presence.get(session).and_then(|row| row.agent_pause.as_ref());
                 if !current.is_some_and(|pause| expected.matches(pause)) {
@@ -233,6 +287,22 @@ mod tests {
     use crate::asks::model::Hold;
     use crate::asks::store::Presence;
     use crate::asks::store::tests::{new_ask, TARGET};
+
+    #[test]
+    fn review_resume_never_clears_a_borrowed_pause() {
+        let mut state = AskState::default();
+        let now = Utc::now();
+        let earlier = pause(&mut state, TARGET, "owner", None, now);
+        let borrowed = pause_with_id(&mut state, TARGET, "director", Some("cutex.director"), now, Some("review-pause"));
+        assert_eq!(borrowed["agentPause"], earlier["agentPause"]);
+        assert_eq!(resume_review_pause(&mut state, TARGET, "review-pause")["changed"], false);
+        assert!(is_paused(&state, TARGET));
+        resume(&mut state, TARGET);
+        let own = pause_with_id(&mut state, TARGET, "owner", None, now, Some("review-pause"));
+        assert_eq!(own["agentPause"]["pauseId"], "review-pause");
+        assert_eq!(resume_review_pause(&mut state, TARGET, "review-pause")["changed"], true);
+        assert!(!is_paused(&state, TARGET));
+    }
 
     #[test]
     fn resume_without_cutex_pause_queues_native_resume_and_rearms_after_consumption() {

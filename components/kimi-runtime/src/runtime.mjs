@@ -7,6 +7,8 @@ import { TimelineStore, TURN_BINDING, TURN_INPUTS } from './store.mjs';
 import { secretRedactor, streamRedactor, asSource, redactionSource } from './redaction.mjs';
 import { DeliveryQueue } from './delivery.mjs';
 import { TurnProjection, newTurnId } from './projection.mjs';
+import { antigravityCutexMcpTool, antigravityPath } from './toolItems.mjs';
+import { ToolPermissions } from './toolPermissions.mjs';
 import { WireTail, MAIN_AGENT, usageOf, addUsage } from './wire.mjs';
 
 // cutex runs fork / revert / delete through this component's one-shot session-ops.mjs.
@@ -31,6 +33,28 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 const fault = (message, code = -32602, data) => Object.assign(new Error(message), { code, ...(data ? { data } : {}) });
 const textOf = content => (Array.isArray(content) ? content : []).flatMap(entry => entry?.type === 'content' && entry.content?.type === 'text' ? [entry.content.text] : entry?.type === 'text' ? [entry.text] : []).join('\n');
 
+async function listedCutexTools(server, cwd, env) {
+  const protocolVersion = '2024-11-05';
+  let rpc;
+  try {
+    rpc = new AcpRpc(server.command, server.args ?? [], { cwd,
+      env: { ...env, ...Object.fromEntries((server.env ?? []).map(({ name, value }) => [name, value])) },
+      timeout: 2000, stopGrace: 100, update: () => {},
+    });
+    const hello = await rpc.request('initialize', { protocolVersion, capabilities: {},
+      clientInfo: { name: 'cutex-antigravity-tool-catalog', version: '1' } });
+    if (hello?.protocolVersion !== protocolVersion || !object(hello.capabilities?.tools)) return new Set();
+    rpc.send({ method: 'notifications/initialized' });
+    const list = await rpc.request('tools/list', {});
+    if (!Array.isArray(list?.tools)) return new Set();
+    return new Set(list.tools.map(tool => tool?.name).filter(name => typeof name === 'string'));
+  } catch {
+    return new Set();
+  } finally {
+    await rpc?.close();
+  }
+}
+
 /** The Codex / Claude timeline item of one delivered cutex input (`external_event`). */
 export function externalItem(id, frameText) {
   let frame = {};
@@ -42,36 +66,57 @@ export function externalItem(id, frameText) {
 }
 
 /** What the owner reads for one Kimi ask: the command, or the tool and what it does. */
-export function approvalText(call, params, cwd) {
+export function approvalText(call, params, cwd, antigravity = false) {
   const args = object(call?.rawInput) ? call.rawInput : object(call?.streamedArgs) ? call.streamedArgs : {};
   // Kimi 2.3.3 writes "Requesting approval to <action>", where the action is often a label ("Running: <command>"),
   // not a verb phrase: "Kimi asks to Running: …" would read wrong, so the reason names the action after a colon.
   const action = textOf(params?.toolCall?.content).replace(/^Requesting approval to /m, '').trim();
   const name = call?.name ?? params?.toolCall?.title ?? 'tool';
+  if (antigravity) {
+    const input = params?.toolCall?.rawInput ?? args;
+    const rawCommand = input.CommandLine;
+    const toolCwd = antigravityPath(typeof input.Cwd === 'string' ? input.Cwd : typeof args.Cwd === 'string' ? args.Cwd : cwd);
+    if (typeof rawCommand === 'string') {
+      return { command: rawCommand, cwd: toolCwd, reason: 'Antigravity requests permission to run this command once.' };
+    }
+    if (params?.toolCall?.kind === 'edit' && typeof input.Path === 'string') {
+      return { command: name, cwd: toolCwd, reason: 'Antigravity requests permission to edit ' + antigravityPath(input.Path) + '.' };
+    }
+    return { command: name, cwd: toolCwd, reason: action
+      ? 'Antigravity asks for approval: ' + action
+      : 'Antigravity requests permission to use this tool once.' };
+  }
   const command = typeof args.command === 'string' ? args.command : `${name} ${JSON.stringify(args)}`;
   return { command, cwd: typeof args.cwd === 'string' ? args.cwd : cwd, reason: action ? `Kimi asks for approval: ${action}` : `Kimi asks to run ${name} once.` };
 }
 
 /** ACP controller of one Kimi Code session (`kimi acp`). */
+const SKIP_PERMISSIONS = '--dangerously-skip-permissions';
+const wantsSkip = settings => settings?.authority === 'native' && settings.skipPermissions === true;
+
 export class KimiRuntime {
-  constructor({ command, args, cwd, env, database, kimiHome, threadId, model, reasoningEffort, mode = 'default', approvalPolicy, sandboxReadOnly = false, imageModels,
+  constructor({ command, args, cwd, env, database, kimiHome, threadId, model, reasoningEffort, approvalPolicy, sandboxMode, sandboxReadOnly = false, imageModels, agyApproval, readAgyApproval, onAgyApproval,
     provider = 'kimi', instructions, secrets = [], approve = async () => null, emit = () => {}, liveness = {}, stopGrace }) {
     if (!isAbsolute(cwd) || !isAbsolute(database)) throw new Error('absolute cwd and database required');
-    if (!MODES.has(mode)) throw new Error('unsupported Kimi permission mode');
     this.antigravity = provider === 'antigravity';
     this.name = this.antigravity ? 'Antigravity' : 'Kimi';
+    if (this.antigravity) {
+      this.agyApproval = agyApproval ?? { authority: 'cutex' };
+      this.agySkipPermissions = args?.includes(SKIP_PERMISSIONS) ?? false;
+      this.readAgyApproval = readAgyApproval;
+      this.onAgyApproval = onAgyApproval;
+    }
     this.instructions = this.antigravity && typeof instructions === 'string' ? instructions : null;
     this.cwd = resolve(cwd);
+    this.acpEnv = env;
     this.kimiHome = kimiHome;
     this.threadId = threadId;
     this.emit = emit;
     this.approve = approve;
-    this.mode = mode;
-    this.approvalNever = approvalPolicy === 'never';
+    this.permissions = new ToolPermissions(cwd, approvalPolicy, sandboxMode, sandboxReadOnly);
     // Read-only agents (sandbox read-only; `readOnly` is the history reader): Kimi's PreToolUse hook (config.toml, written by cutex)
     // refuses every tool outside the read set; whatever still asks is declined
     // here without an owner prompt (the owner cannot approve a write).
-    this.sandboxReadOnly = sandboxReadOnly === true;
     this.imageModels = Array.isArray(imageModels) ? new Set(imageModels) : null;
     // `secrets`: a list, or the server's redaction source (its credential files
     // are re-read on change); the child's secret-named env values join it.
@@ -93,9 +138,20 @@ export class KimiRuntime {
     for (const event of this.store.iterate()) this.deliveries.observe(event);
     this.usageTotal = this.store.latest('kimi/tokenUsage')?.params.total;
     this.contextWindow = this.store.latest('kimi/contextUsage/updated')?.params.size;
-    this.liveness = { interval: 30000, probeTimeout: 30000, misses: 2, restartDelays: [500, 2000, 5000, 15000, 30000], ...liveness };
-    this.spawn = () => new AcpRpc(command, args, { cwd, env, stopGrace, update: p => this.update(p), permission: p => this.permission(p),
-      onExit: dead => { if (dead === this.rpc && !this.closed && !this.turnId) void this.recover(); } });
+    this.liveness = { interval: 30000, probeTimeout: 30000, misses: 2, approvalPreflightTimeout: 3000,
+      restartDelays: [500, 2000, 5000, 15000, 30000], ...liveness };
+    this.spawn = () => {
+      let argv = args;
+      if (this.readAgyApproval) {
+        this.agyApproval = this.readAgyApproval();
+        this.agySkipPermissions = wantsSkip(this.agyApproval);
+        argv = (args ?? []).filter(arg => arg !== SKIP_PERMISSIONS);
+        if (this.agySkipPermissions) argv.push(SKIP_PERMISSIONS);
+        this.pendingAgyApproval = undefined;
+      }
+      return new AcpRpc(command, argv, { cwd, env, stopGrace, update: p => this.update(p), permission: p => this.permission(p),
+        onExit: dead => { if (dead === this.rpc && !this.closed && !this.turnId) void this.recover(); } });
+    };
     this.rpc = this.spawn();
   }
 
@@ -120,6 +176,9 @@ export class KimiRuntime {
     if (resumed && !init.agentCapabilities?.sessionCapabilities?.resume) throw new Error(this.name + ' cannot resume');
     // Product launches know the facade thread id up front: the cutex MCP server gets it at session/new.
     const servers = typeof mcpServers === 'function' ? mcpServers(this.threadId ?? this.sessionId) : mcpServers;
+    // The flattened ACP name is unambiguous when cutex is the sole configured server.
+    this.antigravityCutexServer = this.antigravity && servers.length === 1 && servers[0].name === 'cutex'
+      && typeof servers[0].command === 'string' && isAbsolute(servers[0].command) ? servers[0] : null;
     const params = { cwd: this.cwd, mcpServers: servers };
     if (this.instructions) {
       if (init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append !== true) throw new Error('Antigravity cannot append cutex instructions');
@@ -133,14 +192,18 @@ export class KimiRuntime {
     if (!this.sessionId) throw new Error('Kimi did not return session identity');
     this.store.bind(this.sessionId, this.cwd);
     this.configOptions = session.configOptions ?? [];
-    this.currentMode = this.antigravity ? this.option('mode')?.currentValue ?? session.modes?.currentModeId : session.modes?.currentModeId;
-    if (this.antigravity && this.currentMode !== this.mode && this.option('mode')) {
-      this.currentMode = await this.setOption('mode', this.mode);
-    }
-    // The agent's permission settings at every start (a resumed session keeps Kimi's last mode).
-    if (this.currentMode !== this.mode) {
-      await this.rpc.request('session/set_mode', { sessionId: this.sessionId, modeId: this.mode });
-      this.currentMode = this.mode;
+    // Apply the selected mode on every start and resume, including ACP default.
+    if (this.antigravity) {
+      this.agyModeFallback = session.modes?.availableModes ?? [];
+      this.currentMode = this.option('mode')?.currentValue ?? session.modes?.currentModeId ?? 'default';
+      this.reportAgyApproval(false);
+      await this.setAgyMode(this.agyApproval);
+      this.agyApprovalUncertain = false;
+      this.reportAgyApproval();
+    } else {
+      try { await this.rpc.request('session/set_mode', { sessionId: this.sessionId, modeId: 'default' }); }
+      catch (error) { if (error?.code !== -32601) throw error; }
+      this.currentMode = 'default';
     }
     await this.configureSelection({ savedSelection });
     if (!this.antigravity) {
@@ -167,14 +230,130 @@ export class KimiRuntime {
 
   /** The model / thinking choices of this session (ACP config options). */
   option(category) { return (this.configOptions ?? []).find(option => option.category === category && option.type === 'select'); }
-  async setOption(category, value) {
+
+  agyModes() {
+    const choices = this.option('mode')?.options?.flatMap(entry => entry.options ?? [entry]);
+    return (choices ?? this.agyModeFallback ?? []).flatMap(choice => {
+      const id = choices ? choice?.value : choice?.id;
+      return typeof id === 'string' && id.length > 0 && id.length <= 128
+        ? [{ id, name: typeof choice.name === 'string' ? choice.name.slice(0, 128) : id }] : [];
+    });
+  }
+
+  agyExpectedMode(settings = this.agyApproval) {
+    const preferred = settings.authority === 'native' ? settings.nativeMode : null;
+    return preferred && this.agyModes().some(choice => choice.id === preferred) ? preferred : 'default';
+  }
+
+  validateAgyApproval(settings) {
+    if (!object(settings) || !['native', 'cutex'].includes(settings.authority)) throw fault('invalid Antigravity approval authority');
+  }
+
+  async setAgyMode(settings, timeout) {
+    this.validateAgyApproval(settings);
+    const mode = this.agyExpectedMode(settings);
+    const option = this.option('mode');
+    if (option) {
+      if (!this.agyModes().some(choice => choice.id === mode)) throw fault('the requested Antigravity mode is unavailable');
+      await this.setOption('mode', mode, true, timeout);
+    } else {
+      try { await this.rpc.request('session/set_mode', { sessionId: this.sessionId, modeId: mode }, timeout); }
+      catch (error) {
+        if (error?.code !== -32601) throw error;
+        // This ACP implementation advertises modes but has no setter.
+        this.agyApprovalCode = this.currentMode !== mode ? 'acp_approval_mode_set_unsupported' : undefined;
+        return;
+      }
+    }
+    this.currentMode = mode;
+    this.agyApprovalCode = undefined;
+  }
+
+  reportAgyApproval(applied = !this.agyApprovalUncertain) {
+    if (!this.onAgyApproval) return;
+    const { authority, nativeMode, code } = this.agyApproval;
+    const unavailable = authority === 'native' && nativeMode && !this.agyModes().some(choice => choice.id === nativeMode);
+    this.agyApprovalReport = { authority, mode: this.currentMode, nativeModes: this.agyModes(),
+      skipPermissions: this.agySkipPermissions, applied: applied && this.currentMode === this.agyExpectedMode(),
+      code: this.agyApprovalCode ?? code ?? (unavailable ? 'acp_approval_mode_unavailable' : undefined) };
+    this.flushAgyApprovalReport();
+  }
+
+  flushAgyApprovalReport() {
+    clearTimeout(this.agyReportRetry);
+    this.agyReportRetry = undefined;
+    try {
+      this.onAgyApproval(this.agyApprovalReport);
+    } catch {
+      const now = Date.now();
+      if (!this.agyReportLogAt || now - this.agyReportLogAt >= 60000) {
+        console.error('acp_approval_report_write_failed');
+        this.agyReportLogAt = now;
+      }
+      this.agyReportRetry = setTimeout(() => this.flushAgyApprovalReport(), 1000).unref();
+    }
+  }
+
+  async updateAgyApproval(settings = this.readAgyApproval?.()) {
+    this.validateAgyApproval(settings);
+    this.agyPromptFailures = 0;
+    this.agyRetryAfter = undefined;
+    if (!this.turnId && this.rpc.dead && !this.recovering) void this.recover();
+    if (wantsSkip(settings) && !this.agySkipPermissions) {
+      this.pendingAgyApproval = undefined;
+      return false;
+    }
+    this.pendingAgyApproval = settings;
+    return this.applyPendingAgyApproval();
+  }
+
+  async applyPendingAgyApproval(timeout) {
+    if (!this.pendingAgyApproval || !this.available || this.turnId) return false;
+    const settings = this.pendingAgyApproval;
+    this.pendingAgyApproval = undefined;
+    if (this.agySkipPermissions && !wantsSkip(settings)) {
+      this.restartForAgyApproval('acp_approval_restarting');
+      return false;
+    }
+    if (settings.authority === this.agyApproval.authority && this.currentMode === this.agyExpectedMode(settings)) {
+      this.agyApproval = settings;
+      this.reportAgyApproval();
+      return true;
+    }
+    this.agyApprovalChanging = true;
+    try {
+      await this.setAgyMode(settings, timeout);
+      this.agyApproval = settings;
+      this.permissions.allowed.clear();
+      this.reportAgyApproval();
+      return true;
+    } catch (error) {
+      // A failed RPC may have changed upstream mode. A fresh start must
+      // reapply the durable preference before another tool can run.
+      this.restartForAgyApproval('acp_approval_apply_failed');
+      throw error;
+    } finally {
+      this.agyApprovalChanging = false;
+      if (this.pendingAgyApproval && this.available) {
+        void this.applyPendingAgyApproval().then(() => this.pumpDeliveries(), () => {});
+      }
+    }
+  }
+
+  restartForAgyApproval(code) {
+    this.agyApprovalUncertain = true;
+    this.agyApprovalCode = code;
+    this.reportAgyApproval(false);
+    this.rpc.kill();
+  }
+  async setOption(category, value, force = false, timeout) {
     const option = this.option(category);
     if (!option) throw fault(`this Kimi model has no ${category === 'thought_level' ? 'thinking effort' : category} choice`);
     const choices = (option.options ?? []).flatMap(entry => entry.options ?? [entry]);
     const match = choices.find(choice => choice.value === value) ?? choices.find(choice => String(choice.name).toLowerCase() === String(value).toLowerCase());
     if (!match) throw fault(`requested ${category === 'thought_level' ? 'reasoning effort' : category} is unavailable: ${value}`);
-    if (option.currentValue === match.value) return match.value;
-    const result = await this.rpc.request('session/set_config_option', { sessionId: this.sessionId, configId: option.id, value: match.value });
+    if (!force && option.currentValue === match.value) return match.value;
+    const result = await this.rpc.request('session/set_config_option', { sessionId: this.sessionId, configId: option.id, value: match.value }, timeout);
     if (Array.isArray(result?.configOptions)) this.configOptions = result.configOptions;
     if (this.antigravity && this.option(category)?.currentValue !== match.value) throw fault('Antigravity did not confirm the requested setting');
     return match.value;
@@ -231,7 +410,62 @@ export class KimiRuntime {
     return this.imageModels ? this.imageModels.has(this.selection?.model) : true;
   }
 
-  get available() { return Boolean(this.sessionId) && !this.closed && !this.rpc.dead && !this.recovering; }
+  get available() { return Boolean(this.sessionId) && !this.closed && !this.rpc.dead && !this.recovering && !this.agyApprovalChanging && !this.agyApprovalUncertain; }
+
+  async prepareAgyPrompt() {
+    const busy = () => fault('Antigravity is preparing approvals; retry when idle', -32009, { reason: 'threadBusy' });
+    const failed = () => fault('Antigravity could not restore the approval mode (acp_approval_recovery_failed)', -32020,
+      { reason: 'acp_approval_recovery_failed' });
+    if (this.agyRetryAfter) {
+      if (Date.now() < this.agyRetryAfter) throw failed();
+      this.agyRetryAfter = undefined;
+      this.agyPromptFailures = 0;
+    }
+    if (!this.available) {
+      if (this.rpc.dead && !this.recovering) void this.recover();
+      throw busy();
+    }
+    if (this.currentMode === this.agyExpectedMode()) {
+      this.agyPromptFailures = 0;
+      return;
+    }
+    // Finish before the daemon's turn/start deadline, so it receives a
+    // definite busy response and can keep the original input in its queue.
+    const timeout = this.liveness.approvalPreflightTimeout;
+    this.agyApprovalChanging = true;
+    try {
+      await this.setAgyMode(this.agyApproval, timeout);
+      this.reportAgyApproval();
+    } catch {
+      this.agyPromptFailures = (this.agyPromptFailures ?? 0) + 1;
+      if (this.agyPromptFailures >= 5) {
+        this.abandonAgyRecovery();
+        this.rpc.kill();
+        throw failed();
+      }
+      this.restartForAgyApproval('acp_approval_apply_failed');
+      throw busy();
+    } finally {
+      this.agyApprovalChanging = false;
+    }
+    if (this.pendingAgyApproval) {
+      await this.applyPendingAgyApproval(timeout).catch(() => { throw busy(); });
+      if (!this.available) throw busy();
+    }
+  }
+
+  abandonAgyRecovery() {
+    this.agyRetryAfter = Date.now() + (this.liveness.restartDelays.at(-1) ?? 30000);
+    this.agyApprovalUncertain = true;
+    this.agyApprovalCode = 'acp_approval_recovery_failed';
+    this.reportAgyApproval(false);
+    if (!this.recovering) this.publishAgyRecoveryFailure();
+  }
+
+  publishAgyRecoveryFailure() {
+    // Wake the daemon queue so it can return the final error for held input.
+    this.live('thread/status/changed', { threadId: this.sessionId, status: { type: 'idle' } });
+  }
 
   deliver(params) {
     if (!this.available) throw fault('runtime unavailable; delivery retried after restart', -32009);
@@ -275,9 +509,13 @@ export class KimiRuntime {
    * blocks; `inputs`: the owner's originals in the same order (a local
    * file's path, or a data URL's digest), shown in the user message.
    */
-  async prompt(text, images = [], inputs = []) {
+  async prompt(text, images = [], inputs = [], clientId) {
     if (!this.sessionId) throw new Error('initialize first');
     if (this.turnId) throw fault('Kimi is busy; steer unsupported', -32009);
+    if (this.antigravity && (!this.available || this.currentMode !== this.agyExpectedMode())) {
+      await this.prepareAgyPrompt();
+      if (this.turnId) throw fault('Kimi is busy; steer unsupported', -32009);
+    }
     if (!this.available) throw fault('Runtime unavailable', -32009);
     const claimed = this.deliveries.claim();
     const prompt = [...claimed.map(entry => entry.frame), ...(text ? [text] : [])].join('\n\n');
@@ -285,14 +523,16 @@ export class KimiRuntime {
     const turnId = newTurnId();
     this.turnId = turnId;
     this.turnController = new AbortController();
-    this.projection = new TurnProjection({ threadId: this.sessionId, turnId, cwd: this.cwd });
+    this.cutexToolList = undefined;
+    this.projection = new TurnProjection({ threadId: this.sessionId, turnId, cwd: this.cwd,
+      antigravity: this.antigravity, antigravityCutexMcp: Boolean(this.antigravityCutexServer) });
     this.turnKimi = undefined;
     this.turnEnded = undefined;
     this.verificationPrefix = this.antigravity ? '' : null;
     const base = { threadId: this.sessionId, turnId };
     const userItems = [...claimed.map((entry, index) => externalItem(`${turnId}:external:${index}`, entry.frame))];
     if (text || images.length) {
-      userItems.push({ id: `${turnId}:user`, type: 'userMessage', content: [...(text ? [{ type: 'text', text }] : []),
+      userItems.push({ id: `${turnId}:user`, type: 'userMessage', ...(clientId ? { clientId } : {}), content: [...(text ? [{ type: 'text', text }] : []),
         ...inputs.map(input => input.type === 'localImage' ? { type: 'localImage', path: input.path } : { type: 'text', text: '[image]' })] });
     }
     this.record('turn/started', { threadId: this.sessionId, turn: { id: turnId, status: 'inProgress', items: [] } });
@@ -329,6 +569,10 @@ export class KimiRuntime {
       if (rpc.dead || failure.code === undefined || admitted) this.admit();
       error = { message: this.redact(message) };
       status = this.turnController.signal.aborted && !rpc.dead ? 'interrupted' : 'failed';
+      if (rpc.exitStatus?.signal && !this.livenessError) {
+        status = 'interrupted';
+        error = { code: 'acp_runtime_interrupted', message: 'The runtime stopped before this turn completed (acp_runtime_interrupted).' };
+      }
       throw failure;
     } finally {
       clearInterval(watchdog);
@@ -344,8 +588,10 @@ export class KimiRuntime {
       this.projection = undefined;
       this.admit = undefined;
       this.deliveries.release(claimed);
-      if (rpc.dead && rpc === this.rpc && !this.closed) void this.recover();
-      else setImmediate(() => this.pumpDeliveries());
+      if ((rpc.dead || this.agyApprovalUncertain) && rpc === this.rpc && !this.closed) void this.recover();
+      else if (this.pendingAgyApproval) {
+        void this.applyPendingAgyApproval().then(() => this.pumpDeliveries(), () => {});
+      } else setImmediate(() => this.pumpDeliveries());
     }
   }
 
@@ -436,8 +682,9 @@ export class KimiRuntime {
   }
 
   recover() {
-    if (this.recovering || this.closed || !this.sessionId) return this.recovering;
+    if (this.recovering || this.closed || !this.sessionId || this.agyRetryAfter) return this.recovering;
     this.recovering = (async () => {
+      await this.rpc.exited;
       for (const delay of this.liveness.restartDelays) {
         await new Promise(done => setTimeout(done, delay).unref?.());
         if (this.closed) return;
@@ -449,12 +696,28 @@ export class KimiRuntime {
           return;
         } catch (error) {
           this.recoveryError = error;
+          if (this.antigravity) {
+            this.agyApprovalUncertain = true;
+            this.agyApprovalCode = error.approvalCode ?? 'acp_approval_recovery_failed';
+            this.reportAgyApproval(false);
+          }
           if (!this.rpc.dead) { this.rpc.kill(); await this.rpc.exited; }
         } finally { this.recoveringInit = false; }
       }
+      if (this.antigravity) this.abandonAgyRecovery();
     })().finally(() => {
       this.recovering = undefined;
-      if (!this.closed && !this.rpc.dead) this.pumpDeliveries();
+      if (!this.closed && this.agyRetryAfter) this.publishAgyRecoveryFailure();
+      if (!this.closed && !this.rpc.dead) {
+        const resume = () => {
+          this.pumpDeliveries();
+          if (this.antigravity && this.available && !this.turnId) {
+            this.live('thread/status/changed', { threadId: this.sessionId, status: { type: 'idle' } });
+          }
+        };
+        if (this.pendingAgyApproval) void this.applyPendingAgyApproval().then(resume, () => {});
+        else resume();
+      }
     });
     return this.recovering;
   }
@@ -470,10 +733,24 @@ export class KimiRuntime {
       return;
     }
     if (kind === 'config_option_update') {
-      if (Array.isArray(update.configOptions)) this.configOptions = update.configOptions;
+      if (Array.isArray(update.configOptions)) {
+        const previous = this.antigravity && this.agyModeFallback ? JSON.stringify(this.agyModes()) : null;
+        const modeBefore = this.currentMode;
+        this.configOptions = update.configOptions;
+        if (previous !== null) {
+          const mode = this.option('mode')?.currentValue;
+          if (typeof mode === 'string') this.currentMode = mode;
+          if (!this.agyApprovalChanging && (modeBefore !== this.currentMode || previous !== JSON.stringify(this.agyModes()))) this.reportAgyApproval();
+        }
+      }
       return;
     }
-    if (kind === 'current_mode_update') { this.currentMode = update.currentModeId; return; }
+    if (kind === 'current_mode_update') {
+      if (typeof update.currentModeId !== 'string') return;
+      this.currentMode = update.currentModeId;
+      if (this.antigravity && !this.agyApprovalChanging && this.agyModeFallback) this.reportAgyApproval();
+      return;
+    }
     if (!this.projection) return;
     if (this.verificationPrefix !== null && kind === 'agent_message_chunk'
       && update.content?.type === 'text' && typeof update.content.text === 'string') {
@@ -490,16 +767,15 @@ export class KimiRuntime {
     this.projectUpdate(update);
   }
 
-  projectUpdate(update) {
+  projectUpdate(update, policyDenial) {
     this.admit?.();
-    for (const event of this.projection.update(update)) this.emitProjected(event);
+    for (const event of this.projection.update(update, policyDenial)) this.emitProjected(event);
   }
 
   /**
-   * One Kimi ask (tool approval, plan review, question). cutex MCP tools are
-   * pre-approved (their own policy runs in cutex); an agent whose approval
-   * policy is `never` gets a refusal without a prompt; everything else waits
-   * for the owner (no clock) until answered or the turn ends.
+   * One ACP ask (tool approval, plan review, question). cutex MCP tools are
+   * pre-approved (their own policy runs in cutex). Other asks follow the
+   * adapter's sandbox and approval policy, or wait for an owner decision.
    */
   async permission(params) {
     if (params?.sessionId !== this.sessionId || !this.turnId) return { outcome: { outcome: 'cancelled' } };
@@ -509,27 +785,62 @@ export class KimiRuntime {
     const call = this.projection?.tools.get(toolCallId);
     const title = params.toolCall?.title;
     const name = call?.name ?? title;
+    const tool = this.antigravityCutexServer && typeof toolCallId === 'string' && toolCallId
+      ? antigravityCutexMcpTool(params.toolCall) : undefined;
+    if (tool) {
+      const list = await (this.cutexToolList ??= listedCutexTools(this.antigravityCutexServer, this.cwd, this.acpEnv));
+      if (signal.aborted || this.turnId !== turnId) return { outcome: { outcome: 'cancelled' } };
+      const observed = this.projection.tools.get(toolCallId);
+      if (list.has(tool) && (!observed || antigravityCutexMcpTool({
+        title: observed.title ?? title, kind: observed.kind ?? params.toolCall.kind, ...observed.acpIdentity,
+      }) === tool)) return permissionOutcome(params, 'accept');
+    }
     if (!this.antigravity && typeof name === 'string' && name.startsWith('mcp__cutex__')) return permissionOutcome(params, 'accept');
     // Kimi's question bridge (`q<n>_*` options): cutex agents do not ask the owner mid-turn questions.
-    if (options.length && options.every(option => /^q\d+_/.test(option.optionId))) {
+    if (!this.antigravity && options.length && options.every(option => /^q\d+_/.test(option.optionId))) {
       const skip = options.find(option => option.kind === 'reject_once');
       return skip ? { outcome: { outcome: 'selected', optionId: skip.optionId } } : { outcome: { outcome: 'cancelled' } };
     }
-    if (this.approvalNever || this.sandboxReadOnly) return permissionOutcome(params, 'decline');
-    const plan = options.some(option => /^plan_/.test(option.optionId));
-    const fileChange = !plan && call && (this.projection.items.get(toolCallId)?.type === 'fileChange');
+    const plan = !this.antigravity && options.some(option => /^plan_/.test(option.optionId));
+    if (plan && this.permissions.never && this.permissions.sandbox === 'workspace-write') {
+      const exit = options.find(option => option.optionId === 'plan_approve');
+      if (exit) return { outcome: { outcome: 'selected', optionId: exit.optionId } };
+    }
+    const asked = params.toolCall ?? {};
+    // Kimi's permission RPC only includes the tool ID and name. The earlier
+    // ACP tool update is the argument source for that same call.
+    const observedArgs = !this.antigravity && (!call?.name || call.name === title) ? (call?.rawInput ?? call?.streamedArgs) : undefined;
+    const descriptor = { name: this.antigravity ? (asked.name ?? asked.toolName ?? asked.tool) : name,
+      title, kind: asked.kind ?? call?.kind, args: asked.rawInput ?? observedArgs, antigravity: this.antigravity };
+    const decision = this.permissions.policy(descriptor);
+    if (decision === 'accept') return permissionOutcome(params, 'accept');
+    if (decision) {
+      if (typeof toolCallId === 'string' && toolCallId && this.projection) {
+        this.projectUpdate({ ...asked, rawInput: descriptor.args, sessionUpdate: 'tool_call_update', status: 'failed' }, decision);
+      }
+      return permissionOutcome(params, 'decline');
+    }
+    const key = plan ? undefined : this.permissions.key(descriptor);
+    if (key && this.permissions.allowed.has(key)) return permissionOutcome(params, 'accept');
+    const fileChange = !plan && (this.projection.items.get(toolCallId)?.type === 'fileChange'
+      || (this.antigravity && params.toolCall?.kind === 'edit'));
     const base = { threadId: this.sessionId, turnId, itemId: toolCallId ?? randomUUID(), approvalId: randomUUID() };
-    const decisions = this.antigravity ? ['accept', 'decline', 'cancel'] : ['accept', 'acceptForSession', 'decline', 'cancel'];
+    const decisions = key ? ['accept', 'acceptForSession', 'decline', 'cancel'] : ['accept', 'decline', 'cancel'];
     const request = plan
       ? { method: 'item/commandExecution/requestApproval', params: { ...base, command: 'ExitPlanMode', cwd: this.cwd, reason: `Kimi asks to carry out its plan:\n${textOf(params.toolCall?.content)}`, availableDecisions: ['accept', 'decline', 'cancel'] } }
       : fileChange
-        ? { method: 'item/fileChange/requestApproval', params: { ...base, reason: approvalText(call, params, this.cwd).reason, grantRoot: null, availableDecisions: decisions } }
-        : { method: 'item/commandExecution/requestApproval', params: { ...base, ...approvalText(call, params, this.cwd), availableDecisions: decisions } };
+        ? { method: 'item/fileChange/requestApproval', params: { ...base, reason: approvalText(call, params, this.cwd, this.antigravity).reason, grantRoot: null, availableDecisions: decisions } }
+        : { method: 'item/commandExecution/requestApproval', params: { ...base, ...approvalText(call, params, this.cwd, this.antigravity), availableDecisions: decisions } };
     let answer = null;
     try { answer = await this.approve({ ...request, signal }); }
     catch { answer = null; }
     if (signal.aborted || this.turnId !== turnId) return { outcome: { outcome: 'cancelled' } };
-    return permissionOutcome(params, this.antigravity && answer?.decision === 'acceptForSession' ? 'accept' : answer?.decision);
+    if (answer?.decision === 'acceptForSession' && key) {
+      const selected = permissionOutcome(params, 'accept');
+      if (selected.outcome.outcome === 'selected') this.permissions.remember(key);
+      return selected;
+    }
+    return permissionOutcome(params, answer?.decision === 'acceptForSession' ? 'accept' : answer?.decision);
   }
 
   cancel() {
@@ -540,6 +851,7 @@ export class KimiRuntime {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    clearTimeout(this.agyReportRetry);
     clearInterval(this.poller);
     this.turnController?.abort();
     try { await this.rpc.close(); }

@@ -429,7 +429,8 @@ its agent. The receiving host decides, per peer:
 - No hop counting, loop control or per-agent cooldown. Wakes per peer and hour
   are capped by `inbound.tellWakesPerHour` (default 60), counted from the
   receipts of delivered wakes; past the cap the wake is delivered as a note and
-  the answer carries `wakeDowngraded: true, reason: "rate_limited"`. Wakes also
+  the answer carries `wakeDowngraded: true`, `wakeDowngradedReason: "rate_limited"`,
+  and the compatibility field `reason: "rate_limited"`. Wakes also
   count against `inbound.asksPerHour` like any tell (429 beyond it).
 
 Wire: optional hello feature `tells.v2` (advertised with `tells.v1`, never
@@ -441,7 +442,7 @@ host's version does not support cross-host wake"; an older receiver's 400
 includes `wake` only when true (receipts of older notes still match), so a note
 and a wake with the same `tellId` are 409 `idempotency_conflict`; a replay
 answers from the receipt and never wakes twice. Response: `deliveryKind`
-`"wake"` | `"note"`, plus `wakeDowngraded` / `reason` when downgraded; the
+`"wake"` | `"note"`, plus `wakeDowngraded`, `wakeDowngradedReason` and `reason` when downgraded; the
 tool result carries the same fields and a detail that says what happened.
 `agent_list.otherHosts[].tellWake` says whether the peer negotiated `tells.v2`
 (its version supports wake, not that its policy allows it).
@@ -455,8 +456,9 @@ gains `Wake: <name>@<host>, an agent on another host, started this turn with
 this message (...)`; a downgraded note gains a `Delivery:` line saying it
 was sent as a wake but arrived as a note, and its facts carry
 `wakeDowngraded: "rate_limited"`. The recipient owner's message entries and
-events show `deliveryKind: "wake"` for a wake and `wakeDowngraded: true` on a
-downgraded note; a wake is not counted in `pendingNotes`.
+events show `deliveryKind: "wake"` for a wake and `wakeDowngraded: true` on
+a downgraded note. History, snapshots and structured message views also show
+`wakeDowngradedReason: "rate_limited"`. The pending-note count includes downgraded notes.
 
 Rollback: an older binary ignores `tell-receipts.json` and its hello lacks
 `tells.v1`. Queued peer-tell notes not yet delivered stay in the bus store;

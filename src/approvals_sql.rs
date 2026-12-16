@@ -698,6 +698,34 @@ impl ApprovalStore {
             mutate,
         )
     }
+    pub(crate) fn edit_workflow_request<T>(
+        &self,
+        requester: &str,
+        digest: &str,
+        now: DateTime<Utc>,
+        mutate: impl FnOnce(&mut StoreFile) -> T,
+    ) -> anyhow::Result<T> {
+        self.edit_sql_at(
+            now,
+            "requester=?1 AND ((digest=?2 AND state IN ('pending','approved','denied'))
+                OR (kind='workflow_run' AND state='pending'))",
+            &[SqlValue::Text(requester.into()), SqlValue::Text(digest.into())],
+            Some(requester),
+            None,
+            mutate,
+        )
+    }
+
+    pub(crate) fn has_pending_workflow(&self, requester: &str, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        self.database()?.read(|tx| {
+            Ok(tx.sql().query_row(
+                "SELECT EXISTS(SELECT 1 FROM approval_rows
+                  WHERE requester=?1 AND kind='workflow_run' AND state='pending' AND expires_ms>=?2)",
+                params![requester, now.timestamp_millis()],
+                |row| row.get(0),
+            )?)
+        })
+    }
     pub(crate) fn edit_rules<T>(
         &self,
         nonce: Option<&str>,

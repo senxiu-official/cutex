@@ -34,6 +34,7 @@
 //! consumers must use `read_complete_turn` (per session: `read_complete_session_turn`),
 //! which fails on incomplete detail.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -57,6 +58,7 @@ pub use crate::management::server::OfflineHistoryEndpointOpener;
 const READER_KEEP_WARM: Duration = Duration::from_secs(60);
 pub const DEFAULT_LIMIT: u32 = 20;
 pub const MAX_LIMIT: u32 = 200;
+pub const HISTORY_READ_BUSY_CODE: i64 = -32070;
 const OFFSET_CURSOR_PREFIX: &str = "cutex-offset:";
 const MAX_CURSOR_BYTES: usize = 4096;
 
@@ -228,7 +230,17 @@ pub fn read_history_page_shaped(
         .cursor
         .as_deref()
         .filter(|cursor| !cursor.starts_with(OFFSET_CURSOR_PREFIX));
-    let listed = if query.cursor.is_none() || native_cursor.is_some() {
+    let paginated = thread["historyMode"] == "paginated";
+    let listed = if paginated && query.cursor.is_some() && offset_cursor.is_some() {
+        let offset = offset_cursor.expect("offset cursor was parsed");
+        let translated = translate_legacy_offset(thread_id, offset, call)?;
+        match translated {
+            LegacyOffset::Cursor(cursor) => {
+                list_turns(thread_id, cursor.as_deref(), query.limit, shaper.as_deref_mut(), call)?
+            }
+            LegacyOffset::End => Some((Vec::new(), None)),
+        }
+    } else if query.cursor.is_none() || native_cursor.is_some() {
         list_turns(thread_id, native_cursor, query.limit, shaper.as_deref_mut(), call)?
     } else {
         None
@@ -239,6 +251,9 @@ pub fn read_history_page_shaped(
         Some((mut turns, next)) => {
             turns.reverse();
             (turns, next)
+        }
+        None if paginated => {
+            return Err(turn_index::invalid("indexed native history requires a paging cursor and thread/turns/list"));
         }
         None => {
             let offset = offset_cursor.unwrap_or(0);
@@ -286,6 +301,37 @@ fn turns_list_params(thread_id: &str, cursor: Option<&str>, limit: u32, view: &s
         "sortDirection": "desc",
         "itemsView": view,
     })
+}
+
+enum LegacyOffset {
+    Cursor(Option<String>),
+    End,
+}
+
+/// Recover an opaque Native cursor after a thread switched history modes.
+/// Read metadata pages only and enforce the same maximum as the turn index.
+fn translate_legacy_offset(
+    thread_id: &str,
+    mut remaining: usize,
+    call: &mut dyn FnMut(&str, Value) -> Result<Value, HistoryCallError>,
+) -> Result<LegacyOffset, HistoryCallError> {
+    if remaining > turn_index::MAX_TURNS {
+        return Err(turn_index::invalid("history offset exceeds the indexed range"));
+    }
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    while remaining > 0 {
+        let limit = remaining.min(MAX_LIMIT as usize) as u32;
+        let page = call("thread/turns/list", turns_list_params(thread_id, cursor.as_deref(), limit, "notLoaded"))?;
+        let (turns, next) = turns_page(page)?;
+        let Some(next) = next else { return Ok(LegacyOffset::End) };
+        if turns.is_empty() || turns.len() > limit as usize || !seen.insert(next.clone()) {
+            return Err(turn_index::invalid("native history cursor did not advance"));
+        }
+        remaining -= turns.len();
+        cursor = Some(next);
+    }
+    Ok(LegacyOffset::Cursor(cursor))
 }
 
 /// `thread/turns/list` data (newest first) and next cursor, moved out.
@@ -379,6 +425,9 @@ fn list_turns(
             }
             Err(HistoryCallError::Unavailable(diagnostic)) => {
                 return Err(HistoryCallError::Unavailable(diagnostic))
+            }
+            Err(HistoryCallError::Rpc(error)) if error["code"] == HISTORY_READ_BUSY_CODE => {
+                return Err(HistoryCallError::Rpc(error));
             }
             // A runtime without the notLoaded view (its "unknown variant"
             // error looks like a missing method) or without
@@ -943,7 +992,7 @@ fn archived_reader(session: &str, create: impl FnOnce() -> Arc<CodexConfigHost>)
 
 fn reap_archived_reader(session: String, host: Arc<CodexConfigHost>, generation: u64) {
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(10));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(10)));
         if !reap_archived_once(&session, &host, generation, Instant::now()) { break; }
     });
 }
@@ -1394,6 +1443,16 @@ pub fn attach_cutex_state(body: &mut Value, latest_plan: Value, latest_token_usa
 }
 
 fn native_error(thread_id: &str, native: Value) -> HistoryResponse {
+    if native["code"] == HISTORY_READ_BUSY_CODE {
+        return error(
+            503,
+            "Service Unavailable",
+            "heavy_read_capacity_exceeded",
+            "native history reads are busy",
+            true,
+            json!({ "retryAfterMs": 250, "threadId": thread_id }),
+        );
+    }
     error(
         502,
         "Bad Gateway",
@@ -1790,6 +1849,58 @@ mod tests {
             rpc_call(&mut down)("m", json!({})),
             Err(HistoryCallError::Unavailable("gone".into()))
         );
+    }
+
+    #[test]
+    fn paginated_history_never_falls_back_to_a_full_snapshot() {
+        let query = HistoryQuery { limit: 20, cursor: None };
+        let mut calls = Vec::new();
+        let result = read_history_page("thread-1", &query, &mut |method, params| {
+            calls.push(method.to_owned());
+            if method == "thread/read" {
+                assert_eq!(params["includeTurns"], false);
+                return Ok(json!({"thread":{"id":"thread-1", "historyMode":"paginated"}}));
+            }
+            Err(HistoryCallError::Rpc(json!({"code": -32601, "message":"unknown method"})))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, ["thread/read", "thread/turns/list"]);
+    }
+
+    #[test]
+    fn indexed_history_translates_old_offset_and_returns_native_cursor() {
+        let query = HistoryQuery { limit: 2, cursor: Some("cutex-offset:202".into()) };
+        let mut operations = Vec::new();
+        let page = read_history_page("thread-1", &query, &mut |method, params| {
+            if method == "thread/read" {
+                assert_eq!(params["includeTurns"], false);
+                return Ok(json!({"thread":{"id":"thread-1", "historyMode":"paginated"}}));
+            }
+            let offset = params["cursor"].as_str().map_or(0, |value| value.parse::<usize>().unwrap());
+            let limit = params["limit"].as_u64().unwrap() as usize;
+            operations.push((offset, limit, params["itemsView"].as_str().unwrap().to_owned()));
+            let turns: Vec<_> = (0..300).rev().skip(offset).take(limit).map(turn).collect();
+            Ok(json!({"data":turns, "nextCursor":(offset + limit).to_string()}))
+        }).unwrap();
+        assert_eq!(operations, [(0, 200, "notLoaded".into()), (200, 2, "notLoaded".into()), (202, 2, "full".into())]);
+        assert_eq!(page.next_cursor.as_deref(), Some("204"));
+        assert_eq!(page.thread["turns"], json!([turn(96), turn(97)]));
+    }
+
+    #[test]
+    fn busy_history_metadata_probe_never_retries_full_page() {
+        let store = super::super::media_refs::MediaStore::at(std::path::PathBuf::new(), 0);
+        let session = json!({"native":{"threadId":"thread-1"}});
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let mut shaper = TurnShaper::new(&session_id, &store, false);
+        shaper.begin(&index_key(&session_id, &session, "live"), true);
+        let error = json!({"code": HISTORY_READ_BUSY_CODE});
+        let result = list_turns("thread-1", None, 20, Some(&mut shaper), &mut |method, params| {
+            assert_eq!(method, "thread/turns/list");
+            assert_eq!(params["itemsView"], "notLoaded");
+            Err(HistoryCallError::Rpc(error.clone()))
+        });
+        assert_eq!(result, Err(HistoryCallError::Rpc(error)));
     }
 
     #[test]

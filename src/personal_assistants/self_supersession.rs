@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     agent_management::{AgentManagementError, AgentManagementSnapshot},
+    agent_names::NameError,
     session::{model::CutexSessionRecord, pa_self_effects, store::shared_session_row},
 };
 use anyhow::Result;
@@ -59,7 +60,8 @@ pub(super) fn resolve_stale(
     intent: &EffectIntent,
     error: &anyhow::Error,
 ) -> Result<Option<SelfActionOutcome>> {
-    let Some(code) = stale_code(error) else {
+    let profile_conflict = error.downcast_ref::<NameError>().filter(|reason| reason.code == "name_is_profile");
+    let Some(code) = profile_conflict.map(|reason| reason.code).or_else(|| stale_code(error)) else {
         return Ok(None);
     };
     let target = intent.target();
@@ -76,7 +78,10 @@ pub(super) fn resolve_stale(
     }
     let _provision = store.provisioning_lock(target.assistant_id())?;
     let operation = intent.operation()?;
-    let input_lane = if expected_session_revision(&operation).is_some() {
+    if profile_conflict.is_some() && !matches!(&operation, Operation::Rename { .. }) {
+        return Ok(None);
+    }
+    let input_lane = if expected_session_revision(&operation).is_some() || profile_conflict.is_some() {
         Some(crate::management::v2::user_input::session_input_lock(
             target.session_id(),
         )?)
@@ -86,13 +91,16 @@ pub(super) fn resolve_stale(
     let _reservation = input_lane.as_ref().map(|lane| lane.reserve()).transpose()?;
     let result = if matches!(&operation, Operation::ConfirmRequest { .. }) {
         super::host::with_directory(|directory| {
-            resolve_locked(store, intent, &operation, code, Some(directory))
+            resolve_locked(store, intent, &operation, code, profile_conflict, Some(directory))
         })?
     } else {
-        resolve_locked(store, intent, &operation, code, None)?
+        resolve_locked(store, intent, &operation, code, profile_conflict, None)?
     };
     if result.is_some() {
         self_actions::publish(store, target.assistant_id());
+        if profile_conflict.is_some() {
+            super::naming_host::publish_sync(store, target.assistant_id());
+        }
     }
     Ok(result)
 }
@@ -102,6 +110,7 @@ fn resolve_locked(
     intent: &EffectIntent,
     operation: &Operation,
     code: &str,
+    profile_conflict: Option<&NameError>,
     directory: Option<&AgentManagementSnapshot>,
 ) -> Result<Option<SelfActionOutcome>> {
     let target = intent.target();
@@ -126,8 +135,35 @@ fn resolve_locked(
         Err(error) => return Err(error),
     };
     let result = match evidence(&tx, intent, operation, row.as_ref())? {
+        Evidence::NeedsSettlement if profile_conflict.is_some() => {
+            let Some(row) = row.as_ref() else { return Ok(None); };
+            let Some(pending) = naming::pending(&tx, &row.id)? else { return Ok(None); };
+            if pending.action() != intent.effect_action_id()
+                || pending.session_id != target.session_id()
+                || row.config.home_instance_id != target.instance_id()
+                || intent.expected_assistant_revision().checked_add(1) != Some(row.revision)
+            {
+                return Ok(None);
+            }
+            let Some(record) = shared_session_row(target.session_id())? else { return Ok(None); };
+            let mut blocked_before_session_rename = false;
+            let pending_matches_row = pending.apply(row, |step| {
+                blocked_before_session_rename = record.formal_agent_name.as_deref() == Some(step.previous)
+                    && step.previous != step.desired;
+                Ok(())
+            }, |_| Ok(())).is_ok();
+            if !pending_matches_row || !blocked_before_session_rename { return Ok(None); }
+            let error = profile_conflict.expect("matched profile name conflict");
+            // The formal-name step was refused, so its following project step
+            // could not run. Settle the PA journal and effect together.
+            super::naming_host::finish_self_name_conflict(&tx, &pending, error)?;
+            refused_profile_rename(error)
+        }
         Evidence::NeedsSettlement => return Ok(None),
         Evidence::Committed(result) => result,
+        Evidence::Unwritten if profile_conflict.is_some() => {
+            refused_profile_rename(profile_conflict.expect("matched profile name conflict"))
+        }
         Evidence::Unwritten => {
             let stop = stop_generation(&tx, intent, operation)?;
             let Some(facts) = drift(&tx, intent, operation, row.as_ref(), directory, stop)? else {
@@ -142,6 +178,13 @@ fn resolve_locked(
     let settled = self_actions::finish_effect_in(&tx, intent, result)?;
     tx.commit()?;
     Ok(Some(settled))
+}
+
+fn refused_profile_rename(error: &NameError) -> Value {
+    json!({
+        "outcome":"superseded","reason":error.code,"current":{"fact":"nameTakenByProfile"},
+        "details":error.details,"runtimeStopMayHaveRun":false,
+    })
 }
 
 fn evidence(
@@ -781,11 +824,33 @@ mod tests {
 
         assert_eq!(
             self_actions::pending_effects(&store, 20).unwrap(),
-            vec![rename]
+            vec![rename.clone()]
         );
         let assistant = store.get(&row.id).unwrap();
         assert!(assistant.enabled);
         assert_eq!(assistant.config.name, "Later owner name");
         assert_eq!(assistant.config.profile, "fixture");
+
+        // An upgraded instance may find a self-rename whose PA settings were
+        // written before the session rename started rejecting profile names.
+        let profile_conflict = NameError::new("name_is_profile", "Old PA name belongs to a profile").into();
+        assert!(resolve_stale(&store, &rename, &profile_conflict).unwrap().is_none());
+        later.config.name = "Old PA name".into();
+        let tx = db.transaction().unwrap();
+        Store::save(&tx, &later).unwrap();
+        tx.commit().unwrap();
+        let settled = result(resolve_stale(&store, &rename, &profile_conflict).unwrap());
+        assert_eq!(settled["outcome"], "superseded");
+        assert_eq!(settled["reason"], "name_is_profile");
+        assert!(naming::pending(&db, &row.id).unwrap().is_none());
+        let sync = crate::personal_assistants::naming_host::status(&store, &row.id).unwrap().unwrap();
+        assert_eq!(sync.code.as_deref(), Some("name_is_profile"));
+        assert_eq!(shared_session_row(&id).unwrap().unwrap().formal_agent_name.as_deref(), Some("Original"));
+        assert!(resolve_stale(&store, &rename, &profile_conflict).unwrap().is_none());
+
+        let unwritten = accepted(&store, &later, "rename-unwritten", json!({"kind":"rename","name":"Another profile"}));
+        assert_eq!(result(resolve_stale(&store, &unwritten, &profile_conflict).unwrap())["reason"], "name_is_profile");
+        assert_eq!(store.get(&row.id).unwrap(), later);
+        assert!(self_actions::pending_effects(&store, 20).unwrap().is_empty());
     }
 }

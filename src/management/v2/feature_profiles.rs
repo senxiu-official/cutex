@@ -1,4 +1,5 @@
 //! Owner-managed, app-side API credentials. The agent Profile store never reads this directory.
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
@@ -84,7 +85,8 @@ pub(crate) fn is_reserved(id: &str) -> bool {
 }
 
 pub const AGENT_REFUSAL_CODE: &str = "feature_profile_unavailable";
-pub const AGENT_REFUSAL_MESSAGE: &str = "The requested Profile is unavailable for agent use.";
+const AGENT_REFUSAL_MESSAGE: &str = "The requested account is unavailable for agent use.";
+pub(super) const MANAGEMENT_REFUSAL_MESSAGE: &str = "The requested Profile is unavailable for agent use.";
 
 #[derive(Debug)]
 pub struct AgentRefusal;
@@ -102,7 +104,7 @@ impl AgentRefusal {
         super::user_input::UserInputExecutionError {
             stage: "route".into(),
             code: AGENT_REFUSAL_CODE.into(),
-            message: AGENT_REFUSAL_MESSAGE.into(),
+            message: MANAGEMENT_REFUSAL_MESSAGE.into(),
             retryable: false,
             outcome_unknown: false,
             details: json!({}),
@@ -173,7 +175,7 @@ struct Inventory {
 }
 
 fn records(root: &Path) -> anyhow::Result<Inventory> {
-    let entries = match fs::read_dir(root) {
+    let entries = match checked_operation!(DirectoryScan, fs::read_dir(root)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Inventory::default()),
         Err(error) => return Err(error.into()),
@@ -565,7 +567,7 @@ mod tests {
         let api = refusal.user_input_error();
         assert_eq!(api.code, AGENT_REFUSAL_CODE);
         assert_eq!(api.details, json!({}));
-        assert_eq!(api.message, AGENT_REFUSAL_MESSAGE);
+        assert_eq!(api.message, MANAGEMENT_REFUSAL_MESSAGE);
         let placement = super::super::profile_auto_pick::resolve_live(
             id,
             &super::super::profile_auto_pick::Spend::default(),

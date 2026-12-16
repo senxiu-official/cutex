@@ -19,6 +19,7 @@
 //! - Host events: `cutex/workflow/run/changed`, `cutex/workflow/step/changed`,
 //!   `cutex/workflow/log` (all with `hostId`), plus `cutex/approvals/changed`.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::net::TcpStream;
 use std::sync::{Arc, OnceLock};
@@ -260,7 +261,7 @@ pub fn start(context: ManagementRequestContext) {
         if let Some(service) = service(false) {
             service.tick();
         }
-        std::thread::sleep(TICK);
+        checked_operation!(RetrySleep, std::thread::sleep(TICK));
     });
     if let Err(error) = spawned {
         eprintln!("workflows tick warning: {error}");
@@ -353,6 +354,8 @@ struct OwnerStart {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
     limits: Option<LimitsRequest>,
     #[serde(default)]
     default_profile: Option<String>,
@@ -427,6 +430,8 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow::Re
                     draft_path: None,
                     args: body.args,
                     name: body.name,
+                    reason: body.reason,
+                    initiated: None,
                     limits: body.limits.unwrap_or_default(),
                     default_profile: body.default_profile,
                     resume_from_run_id: body.resume_from_run_id,

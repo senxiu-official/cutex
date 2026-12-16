@@ -104,7 +104,21 @@ impl Args {
     }
 }
 
-pub fn handle(ctx: &ToolContext<'_>, value: Value, action: &str) -> Result<Value, AskError> {
+pub fn handle(ctx: &ToolContext<'_>, mut value: Value, action: &str) -> Result<Value, AskError> {
+    let original=value.get("agenda").map(|_|value.clone());
+    let selection=if value["operation"]=="decide_approval" {
+        let id=value["approval_id"].as_str().unwrap_or_default().to_owned();
+        crate::project_agendas::selection::ApprovalSelection::prepare(ctx.store,ctx.caller,action,&id,&mut value,None)
+            .map_err(crate::project_agendas::selection::error)?
+    }else{None};
+    let mut result=control(ctx,value,action,original.as_ref())?;
+    if let Some(selection)=selection{
+        result["agendaSelection"]=selection.finish(&result).unwrap_or_else(crate::project_agendas::selection::refusal);
+    }
+    Ok(result)
+}
+
+fn control(ctx: &ToolContext<'_>, value: Value, action: &str, original:Option<&Value>) -> Result<Value, AskError> {
     let args: Args = serde_json::from_value(value.clone())
         .map_err(|e| AskError::new("invalid_arguments", e.to_string()))?;
     if let Args::LookupAction { lookup_action_id } = &args {
@@ -193,7 +207,7 @@ pub fn handle(ctx: &ToolContext<'_>, value: Value, action: &str) -> Result<Value
                 return Ok(json!({"ok":true,"policy":state.routing.policy(&authority.project_id),"grants":grants,
                     "routingApprovals":approvals,"continuationApprovals":crate::asks::continuation::approval::list(state,Some(&authority),true)}));
             }
-            let request=json!({"domain":"delegation-routing-control-v1","projectId":authority.project_id,"arguments":value});
+            let request=json!({"domain":"delegation-routing-control-v1","projectId":authority.project_id,"arguments":original.unwrap_or(&value)});
             operations::execute(state,ctx.caller,NAME,action,&request,ctx.now,|next| {
                 let result=match &args {
                     Args::Read{..}|Args::ReadRunControl{..}|Args::LookupAction{..}=>unreachable!(),

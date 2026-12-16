@@ -172,6 +172,7 @@ pub fn select_runtime(layout: &Layout, release: &str, manifest: &ReleaseManifest
 pub fn register_native(version: &str, dir: &Path) -> anyhow::Result<()> {
     use crate::launch::version_registry::{NativeVersionRecord, NativeVersionRegistry, REGISTRY_SCHEMA};
     let path = crate::launch::version_registry::registry_path()?;
+    let _lock = crate::launch::version_registry::lock_writer(&path)?;
     let record = NativeVersionRecord {
         version: version.to_string(),
         recorded_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M%:z").to_string(),

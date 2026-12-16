@@ -23,6 +23,7 @@ pub fn seat(roster: &AgentManagementSnapshot, project: &str) -> Result<Seat> {
     })
 }
 
+#[track_caller]
 pub fn with_directory<T>(read: impl FnOnce(&AgentManagementSnapshot) -> Result<T>) -> Result<T> {
     let directory = AgentManagementStore::open_default()?;
     let _seat_guard = directory.lock_mutations()?;
@@ -84,6 +85,7 @@ fn creation_id(row: &Assistant) -> String {
 /// creator still checks the ordinary ledger, including late collisions.
 pub fn preflight_registry_name(config:&Config)->Result<()> {
     super::naming::derive_names(&config.name,|candidate| {
+        super::naming::check_new_name_profile_collision(candidate)?;
         let catalog=crate::session::store::session_catalog(false)?;
         let normalized=crate::agent_names::normalized_name(candidate);
         let holders:Vec<_>=catalog.sessions.values().filter(|r|r.is_active()
@@ -174,6 +176,7 @@ pub fn provision(
             name: names.as_ref().expect("unbound creation preflight").session_name.clone(),
             project_id: Some(row.coordination_project_id.clone()),
             cwd: Some(workspace),
+            worktree: None,
             profile: Some(row.config.profile.clone()),
             variant_id: None,
             start: false,
@@ -190,7 +193,7 @@ pub fn provision(
         match (context.create_human_agent)(principal, &req) {
             Ok(id)=>id,
             Err(e)=>{
-                if !e.outcome_unknown && matches!(e.code.as_str(),"human_agent_validation"|"agent_name_conflict"|"agent_name_reserved") {
+                if !e.outcome_unknown && matches!(e.code.as_str(),"human_agent_validation"|"agent_name_conflict"|"agent_name_reserved"|"name_is_profile") {
                     super::naming_host::preflight_create_locked(&row)?;
                 }
                 return Err(anyhow::anyhow!("{}: {}",e.code,e.message));
@@ -336,9 +339,6 @@ pub fn deliver_pending_notices(cached: &mut Option<Store>) {
             eprintln!("Personal Assistant reminder cleanup deferred: {e:#}");
         }
         store.deliver_notices_with_data(|id, to, text, data| {
-            if !super::request_notice::current_creation_notice(store, text, to)? {
-                return Ok(());
-            }
             crate::agent_bus::alarms::set_system_notice_with_data(NOTICE_OWNER, id, to, text, data)?;
             Ok(())
         })

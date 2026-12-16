@@ -1,5 +1,6 @@
 //! Tool projections for the agent directory and notices.
 use super::*;
+use crate::asks::directory::AgentInfo;
 
 pub(crate) fn slim_requester_row(row: &mut Value) {
     for path in ["/activity", "/handlerFailure/lastActivity"] {
@@ -59,12 +60,12 @@ pub(super) fn compact(row: &Value) -> Value {
         return json!({"id":row["id"],"name":row["name"],"status":row["status"]});
     }
     let mut out = serde_json::Map::new();
-    for key in ["name", "id", "profile", "model", "status", "queue"] {
+    for key in ["name", "id", "status", "queue"] {
         out.insert(key.into(), row.get(key).cloned().unwrap_or(Value::Null));
     }
-    for key in ["avatar", "avatarPicture"] {
-        if let Some(avatar) = row.get(key).filter(|value| !value.is_null()) {
-            out.insert(key.into(), avatar.clone());
+    for key in ["profile", "model", "scope", "scopeMissing", "reasoning", "serviceTier", "profileOutsideProjectScope"] {
+        if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
+            out.insert(key.into(), value.clone());
         }
     }
     if row["is_director"] == true { out.insert("is_director".into(), json!(true)); }
@@ -77,9 +78,65 @@ pub(super) fn compact(row: &Value) -> Value {
     Value::Object(out)
 }
 
+pub(super) fn slim_directory_row(row: &mut Value) {
+    let Some(object) = row.as_object_mut() else { return };
+    for key in ["avatar", "avatarPicture", "observedAt", "idleThresholdSeconds"] {
+        object.remove(key);
+    }
+    for key in ["profile", "model", "agent_pause", "busySince"] {
+        if object.get(key) == Some(&Value::Null) { object.remove(key); }
+    }
+    for key in ["pauseReasons", "director_of"] {
+        if object.get(key).and_then(Value::as_array).is_some_and(Vec::is_empty) {
+            object.remove(key);
+        }
+    }
+    if object.get("is_director") == Some(&Value::Bool(false)) {
+        object.remove("is_director");
+    }
+}
+
 pub(super) fn remote_row(mut row: Value, full: bool) -> Value {
+    slim_directory_row(&mut row);
+    if let Some(object) = row.as_object_mut() {
+        for key in ["note", "scope", "scopeMissing", "reasoning", "serviceTier"] {
+            object.remove(key);
+        }
+        for key in ["profile", "model"] {
+            let cleaned = object.get(key).and_then(Value::as_str)
+                .filter(|value| value.len() <= 128)
+                .map(crate::peers::wire::sanitize_name)
+                .filter(|value| !value.is_empty());
+            match cleaned {
+                Some(value) => { object.insert(key.into(), Value::String(value)); }
+                None => { object.remove(key); }
+            }
+        }
+    }
     row["id"] = row["cutexSessionId"].clone();
     if full { row } else { compact(&row) }
+}
+
+pub(super) fn add_runtime_fields(row: &mut Value, agent: &AgentInfo, live: Option<&serde_json::Map<String, Value>>) {
+    let live_model = live.and_then(|settings| settings.get("model")).and_then(Value::as_str);
+    let same_model = live_model.is_none() || live_model == agent.model.as_deref();
+    if let Some(model) = live_model { row["model"] = json!(model); }
+    let effort = match live.and_then(|settings| settings.get("effort")) {
+        Some(Value::Null) if same_model => agent.catalog_reasoning.as_deref(),
+        Some(value) => value.as_str(),
+        None if same_model => agent.reasoning.as_deref(),
+        None => None,
+    };
+    if let Some(effort) = effort.filter(|effort| !crate::profiles::reasoning::is_default(effort)) {
+        row["reasoning"] = json!(effort);
+    }
+    let tier: Option<&str> = match live.and_then(|settings| settings.get("serviceTier")) {
+        Some(tier) => tier.as_str(),
+        None => agent.service_tier.as_deref(),
+    };
+    if let Some(tier) = tier.filter(|tier| !agent.claude && !crate::profiles::reasoning::is_default(tier) && *tier != "standard") {
+        row["serviceTier"] = json!(if tier == "priority" { "fast" } else { tier });
+    }
 }
 
 pub(super) fn pending_reviews(mut reviews: Value) -> Value {
@@ -228,15 +285,50 @@ mod tests {
     }
 
     #[test]
-    fn session_avatar_picture_is_preserved_in_compact_agent_list() {
+    fn directory_rows_drop_avatars_and_remote_runtime_details() {
         let version = "a".repeat(64);
         let picture = json!({"kind":"picture","value":version,"version":version});
         let fallback = json!({"kind":"emoji","value":"F"});
-        let row = json!({"cutexSessionId":"cutex.remote","avatar":fallback,"avatarPicture":picture});
-        assert_eq!(compact(&row)["avatar"], fallback);
-        assert_eq!(compact(&row)["avatarPicture"], picture);
-        assert_eq!(remote_row(row.clone(), false)["avatarPicture"], picture);
-        assert_eq!(remote_row(row, true)["avatarPicture"], picture);
+        let row = json!({"cutexSessionId":"cutex.remote","avatar":fallback,"avatarPicture":picture,
+            "scope":"private","profile":"p","model":"m","reasoning":"high","serviceTier":"ultrafast",
+            "busySince":null,"agent_pause":null,"pauseReasons":[],"director_of":[],"is_director":false,
+            "idleThresholdSeconds":7200,"observedAt":"now","lastActivityAt":"earlier"});
+        let mut local = row.clone();
+        slim_directory_row(&mut local);
+        let full_remote = remote_row(row.clone(), true);
+        let compact_remote = remote_row(row.clone(), false);
+        for row in [local, compact(&row), compact_remote.clone(), full_remote.clone()] {
+            for key in ["avatar", "avatarPicture", "busySince", "agent_pause", "pauseReasons", "director_of", "is_director", "idleThresholdSeconds", "observedAt"] {
+                assert!(row.get(key).is_none(), "{key} in {row}");
+            }
+        }
+        assert_eq!(full_remote["lastActivityAt"], "earlier");
+        for remote in [compact_remote, full_remote] {
+            assert_eq!(remote["profile"], "p");
+            assert_eq!(remote["model"], "m");
+            for key in ["reasoning", "serviceTier", "scope"] {
+                assert!(remote.get(key).is_none(), "{key} in {remote}");
+            }
+        }
+    }
+
+    #[test]
+    fn agent_list_remote_profile_and_model_are_bounded_and_sanitized() {
+        for (value, expected) in [
+            (json!({"unexpected": "object"}), None),
+            (json!("模型".repeat(22)), None),
+            (json!("\u{0}\u{202e}\n\t"), None),
+            (json!("\u{0}Alpha\n\tBeta\u{202e}"), Some("Alpha Beta")),
+        ] {
+            let peer = json!({"cutexSessionId":"cutex.peer","name":"worker","status":"idle",
+                "profile":value,"model":value});
+            for full in [false, true] {
+                let row = remote_row(peer.clone(), full);
+                for key in ["profile", "model"] {
+                    assert_eq!(row.get(key), expected.map(|text| json!(text)).as_ref(), "{key} in {row}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -250,7 +342,45 @@ mod tests {
         assert_eq!(compacted["pauseReasons"],row["pauseReasons"]);
         assert_eq!(compacted["is_director"],true);
         assert!(compacted.get("note").is_none());
-        let minimal = compact(&json!({"id":"x","is_director":false,"agent_pause":null,"pauseReasons":[]}));
-        assert_eq!(minimal.as_object().unwrap().len(),6);
+        let minimal = compact(&json!({"id":"x","profile":null,"model":null,"is_director":false,"agent_pause":null,"pauseReasons":[]}));
+        assert_eq!(minimal, json!({"id":"x","name":null,"status":null,"queue":null}));
+    }
+
+    #[test]
+    fn observed_reasoning_and_tier_take_precedence_over_saved_settings() {
+        let agent = AgentInfo {
+            model: Some("saved".into()), reasoning: Some("medium".into()),
+            catalog_reasoning: Some("low".into()), service_tier: Some("priority".into()), ..Default::default()
+        };
+        let mut row = json!({});
+        let live = json!({"model":"live","effort":"high","serviceTier":"ultrafast"});
+        add_runtime_fields(&mut row, &agent, live.as_object());
+        assert_eq!(row, json!({"model":"live","reasoning":"high","serviceTier":"ultrafast"}));
+        let mut row = json!({});
+        let live = json!({"model":"saved","effort":null,"serviceTier":null});
+        add_runtime_fields(&mut row, &agent, live.as_object());
+        assert_eq!(row, json!({"model":"saved","reasoning":"low"}));
+        let mut row = json!({});
+        let live = json!({"model":"different","effort":null,"serviceTier":"default"});
+        add_runtime_fields(&mut row, &agent, live.as_object());
+        assert_eq!(row, json!({"model":"different"}));
+    }
+
+    #[test]
+    fn directory_projection_matches_the_result_schema() {
+        let schema: Value = serde_json::from_str(include_str!("agent_list.schema.json")).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let row = json!({"cutexSessionId":"cutex.member","id":"cutex.member","name":"worker","status":"idle",
+            "queue":0,"profile":null,"model":"model-1","reasoning":"medium","serviceTier":"ultrafast","scope":"Builds",
+            "is_director":false,"avatar":null,"agent_pause":null,"pauseReasons":[]});
+        assert!(!validator.is_valid(&json!({"agents":[row.clone()]})));
+        assert!(validator.is_valid(&json!({"agents":[compact(&row)]})));
+        assert!(validator.is_valid(&json!({"otherHosts":[{"agents":[remote_row(row.clone(), true)]}]})));
+        let mut row = row;
+        slim_directory_row(&mut row);
+        assert!(row.get("profile").is_none());
+        assert!(validator.is_valid(&json!({"agents":[row.clone()]})));
+        row["model"] = Value::Null;
+        assert!(!validator.is_valid(&json!({"agents":[row]})));
     }
 }

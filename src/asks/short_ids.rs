@@ -59,15 +59,27 @@ fn resolve(
     kinds: &[Kind],
     on_ask: Option<&str>,
 ) -> Result<String, AskError> {
+    resolve_with_supervision(ctx, state, input, kinds, on_ask, &Default::default())
+}
+
+fn resolve_with_supervision(
+    ctx: &ToolContext<'_>,
+    state: &AskState,
+    input: &str,
+    kinds: &[Kind],
+    on_ask: Option<&str>,
+    supervised: &std::collections::BTreeSet<&str>,
+) -> Result<String, AskError> {
     let mut visible = Vec::new();
     if kinds.contains(&Kind::Ask) {
         visible.extend(
             state
                 .asks
                 .range(String::new()..)
-                .filter(|(_, ask)| {
+                .filter(|(id, ask)| {
                     ask.readable_by(ctx.caller)
                         || (ask.remote.is_none() && ask.target_cutex_session_id == ctx.caller)
+                        || supervised.contains(id.as_str())
                 })
                 .map(|(id, _)| Entry::id(id.clone())),
         );
@@ -145,44 +157,134 @@ pub fn normalize_with_notes(ctx: &ToolContext<'_>, tool: &str, args: Value, acti
     Ok((arguments,notes))
 }
 
-fn selected_name(ctx:&ToolContext<'_>, tool:&str, input:&str, scope:Option<&crate::agent_names::NameScope>)
-    -> Result<crate::agent_names::NameResolution,AskError> {
-    if matches!(tool,"agent_archive"|"agent_restore"|"member_runtime"|"member_replace")&&is_complete_session_id(input) {
-        return Ok(crate::agent_names::NameResolution {cutex_session_id:input.trim().into(),current_name:input.trim().into(),
-            scope:scope.cloned().unwrap_or(crate::agent_names::NameScope::Unassigned),index_revision:0,rename_notes:Vec::new()});
+fn selected_local_name(
+    ctx: &ToolContext<'_>,
+    tool: &str,
+    input: &str,
+    scope: Option<&crate::agent_names::NameScope>,
+) -> Result<crate::agent_names::NameResolution, AskError> {
+    if matches!(
+        tool,
+        "agent_archive" | "agent_restore" | "member_runtime" | "member_replace"
+    ) && is_complete_session_id(input)
+    {
+        return Ok(crate::agent_names::NameResolution {
+            cutex_session_id: input.trim().into(),
+            current_name: input.trim().into(),
+            scope: scope
+                .cloned()
+                .unwrap_or(crate::agent_names::NameScope::Unassigned),
+            index_revision: 0,
+            rename_notes: Vec::new(),
+        });
     }
-    let directory=ctx.world.directory()?;
+    let directory = ctx.world.directory()?;
     let contact = match tool {
-        "agent_tell"=>Some(crate::mention_grants::Contact::Message),
-        "agent_delegate"=>Some(crate::mention_grants::Contact::Delegate),
-        _=>None,
+        "agent_tell" => Some(crate::mention_grants::Contact::Message),
+        "agent_delegate" => Some(crate::mention_grants::Contact::Delegate),
+        _ => None,
     };
-    if let Some(right)=contact {
-        if let Some(agent)=directory.grant_contact(ctx.caller,input,right) {
-            let target_scope=crate::agent_names::NameScope::for_project(agent.project.as_deref());
-            if scope.is_none_or(|s|s==&target_scope) {
-                return Ok(crate::agent_names::NameResolution {cutex_session_id:agent.cutex_session_id.clone(),
-                    current_name:agent.label(),scope:target_scope,index_revision:0,rename_notes:Vec::new()});
+    if let Some(right) = contact {
+        if let Some(agent) = directory.grant_contact(ctx.caller, input, right) {
+            let target_scope = crate::agent_names::NameScope::for_project(agent.project.as_deref());
+            if scope.is_none_or(|s| s == &target_scope) {
+                return Ok(crate::agent_names::NameResolution {
+                    cutex_session_id: agent.cutex_session_id.clone(),
+                    current_name: agent.label(),
+                    scope: target_scope,
+                    index_revision: 0,
+                    rename_notes: Vec::new(),
+                });
             }
         }
     }
-    let ordinary=if matches!(tool,"agent_tell"|"alarm_set") {
-        directory.resolve_tell_scoped(ctx.caller,input,scope)
-    } else { directory.resolve_scoped(Some(ctx.caller),input,scope) };
+    let ordinary = if matches!(tool, "agent_tell" | "alarm_set") {
+        directory.resolve_tell_scoped(ctx.caller, input, scope)
+    } else {
+        directory.resolve_scoped(Some(ctx.caller), input, scope)
+    };
+    ordinary.map(|(_, resolution)| resolution)
+}
+
+fn may_resolve_pa(tool: &str, error: &AskError) -> bool {
+    matches!(tool, "agent_tell" | "agent_delegate")
+        && matches!(error.code, "id_not_found" | "recipient_outside_boundary")
+}
+
+fn pa_name(
+    tool: &str,
+    row: crate::personal_assistants::project_contacts::Contact,
+) -> Result<crate::agent_names::NameResolution, AskError> {
+    if tool == "agent_delegate" {
+        return Err(AskError::new(
+            crate::personal_assistants::boundaries::REQUEST_REQUIRED,
+            "Use director_contact_assistant to send an asynchronous request.",
+        ));
+    }
+    Ok(crate::agent_names::NameResolution {
+        cutex_session_id: row.session_id,
+        current_name: row.display_name,
+        scope: crate::agent_names::NameScope::for_project(Some(&row.project_id)),
+        index_revision: 0,
+        rename_notes: Vec::new(),
+    })
+}
+
+fn selected_name(
+    ctx: &ToolContext<'_>,
+    tool: &str,
+    input: &str,
+    scope: Option<&crate::agent_names::NameScope>,
+) -> Result<crate::agent_names::NameResolution, AskError> {
+    let ordinary = selected_local_name(ctx, tool, input, scope);
     match ordinary {
-        Ok((_,resolution)) => Ok(resolution),
-        Err(e) if matches!(tool,"agent_tell"|"agent_delegate") && matches!(e.code,"id_not_found"|"recipient_outside_boundary") => {
-            let row=crate::personal_assistants::project_contacts::lookup(ctx.caller,input,scope)
-                .map_err(failure)?.ok_or(e)?;
-            if tool=="agent_delegate" {
-                return Err(AskError::new(crate::personal_assistants::boundaries::REQUEST_REQUIRED,
-                    "Use director_contact_assistant to send an asynchronous request."));
-            }
-            Ok(crate::agent_names::NameResolution {cutex_session_id:row.session_id,current_name:row.display_name,
-                scope:crate::agent_names::NameScope::for_project(Some(&row.project_id)),index_revision:0,rename_notes:Vec::new()})
+        Err(e) if may_resolve_pa(tool, &e) => {
+            let row =
+                crate::personal_assistants::project_contacts::lookup(ctx.caller, input, scope)
+                    .map_err(failure)?
+                    .ok_or(e)?;
+            pa_name(tool, row)
         }
-        Err(e) => Err(e),
+        other => other,
     }
+}
+
+fn changed_name() -> AskError {
+    AskError::new(
+        "name_index_changed",
+        "the target directory changed during preflight; retry the same action_id",
+    )
+    .with(json!({"retryable": true}))
+}
+
+fn evidence_error(error: anyhow::Error) -> AskError {
+    if error
+        .downcast_ref::<crate::personal_assistants::Fault>()
+        .is_some_and(|fault| matches!(fault.0, "scope_changed" | "catalog_changed"))
+        || error
+            .downcast_ref::<crate::peers::Error>()
+            .is_some_and(|error| error.code == "catalog_changed")
+    {
+        changed_name()
+    } else {
+        failure(error)
+    }
+}
+
+fn verify_complete_target(
+    input: &str,
+    resolution: crate::agent_names::NameResolution,
+) -> Result<crate::agent_names::NameResolution, AskError> {
+    if !is_complete_session_id(&resolution.cutex_session_id)
+        || crate::short_ids::query(input).hex
+            != crate::short_ids::query(&resolution.cutex_session_id).hex
+    {
+        return Err(AskError::new(
+            "id_not_found",
+            "no accessible agent matches this complete session ID",
+        ));
+    }
+    Ok(resolution)
 }
 
 fn local_pin_resolution(binding:crate::name_target_pins::Binding)->Result<crate::agent_names::NameResolution,AskError> {
@@ -210,40 +312,122 @@ fn name_pin_fence(authority:&crate::agent_management::AgentManagementStore)
         if remaining.is_zero() {
             return Err(AskError::new("admission_busy","the name authority is busy; retry the same action_id"));
         }
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+        crate::platform::lock_accounting::checked_operation!(
+            RetrySleep, std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)))
+        );
     }
 }
 
-fn pinned_name(ctx:&ToolContext<'_>, tool:&str, input:&str, scope:Option<&crate::agent_names::NameScope>,
-    action:Option<&str>, digest:&str, preflight:bool) -> Result<crate::agent_names::NameResolution,AskError> {
-    use crate::name_target_pins::{self as pins,Key,Binding};
-    let directory=ctx.world.directory()?;
+fn pinned_name(
+    ctx: &ToolContext<'_>,
+    tool: &str,
+    input: &str,
+    scope: Option<&crate::agent_names::NameScope>,
+    action: Option<&str>,
+    digest: &str,
+    preflight: bool,
+) -> Result<crate::agent_names::NameResolution, AskError> {
+    use crate::name_target_pins::{self as pins, Binding, Key};
     // Full IDs arriving at the business handler are the canonical projection
     // of preflight's already-pinned request. They must not hash as a new raw
     // named request. Preflight pins both names and explicit IDs.
-    let canonical=!preflight&&directory.agents.contains_key(input.trim());
-    let Some(action)=action.filter(|_|ctx.facade>=super::tools::FACADE_AGENT_NAMES&&!canonical) else {
-        return selected_name(ctx,tool,input,scope);
+    let canonical = !preflight && ctx.world.directory()?.agents.contains_key(input.trim());
+    let Some(action) =
+        action.filter(|_| ctx.facade >= super::tools::FACADE_AGENT_NAMES && !canonical)
+    else {
+        return selected_name(ctx, tool, input, scope);
     };
-    let key=Key {caller:ctx.caller,tool,action,digest};
-    let pin_error=|error:pins::PinError|AskError::new(error.code(),format!("durable target binding: {error}"));
+    let key = Key {
+        caller: ctx.caller,
+        tool,
+        action,
+        digest,
+    };
+    let pin_error = |error: pins::PinError| {
+        AskError::new(error.code(), format!("durable target binding: {error}"))
+    };
     note_local_pin_access();
-    if let Some(binding)=pins::lookup(&key).map_err(pin_error)? {
+    if let Some(binding) = pins::lookup(&key).map_err(pin_error)? {
         return local_pin_resolution(binding);
     }
-    let authority=crate::agent_management::AgentManagementStore::open_default().map_err(failure)?;
-    let _fence=name_pin_fence(&authority)?;
-    let path=crate::session::store::cutex_sessions_path().map_err(failure)?;
-    crate::session::store::with_session_store_lock(&path,||Ok((|| {
-        // Authority and session fences cover the fresh scope/name snapshot
-        // through the durable pin. No message or queue entry is sent here.
-        let resolution=selected_name(ctx,tool,input,scope)?;
-        let proposed=Binding {peer_id:None,cutex_session_id:resolution.cutex_session_id.clone(),
-            detail:serde_json::to_value(&resolution).map_err(|_|AskError::new("persistence_unavailable","name metadata serialization failed"))?};
+    let complete = is_complete_session_id(input);
+    let commit = |writer: &mut pins::PreparedBinding,
+                  resolution: crate::agent_names::NameResolution| {
+        let resolution = if complete {
+            verify_complete_target(input, resolution)?
+        } else {
+            resolution
+        };
+        let proposed = Binding {
+            peer_id: None,
+            cutex_session_id: resolution.cutex_session_id.clone(),
+            detail: serde_json::to_value(&resolution).map_err(|_| {
+                AskError::new(
+                    "persistence_unavailable",
+                    "name metadata serialization failed",
+                )
+            })?,
+        };
         note_local_pin_access();
-        let stored=pins::bind(&key,&proposed).map_err(pin_error)?;
+        let stored = writer.bind(&key, &proposed).map_err(pin_error)?;
         local_pin_resolution(stored)
-    })())).map_err(failure)?
+    };
+    let initial = selected_local_name(ctx, tool, input, scope);
+    let evidence = match &initial {
+        Err(error) if may_resolve_pa(tool, error) => {
+            match crate::personal_assistants::project_contacts::LookupEvidence::prepare(
+                ctx.caller, input, scope,
+            ) {
+                Ok(evidence) => Some(evidence),
+                Err(error) => {
+                    // A concurrent caller could have committed this same key
+                    // while our peer request was in flight.
+                    if let Some(binding) = pins::lookup(&key).map_err(pin_error)? {
+                        return local_pin_resolution(binding);
+                    }
+                    return Err(evidence_error(error));
+                }
+            }
+        }
+        _ => None,
+    };
+    let mut writer = pins::prepare_binding().map_err(pin_error)?;
+    let validate = |writer: &mut pins::PreparedBinding, local: Result<_, AskError>| {
+        if let Some(binding) = writer.lookup(&key).map_err(pin_error)? {
+            return local_pin_resolution(binding);
+        }
+        match local {
+            Ok(resolution) => commit(writer, resolution),
+            Err(error) if may_resolve_pa(tool, &error) => {
+                let verified = evidence
+                    .as_ref()
+                    .ok_or_else(changed_name)?
+                    .resolve(ctx.caller, input, scope)
+                    .map_err(evidence_error)?;
+                let resolution = pa_name(tool, verified.contact.clone().ok_or(error)?)?;
+                commit(writer, resolution)
+            }
+            Err(error) => Err(error),
+        }
+    };
+    // A complete identity cannot be reassigned by a rename. Ordinary
+    // selection still checks reachability; business admission revalidates it.
+    if complete {
+        return validate(&mut writer, initial);
+    }
+    let path = crate::session::store::cutex_sessions_path().map_err(failure)?;
+    crate::session::store::prepare_session_store(&path).map_err(failure)?;
+    let authority =
+        crate::agent_management::AgentManagementStore::open_default().map_err(failure)?;
+    let _fence = name_pin_fence(&authority)?;
+    crate::session::store::with_session_store_lock(&path, || {
+        Ok((|| {
+            // Authority and session fences cover the fresh scope/name snapshot
+            // through the durable pin. No message or queue entry is sent here.
+            validate(&mut writer, selected_local_name(ctx, tool, input, scope))
+        })())
+    })
+    .map_err(failure)?
 }
 
 fn normalize_inner(ctx: &ToolContext<'_>, tool: &str, mut args: Value, preflight: bool,
@@ -254,8 +438,9 @@ fn normalize_inner(ctx: &ToolContext<'_>, tool: &str, mut args: Value, preflight
         (tool, args)
     };
     args = canonical;
+    super::tools::validate_message_route(tool, &args)?;
     let explicit_scope:Option<crate::agent_names::NameScope>=args.get("targetScope").cloned().map(serde_json::from_value).transpose()
-        .map_err(|_|super::tools::invalid("targetScope must be project/projectId or unassigned"))?;
+        .map_err(|_|super::tools::route_argument_error(tool,"targetScope needs kind project with projectId, or kind unassigned by itself"))?;
     let mut raw=args.clone();
     if let Some(object)=raw.as_object_mut() {object.remove("action_id");}
     let digest=crate::approvals::request_digest(&raw);
@@ -295,7 +480,7 @@ fn normalize_inner(ctx: &ToolContext<'_>, tool: &str, mut args: Value, preflight
                     extra["action_id"] = json!(id);
                 }
                 AskError::new("id_resolution_busy",
-                    "This invocation stopped before business admission because the asks ID lookup lock is busy. Earlier calls with this action_id may already have effects. Retry only with the same action_id; do not create a replacement action.")
+                    "This invocation stopped before business admission because the delegation ID lookup lock is busy. Earlier calls with this action_id may already have effects. Retry only with the same action_id; do not create a replacement action.")
                     .with(extra)
             })?
     } else {
@@ -340,7 +525,20 @@ fn normalize_inner(ctx: &ToolContext<'_>, tool: &str, mut args: Value, preflight
             } else {
                 vec![Kind::Ask]
             };
-            args[field] = json!(resolve(ctx, &state, input, &kinds, None)?);
+            let supervised = if tool == "delegation_read" && field == "delegation"
+                && ["artifact", "cursor", "revision"].iter().all(|key| args[*key].is_null())
+            {
+                super::tools::supervised_delegations(ctx, &state)
+            } else {
+                Default::default()
+            };
+            args[field] = json!(resolve_with_supervision(ctx, &state, input, &kinds, None, &supervised).map_err(|error| {
+                if tool == "delegation_read" && field == "delegation" && error.code == "id_not_found" {
+                    super::tools::delegation_unavailable("id_not_found")
+                } else {
+                    error
+                }
+            })?);
         }
     }
     if tool == super::tools::DELEGATION_PROGRESS {
@@ -427,9 +625,19 @@ pub fn handle(ctx: &ToolContext<'_>, body: &[u8]) -> Value {
             return AskError::new("invalid_arguments", "expected tool and arguments").to_json()
         }
     };
+    if !ctx.wait && matches!(request.tool.as_str(), super::tools::DELEGATION_WAIT | "agent_wait") {
+        // Let execution return its wait-disabled response before resolving stale IDs.
+        return json!({"ok":true,"arguments":request.arguments});
+    }
     let mut notes=Vec::new();
+    // The legacy name and its action discriminator remain on the second
+    // (authenticated dispatch) hop. Canonicalization removes it for stop.
+    let legacy_stop = request.tool == "ask_close" && request.arguments["outcome"] == "stop";
     match normalize_inner(ctx, &request.tool, request.arguments, true,None,&mut notes) {
-        Ok(arguments) => {
+        Ok(mut arguments) => {
+            if legacy_stop {
+                arguments["outcome"] = json!("stop");
+            }
             let mut response=json!({"ok":true,"arguments":arguments});
             if ctx.facade>=super::tools::FACADE_AGENT_NAMES&&!notes.is_empty() {response["resolutionNotes"]=json!(notes);}
             response
@@ -447,6 +655,22 @@ pub(crate) mod tests {
         tools,
     };
     use chrono::Utc;
+
+    #[test]
+    fn message_route_preflight_refuses_before_resolving_an_address() {
+        context("message-route-preflight", |ctx| {
+            let arguments = json!({
+                "to":"unknown@fixture",
+                "targetRef":{"kind":"projectDirector","projectId":"fixture"},
+                "text":"note"
+            });
+            let request = json!({"tool":"agent_tell","arguments":arguments});
+            let result = handle(ctx, request.to_string().as_bytes());
+            assert_eq!(result["status"], "no_write");
+            assert_eq!(result["code"], "invalid_arguments");
+            assert!(result["detail"].as_str().unwrap().starts_with("Nothing was sent."));
+        });
+    }
 
     #[test]
     fn remote_address_retries_never_access_local_target_pins() {
@@ -498,6 +722,24 @@ pub(crate) mod tests {
         let mut next=args;next["action_id"]=json!(uuid::Uuid::new_v4().to_string());
         assert_eq!(call(&world,next).0["target"],b);
         crate::session::store::with_locked_session_rows(&path,|rows|{rows.remove_session(&a);rows.commit()?;Ok(())}).unwrap();
+    }
+
+    #[test]
+    fn old_ask_close_stop_keeps_its_discriminator_through_preflight() {
+        context("legacy-stop-preflight", |ctx| {
+            let (ask, _) = ctx.store.with_state(|state| state.create_ask(
+                new_ask("legacy-stop-preflight", "work"), ctx.now,
+            )).unwrap().unwrap();
+            let request = json!({"tool": "ask_close", "arguments": {
+                "ask": ask.ask_id, "outcome": "stop"
+            }});
+            let preflight = handle(ctx, &serde_json::to_vec(&request).unwrap());
+            assert_eq!(preflight["ok"], true, "{preflight}");
+            let (tool, args) = super::super::tools::canonical("ask_close", preflight["arguments"].clone());
+            assert_eq!(tool, "delegation_stop");
+            assert_eq!(args["delegation"], ask.ask_id);
+            assert!(args.get("outcome").is_none());
+        });
     }
 
     #[test]

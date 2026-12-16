@@ -163,7 +163,7 @@ fn isolated_rendering_keeps_full_mode_and_raw_content_and_does_not_nest_ask_lock
         cwd: home.to_string_lossy().into(),
         cutex_tools: true,
         role: None,
-        profile: None,
+        account: None,
     };
     let harness = crate::memory::harness::render_cutex_harness_with(&harness_facts);
     assert!(harness.contains("- Name: Lead (id cutex.…0000a1)"));

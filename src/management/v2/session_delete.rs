@@ -15,6 +15,7 @@
 //! confirmed delete, also when a retire deleted an empty session
 //! (`viaRetire: true`, no `cutex/session/retired` then).
 
+use crate::platform::lock_accounting::checked_operation;
 use serde_json::{json, Value};
 
 use crate::management::control_plane::HumanManagementPrincipal;
@@ -38,6 +39,73 @@ pub struct SessionDeleteRequest {
     /// Retire path: delete only a session that never received input and
     /// return `{deleted: false}` (nothing changed) for any other session.
     pub only_if_empty: bool,
+    /// Internal callback input, never accepted in the session request JSON.
+    /// Project deletion records this stable recovery key before dispatch.
+    pub project_recovery: Option<ProjectRecovery>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRecovery {
+    pub key: crate::role_revision::Sha256,
+    pub retained_paths: Vec<std::path::PathBuf>,
+}
+
+pub fn project_recovery_path(key: &crate::role_revision::Sha256) -> anyhow::Result<std::path::PathBuf> {
+    Ok(crate::config::paths::config_dir()?.join(project_recovery_relative(key)))
+}
+
+pub(super) fn project_recovery_relative(key: &crate::role_revision::Sha256) -> std::path::PathBuf {
+    std::path::Path::new("runtime").join("session-deletes")
+        .join(format!("project-v1-{}", key.as_str()))
+}
+
+/// Inventory/cleanup share the same ownership and path checks.
+pub fn check_project_member_storage(
+    record: &crate::session::model::CutexSessionRecord,
+    retained: &[std::path::PathBuf],
+) -> anyhow::Result<()> {
+    use super::project_delete::ensure_record_storage_separate;
+    if let Some(session) = &record.dsh_session {
+        let parent = crate::config::paths::runtime_dir()?.join(session.flavor.state_root());
+        let expected = parent.join(&record.cutex_session_id);
+        anyhow::ensure!(session.state_dir == expected, "DSH state is not in its managed agent directory");
+        verify_managed_agent_directory(&session.state_dir, &parent)?;
+        ensure_record_storage_separate(&session.state_dir, retained)?;
+    } else if let Some(session) = &record.claude_session {
+        let parent = crate::config::paths::runtime_dir()?.join("claude").join("sessions");
+        let expected = parent.join(&record.cutex_session_id);
+        anyhow::ensure!(session.state_dir == expected, "Claude state is not in its managed agent directory");
+        verify_managed_agent_directory(&session.state_dir, &parent)?;
+        ensure_record_storage_separate(&session.state_dir, retained)?;
+    } else if record.codex_session_id.is_some() {
+        let native_home = match &record.explicit_launch {
+            Some(launch) => launch.native_home.clone(),
+            None => crate::launch::local_deployment::LocalDeployment::source_home()?,
+        };
+        for path in [native_home.join("sessions"), native_home.join("archived_sessions")] {
+            ensure_record_storage_separate(&path, retained)?;
+        }
+    }
+    super::archive_records::check_project_delete_source(record, retained)
+}
+
+fn verify_managed_agent_directory(
+    path: &std::path::Path,
+    parent: &std::path::Path,
+) -> anyhow::Result<()> {
+    match path.canonicalize() {
+        Ok(actual) => {
+            let runtime = crate::config::paths::runtime_dir()?;
+            let relative_parent = parent.strip_prefix(&runtime)?;
+            let canonical_runtime = runtime.canonicalize()?;
+            let expected = canonical_runtime.join(relative_parent)
+                .join(path.file_name().ok_or_else(|| anyhow::anyhow!("missing session directory name"))?);
+            anyhow::ensure!(actual == expected, "session data directory is redirected");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -106,7 +174,7 @@ fn delete_stopping_first(
     stop_first: bool,
     settle: std::time::Duration,
 ) -> Result<Value, UserInputExecutionError> {
-    let request = SessionDeleteRequest { expected_revision, only_if_empty: false };
+    let request = SessionDeleteRequest { expected_revision, only_if_empty: false, project_recovery: None };
     let first = delete(&request);
     let refusal = match first {
         Err(error) if stop_first && busy_refusal(&error) => error,
@@ -121,7 +189,7 @@ fn delete_stopping_first(
     }
     // Keep the owner's revision fence across the stop and every retry. A
     // concurrent edit must be reviewed before a new destructive request.
-    let request = SessionDeleteRequest { expected_revision, only_if_empty: false };
+    let request = SessionDeleteRequest { expected_revision, only_if_empty: false, project_recovery: None };
     let deadline = std::time::Instant::now() + settle;
     let mut last = refusal;
     loop {
@@ -138,7 +206,7 @@ fn delete_stopping_first(
         if std::time::Instant::now() >= deadline {
             return Err(stop_timeout("route", "the session was stopped but is still busy; nothing was deleted, retry shortly".into(), Some(&last)));
         }
-        std::thread::sleep(STOP_FIRST_POLL.min(settle));
+        checked_operation!(RetrySleep, std::thread::sleep(STOP_FIRST_POLL.min(settle)));
     }
 }
 
@@ -220,6 +288,7 @@ pub(super) fn dispatch_retire(
             &SessionDeleteRequest {
                 expected_revision,
                 only_if_empty: true,
+                project_recovery: None,
             },
         );
         drop(fence);
@@ -284,6 +353,9 @@ fn append_deleted_event(
     result: &Value,
     via_retire: bool,
 ) -> Result<(), UserInputExecutionError> {
+    if let Some(epoch) = session["createdAt"].as_str() {
+        super::file_data::session_deleted(cutex_session_id,epoch);
+    }
     append_cutex_event(
         event_repository,
         cutex_session_id,
@@ -496,7 +568,7 @@ mod tests {
         assert_eq!(result["deleted"], true);
         let calls = CALLS.lock().unwrap().clone();
         assert!(calls.iter().any(|(id, call)| id == "cutex.s1"
-            && call == &SessionDeleteRequest { expected_revision: Some(7), only_if_empty: false }));
+            && call == &SessionDeleteRequest { expected_revision: Some(7), only_if_empty: false, project_recovery: None }));
         let page = repository.page(super::super::repository::ReplayQuery::default()).unwrap();
         assert_eq!(page.events.len(), 1);
         let event = page.events[0].cutex.as_ref().unwrap();

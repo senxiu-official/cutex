@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Write};
@@ -256,7 +257,7 @@ impl Package {
             }
             let current = root.join(&relative);
             plain_dir(&current)?;
-            for entry in fs::read_dir(&current).map_err(io)? {
+            for entry in checked_operation!(DirectoryScan, fs::read_dir(&current)).map_err(io)? {
                 let entry = entry.map_err(io)?;
                 let name = entry.file_name();
                 let name = name

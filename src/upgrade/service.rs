@@ -30,6 +30,7 @@
 //! the owner's hand-deployed hosts are never changed. With `--unit-dir`
 //! (tests, staging) nothing is started and `systemctl` is never called.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -110,10 +111,10 @@ pub struct RealExec;
 
 impl Exec for RealExec {
     fn run(&self, program: &str, args: &[String]) -> anyhow::Result<String> {
-        let output = std::process::Command::new(program)
+        let output = checked_operation!(ProcessStart, std::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
-            .output()
+            .output())
             .with_context(|| format!("cannot run {program}"))?;
         ensure!(
             output.status.success(),

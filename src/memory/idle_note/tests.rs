@@ -1,4 +1,5 @@
-use super::transport::{triggers_turn, Hook, Route};
+use super::transport::{Hook, Route};
+use crate::app_server::pre_turn_notes::triggers_turn;
 use super::*;
 use crate::agent_management::ProjectId;
 use serde_json::json;
@@ -70,6 +71,16 @@ fn seventy_minute_boundary_busy_and_clock_rollback() {
         );
         assert!(!state.eligible(-1, Some(0), false), "{runtime}");
     }
+}
+
+#[test]
+fn idle_notice_only_points_to_the_changed_index() {
+    let current = snapshot("- [topic](topic.md) — example\n");
+    let text = note_text(&snapshot(""), &current).unwrap();
+    assert_eq!(text, format!(
+        "Cutex memory notice: MEMORY.md changed since the index you last saw.\nRead the current index before relying on project memory: {}\nAdded/changed index lines (excerpt):\n{}",
+        current.path, current.index
+    ));
 }
 
 #[test]
@@ -251,12 +262,22 @@ fn steer_and_passive_admissions_never_trigger_a_note() {
             "claude/input/submit",
             json!({"threadId":"t","metadata":{"deliveryMode":"passive"}}),
         ),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t"})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t","triggerId":null})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t","triggerId":""})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t","triggerId":"  "})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"t","triggerId":7})),
+        ("thread/externalInput/submitBatch", json!({"threadId":"another","triggerId":"delegation"})),
     ] {
         assert!(!triggers_turn(
             &json!({"method":method,"params":params}),
             "t"
         ));
     }
+    assert!(triggers_turn(
+        &json!({"method":"thread/externalInput/submitBatch","params":{"threadId":"t","triggerId":"delegation"}}),
+        "t"
+    ));
     for method in [
         "turn/start",
         "dsh/input/submit",

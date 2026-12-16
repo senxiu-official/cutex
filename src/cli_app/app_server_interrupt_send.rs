@@ -765,15 +765,17 @@ impl Ops for Live<'_> {
             if cutex::asks::agent_pause::is_paused(state, session) {
                 None
             } else {
-                Some(repository.set_delivery(session, id, expected, Some(sending)))
+                Some(repository.try_reserve_delivery(session, id, expected, sending))
             }
         })?;
         Ok(match admission {
             cutex::asks::pause_admission::Admission::Deferred => Reservation::Busy,
             cutex::asks::pause_admission::Admission::Ready(None) => Reservation::Busy,
-            cutex::asks::pause_admission::Admission::Ready(Some(result)) => {
-                if result? { Reservation::Reserved } else { Reservation::Changed }
-            }
+            cutex::asks::pause_admission::Admission::Ready(Some(result)) => match result? {
+                Some(true) => Reservation::Reserved,
+                Some(false) => Reservation::Changed,
+                None => Reservation::Busy,
+            },
         })
     }
 

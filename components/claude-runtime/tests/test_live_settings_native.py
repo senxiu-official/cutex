@@ -14,6 +14,7 @@ import threading
 import pytest
 
 from cute_claude.config import Settings
+from cute_claude.live_settings import DEFER_COUPLED_SWITCH
 from cute_claude.subscription import OfficialSdkDriver
 from cute_claude.subscription_auth import ApiAccount, CONFLICTING_ENV
 from test_api_key_tool_env import message
@@ -23,8 +24,10 @@ FAKE_KEY = 'sk-ant-fixture-0000-do-not-use-live-settings-probe'
 
 
 @pytest.mark.skipif(not os.environ.get('CUTEX_TEST_CLAUDE_CLI'), reason='private native CLI not explicitly selected')
-async def test_mid_turn_model_and_effort_change_applies_to_the_next_step(tmp_path, monkeypatch):
+@pytest.mark.parametrize('coupled', [True, False], ids=['coupled', 'model-only'])
+async def test_mid_turn_model_and_effort_switch_preserves_the_turn_and_resume(tmp_path, monkeypatch, native_git_bash, coupled):
     requests, tool_started = [], threading.Event()
+    first_input = 'r56-first-user-fixture'
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
@@ -43,7 +46,9 @@ async def test_mid_turn_model_and_effort_change_applies_to_the_next_step(tmp_pat
             content = user.get('content') if isinstance(user.get('content'), list) else []
             result = any(isinstance(c, dict) and c.get('type') == 'tool_result' for c in content)
             requests.append({'model': body.get('model'), 'effort': (body.get('output_config') or {}).get('effort'),
-                             'after_tool': result})
+                             'after_tool': result, 'first_input_count': sum(
+                                 first_input in json.dumps(m.get('content')) for m in body.get('messages', [])
+                                 if m.get('role') == 'user')})
             if not result and not tool_started.is_set():
                 tool_started.set()
                 out = message([{'type': 'tool_use', 'id': 'toolu_fixture_sleep', 'name': 'Bash',
@@ -83,12 +88,21 @@ async def test_mid_turn_model_and_effort_change_applies_to_the_next_step(tmp_pat
     try:
         await h.init()
         tid = await h.thread()
-        turn = await h.turn(tid, 'Run the fixture tool.')
+        turn = await h.turn(tid, 'Run the fixture tool. ' + first_input)
         assert await asyncio.to_thread(tool_started.wait, 60), 'the first step asked for the tool'
         owner = h.engine.driver.owners[tid]
         generation = owner.native_connection_generation
+        native_id, pid = owner.session_id, owner.process.pid
         await asyncio.sleep(0.5)  # the tool is running now
-        await h.call('thread/settings/update', {'threadId': tid, 'model': 'claude-sonnet-5-5', 'effort': 'low'})
+        version = await h.server.model_catalog.probe.read(cli)
+        assert version, 'could not determine the selected CLI version'
+        defer = coupled and version in DEFER_COUPLED_SWITCH
+        target_effort = 'low' if coupled else 'high'
+        settings = {'threadId': tid, 'model': 'claude-sonnet-5-5'}
+        if coupled:
+            settings['effort'] = target_effort
+        update = await h.call('thread/settings/update', settings)
+        assert update == ({'appliesOn': 'nextTurn'} if defer else {})
         async with asyncio.timeout(120):
             while h.engine.workers:
                 await asyncio.gather(*list(h.engine.workers.values()))
@@ -97,19 +111,26 @@ async def test_mid_turn_model_and_effort_change_applies_to_the_next_step(tmp_pat
         assert owner.native_connection_generation == generation, 'no new Claude Code child'
         first, after = requests[0], next(r for r in requests if r['after_tool'])
         assert (first['model'], first['effort']) == ('claude-opus-5-5', 'high')
-        # On 2.1.330 and 2.1.331 the model switches immediately and effort waits for a new
-        # turn on these cache-compatible models. The reported model/default
-        # behavior is related: https://github.com/anthropics/claude-code/issues/108311.
-        # See also https://code.claude.com/docs/en/agent-sdk/typescript#applyflagsettings.
-        version = await h.server.model_catalog.probe.read(cli)
-        assert version, 'could not determine the selected CLI version'
-        same_turn_effort = 'high' if version in {'2.1.330', '2.1.331'} else 'low'
-        assert (after['model'], after['effort']) == ('claude-sonnet-5-5', same_turn_effort), requests
-        await h.turn(tid, 'Run one new turn after the effort update.')
+        next_turn = await h.turn(tid, 'Run one new turn after the effort update.')
         await h.drain()
         assert owner.native_connection_generation == generation
+        assert (owner.session_id, owner.process.pid) == (native_id, pid)
+        assert h.store.turn(next_turn)['status'] == 'completed'
         assert len(requests) == 3 and (requests[-1]['model'], requests[-1]['effort']) == (
-            'claude-sonnet-5-5', 'low'), requests
+            'claude-sonnet-5-5', target_effort), requests
+        expected_after = ('claude-opus-5-5', 'high') if defer else ('claude-sonnet-5-5', target_effort)
+        assert (after['model'], after['effort']) == expected_after, requests
+        assert h.store.db.execute('SELECT COUNT(*) FROM turns WHERE thread_id=?', (tid,)).fetchone()[0] == 2
+
+        await h.call('claude/runtime/close', {'threadId': tid})
+        await h.call('claude/runtime/start', {'threadId': tid})
+        assert h.engine.driver.owners[tid].session_id == native_id
+        resumed = await h.turn(tid, 'Run one turn after reopening the native session.')
+        await h.drain()
+        assert h.store.turn(resumed)['status'] == 'completed'
+        assert len(requests) == 4 and (requests[-1]['model'], requests[-1]['effort'],
+                                      requests[-1]['first_input_count']) == ('claude-sonnet-5-5', target_effort, 1), requests
+        assert h.store.db.execute('SELECT COUNT(*) FROM turns WHERE thread_id=?', (tid,)).fetchone()[0] == 3
     finally:
         await h.close()
         server.shutdown()

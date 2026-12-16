@@ -998,7 +998,7 @@ fn progressing_wakes_continue_past_32_rounds_and_24_hours() {
 fn stall_counts_consecutive_empty_wakes_and_preserves_the_plan() {
     let mut data = waiting();
     for n in 2..=STALL_WAKES * 2 {
-        let now = at(i64::from(n - 1) * 60);
+        let now = data.current.as_ref().unwrap().next_wake_at.unwrap();
         admit(&mut data, n, now);
         declare(&mut data, n, now);
         stage(&mut data, n, now);
@@ -1006,19 +1006,22 @@ fn stall_counts_consecutive_empty_wakes_and_preserves_the_plan() {
         let record = data.current.as_ref().unwrap();
         if n < STALL_WAKES * 2 {
             assert_eq!(record.state, Phase::Waiting);
+            let delays = [60, 120, 240, 480, 900, 900, 900, 900];
+            assert_eq!(record.next_wake_at, Some(now + Duration::seconds(delays[record.empty_wakes as usize])));
         } else {
             assert_eq!(record.state, Phase::Paused);
             assert_eq!(record.limit_reason, Some(LimitReason::Stall));
             assert_eq!(record.empty_wakes, STALL_WAKES);
         }
     }
-    assert_eq!(data.evaluate(idle(), at(2_000), None), Eligibility::Limited);
+    let review_at = data.stages.last().unwrap().ended_at + Duration::seconds(1);
+    assert_eq!(data.evaluate(idle(), review_at, None), Eligibility::Limited);
     assert!(data.enqueue_limit_notice().is_some());
     let revision = data.current.as_ref().unwrap().revision;
     data.approve_budget(Authority{actor:&Actor::Owner,current_director:None},
-        &ResetRequest{action_id:"resume-stall".into(),expected_revision:revision}, at(2_000)).unwrap();
+        &ResetRequest{action_id:"resume-stall".into(),expected_revision:revision}, review_at).unwrap();
     assert_eq!(data.current.as_ref().unwrap().empty_wakes, 0);
-    assert_eq!(data.evaluate(idle(), at(2_060), None), Eligibility::Ready);
+    assert_eq!(data.evaluate(idle(), review_at + Duration::seconds(60), None), Eligibility::Ready);
 }
 
 #[test]

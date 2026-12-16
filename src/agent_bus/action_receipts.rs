@@ -135,7 +135,7 @@ fn key(caller: &str, q: &Query) -> Key { (caller.into(), q.tool.clone(), q.actio
 /// durable idempotency layer, never through an unfenced direct business closure.
 pub fn start(caller: &str, q: Query, digest: String,
     run: impl FnOnce() -> anyhow::Result<Value> + Send + 'static) -> Value {
-    start_in(Arc::clone(calls()),START_WAIT,caller,q,digest,run)
+    project_member_routing(caller, start_in(Arc::clone(calls()),START_WAIT,caller,q,digest,run))
 }
 
 /// Ends a worker's row even if the worker unwinds past catch_unwind, then
@@ -222,7 +222,27 @@ pub fn query(caller: &str, args: Value) -> Value {
         Ok(q) if Query::valid(&q)=>q,
         _=>return json!({"ok":false,"status":"no_write","code":"invalid_arguments"}),
     };
-    query_with(calls(),caller,&q,||durable_query(caller,&q),live_approval)
+    project_member_routing(caller, query_with(calls(),caller,&q,||durable_query(caller,&q),live_approval))
+}
+
+// Scope is rebuilt after reading the action cache. It follows the caller's
+// current authorization and is never saved in a business receipt.
+fn project_member_routing(caller: &str, mut envelope: Value) -> Value {
+    if envelope["tool"] == "agent_create" {
+        if let Some(reply) = envelope.get_mut("result") {
+            crate::agent_management::member_scope::attach_creation_hint(reply);
+        }
+    } else if envelope["tool"] == "agent_delegate" && envelope["result"]["ok"] == true
+        && envelope["result"]["remote"].is_null()
+    {
+        let action_id = envelope["action_id"].as_str().unwrap_or_default();
+        let source = crate::asks::store::AskStore::open_default().ok().and_then(|store|
+            crate::asks::tools::live_delegation_view(&store, caller, action_id).ok().flatten());
+        if let Some(source) = source.as_ref() {
+            crate::asks::tools::attach_target_scope(caller, &mut envelope["result"], Some(source));
+        }
+    }
+    envelope
 }
 
 #[cfg(test)]

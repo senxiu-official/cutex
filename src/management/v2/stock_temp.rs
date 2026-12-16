@@ -20,6 +20,7 @@ use std::{
 const ROOT: &str = "runtime/stock-tmp";
 const MANAGED: &str = "occurrences";
 const INGRESS: &str = "external-input.json";
+const EXTERNAL: &str = "external-stock-tmp";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Owner {
@@ -28,7 +29,11 @@ struct Owner {
     generation: u64,
     directory: String,
     shell: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_shell_root: Option<String>,
     scratch: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home_occurrence: Option<(u64, u64)>,
     binding: Option<CutexAppServerRuntimeBinding>,
     publication: Option<StockPublication>,
     #[serde(default)]
@@ -113,27 +118,53 @@ pub struct Directories {
     pub scratch: Option<PathBuf>,
 }
 
+#[derive(Default)]
+struct ProvisionedDirectories(Vec<(PathBuf, PathBuf, (u64, u64))>);
+
+impl ProvisionedDirectories {
+    fn create(&mut self, root: &Path, path: &Path) -> anyhow::Result<(u64, u64)> {
+        let identity = files::new_stock_directory(root, path)?;
+        self.0.push((root.to_owned(), path.to_owned(), identity));
+        Ok(identity)
+    }
+}
+
+impl Drop for ProvisionedDirectories {
+    fn drop(&mut self) {
+        for (root, path, identity) in self.0.drain(..).rev() {
+            let _ = files::remove_empty_directory(&root, &path, identity);
+        }
+    }
+}
+
 pub fn register(
     runtime: &Path,
     receipt: &StockRuntimeReceipt,
     shell: bool,
     scratch: bool,
+    temp_root: Option<&str>,
 ) -> anyhow::Result<Directories> {
     let home = crate::config::paths::config_dir()?;
     let _state_guard = files::pin_storage_state(&home)?;
     let directory = id(runtime)?.to_owned();
     let parent = base(&directory);
-    let shell_path = shell.then(|| parent.join("shell"));
+    let external = temp_root.filter(|_| shell);
+    let external_root = external.map(|id| super::storage_directories::open_temp_at(&home, id)).transpose()?;
+    let shell_path = (shell && external.is_none()).then(|| parent.join("shell"));
     let scratch_path = scratch.then(|| parent.join("scratch"));
-    files::new_stock_directory(&home, &parent)?;
-    let identity = |path: &PathBuf| files::new_stock_directory(&home, path);
-    let owner = Owner {
+    let mut provisioned = ProvisionedDirectories::default();
+    let home_occurrence = (shell_path.is_some() || scratch_path.is_some())
+        .then(|| provisioned.create(&home, &parent))
+        .transpose()?;
+    let mut owner = Owner {
         claim: receipt.claim_id.clone(),
         session: receipt.review.subject.cutex_session_id.as_str().to_owned(),
         generation: receipt.expected_generation,
         directory,
-        shell: shell_path.as_ref().map(identity).transpose()?,
-        scratch: scratch_path.as_ref().map(identity).transpose()?,
+        shell: shell_path.as_ref().map(|path| provisioned.create(&home, path)).transpose()?,
+        external_shell_root: external.map(str::to_owned),
+        scratch: scratch_path.as_ref().map(|path| provisioned.create(&home, path)).transpose()?,
+        home_occurrence,
         binding: None,
         publication: None,
         stopped: false,
@@ -141,9 +172,19 @@ pub fn register(
         moving: false,
         done: false,
     };
+    let shell = if let Some(root) = external_root {
+        let occurrence = Path::new("occurrences").join(&owner.directory);
+        provisioned.create(&root.path, &occurrence)?;
+        let path = occurrence.join("shell");
+        owner.shell = Some(provisioned.create(&root.path, &path)?);
+        Some(super::storage_directories::strip(&root.path.join(path)))
+    } else {
+        shell_path.map(|path| home.join(path))
+    };
     save(&home, &owner, true)?;
+    provisioned.0.clear();
     Ok(Directories {
-        shell: shell_path.map(|path| home.join(path)),
+        shell,
         scratch: scratch_path.map(|path| home.join(path)),
     })
 }
@@ -177,6 +218,25 @@ pub fn bind(
             .context("stock temp publication unbound")?,
     );
     save(&home, &owner, false)
+}
+
+pub fn verify_workspace_migration_temp(record: &CutexSessionRecord) -> anyhow::Result<()> {
+    let home = crate::config::paths::config_dir()?;
+    let binding = record.app_server_runtime.as_ref().context("stock migration runtime not bound")?;
+    let occurrence = id(Path::new(&binding.runtime_dir))?;
+    let owner = load(&home, occurrence)?.context("stock migration temp ownership missing")?;
+    ensure!(owner.binding.as_ref() == Some(binding) && owner.generation == record.runtime_generation,
+        "stock migration temp belongs to another runtime");
+    // No allocated shell directory means the existing explicit TMPDIR was used.
+    let Some(identity) = owner.shell else { return Ok(()); };
+    ensure!(owner.external_shell_root == record.runtime_temp_root_id, "stock migration temp root does not match");
+    let actual = if let Some(root) = &owner.external_shell_root {
+        super::storage_directories::migrated_shell_identity(&home, root, occurrence)?
+    } else {
+        files::stock_directory_identity(&home,&base(occurrence).join("shell"))?
+    };
+    ensure!(actual == identity, "stock migration temporary directory changed");
+    Ok(())
 }
 
 /// Verify ingress for the exact published launch, including after the
@@ -365,6 +425,52 @@ fn shell_owner(home: &Path, path: &Path) -> anyhow::Result<Option<Owner>> {
     load(home, directory)
 }
 
+fn shell_label(owner: &Owner) -> PathBuf {
+    if let Some(id) = &owner.external_shell_root {
+        return Path::new(EXTERNAL).join(id).join(MANAGED).join(&owner.directory).join("shell");
+    }
+    base(&owner.directory).join("shell")
+}
+
+pub(super) struct ExternalShell {
+    pub(super) root: super::storage_directories::OpenRoot,
+    pub(super) relative: PathBuf,
+}
+
+pub(super) fn external_label_root(path: &Path) -> Option<&str> {
+    path.strip_prefix(EXTERNAL).ok()?.iter().next()?.to_str()
+}
+
+fn external_owner(home: &Path, path: &Path) -> anyhow::Result<Option<Owner>> {
+    let Ok(rest) = path.strip_prefix(EXTERNAL) else { return Ok(None); };
+    let mut parts = rest.iter();
+    let root_id = parts.next().and_then(OsStr::to_str).context("external stock root ID missing")?;
+    ensure!(root_id.len() == 64 && root_id.bytes().all(|b| b.is_ascii_hexdigit()), "invalid external stock root ID");
+    ensure!(parts.next() == Some(OsStr::new(MANAGED)), "invalid external stock occurrence path");
+    let directory = id(Path::new(parts.next().context("external stock occurrence missing")?))?;
+    ensure!(parts.next() == Some(OsStr::new("shell")) && parts.next().is_none(), "invalid external stock shell path");
+    let owner = load(home,directory)?.context("external stock ownership missing")?;
+    ensure!(owner.directory == directory && owner.external_shell_root.as_deref() == Some(root_id)
+        && owner.shell.is_some(), "external stock ownership changed");
+    Ok(Some(owner))
+}
+
+pub(super) fn external_shell(home: &Path, path: &Path) -> anyhow::Result<Option<ExternalShell>> {
+    match external_owner(home, path)? {
+        Some(owner) => open_external_shell(home, &owner),
+        None => Ok(None),
+    }
+}
+
+fn open_external_shell(home: &Path, owner: &Owner) -> anyhow::Result<Option<ExternalShell>> {
+    owner.external_shell_root.as_deref().map(|id| {
+        Ok(ExternalShell {
+            root: super::storage_directories::open_temp_at(home, id)?,
+            relative: Path::new(MANAGED).join(&owner.directory).join("shell"),
+        })
+    }).transpose()
+}
+
 /// The lease survives the final rename. No other launch can reuse this
 /// occurrence directory. The existing session-store fence detects mutations.
 pub(super) struct ShellTicket {
@@ -377,10 +483,10 @@ impl ShellTicket {
     }
 }
 
-fn shell_ticket(home: &Path, path: &Path, owner: &Owner) -> anyhow::Result<ShellTicket> {
+fn shell_ticket(home: &Path, root: &Path, path: &Path, owner: &Owner) -> anyhow::Result<ShellTicket> {
     let directory = owner.shell.context("stock shell directory not recorded")?;
     ensure!(
-        files::stock_directory_identity(home, path)? == directory,
+        files::stock_directory_identity(root, path)? == directory,
         "stock shell directory replaced"
     );
     ensure!(
@@ -394,8 +500,68 @@ fn shell_ticket(home: &Path, path: &Path, owner: &Owner) -> anyhow::Result<Shell
 }
 
 pub(super) fn prepare(home: &Path, path: &Path) -> anyhow::Result<ShellTicket> {
-    let owner = shell_owner(home, path)?.context("stock temp ownership unknown")?;
-    shell_ticket(home, path, &owner)
+    let external_path = path.starts_with(EXTERNAL);
+    let owner = if external_path {
+        external_owner(home, path)?
+    } else {
+        shell_owner(home, path)?
+    }.context("stock temp ownership unknown")?;
+    ensure!(external_path == owner.external_shell_root.is_some(), "stock shell root changed");
+    let external = open_external_shell(home, &owner)?;
+    let (root, relative) = external.as_ref().map_or((home, path), |shell| {
+        (shell.root.path.as_path(), shell.relative.as_path())
+    });
+    shell_ticket(home, root, relative, &owner)
+}
+
+fn shell_candidate(home: &Path, owner: Owner) -> Option<Candidate> {
+    let expected = owner.shell?;
+    let path = shell_label(&owner);
+    let external = match open_external_shell(home, &owner) {
+        Ok(external) => external,
+        Err(error) => {
+            let mut item = blocked(
+                path,
+                "stock_temp_root_unavailable",
+                &format!("External temporary root is unavailable: {error}"),
+            );
+            item.stock_owner = Some((owner.session, owner.generation));
+            return Some(item);
+        }
+    };
+    let (root, relative) = external.as_ref().map_or((home, path.as_path()), |shell| {
+        (shell.root.path.as_path(), shell.relative.as_path())
+    });
+    if fs::symlink_metadata(root.join(relative))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let mut item = if files::stock_directory_identity(root, relative).ok() != Some(expected) {
+        blocked(path, "stock_temp_replaced", "Recorded launch directory identity has changed")
+    } else if shell_ticket(home, root, relative, &owner).is_ok() {
+        Candidate {
+            stock_owner: None,
+            relative: path,
+            eligible: true,
+            code: "stock_temp_stopped".into(),
+            reason: format!(
+                "{} · generation {} · stopped; publication lease released",
+                owner.session, owner.generation
+            ),
+        }
+    } else {
+        blocked(
+            path,
+            "stock_temp_held",
+            &format!(
+                "{} · generation {} · no complete stop or holder evidence",
+                owner.session, owner.generation
+            ),
+        )
+    };
+    item.stock_owner = Some((owner.session, owner.generation));
+    Some(item)
 }
 
 pub(super) fn candidates(
@@ -407,54 +573,31 @@ pub(super) fn candidates(
     let limit = 800;
     let entries = match files::stock_children(home, Path::new(ROOT)) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((result, None)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
     // Show launch-owned entries first so a large legacy directory cannot
     // crowd them out. Bare legacy names only ever produce blocked entries.
-    let owners = owner_page(home, "", limit + 1)?;
-    let recorded: std::collections::HashSet<_> =
-        owners.iter().map(|owner| owner.directory.clone()).collect();
-    for owner in owners {
+    let mut cursor = String::new();
+    'owners: loop {
         if Instant::now() >= deadline || result.len() == limit {
             partial = Some("item_limit");
             break;
         }
-        let path = base(&owner.directory).join("shell");
-        if owner.shell.is_none() || fs::symlink_metadata(home.join(&path)).is_err() {
-            continue;
-        }
-        let expected = owner.shell.unwrap();
-        let mut item = if files::stock_directory_identity(home, &path).ok() != Some(expected) {
-            blocked(
-                path,
-                "stock_temp_replaced",
-                "Recorded launch directory identity has changed",
-            )
-        } else {
-            match shell_ticket(home, &path, &owner) {
-                Ok(_) => Candidate {
-                    stock_owner: None,
-                    relative: path,
-                    eligible: true,
-                    code: "stock_temp_stopped".into(),
-                    reason: format!(
-                        "{} · generation {} · stopped; publication lease released",
-                        owner.session, owner.generation
-                    ),
-                },
-                Err(_) => blocked(
-                    path,
-                    "stock_temp_held",
-                    &format!(
-                        "{} · generation {} · no complete stop or holder evidence",
-                        owner.session, owner.generation
-                    ),
-                ),
-            }
+        let page = owner_page(home, &cursor, 128)?;
+        let Some(last) = page.last() else {
+            break;
         };
-        item.stock_owner = Some((owner.session, owner.generation));
-        result.push(item);
+        cursor.clone_from(&last.directory);
+        for owner in page {
+            if Instant::now() >= deadline || result.len() == limit {
+                partial = Some("item_limit");
+                break 'owners;
+            }
+            if let Some(item) = shell_candidate(home, owner) {
+                result.push(item);
+            }
+        }
     }
     if partial.is_none() && entries.iter().any(|entry| entry == OsStr::new(MANAGED)) {
         let managed = Path::new(ROOT).join(MANAGED);
@@ -464,8 +607,10 @@ pub(super) fn candidates(
                     partial = Some("item_limit");
                     break;
                 }
-                if entry.to_str().is_some_and(|id| recorded.contains(id)) {
-                    continue;
+                if let Some(id) = entry.to_str() {
+                    if load(home, id)?.is_some() {
+                        continue;
+                    }
                 }
                 result.push(blocked(
                     managed.join(entry),
@@ -498,7 +643,8 @@ fn reclaim(home: &Path, owner: &mut Owner) -> anyhow::Result<Option<u64>> {
     }
     let _lease = lock_released(home, owner)?;
     owner.stopped = true;
-    let path = base(&owner.directory).join("scratch");
+    let occurrence = base(&owner.directory);
+    let path = occurrence.join("scratch");
     let trash = files::trash_relative(&owner.claim, &owner.claim)?;
     let expected = owner
         .owned_scratch
@@ -515,6 +661,10 @@ fn reclaim(home: &Path, owner: &mut Owner) -> anyhow::Result<Option<u64>> {
                 owner.done = true;
                 owner.moving = false;
                 save(home, owner, false)?;
+                files::prune_empty_trash_run(home, &owner.claim);
+                if let Some(identity) = owner.home_occurrence {
+                    let _ = files::remove_empty_directory(home, &occurrence, identity);
+                }
                 eprintln!(
                     "stock temp cleanup recovered absent paths: run={} generation={}",
                     owner.claim, owner.generation
@@ -546,6 +696,9 @@ fn reclaim(home: &Path, owner: &mut Owner) -> anyhow::Result<Option<u64>> {
             anyhow::bail!("scratch moved or replaced before reclamation");
         };
         if !owner.moving {
+            if owner.home_occurrence.is_none() {
+                owner.home_occurrence = Some(files::stock_directory_identity(home, &occurrence)?);
+            }
             owner.moving = true;
             save(home, owner, false)?;
         }
@@ -563,6 +716,9 @@ fn reclaim(home: &Path, owner: &mut Owner) -> anyhow::Result<Option<u64>> {
         owner.done = true;
         owner.moving = false;
         save(home, owner, false)?;
+        if let Some(identity) = owner.home_occurrence {
+            let _ = files::remove_empty_directory(home, &occurrence, identity);
+        }
         return Ok(Some(expected.bytes));
     }
     Ok(None)
@@ -668,13 +824,16 @@ mod tests {
                 "linux_scope":true
             }))
             .unwrap();
+            let home_occurrence = Some(files::stock_directory_identity(home, &base(&directory)).unwrap());
             Owner {
                 claim,
                 session: "cutex.stock-temp-fixture".into(),
                 generation: 7,
                 directory,
                 shell: Some(shell),
+                external_shell_root: None,
                 scratch: Some(scratch),
+                home_occurrence,
                 binding: Some(binding),
                 publication: Some(StockPublication {
                     path: home.join(path),
@@ -1116,6 +1275,117 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn external_stock_temp_cleanup_requires_receipt_stop_and_released_lease() {
+        use serde_json::json;
+        use super::super::{storage_cleanup, storage_cleanup_state, storage_directories};
+
+        let fixture = Fixture::new();
+        let home = &fixture.0;
+        let external = Fixture::new();
+        let root = external.0.join("external");
+        let root_id = storage_directories::configure_temp_for_test(home, &root);
+        let mut owner = fixture.owner();
+        let relative = Path::new("occurrences").join(&owner.directory).join("shell");
+        owner.shell = Some(files::new_stock_directory(&root, &relative).unwrap());
+        owner.external_shell_root = Some(root_id.clone());
+        let shell = root.join(&relative);
+        fs::write(shell.join("owned"), b"stock file").unwrap();
+        let unknown = Path::new("occurrences/unrecorded/shell");
+        files::new_stock_directory(&root, unknown).unwrap();
+        let mut sessions = fixture.publish(&owner, true);
+        // Old ownership receipts survive shell cleanup and may precede the
+        // current launch in more than one page.
+        let mut db = storage_cleanup_state::database(home).unwrap();
+        let transaction = db.transaction().unwrap();
+        for index in 0..810u32 {
+            let mut history = owner.clone();
+            history.directory = format!("{index:012x}");
+            history.shell = None;
+            history.scratch = None;
+            history.done = true;
+            transaction.execute(
+                "INSERT INTO stock_temp_owners(id,value) VALUES(?1,?2)",
+                params![history.directory, serde_json::to_string(&history).unwrap()],
+            ).unwrap();
+        }
+        transaction.commit().unwrap();
+        let actor = json!({"principal":"owner","clientName":"desktop","deviceId":null});
+        let label = shell_label(&owner);
+        let preview = || {
+            let plan = storage_cleanup::preview(home, json!({"action":"stock-tmp"}), actor.clone()).unwrap();
+            let items = plan["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{plan}");
+            assert_eq!(items[0]["path"], label.to_string_lossy().as_ref());
+            assert_eq!(items[0]["rootId"], root_id);
+            plan
+        };
+        assert_eq!(preview()["items"][0]["eligible"], false);
+        let marker = root.join(".cutex-storage-root-v1.json");
+        let parked = external.0.join("marker");
+        fs::rename(&marker, &parked).unwrap();
+        let unavailable = preview();
+        assert_eq!(unavailable["items"][0]["code"], "stock_temp_root_unavailable");
+        assert!(shell.join("owned").is_file());
+        fs::rename(&parked, &marker).unwrap();
+        sessions.sessions.get_mut(&owner.session).unwrap().app_server_runtime = None;
+        crate::session::store::save_cutex_session_store_to_path(&home.join("cutex-sessions.json"), &sessions).unwrap();
+        let publication = owner.publication.as_ref().unwrap();
+        let lease = files::stock_claim_file(
+            home,
+            Path::new("runtime/stock-claims").join(format!("{}.lock", owner.claim)).as_path(),
+            (publication.device, publication.inode),
+        ).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lease).unwrap();
+        assert_eq!(preview()["items"][0]["eligible"], false);
+        drop(lease);
+
+        if std::env::var_os("CUTEX_STOCK_TEMP_SCOPE_TEST").is_none() {
+            return;
+        }
+        let scope = crate::runtime::process_scope::LinuxRuntimeScope::new(
+            &owner.session, "stock", Path::new(&owner.binding.as_ref().unwrap().runtime_dir),
+        );
+        let mut child = std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "--unit", scope.unit(), "/bin/sleep", "20"])
+            .spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !scope.is_empty().is_ok_and(|empty| !empty) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let populated = scope.is_empty().is_ok_and(|empty| !empty);
+        let refused = prepare(home, &label);
+        scope.terminate(true).unwrap();
+        child.wait().unwrap();
+        assert!(populated);
+        assert!(refused.err().unwrap().to_string().contains("Linux scope is populated"));
+
+        let plan = preview();
+        assert_eq!(plan["items"][0]["eligible"], true, "{plan}");
+        assert_eq!(plan["items"][0]["absolutePath"], shell.to_string_lossy().as_ref());
+        assert!(plan["items"][0].get("externalRootIdentity").is_none());
+        let run = storage_cleanup::execute(home, json!({
+            "requestId":uuid::Uuid::new_v4().to_string(),
+            "previewId":plan["previewId"],"confirmed":true,"confirmText":"删除",
+        }), actor).unwrap();
+        let id = run["runId"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let receipt = storage_cleanup_state::run(home, id).unwrap().unwrap();
+            if receipt["state"] != "running" {
+                assert_eq!(receipt["state"], "completed", "{receipt}");
+                assert_eq!(receipt["freedBytes"], 10, "{receipt}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{receipt}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!shell.parent().unwrap().exists());
+        assert!(!root.join("runtime/storage/trash").join(id).exists());
+        assert!(root.join(unknown).is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn live_systemd_scope_keeps_scratch() {
         if std::env::var_os("CUTEX_STOCK_TEMP_SCOPE_TEST").is_none() {
             eprintln!("real scope test requires CUTEX_STOCK_TEMP_SCOPE_TEST");
@@ -1143,7 +1413,7 @@ mod tests {
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
-        while scope.is_empty().unwrap() && Instant::now() < deadline {
+        while !scope.is_empty().is_ok_and(|empty| !empty) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
         let refused = reclaim(&fixture.0, &mut owner);

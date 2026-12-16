@@ -111,20 +111,6 @@ pub fn start(context: ManagementRequestContext) -> anyhow::Result<()> {
                             }
                         }
                     }
-                    if last_repair.is_none_or(|at| at.elapsed() >= Duration::from_secs(300)) {
-                        repair_missing(&store)?;
-                        super::host::with_directory(|snapshot| {
-                            store.reconcile_project_catalog(snapshot)?;
-                            for row in super::project_scope::rows(&store.connection()?)? {
-                                store.auto_migrate_project_rules(&row.id)?;
-                            }
-                            Ok(())
-                        })?;
-                        if let Err(error)=super::creation_rules::cleanup_unbound(&store) {
-                            eprintln!("Personal Assistant creation-rule cleanup deferred: {error:#}");
-                        }
-                        last_repair = Some(Instant::now());
-                    }
                     for (id, result) in
                         super::lifecycle_host::replay_pending(&store, &principal, &context)?
                     {
@@ -132,8 +118,20 @@ pub fn start(context: ManagementRequestContext) -> anyhow::Result<()> {
                             eprintln!("Personal Assistant {id} lifecycle recovery deferred: {e:#}");
                         }
                     }
-                    super::project_scope::refresh(&store)?;
-                    super::naming_host::reconcile_all(&store, &principal, &context)
+                    let refreshed = super::project_scope::refresh_committed(&store);
+                    super::naming_host::reconcile_all(&store, &principal, &context)?;
+                    if refreshed? && last_repair.is_none_or(|at| at.elapsed() >= Duration::from_secs(300)) {
+                        repair_missing(&store)?;
+                        // The migration compares its own PA directory digest.
+                        for row in super::project_scope::rows(&store.connection()?)? {
+                            store.auto_migrate_project_rules(&row.id)?;
+                        }
+                        if let Err(error)=super::creation_rules::cleanup_unbound(&store) {
+                            eprintln!("Personal Assistant creation-rule cleanup deferred: {error:#}");
+                        }
+                        last_repair = Some(Instant::now());
+                    }
+                    Ok(())
                 })();
                 if let Err(e) = result {
                     eprintln!("Personal Assistant owner recovery deferred: {e:#}");

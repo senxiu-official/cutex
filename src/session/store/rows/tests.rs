@@ -80,6 +80,26 @@ fn revision(path: &Path) -> u64 {
 }
 
 #[test]
+fn prepared_writer_rejects_a_busy_lock_and_a_stale_revision() {
+    let (root, path) = seeded("prepared-import");
+    let busy = PreparedSessionRows::read(&path).unwrap();
+    let stale = PreparedSessionRows::read(&path).unwrap();
+    with_locked_session_rows(&path, |rows| {
+        assert!(matches!(busy.try_with_current(|_| -> anyhow::Result<()> { panic!("busy writer ran") })?, PreparedSessionAccess::WriterBusy));
+        rows.session_mut("cutex.a").unwrap().note = Some("new note".into());
+        rows.commit()?;
+        Ok(())
+    }).unwrap();
+    assert!(matches!(stale.try_with_current(|_| -> anyhow::Result<()> { panic!("stale writer ran") }).unwrap(), PreparedSessionAccess::RevisionChanged));
+    let current = PreparedSessionRows::read(&path).unwrap();
+    let PreparedSessionAccess::Current(note) =
+        current.try_with_current(|rows| Ok(rows.session("cutex.a").unwrap().note.clone())).unwrap()
+    else { panic!("current writer did not run"); };
+    assert_eq!(note.as_deref(), Some("new note"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_row_commit_writes_only_touched_rows_in_one_revision() {
     let (root, path) = seeded("touched");
     let full_reads = sqlite::FULL_READS.with(|count| count.get());

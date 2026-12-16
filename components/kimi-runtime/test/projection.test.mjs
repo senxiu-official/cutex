@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TurnProjection } from '../src/projection.mjs';
-import { toolName, toolResultItem, bashOutcome } from '../src/toolItems.mjs';
+import { toolName, toolStartItem, toolResultItem, bashOutcome, PREVIEW_BYTES } from '../src/toolItems.mjs';
 import { permissionOutcome, externalItem } from '../src/runtime.mjs';
 import { usageOf, addUsage } from '../src/wire.mjs';
 
@@ -54,4 +54,72 @@ test('owner decisions pick Kimi options; usage counts cache as input', () => {
   assert.equal(addUsage(last, last).inputTokens, 84);
   const item = externalItem('t:external:0', 'EXTERNAL_INPUT_JSON\n' + JSON.stringify({ source: { kind: 'agent', id: 'a' }, eventType: 'agent_message', cutexMessageId: 'm', text: 'hi' }));
   assert.deepEqual([item.name, item.cutexMessageId, JSON.parse(item.output).type], ['external_event', 'm', 'message']);
+});
+
+test('Antigravity projects the worker command and a provider launch refusal', () => {
+  const p = new TurnProjection({ threadId: 'coordinator', turnId: 't', cwd: '/w', antigravity: true });
+  const rawInput = { CommandLine: 'cmd.exe /d /c echo acceptance', Cwd: '/w/worker' };
+  const toolCallId = 'worker:call_1';
+  const [started] = p.update({
+    sessionUpdate: 'tool_call', toolCallId, title: rawInput.CommandLine, kind: 'execute', rawInput, status: 'pending',
+  });
+  assert.equal(started.params.item.command, rawInput.CommandLine);
+  assert.equal(started.params.item.cwd, rawInput.Cwd);
+  const rawOutput = 'Created At: 2026-12-09T15:42:18+11:00\nCompleted At: 2026-12-09T15:42:26+11:00\n'
+    + 'Command failed to run: failed to format agentapi script: Shell Injection Detected.\n\nNo output from the command.';
+  const [completed] = p.update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawOutput });
+  const item = completed.params.item;
+  assert.equal(item.command, rawInput.CommandLine);
+  assert.equal(item.cwd, rawInput.Cwd);
+  assert.equal(item.status, 'failed');
+  assert.equal(item.exitCode, null);
+  assert.equal(item.aggregatedOutput, rawOutput);
+  assert.deepEqual(bashOutcome('Command failed to run: sample output', false, true), { exitCode: 0, failed: false });
+  assert.deepEqual(bashOutcome('stdout\nCommand failed to run: sample output', false, true), { exitCode: 0, failed: false });
+});
+
+test('Antigravity shows the worker file edit before approval', () => {
+  const p = new TurnProjection({ threadId: 'coordinator', turnId: 't', cwd: '/w', antigravity: true });
+  const [started] = p.update({
+    sessionUpdate: 'tool_call', toolCallId: 'worker:call_2', title: 'File sample.txt', kind: 'edit', status: 'pending',
+    rawInput: { Path: '/w/sample.txt', Target: 'old value', Replacement: 'new value' },
+  });
+  assert.deepEqual(started.params.item.changes, [
+    { path: '/w/sample.txt', kind: { type: 'update', move_path: null }, diff: '@@\n-old value\n+new value\n' },
+  ]);
+});
+
+test('Antigravity describes unavailable multi-part and whole-file edit previews', () => {
+  const antigravity = true;
+  const path = '/w/worker\nfile';
+  const multi = { Path: path, ReplacementChunks: [{ Target: 'old', Replacement: 'new' }] };
+  const write = { Path: path, Content: 'whole file', Overwrite: true };
+  for (const [name, args] of [['Edit', multi], ['Write', write], ['Edit', write]]) {
+    const [change] = toolStartItem(name, args, 'worker:call_3', { antigravity }).changes;
+    assert.equal(change.path, '/w/worker\\nfile');
+    assert.equal(change.diff, 'Diff unavailable.');
+  }
+  const content = [{ type: 'diff', path, oldText: 'old', newText: 'new' }];
+  const [started] = toolStartItem('Edit', multi, 'worker:call_3', { antigravity, content }).changes;
+  assert.match(started.diff, /-old\n\+new/);
+  const [finished] = toolResultItem('Edit', multi, 'worker:call_3', { antigravity, content }).changes;
+  assert.deepEqual(finished, started);
+});
+
+test('Antigravity bounds provider and argument diffs in UTF-8 without changing Kimi', () => {
+  const wide = '檔'.repeat(PREVIEW_BYTES / 2);
+  const path = '/w/file\n' + '檔'.repeat(3000);
+  const args = { Path: path, Target: 'old', Replacement: wide };
+  const [proposed] = toolStartItem('Edit', args, 'worker:call_4', { antigravity: true }).changes;
+  const content = [{ type: 'diff', path, oldText: null, newText: wide }];
+  const [reported] = toolResultItem('Edit', args, 'worker:call_4', { antigravity: true, content }).changes;
+  for (const change of [proposed, reported]) {
+    assert.ok(Buffer.byteLength(change.path) <= 4096);
+    assert.match(change.path, /^\/w\/file\\n/);
+    assert.doesNotMatch(change.path, /[\r\n\uFFFD]/);
+    assert.equal(change.diff, 'Diff unavailable because it exceeds the preview size limit.');
+  }
+  const [kimi] = toolResultItem('Edit', {}, 'call_4', { content }).changes;
+  assert.equal(kimi.path, path);
+  assert.equal(kimi.diff, wide);
 });

@@ -24,6 +24,7 @@
 //!
 //! Never reads credentials and never sends a model request.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1200,8 +1201,8 @@ fn wait(child: &mut std::process::Child, timeout: Duration) -> anyhow::Result<st
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = checked_operation!(ProcessStop, child.kill());
+            let _ = checked_operation!(ProcessWait, child.wait());
             bail!("timed out after {} s", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1217,7 +1218,7 @@ fn tail_of(text: &str) -> String {
 fn capture(mut command: Command, timeout: Duration) -> anyhow::Result<Output> {
     hide_window(&mut command);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn()?;
+    let mut child = checked_operation!(ProcessStart, command.spawn())?;
     let mut stdout_pipe = child.stdout.take().context("stdout")?;
     let mut stderr_pipe = child.stderr.take().context("stderr")?;
     let out_thread = std::thread::spawn(move || {
@@ -1231,8 +1232,8 @@ fn capture(mut command: Command, timeout: Duration) -> anyhow::Result<Output> {
         s
     });
     let status = wait(&mut child, timeout)?;
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let stdout = checked_operation!(ThreadWait, out_thread.join()).unwrap_or_default();
+    let stderr = checked_operation!(ThreadWait, err_thread.join()).unwrap_or_default();
     Ok(Output { success: status.success(), status: status.to_string(), tail: tail_of(&format!("{stdout}{stderr}")), stdout })
 }
 
@@ -1250,7 +1251,7 @@ fn run_logged(mut command: Command, log_path: &Path, timeout: Duration) -> anyho
     let start = file.metadata()?.len();
     hide_window(&mut command);
     command.stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file);
-    let mut child = command.spawn().with_context(|| format!("start {:?}", command.get_program()))?;
+    let mut child = checked_operation!(ProcessStart, command.spawn()).with_context(|| format!("start {:?}", command.get_program()))?;
     let status = wait(&mut child, timeout)?;
     let mut tail = String::new();
     if let Ok(mut file) = std::fs::File::open(log_path) {

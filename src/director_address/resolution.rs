@@ -69,9 +69,10 @@ pub fn with_role_action<T>(
     run: impl FnOnce(&crate::agent_management::AgentManagementSnapshot, &Store) -> Result<T, AskError>,
 ) -> Result<T, AskError> {
     let roster = crate::agent_management::AgentManagementStore::open_default().map_err(store::unavailable)?;
+    roster.directory_snapshot_shared().map_err(store::unavailable)?;
+    let store = Store::open_default()?;
     let _fence = roster.lock_mutations().map_err(store::unavailable)?;
     let snapshot = roster.directory_snapshot_shared().map_err(store::unavailable)?;
-    let store = Store::open_default()?;
     // The periodic worker performs optional maintenance. A role action never
     // does receipt IO or a whole-AskState transaction just to prune copies.
     super::pruning::request_maintenance();

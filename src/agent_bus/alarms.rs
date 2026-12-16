@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs::OpenOptions, path::Path};
 
 mod agenda;
+pub mod retire;
 pub(crate) use agenda::{scheduled_alarm_counts, self_reminders_for_range, visit_self_reminders_for_range};
 
 pub const ALARM_SYSTEM_SENDER: &str = "Cutex Alarm";
@@ -48,6 +49,8 @@ pub struct Alarm {
     pub last_attempt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_notice_data: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<retire::Retirement>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +107,7 @@ pub(crate) fn export_pa_briefs_r298(home:&Path,displaced:&Path)->anyhow::Result<
 #[derive(Debug)]
 pub enum OwnerCancelError {
     NotFound,
+    Retired,
     /// Already handed to the Agent Bus: the message cannot be retracted.
     AlreadyQueued(Alarm),
     Store(anyhow::Error),
@@ -118,6 +122,10 @@ pub fn cancel_by_message_id_at(path: &Path, message_id: &str) -> Result<Alarm, O
             refusal = Some(OwnerCancelError::NotFound);
             anyhow::bail!("alarm not found");
         };
+        if alarm.state == retire::STATE {
+            refusal = Some(OwnerCancelError::Retired);
+            anyhow::bail!("alarm already retired");
+        }
         if alarm.state == "queued" {
             refusal = Some(OwnerCancelError::AlreadyQueued(alarm.clone()));
             anyhow::bail!("alarm already queued");
@@ -131,17 +139,21 @@ pub fn cancel_by_message_id_at(path: &Path, message_id: &str) -> Result<Alarm, O
         (Err(error), None) => Err(OwnerCancelError::Store(error)),
     }
 }
-fn locked<T>(
-    path: &Path,
-    f: impl FnOnce(&mut BTreeMap<String, Alarm>) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
+fn open_writer_lock(path: &Path) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(path.parent().context("alarm directory missing")?)?;
-    let lock = OpenOptions::new()
+    Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path.with_extension("lock"))?;
+        .open(path.with_extension("lock"))?)
+}
+
+fn locked<T>(
+    path: &Path,
+    f: impl FnOnce(&mut BTreeMap<String, Alarm>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let lock = open_writer_lock(path)?;
     lock.try_lock_exclusive()
         .context("Alarm store busy; retry shortly")?;
     let mut data = match std::fs::read(path) {
@@ -164,6 +176,23 @@ fn authenticate_queued_message_at(
     message: &str,
     legacy_agent_envelope: bool,
 ) -> anyhow::Result<Alarm> {
+    authenticate_message_at(path, message_id, target, message, AlarmRead::Delivery { legacy_agent_envelope })
+}
+
+/// Presentation may race the alarm writer's queue commit. It cannot authorize
+/// delivery, and never needs to resolve a Director role under the writer lock.
+pub(super) fn notice_at(path: &Path, message_id: &str, target: &str, message: &str) -> Option<Alarm> {
+    authenticate_message_at(path, message_id, target, message, AlarmRead::Notice).ok()
+}
+
+enum AlarmRead {
+    Delivery { legacy_agent_envelope: bool },
+    Notice,
+}
+
+fn authenticate_message_at(
+    path: &Path, message_id: &str, target: &str, message: &str, purpose: AlarmRead,
+) -> anyhow::Result<Alarm> {
     let data: BTreeMap<String, Alarm> = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
@@ -178,12 +207,12 @@ fn authenticate_queued_message_at(
         .filter(|alarm| alarm.message_id == message_id);
     let alarm = matches.next().context("durable alarm absent")?;
     ensure!(matches.next().is_none(), "durable alarm identity ambiguous");
-    let role_target=if alarm.to==DIRECTOR_ALARM_PLACEHOLDER {
+    let role_target=if alarm.to==DIRECTOR_ALARM_PLACEHOLDER && matches!(purpose, AlarmRead::Delivery { .. }) {
         crate::director_address::Store::open_default().map_err(|e|anyhow::anyhow!(e.detail))?.snapshot().map_err(|e|anyhow::anyhow!(e.detail))?
             .alarm_roles.get(message_id).filter(|intent|intent.owner==alarm.owner).and_then(|intent|intent.target.clone())
     }else{None};
     ensure!(alarm.to == target || role_target.as_deref()==Some(target), "durable alarm target conflict");
-    let expected_message = if legacy_agent_envelope {
+    let expected_message = if matches!(purpose, AlarmRead::Delivery { legacy_agent_envelope: true }) {
         format!("[message from {ALARM_SYSTEM_SENDER}] {}", alarm.message)
     } else {
         alarm.message.clone()
@@ -194,12 +223,13 @@ fn authenticate_queued_message_at(
         !message_id.starts_with(APPROVAL_NOTICE_MESSAGE_PREFIX) || alarm.owner == APPROVAL_NOTICE_OWNER,
         "approval notice id on a non-approval alarm"
     );
-    if alarm.state == "scheduled" {
+    if alarm.state == "scheduled" && matches!(purpose, AlarmRead::Delivery { .. }) {
         return Err(AlarmAwaitingQueueCommit.into());
     }
     ensure!(!message_id.starts_with(super::runtime_gate_notice::MESSAGE_PREFIX)
         || alarm.owner == super::runtime_gate_notice::OWNER, "invalid gate notice owner");
-    ensure!(alarm.state == "queued", "durable alarm is not queued");
+    ensure!(alarm.state == "queued" || (matches!(purpose, AlarmRead::Notice) && alarm.state == "scheduled"),
+        "durable alarm is not queued");
     Ok(alarm)
     })().map_err(|error| {
         if error.is::<AlarmAwaitingQueueCommit>() { error }
@@ -302,6 +332,7 @@ fn create(
         last_error: None,
         last_attempt: None,
         system_notice_data: None,
+        retirement: None,
     };
     data.insert(key, alarm.clone());
     Ok(alarm)
@@ -398,6 +429,20 @@ pub(crate) fn set_system_notice_with_data(
     persist_system_notice(&path()?, owner, notice_id, to, message, data, Utc::now())
 }
 
+pub(crate) fn set_safety_notice(
+    block_id: &str, to: &str, message: &str, data: Option<&Value>, legacy_message: &str,
+) -> anyhow::Result<Alarm> {
+    persist_notice(&path()?, APPROVAL_NOTICE_OWNER, &safety_notice_key(block_id), to,
+        NoticeContent { message, data, legacy_message: Some(legacy_message) }, Utc::now())
+}
+
+pub(crate) fn set_schedule_notice(
+    notice_id: &str, to: &str, message: &str, data: &Value, legacy_message: &str,
+) -> anyhow::Result<Alarm> {
+    persist_notice(&path()?, crate::schedules::SYSTEM_OWNER, notice_id, to,
+        NoticeContent { message, data: Some(data), legacy_message: Some(legacy_message) }, Utc::now())
+}
+
 /// Owner of the owner-approval decision notices (cutex `approval-decision-notice`).
 pub const APPROVAL_NOTICE_OWNER: &str = "cutex.approvals";
 
@@ -430,6 +475,19 @@ fn persist_system_notice(
     path: &Path, owner: &str, notice_id: &str, to: &str, message: &str,
     notice_data: Option<&Value>, now: DateTime<Utc>,
 ) -> anyhow::Result<Alarm> {
+    persist_notice(path, owner, notice_id, to, NoticeContent { message, data: notice_data, legacy_message: None }, now)
+}
+
+struct NoticeContent<'a> {
+    message: &'a str,
+    data: Option<&'a Value>,
+    legacy_message: Option<&'a str>,
+}
+
+fn persist_notice(
+    path: &Path, owner: &str, notice_id: &str, to: &str, content: NoticeContent<'_>, now: DateTime<Utc>,
+) -> anyhow::Result<Alarm> {
+    let NoticeContent { message, data: notice_data, legacy_message } = content;
     ensure!(!owner.trim().is_empty() && !crate::agent_bus::routing::is_full_durable_cutex_session_id(owner), "system notice owner must be a reserved name");
     let at = (now + chrono::Duration::seconds(1)).to_rfc3339();
     let mut last = None;
@@ -441,7 +499,8 @@ fn persist_system_notice(
         match locked(path, |data| {
             let key = serde_json::to_string(&(owner, notice_id))?;
             if let Some(old) = data.get(&key) {
-                ensure!(old.to == to && old.message == message, "system notice id reused with different contents");
+                let legacy = old.system_notice_data.is_none() && legacy_message == Some(old.message.as_str());
+                ensure!(old.to == to && (old.message == message || legacy), "system notice id reused with different contents");
                 if let Some(notice_data) = notice_data {
                     ensure!(old.system_notice_data.as_ref().is_none_or(|old| old == notice_data),
                         "system notice id reused with different data");
@@ -488,6 +547,7 @@ pub fn cancel(owner: Option<&str>, id: &str) -> anyhow::Result<Value> {
             a.state != "queued",
             "alarm already queued; cannot retract the message"
         );
+        ensure!(a.state != retire::STATE, "alarm already retired");
         a.state = "cancelled".into();
         Ok(json!(a))
     })
@@ -556,6 +616,15 @@ fn caller_owner_in(
 fn tick(
     path: &Path,
     now: i64,
+    send: impl FnMut(&Alarm) -> anyhow::Result<Value>,
+) -> anyhow::Result<Vec<Alarm>> {
+    tick_matching(path, now, |_| true, send)
+}
+
+fn tick_matching(
+    path: &Path,
+    now: i64,
+    selected: impl Fn(&Alarm) -> bool,
     mut send: impl FnMut(&Alarm) -> anyhow::Result<Value>,
 ) -> anyhow::Result<Vec<Alarm>> {
     locked(path, |data| {
@@ -563,7 +632,7 @@ fn tick(
         // the decision time), not in store-key order (023).
         let mut due: Vec<&mut Alarm> = data
             .values_mut()
-            .filter(|a| a.state == "scheduled" && a.next_attempt <= now)
+            .filter(|a| a.state == "scheduled" && a.next_attempt <= now && selected(a))
             .collect();
         due.sort_by_cached_key(|a| (timestamp(&a.at).map(|t| t.timestamp_nanos_opt().unwrap_or(i64::MAX)).unwrap_or(i64::MAX), a.message_id.clone()));
         for a in due {
@@ -605,20 +674,250 @@ fn tick(
                     a.last_error = None;
                 }
                 Err(error) => {
-                    if a.owner == crate::personal_assistants::host::NOTICE_OWNER
+                    let member_reply = a.owner == crate::member_requests::NOTICE_OWNER;
+                    if (member_reply || a.owner == crate::personal_assistants::host::NOTICE_OWNER)
                         && crate::personal_assistants::host::notice_recipient_gone(&a.to, a.attempts) {
                         a.state = "cancelled".into();
                         a.last_error = Some("recipient_missing: the destination session no longer exists".into());
-                        eprintln!("Dropped scheduled Personal Assistant notice {} for missing recipient {} after {} attempts", a.alarm_id, a.to, a.attempts);
+                        eprintln!("Cancelled system notice {} from {} for missing recipient {} after {} attempts", a.alarm_id, a.owner, a.to, a.attempts);
                         continue;
                     }
-                    a.next_attempt = now.saturating_add(30);
+                    let delay = if member_reply { crate::member_requests::reply_retry_seconds(a.attempts) } else { 30 };
+                    a.next_attempt = now.saturating_add(delay);
                     a.last_error = Some(format!("{error:#}").chars().take(2048).collect());
                 },
             }
         }
         Ok(prune_cancelled(data, now))
     })
+}
+
+fn enqueue_alarm(config: &crate::profiles::model::CodezConfig, alarm: &Alarm, target: &str) -> anyhow::Result<Value> {
+    let response = crate::agent_bus::client::send_local_alarm(config, target, &alarm.message, &alarm.message_id)?;
+    ensure!(response.queued, "alarm delivery not acknowledged");
+    Ok(json!({"message_id":response.id,"queued":response.queued,"delivery_state":response.delivery_state}))
+}
+
+pub(super) struct ScheduleLink {
+    pub source: crate::maintenance::inbox::Source,
+    pub occurrence: String,
+    pub proof: Value,
+}
+
+fn schedule_link(alarm: &Alarm) -> Option<ScheduleLink> {
+    use crate::maintenance::inbox::Source;
+    if alarm.owner == crate::schedules::SYSTEM_OWNER {
+        return Some(ScheduleLink {
+            source: Source::Schedule,
+            occurrence: alarm.alarm_id.clone(),
+            proof: crate::schedules::alarm_maintenance_proof(alarm).ok()?,
+        });
+    }
+    if alarm.owner != crate::personal_assistants::host::NOTICE_OWNER {
+        return None;
+    }
+    let occurrence = alarm.alarm_id.strip_prefix("dr-")?.strip_suffix("-1")?;
+    let key = occurrence.strip_prefix("schedule-run-")?;
+    (key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| ScheduleLink {
+        source: Source::TemplateSchedule,
+        occurrence: occurrence.into(),
+        proof: json!(format!("dr-{occurrence}")),
+    })
+}
+
+pub(crate) fn linked_pa_alarm(path: &Path, request_id: &str, recipient: &str) -> anyhow::Result<Option<Alarm>> {
+    let notice_id = format!("{request_id}-1");
+    let mut rows = read_all_at(path)?.into_iter().filter(|alarm| {
+        alarm.owner == crate::personal_assistants::host::NOTICE_OWNER
+            && alarm.alarm_id == notice_id && alarm.to == recipient
+            && schedule_link(alarm).is_some()
+    });
+    let alarm = rows.next();
+    ensure!(rows.next().is_none(), "scheduled Personal Assistant notice identity is ambiguous");
+    Ok(alarm)
+}
+
+pub(super) fn queued_schedule_run(event_id: &str, recipient: &str, content: &str) -> anyhow::Result<Option<ScheduleLink>> {
+    let mut rows = read_all_at(&path()?)?.into_iter().filter(|alarm| {
+        alarm.message_id == event_id && alarm.state == "queued"
+            && alarm.to == recipient && alarm.message == content
+    }).filter_map(|alarm| schedule_link(&alarm));
+    let run = rows.next();
+    ensure!(rows.next().is_none(), "schedule alarm identity ambiguous");
+    Ok(run)
+}
+
+fn maintenance_tick(path: &Path, cursor: &mut i64, assistants: &mut Option<crate::personal_assistants::Store>) -> anyhow::Result<()> {
+    use crate::maintenance::{inbox::{Input, Source}, Phase, Store};
+    let Some(store) = Store::configured()? else { return Ok(()) };
+    let Some((scan, operation)) = store.begin_source_scan()? else { return Ok(()) };
+    // PA notices materialize as durable alarms under the same scan lease.
+    crate::personal_assistants::host::deliver_pending_notices(assistants);
+    let now = Utc::now();
+    let mut alarms = read_all_at(path)?;
+    alarms.sort_by(|left, right| (&left.at, &left.message_id).cmp(&(&right.at, &right.message_id)));
+    let repository = crate::management::v2::agent_bus_state::agent_bus_message_repository()?;
+    for alarm in &alarms {
+        let pending = match alarm.state.as_str() {
+            "scheduled" => alarm.next_attempt <= now.timestamp(),
+            "queued" => repository.snapshot_by_message_id(&alarm.message_id)?
+                .is_some_and(|row| matches!(row.state.as_str(), "pending" | "inbox_accepted")),
+            _ => false,
+        };
+        if !pending {
+            continue;
+        }
+        let due = match timestamp(&alarm.at) {
+            Ok(due) => due,
+            Err(error) => {
+                eprintln!("maintenance reminder time {}: {error:#}", alarm.message_id);
+                continue;
+            }
+        };
+        if due > now { continue; }
+        if let Some(link) = schedule_link(alarm) {
+            if store.tracks_active_schedule(&link.occurrence, &alarm.to)? {
+                continue;
+            }
+        }
+        let recipient = match resolve_director_alarm(alarm) {
+            Ok(target) => target.unwrap_or_else(|| alarm.to.clone()),
+            Err(error) => {
+                eprintln!("maintenance reminder routing {}: {error:#}", alarm.message_id);
+                continue;
+            }
+        };
+        store.hold_input(&Input {
+            source: Source::Alarm,
+            event_id: alarm.message_id.clone(),
+            recipient,
+            created_at: due,
+            due_at: Some(due),
+            quota_window: None,
+            payload: json!(alarm.message),
+        }, now)?;
+    }
+    if operation.phase != Phase::Releasing { return Ok(()) }
+    store.mark_release_scan(operation.operation_id, crate::maintenance::ReleaseScan::Alarms)?;
+    drop(scan);
+    store.return_offline_source(Source::Alarm)?;
+    let claims = store.unsettled_claims(operation.operation_id, *cursor, 16)?;
+    *cursor = claims.last().map_or(0, |claim| claim.item.ordinal);
+    for claim in claims.iter().filter(|claim| claim.item.input.source == Source::Alarm) {
+        release_alarm(path, &store, claim, &claim.item.input.event_id)?;
+    }
+    let Some((item, record)) =
+        store.ready_release_head(&operation, Utc::now(), &[Source::Alarm], |item| {
+            super::maintenance_delivery::live_recipient(&item.input.recipient)
+        })?
+    else { return Ok(()) };
+    if let Some(claim) = store.claim_head(item, record.runtime_generation, Utc::now())? {
+        release_alarm(path, &store, &claim, &claim.item.input.event_id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn release_alarm(
+    path: &Path,
+    store: &crate::maintenance::Store,
+    claim: &crate::maintenance::inbox::Claim,
+    message_id: &str,
+) -> anyhow::Result<()> {
+    use crate::maintenance::inbox::{Settlement, Source};
+    let input = &claim.item.input;
+    let repository = crate::management::v2::agent_bus_state::agent_bus_message_repository()?;
+    let current = read_all_at(path)?.into_iter().find(|alarm| alarm.message_id == message_id);
+    let original_text = if current.is_some() && matches!(input.source, Source::Schedule | Source::TemplateSchedule) {
+        current.as_ref().filter(|alarm| held_schedule_matches(alarm, input)).map(|alarm| alarm.message.as_str())
+    } else {
+        input.payload.as_str()
+    };
+    if let Some(receipt) = repository.snapshot_by_message_id(message_id)? {
+        if receipt.to_cutex_session_id != input.recipient || original_text != Some(receipt.content.as_str()) {
+            return store.settle_head(claim, Settlement::OutcomeUnknown, Utc::now());
+        }
+        match receipt.state.as_str() {
+            "delivered" => return store.settle_head(claim, Settlement::Delivered, Utc::now()),
+            "failed" | "discarded" => return store.settle_head(claim, Settlement::Transferred, Utc::now()),
+            _ => {}
+        }
+        if super::maintenance_delivery::requeue_unsubmitted_message(store, repository, claim, message_id)? {
+            return Ok(());
+        }
+    }
+    let Some(alarm) = current.filter(|alarm| alarm.state != "cancelled") else {
+        return store.settle_head(claim, Settlement::Transferred, Utc::now());
+    };
+    if alarm.state != "scheduled" { return Ok(()) }
+    let Some(record) = super::maintenance_delivery::live_recipient(&input.recipient)?
+        else { return Ok(()) };
+    let Some(_permit) = store.reserve_claimed_bus_message(
+        input.source, &input.recipient, record.runtime_generation, &input.event_id, None,
+    )? else { return Ok(()) };
+    let config = crate::config::store::load_codez_config_checked()?;
+    tick_matching(path, Utc::now().timestamp(), |alarm| alarm.message_id == message_id, |alarm| {
+        let target = resolve_director_alarm(alarm)?.unwrap_or_else(|| alarm.to.clone());
+        let matches = if matches!(input.source, Source::Schedule | Source::TemplateSchedule) {
+            held_schedule_matches(alarm, input)
+        } else {
+            Some(alarm.message.as_str()) == input.payload.as_str()
+        };
+        ensure!(target == input.recipient && matches, "held alarm identity changed");
+        enqueue_alarm(&config, alarm, &target)
+    })?;
+    Ok(())
+}
+
+fn held_schedule_matches(alarm: &Alarm, input: &crate::maintenance::inbox::Input) -> bool {
+    alarm.to == input.recipient && schedule_link(alarm).is_some_and(|link| {
+        let proof = if input.source == crate::maintenance::inbox::Source::TemplateSchedule {
+            &input.payload["requestId"]
+        } else {
+            &input.payload
+        };
+        link.source == input.source && link.occurrence == input.event_id
+            && &link.proof == proof
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn scheduled_task_keeps_maintenance_identity_across_the_language_change() {
+    use crate::maintenance::inbox::{Input, Source};
+    let root = std::env::temp_dir().join(format!("schedule-language-{}", uuid::Uuid::new_v4()));
+    let path = root.join("alarms.json");
+    let owner = crate::schedules::SYSTEM_OWNER;
+    let to = "cutex.22222222-2222-4222-8222-222222222222";
+    let now = Utc::now();
+    let slot = "2026-12-14T04:00:00+00:00";
+    let body = "保留正文\n  保留缩进";
+    let english = format!("[scheduled_task] Originally scheduled for {slot} (UTC).\n\n{body}");
+    let legacy = format!("[定时任务] 原定时间：{slot}（UTC）。\n\n{body}");
+    let old = set_system_notice_at(&path, owner, "old", to, &legacy, now).unwrap();
+    for id in ["old", "new"] {
+        let data = json!({"code":"scheduled_task","scheduleId":"schedule-fixture","runId":id,"scheduledAt":slot});
+        let save = || persist_notice(&path, owner, id, to,
+            NoticeContent { message: &english, data: Some(&data), legacy_message: Some(&legacy) }, now).unwrap();
+        let alarm = save();
+        assert_eq!(save().message_id, alarm.message_id);
+        let input = Input { source: Source::Schedule, event_id: id.into(), recipient: to.into(),
+            created_at: now, due_at: Some(now), quota_window: None, payload: json!(legacy) };
+        assert!(held_schedule_matches(&alarm, &input));
+        let view = crate::schedules::alarm_view(&alarm).unwrap();
+        if id == "old" {
+            assert_eq!(alarm.message_id, old.message_id);
+            assert_eq!(alarm.message, legacy);
+            assert!(view.is_none());
+        } else {
+            let view = view.unwrap();
+            assert_eq!(view.schema, ALARM_VIEW_SCHEMA);
+            assert_eq!(view.data["kind"], "schedule");
+            assert_eq!(view.data["scheduledAt"], "2026-12-14T04:00:00Z");
+            assert_eq!(view.data["body"], body);
+            assert_eq!(alarm.message, english);
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 /// Cancelled alarms are dropped this long after their time (bookkeeping;
 /// since r252). Queued alarms stay: the Agent Bus authenticates a queued
@@ -662,17 +961,21 @@ fn prune_removed_role_routes_at(path: &Path, store: &crate::director_address::St
 }
 pub fn spawn() -> anyhow::Result<()> {
     let mut assistants = None;
+    let mut maintenance_cursor = 0;
     std::thread::Builder::new().name("cutex-alarms".into()).spawn(move ||loop {
-        crate::personal_assistants::host::deliver_pending_notices(&mut assistants);
         let result=(|| -> anyhow::Result<()> {
+            let Some(_dispatch) = crate::maintenance::reserve_background_dispatch()? else {
+                return maintenance_tick(&path()?, &mut maintenance_cursor, &mut assistants);
+            };
+            crate::personal_assistants::host::deliver_pending_notices(&mut assistants);
+            if let Err(error) = crate::member_requests::deliver_replies() {
+                eprintln!("project request reply delivery deferred: {error:#}");
+            }
             let config=crate::config::store::load_codez_config_checked()?;
             let alarm_path = path()?;
             let removed = tick(&alarm_path,Utc::now().timestamp(),|a| {
-                let mut outgoing=a.clone();
-                if let Some(target)=resolve_director_alarm(a)?{outgoing.to=target;}
-                let response=crate::agent_bus::client::send_local_alarm(&config,&outgoing.to,&a.message,&a.message_id)?;
-                ensure!(response.queued,"alarm delivery not acknowledged");
-                Ok(json!({"message_id":response.id,"queued":response.queued,"delivery_state":response.delivery_state}))
+                let target = resolve_director_alarm(a)?.unwrap_or_else(|| a.to.clone());
+                enqueue_alarm(&config, a, &target)
             })?;
             if !removed.is_empty() {
                 // Failure/crash here retains redundant rows. Missing rows alone
@@ -700,6 +1003,27 @@ pub fn tools() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_template_alarm_requires_the_original_personal_assistant_notice_and_recipient() {
+        let root = std::env::temp_dir().join(format!("schedule-alarm-{}", uuid::Uuid::new_v4()));
+        let path = root.join("alarms.json");
+        let director = "cutex.00000000-0000-0000-0000-000000000a01";
+        let request = format!("dr-schedule-run-{}", "b".repeat(64));
+        let notice = format!("{request}-1");
+        let unrelated = set_system_notice_at(&path, "another-service", &notice, director, "payload", Utc::now()).unwrap();
+        assert!(schedule_link(&unrelated).is_none());
+        assert!(linked_pa_alarm(&path, &request, director).unwrap().is_none());
+
+        let alarm = set_system_notice_at(
+            &path, crate::personal_assistants::host::NOTICE_OWNER, &notice, director, "payload", Utc::now(),
+        ).unwrap();
+        let matching = linked_pa_alarm(&path, &request, director).unwrap().unwrap();
+        assert_eq!(matching.message_id, alarm.message_id);
+        assert_eq!(schedule_link(&matching).unwrap().proof, json!(request));
+        assert!(linked_pa_alarm(&path, &request, "cutex.00000000-0000-0000-0000-000000000a02").unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn director_alarm_captures_project_without_pinning_the_director_until_due(){
@@ -924,6 +1248,9 @@ mod tests {
         let again = set_system_notice_at(&path, OWNER, "source-key", to, "held, needs resume", now).unwrap();
         assert_eq!(first.message_id, again.message_id);
         assert!(first.message_id.starts_with(MESSAGE_PREFIX));
+        assert_eq!(notice_at(&path, &first.message_id, to, &first.message).unwrap().owner, OWNER);
+        assert!(authenticate_queued_message_at(&path, &first.message_id, to, &first.message, false)
+            .unwrap_err().is::<AlarmAwaitingQueueCommit>());
         assert_eq!(read_all_at(&path).unwrap().len(), 1);
         locked(&path, |rows| { rows.values_mut().next().unwrap().state = "queued".into(); Ok(()) }).unwrap();
         assert_eq!(authenticate_queued_message_at(&path, &first.message_id, to, "held, needs resume", false).unwrap().owner, OWNER);
@@ -1249,6 +1576,41 @@ mod role_pruning_tests {
         assert_eq!(store.snapshot().unwrap().alarm_roles[&id],intent("owner"));
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn safety_notice_retries_preserve_legacy_text_and_reject_mismatches() {
+        let dir = std::env::temp_dir().join(format!("safety-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alarms.json");
+        let recipient = "cutex.11111111-1111-4111-8111-111111111111";
+        let now = Utc::now();
+        let old = "主人已批准一次：echo 测试（30 分钟内有效，仅此一次）";
+        let message = "[safety_grant_once] The owner approved this command for one use within 30 minutes.\necho 测试";
+        let save = |id: &str, to: &str, legacy: &str| {
+            let data = json!({"kind":"safetyGrant","code":"safety_grant_once","blockId":id,
+                "command":"echo 测试","grantSeconds":1800,"validMinutes":30,"startsOnRead":false,"hardExpiresAt":null});
+            persist_notice(&path, APPROVAL_NOTICE_OWNER, &safety_notice_key(id), to,
+                NoticeContent { message, data: Some(&data), legacy_message: Some(legacy) }, now)
+        };
+        let first = set_system_notice_at(&path, APPROVAL_NOTICE_OWNER, &safety_notice_key("old"), recipient, old, now).unwrap();
+        let again = save("old", recipient, old).unwrap();
+        assert_eq!(again.message, old);
+        assert_eq!(again.message_id, first.message_id);
+        assert!(again.system_notice_data.is_none());
+        assert!(save("old", recipient, "changed").is_err());
+        assert!(save("old", "cutex.22222222-2222-4222-8222-222222222222", old).is_err());
+        use crate::management::v2::safety_checks::grant_view;
+        assert!(grant_view(&again).is_none());
+        let mut new = save("new", recipient, old).unwrap();
+        assert_eq!(grant_view(&new).unwrap().data["command"], "echo 测试");
+        assert_eq!(new.message_id, save("new", recipient, old).unwrap().message_id);
+        new.owner = "someone-else".into();
+        assert!(grant_view(&new).is_none());
+        new.owner = APPROVAL_NOTICE_OWNER.into();
+        new.alarm_id = safety_notice_key("other");
+        assert!(grant_view(&new).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn safety_notices_are_stable_deduped_across_time_and_keep_urgent_identity() {
         let dir = std::env::temp_dir().join(format!("safety-alarm-{}",uuid::Uuid::new_v4()));

@@ -96,6 +96,11 @@ pub(super) fn command(
         defaults.and_then(|d| d.reasoning.as_ref()),
     )?;
     projection = cutex::profiles::model_variants::projection_for_runtime(&projection, &bundle, &deployment.native_home)?;
+    let image_budget = if let Some(api) = &projection.api {
+        cutex::launch::selected_profile::ProviderImageBudget::from_toml(&raw, &api.provider_id)?
+    } else {
+        Default::default()
+    };
     if let Some(tui) = &projection.settings.tui {
         projection.status = Status::review(
             &files.custom_status_items_path,
@@ -115,6 +120,7 @@ pub(super) fn command(
             true,
             &cutex::config::paths::host_codex_home_dir()?,
             &deployment.native_home,
+            image_budget,
         )?)
         .args(image_history_trim.args());
     launch = super::stock_lifecycle::option(

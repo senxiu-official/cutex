@@ -4,6 +4,7 @@
 //! measurements against the JSON store (r216) produced the comparison in the
 //! design doc.
 
+use crate::platform::lock_accounting::checked_operation;
 #[path = "bench_common.rs"]
 mod common;
 
@@ -284,7 +285,7 @@ fn session_store_bench() {
         .unwrap()
         .retain(|entry| *entry != db);
     sqlite::forget_process_state(&db);
-    fs::remove_dir_all(root).unwrap();
+    checked_operation!(BulkDelete, fs::remove_dir_all(root)).unwrap();
 }
 
 /// PERF-08: cost of refreshing a cached snapshot after another process
@@ -355,7 +356,7 @@ fn refresh_scaling_bench() {
             .unwrap()
             .retain(|entry| *entry != db);
         sqlite::forget_process_state(&db);
-        fs::remove_dir_all(root).unwrap();
+        checked_operation!(BulkDelete, fs::remove_dir_all(root)).unwrap();
     }
 }
 

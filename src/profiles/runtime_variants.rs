@@ -603,14 +603,14 @@ pub fn launch_interface(account: &StoredAccount, runtime: &CliKind) -> Option<su
 
 /// `variant_base_url_missing` / `relay_runtime_unavailable` when a launch of
 /// `runtime` on `account` has no usable address.
-fn require_address(account: &StoredAccount, runtime: &CliKind, variant_id: &str) -> Result<(), Refusal> {
+fn require_address(account: &StoredAccount, runtime: &CliKind, variant_id: &str, noun: &str) -> Result<(), Refusal> {
     let Some(kind) = launch_interface(account, runtime) else { return Ok(()) };
     super::interface_urls::require(account, kind).map(drop).map_err(|code| {
         let message = if code == super::interface_urls::BASE_URL_MISSING {
-            format!("profile {} uses a relay base URL; set the {} address for runtime {} (interfaceBaseUrls.{})",
+            format!("{noun} {} uses a relay base URL; set the {} address for runtime {} (interfaceBaseUrls.{})",
                 account.name, kind.as_str(), runtime_name(runtime), kind.as_str())
         } else {
-            format!("runtime {} on this host cannot use profile {}'s base URL", runtime_name(runtime), account.name)
+            format!("runtime {} on this host cannot use {noun} {}'s base URL", runtime_name(runtime), account.name)
         };
         Refusal::new(409, code, message, json!({ "profile": account.id, "variantId": variant_id, "runtime": runtime_name(runtime), "interface": kind.as_str() }))
     })
@@ -649,7 +649,7 @@ pub fn add_variant_with_address(profile: &str, runtime: &str, id: Option<&str>, 
         let patch = BTreeMap::from([(interface.as_str().to_string(), Some(url))]);
         super::interface_urls::apply_patch(account, &patch).map_err(|error| Refusal::invalid(format!("baseUrl: {error:#}")))?;
     }
-    require_address(account, &kind, &id)?;
+    require_address(account, &kind, &id, "profile")?;
     account.variants.runtime_variants.push(StoredVariant {
         id,
         runtime: runtime.to_string(),
@@ -924,10 +924,18 @@ impl LaunchPlan {
 /// Resolve `variant_id` (None = the profile's default variant) and check the
 /// runtime and credential. Refusals carry the Management error code.
 pub fn plan(account: &StoredAccount, variant_id: Option<&str>) -> Result<LaunchPlan, Refusal> {
+    plan_with_wording(account, variant_id, "profile")
+}
+
+pub(crate) fn plan_for_agent(account: &StoredAccount, variant_id: Option<&str>) -> Result<LaunchPlan, Refusal> {
+    plan_with_wording(account, variant_id, "account")
+}
+
+fn plan_with_wording(account: &StoredAccount, variant_id: Option<&str>, noun: &str) -> Result<LaunchPlan, Refusal> {
     let all = variants(account);
     let wanted = variant_id.map(str::to_string).unwrap_or_else(|| default_variant_id(account));
     let variant = all.iter().find(|variant| variant.id == wanted).cloned().ok_or_else(|| {
-        Refusal::new(400, "unknown_variant", format!("profile {} has no variant {wanted}", account.name),
+        Refusal::new(400, "unknown_variant", format!("{noun} {} has no variant {wanted}", account.name),
             json!({ "profile": account.id, "variantId": wanted, "variants": all.iter().map(|variant| &variant.id).collect::<Vec<_>>() }))
     })?;
     // The primary keeps its pre-r265 behaviour (its creators report their own
@@ -936,39 +944,39 @@ pub fn plan(account: &StoredAccount, variant_id: Option<&str>) -> Result<LaunchP
     // r266: Kimi (primary of a Kimi-kind profile too) needs the component the
     // kimi-runtime registers; without it nothing Kimi is created (fail closed).
     if (!variant.primary || matches!(variant.runtime, CliKind::Kimi | CliKind::Antigravity)) && status != Status::Supported {
-        return Err(Refusal::new(409, "variant_runtime_unavailable", format!("runtime {} is not available for this profile on this host", runtime_name(&variant.runtime)),
+        return Err(Refusal::new(409, "variant_runtime_unavailable", format!("runtime {} is not available for this {noun} on this host", runtime_name(&variant.runtime)),
             json!({ "profile": account.id, "variantId": variant.id, "runtime": runtime_name(&variant.runtime), "status": status.as_str(), "reason": reason })));
     }
     if variant.runtime == CliKind::Dsh && credential_source(account) == Source::Stored && super::stored_keys::read_for_account(account).is_err() {
-        return Err(Refusal::new(409, "credential_missing", format!("profile {} has no stored API key; set one in the profile settings", account.name),
+        return Err(Refusal::new(409, "credential_missing", format!("{noun} {} has no stored API key; set one in the {noun} settings", account.name),
             json!({ "profile": account.id, "variantId": variant.id })));
     }
     if variant.runtime == CliKind::Kimi {
-        check_kimi_credential(account, &variant)?;
+        check_kimi_credential(account, &variant, noun)?;
     }
     // profile-relay-runtimes: DSH / Kimi Code read the profile's interface
     // address (relays included); a relay main address without a DSH address
     // is refused here, before anything is created.
-    require_address(account, &variant.runtime, &variant.id)?;
+    require_address(account, &variant.runtime, &variant.id, noun)?;
     if credential_source(account) == Source::None {
-        return Err(Refusal::new(409, "credential_missing", "the profile's credential source is not known to this cutex", json!({ "profile": account.id })));
+        return Err(Refusal::new(409, "credential_missing", format!("the {noun}'s credential source is not known to this cutex"), json!({ "profile": account.id })));
     }
     Ok(LaunchPlan { account: account.clone(), variant })
 }
 
-fn check_kimi_credential(account: &StoredAccount, variant: &Variant) -> Result<(), Refusal> {
+fn check_kimi_credential(account: &StoredAccount, variant: &Variant, noun: &str) -> Result<(), Refusal> {
     let details = json!({ "profile": account.id, "variantId": variant.id });
     match credential_source(account) {
         Source::Stored => {
             if super::stored_keys::read_for_account(account).is_err() {
-                return Err(Refusal::new(409, "credential_missing", format!("profile {} has no stored API key; set one in the profile settings", account.name), details));
+                return Err(Refusal::new(409, "credential_missing", format!("{noun} {} has no stored API key; set one in the {noun} settings", account.name), details));
             }
         }
         Source::KimiAccount => {
             let id = account.variants.kimi_account.as_deref().unwrap_or_default();
             let registry = super::kimi_accounts::load().map_err(Refusal::internal)?;
             if registry.find(id).is_none() {
-                return Err(Refusal::new(409, "kimi_account_not_found", format!("profile {} names a Kimi account that no longer exists", account.name),
+                return Err(Refusal::new(409, "kimi_account_not_found", format!("{noun} {} names a Kimi account that no longer exists", account.name),
                     json!({ "profile": account.id, "variantId": variant.id, "kimiAccountId": id })));
             }
             match super::kimi_accounts::account_credential_state(id).map_err(Refusal::internal)? {
@@ -984,10 +992,10 @@ fn check_kimi_credential(account: &StoredAccount, variant: &Variant) -> Result<(
             }
         }
         Source::None => {
-            return Err(Refusal::new(409, "credential_missing", format!("profile {} has no Kimi account; choose one in the profile settings", account.name), details));
+            return Err(Refusal::new(409, "credential_missing", format!("{noun} {} has no Kimi account; choose one in the {noun} settings", account.name), details));
         }
         _ => {
-            return Err(Refusal::new(409, "variant_runtime_unavailable", "this profile's credential cannot run Kimi", details));
+            return Err(Refusal::new(409, "variant_runtime_unavailable", format!("this {noun}'s credential cannot run Kimi"), details));
         }
     }
     Ok(())

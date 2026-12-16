@@ -6,6 +6,7 @@
 //! Remote (non-loopback) listeners accept only Management client / device
 //! tokens; see `docs/research/cutex-mobile-api.md` in cutex-desktop.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
@@ -97,6 +98,20 @@ pub fn set_current_connection(info: Option<ConnectionInfo>) {
     CONNECTION.with(|cell| *cell.borrow_mut() = info);
 }
 
+/// Dispatch an authenticated remote request carried over a local connection.
+pub(crate) fn with_remote_request<T>(peer: SocketAddr, dispatch: impl FnOnce() -> T) -> T {
+    struct RestoreConnection(Option<ConnectionInfo>);
+    impl Drop for RestoreConnection {
+        fn drop(&mut self) {
+            set_current_connection(self.0.take());
+        }
+    }
+
+    let _restore = RestoreConnection(current_connection());
+    set_current_connection(Some(ConnectionInfo { remote: true, peer }));
+    dispatch()
+}
+
 /// The client / device token that authenticated the current request.
 pub fn current_client_token() -> Option<VerifiedClientToken> {
     CLIENT_TOKEN.with(|cell| cell.borrow().clone())
@@ -126,18 +141,32 @@ pub fn active_remote_listeners() -> Vec<SocketAddr> {
 /// `http://<ip>:<port>` per active remote listener, then the MagicDNS name
 /// for each Tailscale listener port (when known).
 pub fn pairing_urls() -> Vec<String> {
+    mobile_pairing_urls(true)
+}
+
+/// Tailnet is an opt-in carrier for phone enrollment.
+pub(crate) fn mobile_pairing_urls(include_tailnet: bool) -> Vec<String> {
     let active = active_remote_listeners();
+    let name = MAGIC_DNS_NAME.lock().ok().and_then(|name| name.clone());
+    pairing_urls_for(&active, name.as_deref(), include_tailnet)
+}
+
+fn pairing_urls_for(
+    active: &[SocketAddr],
+    magic_dns_name: Option<&str>,
+    include_tailnet: bool,
+) -> Vec<String> {
     let mut urls: Vec<String> = active
         .iter()
         .filter(|socket| !socket.ip().is_unspecified())
+        .filter(|socket| include_tailnet || !is_tailnet_pairing_ip(socket.ip()))
         .map(|socket| match socket.ip() {
             IpAddr::V4(ip) => format!("http://{ip}:{}", socket.port()),
             IpAddr::V6(ip) => format!("http://[{ip}]:{}", socket.port()),
         })
         .collect();
-    let name = MAGIC_DNS_NAME.lock().ok().and_then(|name| name.clone());
-    if let Some(name) = name {
-        for socket in &active {
+    if let Some(name) = magic_dns_name.filter(|_| include_tailnet) {
+        for socket in active {
             if is_tailscale_ip(socket.ip()) {
                 let url = format!("http://{name}:{}", socket.port());
                 if !urls.contains(&url) {
@@ -147,6 +176,13 @@ pub fn pairing_urls() -> Vec<String> {
         }
     }
     urls
+}
+
+fn is_tailnet_pairing_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => is_tailscale_ip(ip),
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
 }
 
 pub(crate) fn is_tailscale_ip(ip: IpAddr) -> bool {
@@ -300,7 +336,7 @@ pub fn cors_preflight_headers(origin: Option<&str>) -> String {
         return base;
     }
     format!(
-        "{base}Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, If-Match, Last-Event-ID, Range, If-Range, Accept-Encoding, If-None-Match, X-Cutex-Read-Priority, X-Cutex-Session-Avatar-Pictures\r\nAccess-Control-Max-Age: 600\r\n"
+        "{base}Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, If-Match, Last-Event-ID, Range, If-Range, Accept-Encoding, If-None-Match, X-Cutex-Read-Priority, X-Cutex-Session-Avatar-Pictures, X-Cutex-Chunk-SHA256\r\nAccess-Control-Max-Age: 600\r\n"
     )
 }
 
@@ -438,11 +474,11 @@ impl StoppableListener {
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(ACCEPT_POLL)
+                            checked_operation!(RetrySleep, std::thread::sleep(ACCEPT_POLL))
                         }
                         Err(error) => {
                             eprintln!("\x1b[33mwarning:\x1b[0m management API accept failed on {socket}: {error}");
-                            std::thread::sleep(ACCEPT_POLL);
+                            checked_operation!(RetrySleep, std::thread::sleep(ACCEPT_POLL));
                         }
                     }
                 }
@@ -457,7 +493,7 @@ impl StoppableListener {
     /// Stop accepting, wait for the accept thread, release the socket.
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.handle.join();
+        let _ = checked_operation!(ThreadWait, self.handle.join());
     }
 }
 
@@ -604,7 +640,7 @@ fn tailscale_listener_loop(port: u16, serve: fn(TcpStream, ConnectionInfo, Conne
                 };
             }
         }
-        std::thread::sleep(backoff);
+        checked_operation!(RetrySleep, std::thread::sleep(backoff));
     }
 }
 
@@ -632,7 +668,7 @@ fn tailscale_output(args: &[&str]) -> anyhow::Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command.output().context("run tailscale")?;
+    let output = checked_operation!(ProcessStart, command.output()).context("run tailscale")?;
     if !output.status.success() {
         anyhow::bail!(
             "tailscale {} failed: {}",
@@ -665,6 +701,32 @@ fn tailscale_dns_name() -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_pairing_only_includes_tailnet_when_requested() {
+        let addresses = [
+            "100.64.0.2:24270".parse().unwrap(),
+            "10.0.0.5:24270".parse().unwrap(),
+            "[fd7a:115c:a1e0::1]:24270".parse().unwrap(),
+            "[fd12::1]:24270".parse().unwrap(),
+            "0.0.0.0:24270".parse().unwrap(),
+        ];
+        let name = Some("home.test-tailnet.ts.net");
+        assert_eq!(
+            pairing_urls_for(&addresses, name, false),
+            ["http://10.0.0.5:24270", "http://[fd12::1]:24270"]
+        );
+        assert_eq!(
+            pairing_urls_for(&addresses, name, true),
+            [
+                "http://100.64.0.2:24270",
+                "http://10.0.0.5:24270",
+                "http://[fd7a:115c:a1e0::1]:24270",
+                "http://[fd12::1]:24270",
+                "http://home.test-tailnet.ts.net:24270",
+            ]
+        );
+    }
 
     #[test]
     fn tls_transport_clone_retains_shared_bulk_and_open_permits() {

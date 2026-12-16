@@ -48,7 +48,7 @@ fn child(root: &Path, role: &str) -> Child {
 fn handlers() -> cutex::agent_bus::server::AgentBusRequestHandlers {
     cutex::agent_bus::server::AgentBusRequestHandlers {
         personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
-        pa_read_accepts_images: |_,_,_| false,
+        pa_read_image_capability: |_,_,_| cutex::app_server::external_input::ImageCapability::RuntimeUnsupported,
         personal_assistant_runtime_status: |_| Ok(None),
         personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
         plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
@@ -194,7 +194,7 @@ fn observer(root: &Path, role: &str) {
                 DELIVERY_WAKE_TARGETS.lock().unwrap().insert(SESSION.into(),identity);
                 let mut healthy=HashSet::from([SESSION.to_owned()]);
                 let began=Instant::now();
-                deliver_woken(SESSION, &mut healthy, &bus, &mut HashMap::new());
+                deliver_woken(SESSION, &mut healthy, &bus, &mut DeliveryAttempts::default());
                 assert!(healthy.contains(SESSION),"diagnostic timeout disabled immediate delivery wake");
                 // Diagnostic retry is five seconds away; delivery did not wait.
                 assert!(began.elapsed() < Duration::from_secs(5));
@@ -204,7 +204,7 @@ fn observer(root: &Path, role: &str) {
                 let checks=observed_connection::delivery_checks_on_thread();
                 let clones=cutex::session::model::whole_store_clones_on_this_thread();
                 let hot=Instant::now();
-                for _ in 0..5 {deliver_messages(SESSION,&bus,&mut HashMap::new()).unwrap();}
+                for _ in 0..5 {deliver_messages(SESSION,&bus,&mut DeliveryAttempts::default()).unwrap();}
                 assert_eq!(observed_connection::delivery_checks_on_thread()-checks,5,"one real gate per delivery visit");
                 assert_eq!(cutex::session::model::whole_store_clones_on_this_thread()-clones,0);
                 eprintln!("verified Claude delivery hot path: 5 real gates, 0 whole-store clones, {} us",hot.elapsed().as_micros());
@@ -213,7 +213,7 @@ fn observer(root: &Path, role: &str) {
             "deliver" => {
                 observe(SESSION).unwrap();
                 let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
-                deliver_messages(SESSION, &bus, &mut HashMap::new()).unwrap();
+                deliver_messages(SESSION, &bus, &mut DeliveryAttempts::default()).unwrap();
                 "delivered"
             }
             "replacement-rejected" => {
@@ -221,7 +221,7 @@ fn observer(root: &Path, role: &str) {
                 assert!(manager().status(SESSION).unwrap().is_none_or(|status|!status.connected));
                 assert!(observed_connection::snapshot(SESSION).is_none());
                 let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
-                assert!(deliver_messages(SESSION,&bus,&mut HashMap::new()).is_err());
+                assert!(deliver_messages(SESSION,&bus,&mut DeliveryAttempts::default()).is_err());
                 "rejected"
             }
             "dropped" => {
@@ -280,7 +280,7 @@ fn observer(root: &Path, role: &str) {
                 assert!(manager().status(SESSION).unwrap().unwrap().connected);
                 assert!(observed_connection::snapshot(SESSION).is_none());
                 let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
-                let error=deliver_messages(SESSION,&bus,&mut HashMap::new()).unwrap_err();
+                let error=deliver_messages(SESSION,&bus,&mut DeliveryAttempts::default()).unwrap_err();
                 assert!(error.to_string().contains("exact authenticated observer connection"));
                 "blocked"
             }
@@ -295,7 +295,7 @@ fn observer(root: &Path, role: &str) {
                 assert!(observed_connection::snapshot(SESSION).is_some());
                 assert!(observed_connection::current(&record).unwrap().is_none());
                 let bus = cutex::agent_bus::client::AgentBusHttpClient::from_config(&cutex::config::store::load_codez_config());
-                assert!(deliver_messages(SESSION,&bus,&mut HashMap::new()).is_err());
+                assert!(deliver_messages(SESSION,&bus,&mut DeliveryAttempts::default()).is_err());
                 "recovering"
             }
             "exit" => {
@@ -369,6 +369,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
                     Some("fixture-root"),
                     None,
                     handlers(),
+                    None,
                 ) {
                     cutex::http::server::write_http_response(
                         &mut stream,
@@ -565,6 +566,7 @@ fn two_cli_observers_keep_native_authority_across_transport_failures() {
             None,
             None,
             handlers(),
+            None,
         )
         .unwrap();
     });

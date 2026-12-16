@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -540,7 +541,7 @@ pub fn start_worker() {
             };
             if let Err(error) = run() { eprintln!("reset credit schedule: {error:#}"); }
             first = false;
-            std::thread::sleep(std::time::Duration::from_secs(10));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(10)));
         }
     }).expect("start reset credit scheduler");
 }

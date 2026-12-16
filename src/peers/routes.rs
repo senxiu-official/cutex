@@ -12,8 +12,10 @@ pub fn changed(peer: &str, reason: &str) {
         json!({"peerId":peer,"reason":reason}),
     );
 }
+pub(super) const MAX_REQUEST_BODY: usize = 128 * 1024;
+
 fn body(request: &SimpleHttpRequest) -> Result<Value> {
-    if request.body.len() > 128 * 1024 {
+    if request.body.len() > MAX_REQUEST_BODY {
         return Err(Error::new("request_too_large", 413));
     }
     if request.body.is_empty() {
@@ -153,6 +155,30 @@ pub fn cached(store: &Store, peer: &Peer) -> Value {
         .unwrap_or_else(|| json!({"fetchedAt":null,"agents":[]}))
 }
 pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crate::management::server::ManagementRequestContext) -> anyhow::Result<()> {
+    use super::relay_auth;
+    let result = if relay_auth::is_route(&request.path) {
+        (|| {
+            let store = Store::open()?;
+            if request.path == relay_auth::CHALLENGE_PATH {
+                return relay_auth::challenge(&store, &request.body);
+            }
+            let (peer, inner, reply) = relay_auth::open_request(&store, &request.body)?;
+            let result = crate::management::listeners::with_remote_request(stream.peer_addr()?, || {
+                dispatch(&inner, context, Some(peer))
+            });
+            reply.finish(result)
+        })()
+    } else {
+        dispatch(request, context, None)
+    };
+    respond(stream, result, 200)
+}
+
+fn dispatch(
+    request: &SimpleHttpRequest,
+    context: crate::management::server::ManagementRequestContext,
+    relay_peer: Option<Peer>,
+) -> Result<Value> {
     let mut audited_peer = None;
     let result = (|| {
         let store = Store::open()?;
@@ -161,14 +187,17 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crat
         if request.method == "POST" && path == "/peer/v1/pair" {
             return super::pair::receive(&store, &data);
         }
-        let peer = store.authenticate(
-            super::token::bearer(request).unwrap_or(""),
-            request
-                .headers
-                .get("x-cutex-peer-instance")
-                .map(String::as_str)
-                .unwrap_or(""),
-        )?;
+        let peer = match relay_peer {
+            Some(peer) => peer,
+            None => store.authenticate(
+                super::token::bearer(request).unwrap_or(""),
+                request
+                    .headers
+                    .get("x-cutex-peer-instance")
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            )?,
+        };
         audited_peer = Some(peer.clone());
         if peer.pending_until.is_some()
             && !matches!(
@@ -211,7 +240,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crat
                 let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
                     .map_err(|_|Error::new("persistenceUnavailable",503))?;
                 crate::mention_grants::peer_child::receive_revoke(&mut db,&peer,input,chrono::Utc::now().timestamp_millis())
-                    .map_err(|e|{let(status,code)=crate::mention_grants::peer::failure(&e);Error::new(code,status)})
+                    .map_err(crate::mention_grants::peer::response_error)
             }
             ("POST","/peer/v1/mention-grants/child-source-use"|"/peer/v1/mention-grants/child-target-use"|"/peer/v1/mention-grants/child-read")=>{
                 let input=serde_json::from_value(data).map_err(|_|Error::new("invalidIntent",400))?;
@@ -220,7 +249,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crat
                 let now=chrono::Utc::now().timestamp_millis();
                 if path.ends_with("/child-read"){crate::mention_grants::peer_child::usage::serve(&db,Some(&peer),&input,now)}
                 else{crate::mention_grants::peer_child::usage::authorize(&db,&peer,input,path.ends_with("/child-source-use"),now)}
-                    .map_err(|e|{let(status,code)=crate::mention_grants::peer::failure(&e);Error::new(code,status)})
+                    .map_err(crate::mention_grants::peer::response_error)
             }
             ("POST","/peer/v1/mention-grants/prepare-child"|"/peer/v1/mention-grants/commit-child"|"/peer/v1/mention-grants/finalize-child"|"/peer/v1/mention-grants/confirm-source")=>{
                 let ticket=serde_json::from_value(data).map_err(|_|Error::new("invalidIntent",400))?;
@@ -233,7 +262,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crat
                     "/peer/v1/mention-grants/finalize-child"=>crate::mention_grants::peer_child::finalize_participant(&mut db,&peer,ticket,now),
                     _=>crate::mention_grants::peer_child::confirm_source(&db,&peer,ticket,now),
                 }
-                    .map_err(|e|{let(status,code)=crate::mention_grants::peer::failure(&e);Error::new(code,status)})
+                    .map_err(crate::mention_grants::peer::response_error)
             }
             ("POST","/peer/v1/mention-grants/authorize-contact")=>{
                 let input=serde_json::from_value(data).map_err(|_|Error::new("invalidIntent",400))?;
@@ -250,21 +279,21 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crat
                 let now=chrono::Utc::now().timestamp_millis();
                 let result=if !path.ends_with("/validate-use"){crate::mention_grants::peer_use::serve(&db,&peer,input,now,path.ends_with("/see"))}
                     else{crate::mention_grants::peer_use::validate_use(&mut db,&peer,input,now)};
-                result.map_err(|e|{let(status,code)=crate::mention_grants::peer::failure(&e);Error::new(code,status)})
+                result.map_err(crate::mention_grants::peer::response_error)
             }
             ("POST","/peer/v1/mention-grants/revoke") => {
                 let input=serde_json::from_value(data.clone()).map_err(|_|Error::new("invalidIntent",400))?;
                 let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
                     .map_err(|_|Error::new("persistenceUnavailable",503))?;
                 crate::mention_grants::peer_revoke::receive(&mut db,&peer,input,chrono::Utc::now().timestamp_millis())
-                    .map_err(|e|{let (status,code)=crate::mention_grants::peer::failure(&e); Error::new(code,status)})
+                    .map_err(crate::mention_grants::peer::response_error)
             }
             ("POST","/peer/v1/mention-grants/abort") => {
                 let input=serde_json::from_value(data.clone()).map_err(|_|Error::new("invalidIntent",400))?;
                 let mut db=crate::config::paths::runtime_dir().and_then(|dir|crate::mention_grants::open(&dir.join("mention-grants")))
                     .map_err(|_|Error::new("persistenceUnavailable",503))?;
                 crate::mention_grants::peer_revoke::abort(&mut db,&peer,input,chrono::Utc::now().timestamp_millis())
-                    .map_err(|e|{let (status,code)=crate::mention_grants::peer::failure(&e); Error::new(code,status)})
+                    .map_err(crate::mention_grants::peer::response_error)
             }
             ("POST","/peer/v1/mention-grants/commit"|"/peer/v1/mention-grants/status") => {
                 let input=serde_json::from_value(data.clone()).map_err(|_|Error::new("invalidIntent",400))?;
@@ -274,7 +303,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crat
                 let result=if path.ends_with("/status"){crate::mention_grants::peer::status(&db,&peer,input,now)}
                     else{crate::mention_grants::peer::commit(&mut db,&peer,input,now)};
                 result
-                    .map_err(|e|{let (status,code)=crate::mention_grants::peer::failure(&e); Error::new(code,status)})
+                    .map_err(crate::mention_grants::peer::response_error)
             }
             ("GET", "/peer/v1/hello") => Ok(super::pair::hello()),
             ("POST", "/peer/v1/confirm") => super::pair::confirm(&store, &peer),
@@ -431,7 +460,7 @@ pub fn handle(stream: &mut TcpStream, request: &SimpleHttpRequest, context: crat
             serde_json::from_slice::<Value>(&request.body).ok().as_ref(),
         );
     }
-    respond(stream, result, 200)
+    result
 }
 /// Root-identity peer actions (owner-local-only; cutex-desktop
 /// docs/research/host-ownership-20261019.md §5 limit 2): pairing with
@@ -613,6 +642,21 @@ pub fn handle_v2(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow:
                         Ok(json!({"removed":true}))
                     }
                     ("PATCH", "") => {
+                        let relay_url = if let Some(value) = data.get("relayUrl") {
+                            if !crate::management::users::request_has_owner_local_secret_access() {
+                                let refusal = crate::management::users::owner_local_only("peerRelayUrl");
+                                let mut error = Error::new(refusal.code, refusal.status);
+                                error.details = refusal.details;
+                                return Err(error);
+                            }
+                            let url: Option<String> = serde_json::from_value(value.clone())?;
+                            if let Some(url) = &url {
+                                super::client::validate_relay_url(url)?;
+                            }
+                            url
+                        } else {
+                            None
+                        };
                         if let Some(urls) = data.get("urls") {
                             for url in serde_json::from_value::<Vec<String>>(urls.clone())? {
                                 super::client::addresses(&url)?;
@@ -646,6 +690,12 @@ pub fn handle_v2(stream: &mut TcpStream, request: &SimpleHttpRequest) -> anyhow:
                                         next.last_seen_at = None;
                                         next.next_probe_at = None;
                                         next.status = "unreachable".into();
+                                    }
+                                    "relayUrl" => {
+                                        if next.relay_url != relay_url {
+                                            next.relay_url = relay_url.clone();
+                                            next.next_probe_at = None;
+                                        }
                                     }
                                     "enabled" => {
                                         next.enabled = value

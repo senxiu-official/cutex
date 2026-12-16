@@ -616,6 +616,9 @@
           "minLength": 1,
           "maxLength": 64,
           "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+        },
+        "visible": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -824,6 +827,25 @@
         "ownerActivity": {
           "type": "boolean",
           "description": "True only for trusted owner input/focus since the preceding heartbeat. Receipt time is assigned by Management; no client timestamp is accepted."
+        },
+        "tabs": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["leaseId", "title", "pageGeneration", "loading", "controller", "availability"],
+            "properties": {
+              "leaseId": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[A-Za-z0-9_.:-]+$" },
+              "committedUrl": { "type": ["string", "null"], "maxLength": 4096 },
+              "pendingUrl": { "type": ["string", "null"], "maxLength": 4096 },
+              "title": { "type": "string", "maxLength": 200 },
+              "pageGeneration": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+              "loading": { "type": "boolean" },
+              "controller": { "enum": ["agent", "owner"] },
+              "availability": { "enum": ["background", "foreground_check_required", "busy", "paused", "unavailable"] }
+            }
+          }
         }
       },
       "required": []
@@ -1193,6 +1215,9 @@
               "minLength": 1,
               "maxLength": 64,
               "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+            },
+            "visible": {
+              "type": "boolean"
             }
           },
           "required": [

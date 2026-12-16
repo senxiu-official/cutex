@@ -19,6 +19,7 @@
 
 pub mod answer;
 pub mod archive;
+mod project_history;
 pub mod agent_pause;
 pub mod result_coalescing;
 pub mod awaits;
@@ -54,6 +55,7 @@ pub mod handler_failure;
 pub mod questions;
 pub mod render;
 pub mod returns;
+pub mod maintenance;
 pub mod revisions;
 pub mod scheduler;
 pub mod scheduler_health;

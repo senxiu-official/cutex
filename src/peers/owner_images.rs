@@ -61,14 +61,14 @@ impl ArtifactGrant {
             "attachmentForwardDenied"
         );
         let store = ArtifactStore::open_default()?;
-        let (_, version) = store
+        let (artifact, version) = store
             .version(&self.artifact_id, Which::Version(self.version as u64))?
             .context("attachmentForwardDenied")?;
         ensure!(version.bytes == expected_size, "attachmentForwardDenied");
-        let path = read::locate(&store, &version)
+        let path = read::locate(&store, &version, &artifact.scope)
             .path
             .context("attachmentForwardDenied")?;
-        let (bytes, size) = read::window_for_version(&path, 0, expected_size as usize, &version)?;
+        let (bytes, size) = read::window_for_version(&path, 0, expected_size as usize, &version, &artifact.scope)?;
         ensure!(
             size == expected_size && crate::asks::sha256_hex(&bytes) == expected_sha256,
             "attachmentForwardDenied"

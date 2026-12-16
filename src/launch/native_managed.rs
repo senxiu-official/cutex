@@ -109,7 +109,10 @@ pub fn status(deployment: &LocalDeployment) -> anyhow::Result<ManagedStatus> {
             managed: is_inside(&file.path, &root),
         });
     }
-    let registry = super::version_registry::load_relaxed();
+    // This status reports persisted aliases, independent of release labels
+    // available only in the registry's display view.
+    let registry = super::version_registry::registry_path()
+        .ok().and_then(|path| super::version_registry::load(&path).ok().flatten());
     let recorded: Vec<bool> = registry
         .as_ref()
         .map(|registry| {
@@ -143,13 +146,14 @@ pub fn status(deployment: &LocalDeployment) -> anyhow::Result<ManagedStatus> {
 pub fn copy(deployment: &LocalDeployment) -> anyhow::Result<LocalDeployment> {
     let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
     deployment.check_instance_paths()?;
-    let original: StockBundle = serde_json::from_slice(&fs::read(&deployment.bundle_manifest)?)?;
+    let original: StockBundle = serde_json::from_slice(&fs::read(&deployment.bundle_manifest)
+        .with_context(|| super::LaunchPath::new(&deployment.bundle_manifest, "selected_native_manifest"))?)?;
     ensure!(
         original.soon_ingress(),
         "managed copy requires a compatible native bundle"
     );
     for (_, file) in artifacts(&original) {
-        file.validate()?;
+        file.validate().with_context(|| super::LaunchPath::new(&file.path, "selected_native_manifest_artifact"))?;
     }
     let registry_path = super::version_registry::registry_path()?;
     let root = root()?;
@@ -210,7 +214,8 @@ pub fn copy(deployment: &LocalDeployment) -> anyhow::Result<LocalDeployment> {
         stage_builder.create(&staging)?;
         for (role, file) in artifacts(&original) {
             let destination = staging.join(filename(role, file));
-            let mut source = fs::File::open(&file.path)?;
+            let mut source = fs::File::open(&file.path)
+                .with_context(|| super::LaunchPath::new(&file.path, "selected_native_manifest_artifact"))?;
             let mut target = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -286,21 +291,22 @@ pub fn copy(deployment: &LocalDeployment) -> anyhow::Result<LocalDeployment> {
             }
         }
         let bytes = serde_json::to_vec_pretty(registry)?;
-        let current = fs::read(&registry_path).ok();
-        if bytes.len() <= 64 * 1024
-            && current == before_bytes
-            && before_bytes.as_ref().is_some_and(|bytes| {
-                serde_json::from_slice::<super::version_registry::NativeVersionRegistry>(bytes)
-                    .ok()
-                    .as_ref()
-                    != Some(&*registry)
-            })
-        {
-            if let Err(error) =
-                crate::config::atomic::write_private_bytes_atomic(&registry_path, &bytes)
+        let record_paths = || -> anyhow::Result<()> {
+            let _registry_write = super::version_registry::lock_writer(&registry_path)?;
+            let current = fs::read(&registry_path).ok();
+            if bytes.len() <= 64 * 1024
+                && current == before_bytes
+                && before_bytes.as_ref().is_some_and(|bytes| {
+                    serde_json::from_slice::<super::version_registry::NativeVersionRegistry>(bytes)
+                        .ok().as_ref() != Some(&*registry)
+                })
             {
-                eprintln!("native version display aliases could not be recorded: {error}");
+                crate::config::atomic::write_private_bytes_atomic(&registry_path, &bytes)?;
             }
+            Ok(())
+        };
+        if let Err(error) = record_paths() {
+                eprintln!("native version display aliases could not be recorded: {error}");
         }
     }
     Ok(LocalDeployment {
@@ -320,6 +326,148 @@ pub fn manage_selected() -> anyhow::Result<ManagedStatus> {
     let managed = copy(&selected)?;
     select_if_unchanged(&managed, &before)?;
     status(&managed)
+}
+
+/// Backfill the active managed selection on Management startup and after
+/// independent install. Probe only artifacts whose version is still unknown.
+pub fn backfill_selected_versions() -> anyhow::Result<()> {
+    let Some(selected) = LocalDeployment::selected()? else { return Ok(()) };
+    let bundle: StockBundle = serde_json::from_slice(&fs::read(&selected.bundle_manifest)?)?;
+    backfill_bundle_versions(&bundle, &selected.native_home, Some(&selected))
+}
+
+/// Also reconcile managed bundles pinned by existing agents. Pin evidence
+/// authenticates the immutable manifest, and never advances the current default.
+pub fn backfill_installed_versions() -> anyhow::Result<()> {
+    use std::collections::HashSet;
+    if let Err(error) = backfill_selected_versions() {
+        eprintln!("selected Native version backfill unavailable: {error:#}");
+    }
+    let managed = root()?;
+    // The runtime reference projection marks only retired sessions as archived.
+    // It keeps launch pins without loading transcripts or the complete session store.
+    let path = crate::session::store::cutex_sessions_path()?;
+    let references = crate::session::store::runtime_references_at(&path)?;
+    let mut seen = HashSet::new();
+    for pin in references.values().filter(|record| !record.archived)
+        .filter_map(|record| record.explicit_launch.as_ref())
+    {
+        if !seen.insert((&pin.bundle_manifest, &pin.bundle_sha256))
+            || !is_inside(&pin.bundle_manifest, &managed)
+        {
+            continue;
+        }
+        let result = (|| -> anyhow::Result<()> {
+            pin.validate()?;
+            let bytes = fs::read(&pin.bundle_manifest)?;
+            ensure!(crate::role_revision::sha256_bytes(&bytes) == pin.bundle_sha256,
+                "pinned Native bundle changed during backfill");
+            let bundle = serde_json::from_slice(&bytes)?;
+            backfill_bundle_versions(&bundle, &pin.native_home, None)
+        })();
+        if let Err(error) = result {
+            eprintln!("pinned Native version backfill unavailable: {error:#}");
+        }
+    }
+    Ok(())
+}
+
+fn backfill_bundle_versions(
+    bundle: &StockBundle,
+    native_home: &Path,
+    selected: Option<&LocalDeployment>,
+) -> anyhow::Result<()> {
+    use super::version_registry;
+    let _runtime_reference = crate::runtime::reference_guard::acquire_shared()?;
+    let managed = root()?;
+    let server = &bundle.executable;
+    let cli = bundle.cli.as_ref();
+    if !is_inside(&server.path, &managed) || cli.is_some_and(|file| !is_inside(&file.path, &managed)) {
+        return Ok(());
+    }
+    let registry_path = version_registry::registry_path()?;
+    let disk = version_registry::load(&registry_path)?;
+    if disk.as_ref().is_some_and(|registry| {
+        let recorded = |file: &VerifiedFile, latest: &version_registry::NativeVersionRecord| {
+            registry.runtime_artifacts.get(file.sha256.as_str()).is_some_and(|record| {
+                (selected.is_none() || record == latest)
+                    && file.path.to_str().and_then(|path| registry.runtime_paths.get(path)) == Some(record)
+            })
+        };
+        recorded(server, &registry.latest_runtime)
+            && cli.is_none_or(|file| recorded(file, &registry.latest_cli))
+    }) {
+        return Ok(());
+    }
+    let known = version_registry::load_relaxed();
+    let version_for = |file: &VerifiedFile| -> anyhow::Result<_> {
+        let stamp = file.launch_stamp()?;
+        file.validate()?;
+        let version = known.as_ref().and_then(|registry| registry.runtime_version(file.sha256.as_str()))
+            .map(str::to_owned).map_or_else(|| crate::profiles::native_models::native_version(file, native_home), Ok)?;
+        semver::Version::parse(&version).context("Native did not report a semantic version")?;
+        file.require_launch_stamp(&stamp)?;
+        Ok((version, stamp))
+    };
+    let (server_version, server_stamp) = version_for(server)?;
+    let cli_version = cli.and_then(|file| match version_for(file) {
+        Ok((version, stamp)) => Some((file, version, stamp)),
+        Err(error) => {
+            eprintln!("native CLI version registration unavailable: {error:#}");
+            None
+        }
+    });
+    // The probe runs outside the selection lock. A concurrent install owns the
+    // newer selection and its latest labels.
+    let _selection = selected.map(|_| selection_lock()).transpose()?;
+    if selected.is_some() && LocalDeployment::selected()?.as_ref() != selected {
+        return Ok(());
+    }
+    server.require_launch_stamp(&server_stamp)?;
+    if let Some((file, _, stamp)) = &cli_version {
+        file.require_launch_stamp(stamp)?;
+    }
+    version_registry::record_bundle(
+        (server, &server_version),
+        cli_version.as_ref().map(|(file, version, _)| (*file, version.as_str())),
+        selected.is_some(),
+    )
+}
+
+/// Bootstrap runs the verified managed bundle. Compare the active selection
+/// to the original selection, since copying can rewrite every artifact path.
+pub fn verify_bootstrap_selection(
+    selected: &LocalDeployment,
+    managed: &LocalDeployment,
+    bundle: &StockBundle,
+) -> anyhow::Result<()> {
+    let current = LocalDeployment::require_selected()?;
+    if &current == selected || &current == managed {
+        return Ok(());
+    }
+    let same_context = current.native_home.canonicalize()? == selected.native_home.canonicalize()?
+        && current.job_mcp == selected.job_mcp;
+    if same_context {
+        let alternate: StockBundle = serde_json::from_slice(&fs::read(&current.bundle_manifest)
+            .with_context(|| super::LaunchPath::new(&current.bundle_manifest, "selected_native_manifest"))?)?;
+        if bundle.version == alternate.version
+            && bundle.upstream_commit == alternate.upstream_commit
+            && bundle.native_patch_commit == alternate.native_patch_commit
+            && (bundle.shared_config.path == alternate.shared_config.path
+                || bundle.shared_config.path.canonicalize().is_ok_and(|path| {
+                    alternate.shared_config.path.canonicalize().is_ok_and(|alternate| path == alternate)
+                }))
+            && bundle.launch_config_sha256 == alternate.launch_config_sha256
+            && artifacts(bundle).iter().map(|(role, file)| (*role, &file.sha256))
+                .eq(artifacts(&alternate).iter().map(|(role, file)| (*role, &file.sha256)))
+        {
+            for (_, file) in artifacts(&alternate) {
+                file.validate().with_context(|| super::LaunchPath::new(&file.path, "selected_native_manifest_artifact"))?;
+            }
+            return Ok(());
+        }
+    }
+    anyhow::bail!("local deployment changed while preparing native arguments")
 }
 
 fn selection_lock() -> anyhow::Result<fs::File> {

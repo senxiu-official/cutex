@@ -1,5 +1,6 @@
 //! One-shot, authenticated Human maintenance of the fixed selected cohort.
 //! This is not an Agent lifecycle privilege or a second authority store.
+use crate::platform::lock_accounting::checked_operation;
 use super::migration_files as files;
 pub use super::migration_files::MigrationFile;
 use super::*;
@@ -102,13 +103,13 @@ fn read_catalog_copy(
     use std::process::{Command, Stdio};
     // Existing system Python's sqlite reader, no dependency installation or
     // native build. Isolated mode excludes user site, PYTHONPATH and startup.
-    let mut child = Command::new("/usr/bin/python3")
+    let mut child = checked_operation!(ProcessStart, Command::new("/usr/bin/python3")
         .args(["-I", "-S", "-c", include_str!("migration_catalog.py")])
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn())?;
     let request = serde_json::to_vec(
         &serde_json::json!({"path":home.join("state_5.sqlite"),"native_id":native,"wal_bytes":wal_bytes}),
     )?;
@@ -122,11 +123,11 @@ fn read_catalog_copy(
         }
         if std::time::Instant::now() >= deadline {
             // This exact child handle is owned by this invocation only.
-            child.kill()?;
-            child.wait()?;
+            checked_operation!(ProcessStop, child.kill())?;
+            checked_operation!(ProcessWait, child.wait())?;
             anyhow::bail!("native catalog reader deadline; no migration");
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(10)));
     };
     ensure!(
         status.success(),
@@ -450,7 +451,7 @@ fn history(home: &Path, native: &str) -> anyhow::Result<MigrationFile> {
     let mut found = Vec::new();
     while let Some(dir) = pending.pop() {
         files::directory(&dir, false)?;
-        for entry in std::fs::read_dir(&dir)? {
+        for entry in checked_operation!(DirectoryScan, std::fs::read_dir(&dir))? {
             let entry = entry?;
             let ty = entry.file_type()?;
             ensure!(!ty.is_symlink(), "symlink in source history tree");
@@ -487,7 +488,7 @@ fn assets(home: &Path) -> anyhow::Result<Vec<MigrationFile>> {
     }
     while let Some(dir) = pending.pop() {
         files::directory(&dir, false)?;
-        for entry in std::fs::read_dir(dir)? {
+        for entry in checked_operation!(DirectoryScan, std::fs::read_dir(dir))? {
             let entry = entry?;
             let ty = entry.file_type()?;
             ensure!(

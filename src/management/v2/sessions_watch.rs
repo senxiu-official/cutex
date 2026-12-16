@@ -19,6 +19,7 @@
 //! `changed`; a change of the host's selected Claude runtime
 //! (`runtime/claude/deployment.json`) adds `claudeRuntimeChanged: true`.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -402,7 +403,7 @@ pub fn start_watcher() -> anyhow::Result<()> {
                     failing = true;
                 }
             }
-            std::thread::sleep(WATCH_INTERVAL);
+            checked_operation!(RetrySleep, std::thread::sleep(WATCH_INTERVAL));
         }
     })?;
     Ok(())

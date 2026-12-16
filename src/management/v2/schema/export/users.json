@@ -29,6 +29,15 @@
   "$defs": {
     "displayName": { "type": ["string", "null"], "maxLength": 60, "description": "Set by the user on their own desktop (PATCH /v2/users/me). Clients show displayName ?? name. Absent from hosts without users-self-profile." },
     "avatarEtag": { "type": ["string", "null"], "pattern": "^[0-9a-f]{16}$", "description": "ETag of GET /v2/users/{id}/avatar; null = no avatar. Absent from hosts without users-self-profile." },
+    "chatBubble": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["id", "sha256"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
     "publicKey": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "Ed25519 public key: base64url without padding of the raw 32 bytes (the JWK x)." },
     "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "First 16 hex digits of SHA-256 of the raw 32 key bytes." },
     "personKey": {
@@ -166,6 +175,8 @@
         "updatedAt": { "type": "string" },
         "displayName": { "$ref": "#/$defs/displayName" },
         "avatarEtag": { "$ref": "#/$defs/avatarEtag" },
+        "chatBubble": { "$ref": "#/$defs/chatBubble" },
+        "chatBubbleEnabled": { "type": "boolean" },
         "personKeys": { "type": "array", "items": { "$ref": "#/$defs/personKey" }, "description": "Absent from hosts without person-identity." },
         "profileSource": {
           "description": "Capability peer-owner-profile: null = displayName / avatar are direct (PATCH /v2/users/me) or unset; otherwise the listed fields came from a paired peer whose owner holds one of this user's person keys. A direct set or clear always wins over a peer. Absent from hosts without peer-owner-profile.",
@@ -259,7 +270,9 @@
             "name": { "type": "string" },
             "isOwner": { "type": "boolean" },
             "displayName": { "$ref": "#/$defs/displayName" },
-            "avatarEtag": { "$ref": "#/$defs/avatarEtag" }
+            "avatarEtag": { "$ref": "#/$defs/avatarEtag" },
+            "chatBubble": { "$ref": "#/$defs/chatBubble" },
+            "chatBubbleEnabled": { "type": "boolean" }
           }
         }
       }

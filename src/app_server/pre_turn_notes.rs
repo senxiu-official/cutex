@@ -7,6 +7,31 @@ use crate::launch::stock::ExternalInputBinding;
 use super::external_input::{Delivery, DeliveryState, Envelope, ExternalInputClient, ProcessingState, Status};
 use crate::management::v2::agent_bus_state::{agent_bus_message_repository, AgentBusMessageRepository};
 
+/// Methods that can admit a turn. Passive admissions using these methods
+/// still need to pass the request-level check before running a pre-turn hook.
+pub(crate) fn is_turn_input_method(method: &str) -> bool {
+    matches!(method, "turn/start" | "dsh/input/submit" | "kimi/input/submit"
+        | "claude/input/submit" | "thread/inter_agent_message" | "thread/externalInput/submit"
+        | super::external_input::automatic_batch::SUBMIT_METHOD)
+}
+
+pub fn triggers_turn(message: &serde_json::Value, thread: &str) -> bool {
+    let params = &message["params"];
+    if params["threadId"] != thread {
+        return false;
+    }
+    match message["method"].as_str() {
+        Some("turn/start" | "dsh/input/submit" | "kimi/input/submit") => true,
+        Some("thread/externalInput/submit") => params["message"]["delivery"] != "passive",
+        Some("thread/inter_agent_message") => params["deliveryMode"] != "passive",
+        Some("claude/input/submit") => params["metadata"]["deliveryMode"] != "passive",
+        Some(super::external_input::automatic_batch::SUBMIT_METHOD) => {
+            params["triggerId"].as_str().is_some_and(|id| !id.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
 pub const MAX_NOTES: usize = crate::management::v2::input_ledger::MAX_BATCH_ITEMS - 1;
 pub const MAX_TRANSPORT_BYTES: usize = 1024 * 1024;
 

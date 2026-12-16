@@ -2,6 +2,89 @@ use super::*;
 use crate::agent_bus::model::AgentBusAgent;
 use crate::session::store::{load_cutex_session_store_from_path, save_cutex_session_store_to_path};
 
+#[test]
+fn import_retries_internally_after_unrelated_session_writes() {
+    let f = Fixture::new();
+    f.add("cutex.worker", Some("Worker"));
+    f.add("cutex.unrelated", Some("Unrelated"));
+    let request = f.request("cutex.worker", "Worker", "import-with-background-writes");
+    let mut scans = 0;
+    let receipt = f.provider.import_durable_agent_with(
+        &HumanManagementPrincipal::authenticated(), &f.path, &request, || {
+            scans += 1;
+            if scans < DIRECTORY_SCAN_ATTEMPTS {
+                f.mutate("cutex.unrelated", |row| {
+                    row.bump_durable_revision().unwrap();
+                });
+            }
+        },
+    ).unwrap();
+    assert_eq!(scans, DIRECTORY_SCAN_ATTEMPTS);
+    assert!(receipt.complete);
+    assert_eq!(f.run(&request).unwrap(), receipt);
+}
+
+#[test]
+fn import_waits_for_a_session_writer_outside_authority() {
+    let f = Fixture::new();
+    f.add("cutex.worker", Some("Worker"));
+    let request = f.request("cutex.worker", "Worker", "import-after-session-writer");
+    std::thread::scope(|scope| {
+        let (start, start_writer) = std::sync::mpsc::channel();
+        let (held, writer_held) = std::sync::mpsc::channel();
+        let f = &f;
+        let writer = scope.spawn(move || {
+            start_writer.recv().unwrap();
+            with_locked_session_rows(&f.path, |_| {
+                held.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                assert!(f.provider.store().try_lock_delivery_mutations()?.is_some());
+                Ok(())
+            }).unwrap();
+        });
+        let mut start = Some(start);
+        let mut scans = 0;
+        let receipt = f.provider.import_durable_agent_with(
+            &HumanManagementPrincipal::authenticated(), &f.path, &request, || {
+                scans += 1;
+                if let Some(start) = start.take() {
+                    start.send(()).unwrap();
+                    writer_held.recv().unwrap();
+                }
+            },
+        ).unwrap();
+        writer.join().unwrap();
+        assert!(scans > 1);
+        assert!(receipt.complete);
+        assert_eq!(f.run(&request).unwrap(), receipt);
+    });
+}
+
+#[test]
+fn candidate_scan_leaves_both_fences_free_and_import_rechecks_its_snapshot() {
+    let f = Fixture::new();
+    f.add("cutex.worker", Some("Before"));
+    let old = f.provider.durable_candidates_with(&f.path, || {
+        let fence = f.provider.store().try_lock_delivery_mutations().unwrap().unwrap();
+        assert!(crate::session::store::try_with_session_store_lock(&f.path, || Ok(())).unwrap().is_some());
+        drop(fence);
+        f.mutate("cutex.worker", |record| {
+            record.formal_agent_name = Some("After".into());
+            record.bump_durable_revision().unwrap();
+        });
+    }).unwrap().pop().unwrap();
+    assert_eq!(old.formal_name.as_deref(), Some("Before"));
+    let request = DurableImportRequest {
+        action_id: AgentActionId::new("stale-listing").unwrap(),
+        candidate: old,
+        confirmed_formal_name: "Before".into(),
+        assignment: None,
+        detach: None,
+    };
+    assert!(f.run(&request).unwrap_err().to_string().contains("stale_durable_candidate"));
+    assert!(!f.provider.store().snapshot().unwrap().durable_import_actions.contains_key(&request.action_id));
+}
+
 struct Fixture {
     root: std::path::PathBuf,
     path: std::path::PathBuf,
@@ -106,6 +189,7 @@ fn create(id: &str, project: &str) -> HumanManagementProjectMutationRequest {
         expected_project_revision: Some(0),
         operation: HumanManagementProjectMutationKind::Create {
             director_cutex_session_id: CutexSessionId::new(id).unwrap(),
+            workspace_root: Some(std::env::temp_dir().to_string_lossy().into_owned()),
             presentation: ProjectPresentationInput {
                 display_name: project.into(),
                 badge_label: "CX".into(),

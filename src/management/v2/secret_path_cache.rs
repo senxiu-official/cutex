@@ -1,4 +1,5 @@
 //! Cached private namespaces; target identity is obtained from one open handle.
+use crate::platform::lock_accounting::checked_operation;
 use super::{canonicalize_existing_prefix, FileIdentity};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -110,7 +111,7 @@ impl Snapshot {
             .or_else(|| canonicalize_existing_prefix(&config_path)).unwrap_or(config_path);
         let mut files: Vec<SavedPath> = config.into_iter().map(Into::into).collect();
         if let Ok(file) = OpenedPath::open(&home.join("runtime/profile-link/secret-v1")) { files.push(file.into()); }
-        if let Ok(entries) = std::fs::read_dir(&relay_path) {
+        if let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&relay_path)) {
             files.extend(entries.flatten().take(64).filter_map(|entry| OpenedPath::open(&entry.path()).ok().map(Into::into)));
         }
         Self {
@@ -307,7 +308,7 @@ impl CredentialIndex {
                 }
                 if scan == IdentityScan::ToolHome { continue; }
             }
-            if let Ok(entries) = std::fs::read_dir(&opened.path) {
+            if let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(&opened.path)) {
                 for entry in entries.flatten() {
                     if scan == IdentityScan::AccountHomes {
                         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
@@ -427,7 +428,7 @@ fn activate_credentials(snapshot: &Arc<CredentialSnapshot>) {
             }
             let pause = std::time::Duration::from_secs(1).min(snapshot.idle / 2);
             drop(snapshot);
-            std::thread::sleep(pause);
+            checked_operation!(RetrySleep, std::thread::sleep(pause));
         }
     }).is_err() { snapshot.running.store(false, Ordering::Release); }
 }
@@ -501,7 +502,7 @@ pub(super) fn wait_for_credentials() -> u64 {
     let start = std::time::Instant::now();
     while !snapshot.index.read().unwrap().ready || snapshot.published_generation.load(Ordering::Acquire) != GENERATION.load(Ordering::Acquire) {
         assert!(start.elapsed() < std::time::Duration::from_secs(30), "background index timeout");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(10)));
     }
     snapshot.builds.load(Ordering::Acquire)
 }

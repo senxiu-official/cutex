@@ -13,6 +13,48 @@ pub enum IncomingCompletion {
     V2(CompletionV2),
 }
 
+pub fn completion_message_id(event_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("jsc_{:x}", Sha256::digest(event_id.as_bytes()))
+}
+
+pub(crate) fn maintenance_identity(incoming: &IncomingCompletion) -> anyhow::Result<(&str, &str)> {
+    use super::model::*;
+    match incoming {
+        IncomingCompletion::V2(value) => {
+            value.validate()?;
+            Ok((&value.event_id, &value.target_cutex_session_id))
+        }
+        IncomingCompletion::V1(value) => {
+            validate_completion_request(value)?;
+            Ok((&value.event_id, &value.target_cutex_session_id))
+        }
+    }
+}
+
+pub fn validate_completion_request(value: &super::model::JobServiceCompletionRequest) -> anyhow::Result<()> {
+    use super::model::*;
+    ensure!(value.schema == JOB_SERVICE_COMPLETION_SCHEMA, "unsupported Job Service completion schema");
+    for (label, id) in [("eventId", &value.event_id), ("jobId", &value.job_id)] {
+        ensure!(valid_completion_id(id), "Job Service {label} is invalid");
+    }
+    ensure!(value.job_revision > 0, "Job Service jobRevision must be positive");
+    crate::role_revision::Sha256::new(value.result_sha256.clone())
+        .map_err(|_| anyhow::anyhow!("Job Service resultSha256 is invalid"))?;
+    ensure!(super::routing::is_full_durable_cutex_session_id(&value.target_cutex_session_id),
+        "Job Service target must be a full durable cutex_session_id");
+    ensure!(value.summary.as_ref().is_none_or(|v| v.len() <= JOB_SERVICE_COMPLETION_MAX_SUMMARY_BYTES),
+        "Job Service summary exceeds its byte limit");
+    ensure!(value.output_reference.as_ref().is_none_or(|v| v.len() <= JOB_SERVICE_COMPLETION_MAX_OUTPUT_REF_BYTES),
+        "Job Service outputReference exceeds its byte limit");
+    Ok(())
+}
+
+pub fn valid_completion_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
 /// Frozen once at canonical acceptance, before any native occurrence is bound.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -28,6 +28,7 @@
 //! tick. Locks: the thread holds nothing while it does native IO; the ledger
 //! lock stays a leaf (every ledger call is one short statement).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -924,7 +925,10 @@ pub fn owner_drift(record: &InputRecord, stores: &dyn OwnerStores, now: DateTime
         {
             vec![Next::discarded("ownerRemoved")]
         }
-        (InputState::Held, OwnerDelivery::None) if !stores.held(session, id) && !stores.queued(session, id) => {
+        (InputState::Held, OwnerDelivery::None)
+            if !il::is_maintenance_hold(record)
+                && !stores.held(session, id) && !stores.queued(session, id) =>
+        {
             vec![Next::failed("admission_timeout")]
         }
         _ => Vec::new(),
@@ -1068,25 +1072,47 @@ fn settlement_response(method: &str, response: Value) -> Result<Value, String> {
     }
 }
 
-fn session_record(session: &str) -> Option<(u64, String)> {
-    let store = crate::session::store::load_cutex_session_store_shared().ok()?;
-    let record = store.sessions.get(session)?;
-    Some((record.runtime_generation, record.app_server_thread_id().unwrap_or_default().to_string()))
+thread_local! {
+    static SETTLEMENT_ITEMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-impl Runtime for LiveRuntime {
-    fn view(&self, session: &str) -> RuntimeView {
-        let record = session_record(session);
+/// The synchronous forwarder can distinguish the live ledger's internal item
+/// read from an HTTP history read without trusting a field in the RPC message.
+pub fn is_internal_settlement_items_read() -> bool {
+    SETTLEMENT_ITEMS.get()
+}
+
+pub fn forward_live_settlement_request(
+    method: &str,
+    params: Value,
+    forward: impl FnOnce(Value) -> Result<Value, crate::management::server::ManagementNativeForwardError>,
+) -> Result<Value, String> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SETTLEMENT_ITEMS.set(self.0);
+        }
+    }
+    let _restore = Restore(SETTLEMENT_ITEMS.replace(method == "thread/items/list"));
+    let response = forward(settlement_request(method, params))
+        .map_err(|error| format!("{method}: {error:?}"))?;
+    settlement_response(method, response)
+}
+
+impl LiveRuntime {
+    fn view_with_generation(&self, session: &str) -> (RuntimeView, Option<u64>) {
+        let record = crate::session::store::shared_session_row(session).ok().flatten();
+        let generation = record.as_ref().map(|record| record.runtime_generation);
         let status = (self.0.status)(session).ok().flatten()
-            .filter(|status| record.as_ref().is_none_or(|(generation, _)| status.runtime_generation == *generation));
-        let stopped = record.as_ref().is_some_and(|(generation, _)| {
+            .filter(|status| generation.is_none_or(|generation| status.runtime_generation == generation));
+        let stopped = generation.is_some_and(|generation| {
             status.as_ref().is_none_or(|status| !status.connected)
                 && matches!(
-                    crate::session::runtime_stop::state(session, *generation),
+                    crate::session::runtime_stop::state(session, generation),
                     Some(crate::session::runtime_stop::StopState::Closing | crate::session::runtime_stop::StopState::Offline)
                 )
         });
-        match status {
+        let view = match status {
             Some(status) => RuntimeView {
                 present: true,
                 connected: status.connected,
@@ -1099,17 +1125,23 @@ impl Runtime for LiveRuntime {
             None => RuntimeView {
                 present: false,
                 stopped,
-                generation: record.as_ref().map(|(generation, _)| *generation),
-                thread_id: record.map(|(_, thread)| thread).filter(|thread| !thread.is_empty()),
+                generation,
+                thread_id: record.as_ref().and_then(|record| record.app_server_thread_id())
+                    .filter(|thread| !thread.is_empty()).map(str::to_owned),
                 ..RuntimeView::default()
             },
-        }
+        };
+        (view, generation)
+    }
+}
+
+impl Runtime for LiveRuntime {
+    fn view(&self, session: &str) -> RuntimeView {
+        self.view_with_generation(session).0
     }
 
     fn request(&self, session: &str, method: &str, params: Value) -> Result<Value, String> {
-        let response = (self.0.forward)(session, settlement_request(method, params))
-            .map_err(|error| format!("{method}: {error:?}"))?;
-        settlement_response(method, response)
+        forward_live_settlement_request(method, params, |message| (self.0.forward)(session, message))
     }
 
     fn bus_external_key(&self, message_id: &str) -> Option<(String, String, Value)> {
@@ -1206,19 +1238,22 @@ fn run() {
     loop {
         if !il::enabled() {
             engine = None;
-            std::thread::sleep(Duration::from_secs(2));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(2)));
             continue;
         }
         let engine = engine.get_or_insert_with(|| Engine::start(hooks));
         if let Err(error) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.pass())) {
             eprintln!("cutex input ledger (settle): pass panicked: {error:?}");
-            std::thread::sleep(Duration::from_secs(1));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
         }
     }
 }
 
 impl Engine {
     fn start(hooks: Hooks) -> Self {
+        if let Err(error) = super::incoming_review::reconcile_startup() {
+            eprintln!("cutex incoming review startup reconciliation: {error:#}");
+        }
         let mut engine = Engine {
             runtime: LiveRuntime(hooks),
             subscription: None,
@@ -1277,7 +1312,7 @@ impl Engine {
 
     fn pass(&mut self) {
         let Ok(ledger) = il::default_ledger() else {
-            std::thread::sleep(Duration::from_secs(1));
+            checked_operation!(RetrySleep, std::thread::sleep(Duration::from_secs(1)));
             return;
         };
         // Receipt deadlines run independently of this event/maintenance loop.
@@ -1285,7 +1320,7 @@ impl Engine {
         let mut events = Vec::new();
         match &self.subscription {
             Some(subscription) => {
-                if let Ok(event) = subscription.receiver.recv_timeout(wait) {
+                if let Ok(event) = checked_operation!(ThreadWait, subscription.receiver.recv_timeout(wait)) {
                     events.push(event);
                     events.extend(subscription.receiver.try_iter().take(4096));
                 }
@@ -1417,7 +1452,7 @@ impl Engine {
     fn refresh(&mut self, session: &str) {
         let Ok(ledger) = il::default_ledger() else { return };
         let now = Utc::now();
-        let view = self.runtime.view(session);
+        let (view, record_generation) = self.runtime.view_with_generation(session);
         observe_connection(ledger, &self.runtime, session, &view, &mut self.watched, now);
         if view.connected && self.reconnect_checks.remove(session) {
             reconnected(ledger, &self.runtime, session, false, now);
@@ -1434,7 +1469,7 @@ impl Engine {
             Some(_) => true,
             None => false,
         };
-        let mut facts = delivery_facts(ledger, session, view.clone());
+        let mut facts = delivery_facts(ledger, session, view.clone(), record_generation);
         facts.starting = starting;
         let delivery = session_delivery(&facts, now);
         super::input_ledger_wake::refresh(ledger, session, &delivery);
@@ -1706,6 +1741,9 @@ pub fn bus_drift(
         return None;
     }
     let target = target_of(facts);
+    if facts.notice.is_some() && record.details.get("notice") != facts.notice.as_ref() {
+        return Some(target);
+    }
     if let Some(source) = &facts.delivery_diagnostics {
         if !super::input_ledger_bus::same_delivery_diagnostics(record.details.get("deliveryDiagnostics"), Some(source)) { return Some(target); }
     }
@@ -1720,7 +1758,7 @@ pub fn bus_drift(
     (state != record.state && !plan(Some(record.state), &target, facts.timing).is_empty()).then_some(target)
 }
 
-fn bus_drift_one(_ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>) {
+fn bus_drift_one(ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>) {
     if parse_time(&record.updated_at).is_some_and(|at| (now - at).num_seconds() < DRIFT_MIN_AGE_SECS) {
         return;
     }
@@ -1733,9 +1771,20 @@ fn bus_drift_one(_ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>
             return;
         }
     };
-    if retry_not_taken(_ledger, record) {
+    if view.is_none() && record.sender.kind == il::SenderKind::ClaudeTask
+        && record.input_id.starts_with(crate::agent_bus::claude_task::MESSAGE_ID_PREFIX) {
+        match recover_archived_handoff(ledger, record) {
+            Ok(true) => {
+                eprintln!("{DRIFT_LOG}: {}/{}: {} -> inContext (archived continuation handoff)", record.cutex_session_id, record.input_id, record.state);
+                return;
+            }
+            Ok(false) => {},
+            Err(error) => eprintln!("cutex input ledger (settle): archived handoff {}/{}: {error:#}", record.cutex_session_id, record.input_id),
+        }
+    }
+    if retry_not_taken(ledger, record) {
         let next = Next::uncertain("outcomeUnknown").details(record.details.clone());
-        if apply(_ledger, record, next).is_some() {
+        if apply(ledger, record, next).is_some() {
             eprintln!("{DRIFT_LOG}: {}/{}: accepted -> uncertain (the runtime holds the retried input)", record.cutex_session_id, record.input_id);
         }
         return;
@@ -1743,15 +1792,38 @@ fn bus_drift_one(_ledger: &InputLedger, record: &InputRecord, now: DateTime<Utc>
     let Some(target) = bus_drift(record, view.as_ref(), now) else { return };
     let Some((_, facts, input)) = view else { return };
     let before = record.state;
-    if let Some(after) = super::input_ledger_bus::drive_with_diagnostics(&record.cutex_session_id, &record.input_id, &input, &target, facts.delivery_diagnostics.as_ref()) {
+    if let Some(after) = super::input_ledger_bus::drive_with_notice(&record.cutex_session_id, &record.input_id, &input, &target,
+        facts.delivery_diagnostics.as_ref(), facts.notice.as_ref()) {
         if after.state != before {
             eprintln!("{DRIFT_LOG}: {}/{}: {} -> {} (agent-bus store)", record.cutex_session_id, record.input_id, before, after.state);
         }
     }
 }
 
-fn delivery_facts(ledger: &InputLedger, session: &str, runtime: RuntimeView) -> DeliveryFacts {
-    let record_generation = session_record(session).map(|(generation, _)| generation);
+fn recover_archived_handoff(ledger: &InputLedger, record: &InputRecord) -> anyhow::Result<bool> {
+    let index = crate::config::paths::config_dir()?.join(crate::store::domain::ARCHIVE.path);
+    if !index.try_exists()? {
+        return Ok(false);
+    }
+    let archive = crate::documents::archive::RecordArchive::at(index.parent().expect("archive directory"));
+    settle_archived_handoff(ledger, record, &archive)
+}
+
+pub(super) fn settle_archived_handoff(
+    ledger: &InputLedger, record: &InputRecord, archive: &crate::documents::archive::RecordArchive,
+) -> anyhow::Result<bool> {
+    if record.state.is_terminal() || !super::agent_bus_state::AgentBusMessageRepository::archived_continuation_handoff(
+        archive, &record.cutex_session_id, &record.input_id,
+    )? {
+        return Ok(false);
+    }
+    Ok(apply(ledger, record, super::input_ledger_bus::continuation_handoff())
+        .is_some_and(|transition| transition.changed))
+}
+
+fn delivery_facts(
+    ledger: &InputLedger, session: &str, runtime: RuntimeView, record_generation: Option<u64>,
+) -> DeliveryFacts {
     let held_deadlines = super::owner_held::held_for(session)
         .map(|held| held.into_iter().map(|held| held.deadline).collect())
         .unwrap_or_default();
@@ -1760,13 +1832,7 @@ fn delivery_facts(ledger: &InputLedger, session: &str, runtime: RuntimeView) -> 
         .ok()
         .flatten()
         .is_some();
-    let asks = crate::asks::store::AskStore::open_default().ok();
-    let paused = asks
-        .as_ref()
-        .and_then(|store| store.peek_shared().ok().flatten())
-        .is_some_and(|state| crate::asks::agent_pause::is_paused(&state, session)
-            || state.pauses.get(session).is_some_and(|pause| pause.stop_hold));
-    let lease = super::input_ledger_asks::lease_view(session);
+    let (paused, lease) = super::input_ledger_asks::delivery_facts(session);
     let (turn_kind, turn_inputs) = match &runtime.active_turn {
         Some(turn) => turn_inputs(ledger, session, turn),
         None => (None, Vec::new()),
@@ -1793,8 +1859,8 @@ fn delivery_facts(ledger: &InputLedger, session: &str, runtime: RuntimeView) -> 
 pub fn current_delivery(session: &str) -> Option<Value> {
     let hooks = HOOKS.get().copied()?;
     let ledger = il::default_ledger().ok()?;
-    let view = LiveRuntime(hooks).view(session);
-    Some(session_delivery(&delivery_facts(ledger, session, view), Utc::now()))
+    let (view, record_generation) = LiveRuntime(hooks).view_with_generation(session);
+    Some(session_delivery(&delivery_facts(ledger, session, view, record_generation), Utc::now()))
 }
 
 /// The running turn's kind and inputs from the ledger (records carried by it).

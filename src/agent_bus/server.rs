@@ -15,6 +15,7 @@ use anyhow::anyhow;
 use anyhow::Context;
 use chrono::Utc;
 use serde_json::Value;
+use crate::app_server::external_input::ImageCapability;
 
 use crate::agent_bus::audit::append_agent_bus_audit_record;
 use crate::agent_bus::groups::agent_from_register_request;
@@ -125,7 +126,7 @@ pub fn notify_agent_bus_message_available() {
 
 #[derive(Clone, Copy)]
 pub struct AgentBusRequestHandlers {
-    pub pa_read_accepts_images: fn(&str,&str,u64)->bool,
+    pub pa_read_image_capability: fn(&str, &str, u64) -> ImageCapability,
     pub personal_assistant_project_activity: crate::personal_assistants::project_activity::Loader,
     pub personal_assistant_runtime_status: fn(&str) -> anyhow::Result<Option<crate::app_server::manager::AppServerManagedRuntimeStatus>>,
     pub personal_assistant_director_runtime: fn(
@@ -217,8 +218,22 @@ pub fn handle_agent_bus_request(
     token: Option<&str>,
     job_service_token: Option<&str>,
     handlers: AgentBusRequestHandlers,
+    service_identity: Option<super::service_identity::ServiceIdentity>,
 ) -> anyhow::Result<()> {
     let request = read_simple_http_request(stream)?;
+    if let Some((path, query)) = request.path.split_once('?') {
+        if request.method == "GET" && matches!(path, super::service_identity::PROOF_PATH | super::service_identity::DAEMON_PROOF_PATH) {
+            if let (Some(identity), Some(token)) = (service_identity, token.filter(|value| !value.is_empty())) {
+                let local = stream.local_addr()?;
+                if local.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback() {
+                    if let Some(proof) = identity.answer(token, query, local.port(), path) {
+                        return write_http_response(stream, 200, "OK", "text/plain", proof.as_bytes());
+                    }
+                }
+            }
+            return write_http_response(stream, 400, "Bad Request", "text/plain", b"Agent Bus identity proof unavailable");
+        }
+    }
     // Removed routes answer before authentication and before any state access.
     if let Some(message) = removed_route(&request.path) {
         return write_json_response(
@@ -281,6 +296,32 @@ pub fn handle_agent_bus_request(
             }
         }
     }
+    let completion_write = crate::maintenance::mcp::is_completion_write(path_only, &request.body);
+    let _maintenance_dispatch = if request.method == "POST"
+        && (request.agent().is_some() || request.headers.contains_key(crate::agent_bus::mcp::THREAD_HEADER))
+        && !crate::maintenance::mcp::is_delegation_delivery(path_only, &request.body)
+        && (completion_write || crate::maintenance::mcp::needs_dispatch_permit(path_only, &request.body))
+    {
+        let permit = if completion_write {
+            crate::maintenance::reserve_completion_write()
+        } else {
+            crate::maintenance::reserve_dispatch()
+        };
+        match permit {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                let hold = error.downcast_ref::<crate::maintenance::Hold>();
+                let (code, operation) = hold.map_or(("maintenance_supervisor_unavailable", None),
+                    |hold| ("maintenance_in_progress", hold.operation_id));
+                return write_json_response(stream, 200, "OK", &serde_json::json!({
+                    "ok": false, "status": "no_write", "code": code,
+                    "operationId": operation, "retryable": true,
+                }));
+            }
+        }
+    } else {
+        None
+    };
     if request.method == "POST" && path_only == crate::personal_assistants::tools::PATH {
         let caller = request.agent().map(|p| p.cutex_session_id.as_str());
         let verified = validate_mcp_caller_fence(&request, state).ok().flatten();
@@ -313,21 +354,27 @@ pub fn handle_agent_bus_request(
                 let mut blocks=Vec::new();
                 if value["ownerImages"].as_array().is_some_and(|items|!items.is_empty()) {
                     let call:Value=serde_json::from_slice(&request.body)?;
-                    if call["tool"]=="director_request_image_read" {
+                    if matches!(call["tool"].as_str(), Some("director_request_image_read" | "pa_communication_read")) {
                         let session=invocation.caller_cutex_session.as_str();
-                        if (handlers.pa_read_accepts_images)(session,thread,generation) {
+                        let capability = (handlers.pa_read_image_capability)(session, thread, generation);
+                        if let Some(code) = capability.reason_code() {
+                            value["imageReasonCode"] = serde_json::json!(code);
+                            value["imageStatus"] = serde_json::json!(match capability {
+                                ImageCapability::ModelUnsupported => "This model cannot view images.",
+                                ImageCapability::RuntimeUnsupported => "This runtime cannot transmit images.",
+                                ImageCapability::Unknown => "Image support is currently unknown.",
+                                ImageCapability::Supported => unreachable!(),
+                            });
+                        } else if call["tool"] == "director_request_image_read" {
                             let mut read=crate::personal_assistants::crosshost_requests::director_images::read_for_director(
                                 &crate::personal_assistants::Store::open_default()?,session,
                                 call["arguments"]["requestId"].as_str().unwrap_or_default(),
                                 call["arguments"]["imageIndex"].as_u64().unwrap_or(u64::MAX) as usize,true)?;
                             blocks=read["paImageBlocks"].as_array_mut().map(std::mem::take).unwrap_or_default();
-                        } else { value["imageStatus"]=serde_json::json!("此模型无法看图"); }
-                    } else if call["tool"]=="pa_communication_read" {
-                        let session=invocation.caller_cutex_session.as_str();
-                        if (handlers.pa_read_accepts_images)(session,thread,generation) {
+                        } else {
                             blocks=crate::personal_assistants::communications::read_image_blocks(session,
                                 call["arguments"]["communicationId"].as_str().unwrap_or_default())?;
-                        } else { value["imageStatus"]=serde_json::json!("此模型无法看图"); }
+                        }
                     }
                 }
                 let mut output=serde_json::json!({"ok":true,"result":value});
@@ -413,7 +460,39 @@ pub fn handle_agent_bus_request(
         // Role-filtered tool list for the MCP adapter (`tools/list`).
         ("POST", crate::agent_bus::agent_auth::TOOLSET_PATH) => {
             require_service_bridge_token(&request, token, "Agent Bus")?;
-            write_json_response(stream, 200, "OK", &mcp_toolset_response(&request))
+            let body = serde_json::from_slice::<serde_json::Value>(&request.body).ok();
+            let revision_only = body.as_ref().is_some_and(|body| {
+                body.as_object().is_some_and(|object| object.len() == 1)
+                    && body["catalogRevisionOnly"] == true
+            });
+            if body.is_some_and(|body| {
+                body.as_object().is_some_and(|object| object.len() == 1)
+                    && body["maintenanceGrantRevisionOnly"] == true
+            }) {
+                let revision = request.agent().and_then(|principal| {
+                    let store = crate::maintenance::Store::configured().ok().flatten()?;
+                    let state = store.read().ok()?;
+                    Some(state.grants.get(&principal.cutex_session_id).map_or(0, |grant| grant.revision))
+                });
+                let owner_variables = request.agent().is_some_and(|principal|
+                    crate::owner_variables::enabled(&principal.cutex_session_id)
+                        && crate::agent_bus::tool_policy::owner_variables_allowed(&principal.cutex_session_id));
+                return write_json_response(stream, 200, "OK", &serde_json::json!({
+                    "ok": request.agent().is_some(), "maintenanceGrantRevision": revision,
+                    "ownerVariablesEnabled": owner_variables,
+                }));
+            }
+            write_json_response(stream, 200, "OK", &mcp_toolset_response(&request, revision_only))
+        }
+        ("POST", crate::maintenance::mcp::PATH) => {
+            let caller = request.agent().and_then(|principal| {
+                let invocation = validate_mcp_caller_fence(&request, state).ok().flatten()?;
+                (invocation.caller_cutex_session.as_str() == principal.cutex_session_id)
+                    .then_some(principal.cutex_session_id.as_str())
+            });
+            write_json_response(stream, 200, "OK", &crate::maintenance::mcp::reply(
+                caller.map(|id| (id, id)), &request.body,
+            ))
         }
         // No relay state is touched in the Bus process. Management forwards
         // the original cxa1 bearer, never a privileged replacement credential.
@@ -491,6 +570,20 @@ pub fn handle_agent_bus_request(
                             let world = crate::asks::scheduler::HostWorld::load();
                             timing.stage(ControlStage::Dispatch);
                             let send = |tell: &crate::asks::tools::TellSend<'_>| -> anyhow::Result<serde_json::Value> {
+                                let relayed_at = if let Some(source) = tell.owner_source {
+                                    let generation = request.headers.get(super::mcp::GENERATION_HEADER)
+                                        .and_then(|value| value.parse().ok()).unwrap_or(0);
+                                    let thread = request.headers.get(super::mcp::THREAD_HEADER)
+                                        .map(String::as_str).unwrap_or("");
+                                    if let Err(refused) = verify_tell_owner_source(
+                                        &invocation, generation, thread, source, handlers.personal_assistant_runtime_status,
+                                    ) {
+                                        return Ok(refused);
+                                    }
+                                    Some(chrono::Utc::now())
+                                } else {
+                                    None
+                                };
                                 let payload = crate::agent_bus::model::AgentBusSendRequest {
                                     to: tell.to.to_string(),
                                     all_groups: true,
@@ -525,12 +618,20 @@ pub fn handle_agent_bus_request(
                                         Some(refused) => Ok(refused),
                                         None => Err(error),
                                     },
-                                    sent => sent,
+                                    sent => {
+                                        if sent.as_ref().is_ok_and(|result| result["ok"] != false) {
+                                            if let Some(at) = relayed_at {
+                                                crate::asks::wake::note_owner_activity_at(tell.to, at);
+                                            }
+                                        }
+                                        sent
+                                    }
                                 }
                             };
                             let wake_chain = |from: &str, to: &str, turn: &str| {
+                                let owner_activity = store.latest_pair_owner_activity(from, to).ok()?;
                                 crate::management::v2::agent_bus_state::agent_bus_message_repository()
-                                    .and_then(|repository| repository.wake_into_turn(from, to, turn))
+                                    .and_then(|repository| repository.wake_into_turn(from, to, turn, owner_activity))
                                     .ok()
                                     .flatten()
                             };
@@ -560,9 +661,18 @@ pub fn handle_agent_bus_request(
                                 crate::asks::tools::handle_native_child_read(&ctx,&request.body)
                             } else if request.path == crate::asks::short_ids::PATH {
                                 timing.stage(ControlStage::ContextRead);
-                                crate::asks::short_ids::handle(&ctx, &request.body)
+                                let mut result = crate::asks::short_ids::handle(&ctx, &request.body);
+                                if result["ok"] != true {
+                                    if let Some((alias, replacement)) = crate::asks::tools::deprecated_alias(&request.body) {
+                                        super::deprecated_tools::annotate(&mut result, &caller, alias, replacement);
+                                    }
+                                }
+                                result
                             } else {
-                                let result = crate::asks::tools::handle(&ctx, &request.body);
+                                let mut result = crate::asks::tools::handle(&ctx, &request.body);
+                                if let Some((alias, replacement)) = crate::asks::tools::deprecated_alias(&request.body) {
+                                    super::deprecated_tools::annotate(&mut result, &caller, alias, replacement);
+                                }
                                 attach_pa_director_start(state, handlers, &request, &invocation, result)
                             }
                         }
@@ -956,6 +1066,12 @@ pub fn handle_agent_bus_request(
             let payload: crate::agent_bus::job_completion::IncomingCompletion =
                 serde_json::from_slice(&request.body)
                     .context("strict Job Service completion parsing failed")?;
+            let Some(_dispatch) = crate::maintenance::reserve_background_dispatch()? else {
+                super::maintenance_delivery::hold_job(&payload)?;
+                return write_json_response(stream, 503, "Service Unavailable", &serde_json::json!({
+                    "ok": false, "code": "maintenance_in_progress", "retryable": true,
+                }));
+            };
             let principal = crate::agent_bus::identity::job_service_system_principal();
             let response = (handlers.job_service_completion)(state, &principal, payload)?;
             write_json_response(stream, 200, "OK", &serde_json::to_value(response)?)
@@ -1138,7 +1254,7 @@ pub fn handle_agent_bus_request(
                     // r274.1: the request's allow_unlisted holds for its launch
                     // review (`profiles::model_check`); member_runtime online /
                     // restart check the member's model here.
-                    let _model_scope = crate::profiles::model_check::RequestScope::enter(
+                    let _model_scope = crate::profiles::model_check::RequestScope::enter_agent(
                         sparse.as_ref().map_or_else(|| payload.operation.allow_unlisted(), |sparse| sparse.operation.agent().allow_unlisted),
                     );
                     if let (None, crate::agent_management::AgentOperation::Online { cutex_session_id, allow_unlisted }
@@ -1235,6 +1351,7 @@ pub fn handle_agent_bus_request(
                         .as_ref()
                         .and_then(|sparse| crate::agent_management::delegated_task(sparse, &payload))
                         .map(str::to_string);
+                    let title = sparse.as_ref().and_then(|s| s.operation.delegation_title());
                     let caller = invocation.caller_cutex_session.clone();
                     let action_id = payload.action_id.clone();
                     let facade = crate::asks::tools::facade_level(
@@ -1244,7 +1361,7 @@ pub fn handle_agent_bus_request(
                     let pending = match &delegated {
                         Some(task) => Some(crate::agent_management::AgentManagementStore::open_default().and_then(|store| {
                             crate::asks::create_task::remember_pending(&store, action_id.as_str(), crate::asks::create_task::PendingTask {
-                                caller: caller.as_str().to_owned(), task: task.clone(), facade,
+                                caller: caller.as_str().to_owned(), task: task.clone(), title: title.map(str::to_owned), facade,
                                 recorded_at: chrono::Utc::now().to_rfc3339() })?;
                             Ok(store)
                         })?),
@@ -1252,7 +1369,7 @@ pub fn handle_agent_bus_request(
                     };
                     let mut response = (handlers.agent_management)(state, invocation, payload)?;
                     if let Some(task) = delegated {
-                        crate::asks::create_task::attach(&mut response, caller.as_str(), &task, action_id.as_str(), facade);
+                        crate::asks::create_task::attach(&mut response, caller.as_str(), &task, title, action_id.as_str(), facade);
                     }
                     if let Some(store) = pending {
                         if let Err(error) = crate::asks::create_task::settle_pending(&store, action_id.as_str(), &response) {
@@ -1275,6 +1392,7 @@ pub fn handle_agent_bus_request(
                         }
                     }
                     attach_launch_approval_note(&mut response, approval_note);
+                    crate::agent_management::member_scope::attach_creation_hint(&mut response);
                     return write_control_response(stream, &mut timing, &response);
                 }
                 Err(_) => {
@@ -1335,12 +1453,21 @@ pub fn handle_agent_bus_request(
                 .as_deref()
                 .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
             let wait = poll_wait_duration(&request.path);
-            let (agent_name, messages) =
-                poll_agent_messages_with_wait(state, &agent_id, ack_mode, wait)?;
-            if !messages.is_empty() {
+            let known = query_value(&request.path, "watermark").filter(|_| ack_mode && wait.is_zero());
+            let permit = if known.is_some() { crate::maintenance::reserve_background_dispatch()? } else { None };
+            let (agent_name, response, _dispatch) = if let (Some(known), Some(permit)) = (&known, permit) {
+                let (name, response) = poll_watermarked(state, &agent_id, known, query_bool(&request.path, "recheck"))?;
+                (name, response, Some(permit))
+            } else {
+                let (name, messages, dispatch) = poll_agent_messages_with_wait(state, &agent_id, ack_mode, wait)?;
+                (name, AgentBusPollResponse { messages, watermark: None, unchanged: false }, dispatch)
+            };
+            // A periodic Claude recheck can return the full batch without a
+            // new audit row when the watermark is unchanged.
+            if !response.messages.is_empty() && (known.is_none() || known != response.watermark) {
                 // Identical repeated polls (un-ACKed messages re-polled every
                 // few seconds) are coalesced (`agent_bus_audit`).
-                let message_ids = messages
+                let message_ids = response.messages
                     .iter()
                     .map(|message| message.id.clone())
                     .collect::<Vec<_>>();
@@ -1358,7 +1485,7 @@ pub fn handle_agent_bus_request(
                 stream,
                 200,
                 "OK",
-                &serde_json::to_value(AgentBusPollResponse { messages })?,
+                &serde_json::to_value(response)?,
             )
         }
         ("POST", "/api/messages/ack") => {
@@ -1434,6 +1561,27 @@ fn sender_session_of(state: &Arc<Mutex<AgentBusState>>, agent: &str) -> Option<S
         let record = sessions.sessions.values().find(|record| record.current_runtime_agent_id.as_deref() == Some(agent))?;
         Some(record.cutex_session_id.clone())
     })
+}
+
+pub(crate) fn verify_tell_owner_source(
+    invocation: &AgentManagementInvocation,
+    generation: u64,
+    thread: &str,
+    source: &crate::personal_assistants::owner_instruction::SourceRef,
+    load_status: impl FnOnce(&str) -> anyhow::Result<Option<crate::app_server::manager::AppServerManagedRuntimeStatus>>,
+) -> Result<(), serde_json::Value> {
+    use crate::personal_assistants::{owner_instruction, project_admin::VerifiedCaller};
+    let verify = || -> anyhow::Result<()> {
+        let caller = VerifiedCaller::verify(invocation.clone(), generation, thread)?;
+        let current = load_status(caller.session_id().as_str())?
+            .filter(|status| status.connected && status.runtime_generation == generation && status.thread_id == thread)
+            .and_then(|status| status.active_turn_id);
+        anyhow::ensure!(current.is_some() && current == source.turn_id, "owner source is outside the current turn");
+        let verified = owner_instruction::verify(&caller, source)?;
+        anyhow::ensure!(verified.runtime_generation() == Some(generation), "owner source is from another runtime generation");
+        Ok(())
+    };
+    verify().map_err(|_| crate::asks::tools::refuse_tell_owner_source())
 }
 
 /// 054 owner decision 2: a tell / send to a durable session without a runtime
@@ -1650,7 +1798,7 @@ fn session_for_declared_runtime(
 
 /// `POST /api/mcp/v1/toolset`: the caller's roles and the cutex tools it is
 /// shown (`agent_bus::tool_policy`).
-fn mcp_toolset_response(request: &crate::agent_bus::agent_auth::BusRequest) -> serde_json::Value {
+fn mcp_toolset_response(request: &crate::agent_bus::agent_auth::BusRequest, revision_only: bool) -> serde_json::Value {
     let session = match request.agent() {
         Some(principal) => Some(principal.cutex_session_id.clone()),
         None => session_for_declared_runtime(request).ok().flatten(),
@@ -1660,9 +1808,34 @@ fn mcp_toolset_response(request: &crate::agent_bus::agent_auth::BusRequest) -> s
     };
     match crate::agent_bus::tool_policy::roles_for_session(&session) {
         Ok(roles) => {
-            let mut result=crate::agent_bus::tool_policy::toolset_response(&session,roles);
-            if let Ok(Some(record))=crate::session::store::shared_session_row(&session) {
-                result["parentThreadId"]=serde_json::json!(record.app_server_thread_id());
+            let policy = crate::agent_bus::tool_policy::catalog_policy(&session, roles);
+            let record = crate::session::store::shared_session_row(&session).ok().flatten();
+            let grant = record.as_ref().and_then(|record| {
+                request.agent().filter(|principal| {
+                    record.agent_enabled
+                        && record.current_runtime_agent_id.as_deref() == Some(principal.runtime_agent_id.as_str())
+                        && crate::runtime::lifecycle::cutex_session_host_is_local(&record.host_id, &current_host_name())
+                }).and_then(|_| crate::maintenance::mcp::catalog_grant(&session).ok())
+            });
+            let catalog_revision = crate::asks::sha256_hex(
+                &serde_json::to_vec(&(&policy, grant)).expect("catalog policy is serializable"),
+            );
+            if revision_only {
+                return serde_json::json!({"ok":true,"catalogRevision":catalog_revision,
+                    "maintenanceGrantRevision":grant.map(|(revision, _)| revision)});
+            }
+            let mut result = policy.listing(&session);
+            result["catalogRevision"] = serde_json::json!(catalog_revision);
+            if let Some((revision, visible)) = grant {
+                result["maintenanceGrantRevision"] = serde_json::json!(revision);
+                if visible {
+                    if let Some(tools) = result["tools"].as_array_mut() {
+                        tools.extend(crate::maintenance::mcp::NAMES.iter().map(|name| serde_json::json!(name)));
+                    }
+                }
+            }
+            if let Some(record) = record {
+                result["parentThreadId"] = serde_json::json!(record.app_server_thread_id());
                 match crate::personal_assistants::runtime_policy::normal_agent(&record) {
                     Ok(true)=>match crate::personal_assistants::runtime_policy::for_record(&record).and_then(|row|crate::personal_assistants::runtime_policy::workspace(&row)) {
                         Ok(path)=>result["personalAssistantWorkspace"]=serde_json::json!(path),
@@ -1858,7 +2031,7 @@ fn agent_launch_policy_refusal(
             format!(
                 "{} Offending fields: {}",
                 refusal.detail(),
-                serde_json::to_string(&refusal.violations).unwrap_or_default()
+                serde_json::to_string(&refusal.fields()).unwrap_or_default()
             ),
         );
     }
@@ -1872,7 +2045,7 @@ fn agent_launch_policy_refusal(
         {
             return no_write(
                 "unknown_profile",
-                crate::profiles::identity::unknown_profile_message(
+                crate::profiles::identity::unknown_account_message(
                     profile,
                     &crate::profiles::identity::available_profile_names(store),
                 ),
@@ -1885,7 +2058,7 @@ fn agent_launch_policy_refusal(
     };
     if !creator_write || !creator_exec {
         if profile.trim().is_empty() {
-            return no_write("permission_exceeds_creator", "Not created: without a profile, the child would get full tools and exceed your effective Claude tool permissions. Choose a profile with the restricted tools disabled, or ask the owner to create this agent.".into());
+            return no_write("permission_exceeds_creator", "Not created: without an account, the child would get full tools and exceed your effective Claude tool permissions. Choose an account with the restricted tools disabled, or ask the owner to create this agent.".into());
         }
         let Some(account) = store.as_ref().and_then(|store| crate::profiles::settings_api::find(store, profile)) else {
             return no_write("creator_permissions_unknown", "Not created: the target's tool permissions could not be verified. The owner can create this agent.".into());
@@ -1901,7 +2074,7 @@ fn agent_launch_policy_refusal(
         if child_exec && !creator_exec { fields.push("allow_exec"); }
         if !fields.is_empty() {
             return no_write("permission_exceeds_creator", format!(
-                "Not created: {} would exceed your effective Claude tool permissions. Choose a profile with these tools disabled, or ask the owner to create this agent.", fields.join(", ")));
+                "Not created: {} would exceed your effective Claude tool permissions. Choose an account with these tools disabled, or ask the owner to create this agent.", fields.join(", ")));
         }
     }
     let needs_approval = store
@@ -2320,12 +2493,39 @@ fn poll_wait_duration(path: &str) -> Duration {
         .min(MAX_POLL_WAIT)
 }
 
+type PollResponse = (String, Vec<AgentBusMessage>, Option<crate::maintenance::DispatchPermit>);
+
+/// Compare and (if needed) clone one queue under the same lock. The normal
+/// poll path retains its long wait and destructive-poll compatibility.
+fn poll_watermarked(
+    state: &Arc<Mutex<AgentBusState>>, agent_id: &str, known: &str, recheck: bool,
+) -> anyhow::Result<(String, AgentBusPollResponse)> {
+    let (name, watermark, unchanged, polled) = {
+        let mut state = state.lock().map_err(|_| anyhow!("agent bus state lock poisoned"))?;
+        let name = super::queue::touch_polling_agent(&mut state, agent_id, now_epoch_secs());
+        let inbox = state.messages.get(agent_id);
+        let watermark = inbox.map_or_else(|| "empty".into(), crate::agent_bus::store::AgentBusInbox::watermark);
+        let unchanged = !recheck && known == watermark;
+        let polled = if unchanged { Vec::new() } else { inbox.into_iter().flatten().cloned().collect() };
+        (name, watermark, unchanged, polled)
+    };
+    let messages = claim_poll_messages(polled)?;
+    Ok((name, AgentBusPollResponse { messages, watermark: Some(watermark), unchanged }))
+}
+
+pub fn start_maintenance_delivery(
+    state: Arc<Mutex<AgentBusState>>,
+    handlers: AgentBusRequestHandlers,
+) -> anyhow::Result<()> {
+    super::maintenance_delivery::start_job_worker(state, handlers.job_service_completion)
+}
+
 fn poll_agent_messages_with_wait(
     state: &Arc<Mutex<AgentBusState>>,
     agent_id: &str,
     ack_mode: bool,
     wait: Duration,
-) -> anyhow::Result<(String, Vec<AgentBusMessage>)> {
+) -> anyhow::Result<PollResponse> {
     let deadline = Instant::now() + wait;
     loop {
         let signal = agent_bus_poll_signal();
@@ -2333,13 +2533,35 @@ fn poll_agent_messages_with_wait(
             .generation
             .lock()
             .map_err(|_| anyhow!("agent bus poll signal lock poisoned"))?;
-        let result = poll_messages(state, agent_id, ack_mode)?;
-        if !result.1.is_empty() || wait.is_zero() || !agent_is_registered(state, agent_id)? {
-            return Ok(result);
+        let Some(dispatch) = crate::maintenance::reserve_background_dispatch()? else {
+            // Legacy destructive polls cannot supply the canonical receipt.
+            if !ack_mode {
+                return Ok((agent_id.to_owned(), Vec::new(), None));
+            }
+            let Some(agent) = state.lock().map_err(|_| anyhow!("agent bus state lock poisoned"))?
+                .agents.get(agent_id).cloned() else {
+                return Ok((agent_id.to_owned(), Vec::new(), None));
+            };
+            let (Some(recipient), Some(thread)) = (agent.cutex_session_id.as_deref(), agent.session_id.as_deref())
+                else { return Ok((agent.name, Vec::new(), None)) };
+            let (_, messages) = poll_messages(state, agent_id, true)?;
+            for message in messages {
+                if let Some(permit) = super::maintenance_delivery::reserve_current_message(
+                    &message, recipient, agent_id, thread,
+                )? {
+                    return Ok((agent.name, vec![message], Some(permit)));
+                }
+            }
+            return Ok((agent.name, Vec::new(), None));
+        };
+        let (name, messages) = poll_messages(state, agent_id, ack_mode)?;
+        if !messages.is_empty() || wait.is_zero() || !agent_is_registered(state, agent_id)? {
+            return Ok((name, messages, Some(dispatch)));
         }
+        drop(dispatch);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Ok(result);
+            return Ok((name, messages, None));
         }
         let generation = signal
             .generation
@@ -2348,13 +2570,10 @@ fn poll_agent_messages_with_wait(
         if *generation != observed_generation {
             continue;
         }
-        let (_generation, wait_result) = signal
+        let (_generation, _wait_result) = signal
             .available
             .wait_timeout(generation, remaining)
             .map_err(|_| anyhow!("agent bus poll signal lock poisoned"))?;
-        if wait_result.timed_out() {
-            return poll_messages(state, agent_id, ack_mode);
-        }
     }
 }
 
@@ -2365,7 +2584,8 @@ fn poll_messages(
     agent_id: &str,
     ack_mode: bool,
 ) -> anyhow::Result<(String, Vec<AgentBusMessage>)> {
-    let (agent_name, messages) = poll_agent_messages(state, agent_id, true, now_epoch_secs())?;
+    let (agent_name, polled) = poll_agent_messages(state, agent_id, true, now_epoch_secs())?;
+    let messages = claim_poll_messages(polled)?;
     if !ack_mode && !messages.is_empty() {
         let ids = messages
             .iter()
@@ -2379,6 +2599,16 @@ fn poll_messages(
         }
     }
     Ok((agent_name, messages))
+}
+
+fn claim_poll_messages(polled: Vec<AgentBusMessage>) -> anyhow::Result<Vec<AgentBusMessage>> {
+    let mut messages = Vec::with_capacity(polled.len());
+    for message in polled {
+        if !crate::management::v2::incoming_review::claim_bus_poll(&message)? {
+            messages.push(message);
+        }
+    }
+    Ok(messages)
 }
 
 fn agent_is_registered(state: &Arc<Mutex<AgentBusState>>, agent_id: &str) -> anyhow::Result<bool> {
@@ -2692,7 +2922,7 @@ mod tests {
             });
         notify_agent_bus_message_available();
 
-        let (_, messages) = poller.join().expect("long poll thread");
+        let (_, messages, _) = poller.join().expect("long poll thread");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, "message-1");
         assert!(started.elapsed() < Duration::from_millis(500));
@@ -2721,7 +2951,7 @@ mod tests {
             .remove("target");
         notify_agent_bus_message_available();
 
-        let (_, messages) = poller.join().expect("long poll thread");
+        let (_, messages, _) = poller.join().expect("long poll thread");
         assert!(messages.is_empty());
         assert!(started.elapsed() < Duration::from_millis(500));
     }
@@ -3376,7 +3606,7 @@ mod tests {
     fn route_test_handlers() -> AgentBusRequestHandlers {
         AgentBusRequestHandlers {
             personal_assistant_project_activity: |_| anyhow::bail!("unused project activity fixture"),
-            pa_read_accepts_images: |_,_,_| false,
+            pa_read_image_capability: |_,_,_| ImageCapability::RuntimeUnsupported,
             personal_assistant_runtime_status: |_| Ok(None),
             personal_assistant_director_runtime: |_,_| anyhow::bail!("unused PA Director runtime fixture"),
             plan_pa_project_director: |_, _, _, _| anyhow::bail!("unused PA project Director planner"),
@@ -3630,6 +3860,114 @@ mod tests {
     }
 
     #[test]
+    fn watermarked_ack_poll_skips_unchanged_passive_batches_and_audit() {
+        if crate::test_support::test_runs_in_private_home(
+            "agent_bus::server::tests::watermarked_ack_poll_skips_unchanged_passive_batches_and_audit",
+        ) { return; }
+        let enqueue = |state: &Arc<Mutex<AgentBusState>>, target: &str, text: &str| {
+            crate::agent_bus::queue::enqueue_agent_bus_message_once(
+                state, "sender", target, target, text, AgentBusEnvelopeKind::Message,
+                AgentDeliveryMode::Passive, AgentMessageKind::Agent, None, None, None, None, None, None, 1,
+            ).unwrap().record.id
+        };
+        let poll = |state: &Arc<Mutex<AgentBusState>>, known: &str, recheck: bool| {
+            let raw = format!("GET /api/messages/poll?agent_id=target&ack=1&wait_ms=0&watermark={known}&recheck={recheck} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer route-token\r\nConnection: close\r\n\r\n");
+            serde_json::from_value::<AgentBusPollResponse>(http_json(&invoke_route(raw.into_bytes(), Arc::clone(state)))).unwrap()
+        };
+        let state = route_state();
+        let first = enqueue(&state, "target", "passive");
+        let initial = poll(&state, "", true);
+        let known = initial.watermark.as_deref().unwrap();
+        assert_eq!(initial.messages[0].id, first);
+        assert_eq!(initial.messages[0].delivery_mode, AgentDeliveryMode::Passive);
+
+        enqueue(&state, "other", "unrelated");
+        for _ in 0..4 {
+            let skipped = poll(&state, known, false);
+            assert!(skipped.unchanged && skipped.messages.is_empty());
+        }
+        let recheck = poll(&state, known, true);
+        assert!(!recheck.unchanged);
+        assert_eq!(recheck.messages[0].id, first);
+        assert_eq!(state.lock().unwrap().messages["target"].len(), 1);
+
+        let second = enqueue(&state, "target", "new");
+        let changed = poll(&state, known, false);
+        assert_ne!(changed.watermark, initial.watermark);
+        assert_eq!(changed.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), [first.as_str(), second.as_str()]);
+        let audit = std::fs::read_to_string(crate::agent_bus::audit::agent_bus_audit_log_path().unwrap()).unwrap();
+        let polls = audit.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["event"] == "polled" && line["agent_id"] == "target").collect::<Vec<_>>();
+        assert_eq!(polls.len(), 2, "{audit}");
+        assert!(polls.iter().all(|line| line.get("suppressed_repeats").is_none()), "{audit}");
+
+        assert_eq!(ack_agent_messages(&state, "target", &[first]).unwrap(), 1);
+        let after_ack = poll(&state, changed.watermark.as_deref().unwrap(), false);
+        assert_eq!(after_ack.messages[0].id, second);
+        let restarted = route_state();
+        restarted.lock().unwrap().messages.entry("target".into()).or_default()
+            .push_back(after_ack.messages[0].clone());
+        let recovered = poll(&restarted, after_ack.watermark.as_deref().unwrap(), false);
+        assert_eq!(recovered.messages[0].id, second);
+        assert_ne!(recovered.watermark, after_ack.watermark);
+    }
+
+    #[test]
+    fn watermarked_poll_blocks_held_and_abandoned_incoming_messages() {
+        if crate::test_support::test_runs_in_private_home(
+            "agent_bus::server::tests::watermarked_poll_blocks_held_and_abandoned_incoming_messages",
+        ) { return; }
+        use crate::management::v2::agent_bus_state::{agent_bus_message_repository, AgentBusQueuedMessage};
+        use crate::management::v2::incoming_review::{Decision, HoldRequest, ItemRequest, Mode, NoteAuthor, Sender, Store};
+
+        let session = "cutex.watermarked-target";
+        let store = Store::open_default().unwrap();
+        store.set_hold(session, &HoldRequest {
+            mode: Mode::Sender, expected_revision: store.hold(session).unwrap().revision,
+            sender: Some(Sender {
+                host_id: crate::asks::routing_policy::integration::local_host_id(),
+                subject_id: "cutex.held-sender".into(),
+            }), action_id: "hold-sender".into(),
+        }).unwrap();
+        let state = route_state();
+        for (id, from) in [("to-hold", "cutex.held-sender"), ("visible", "cutex.other-sender")] {
+            let message = AgentBusMessage {
+                id: id.into(), kind: AgentBusEnvelopeKind::Message, from: from.into(), to: "target".into(),
+                from_cutex_session_id: Some(from.into()), to_cutex_session_id: Some(session.into()),
+                content: id.into(), delivery_mode: AgentDeliveryMode::Passive, trigger_turn: false,
+                created_at_epoch_secs: 1, sender_kind: AgentMessageKind::Agent, display_source: None,
+                submit_mode: None, control_type: None, control_payload: None, external_action_id: None,
+                external_message_id: None,
+            };
+            agent_bus_message_repository().unwrap().record_queued(AgentBusQueuedMessage {
+                owner_cutex_session_id: session.into(), message_id: id.into(),
+                from_cutex_session_id: Some(from.into()), to_cutex_session_id: session.into(),
+                from_runtime_agent_id: None, to_runtime_agent_id: Some("target".into()),
+                delivery_mode: "passive".into(), content: id.into(), queued_at: Utc::now(),
+                canonical_envelope: message.clone(), semantic_sha256: crate::role_revision::sha256_bytes(id.as_bytes()).as_str().into(),
+            }).unwrap();
+            state.lock().unwrap().messages.entry("target".into()).or_default().push_back(message);
+        }
+        let poll = |known: &str, recheck: bool| {
+            let raw = format!("GET /api/messages/poll?agent_id=target&ack=1&wait_ms=0&watermark={known}&recheck={recheck} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer route-token\r\nConnection: close\r\n\r\n");
+            serde_json::from_value::<AgentBusPollResponse>(http_json(&invoke_route(raw.into_bytes(), Arc::clone(&state)))).unwrap()
+        };
+        let initial = poll("empty", false);
+        assert_eq!(initial.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), ["visible"]);
+        let (items, _) = store.page(session, 0, 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["inputId"], "to-hold");
+        store.decide(session, &ItemRequest {
+            input_id: "to-hold".into(), expected_revision: items[0]["revision"].as_str().unwrap().into(),
+            action_id: "abandon".into(), decision: Decision::Abandon, owner_note: None,
+        }, &NoteAuthor { kind: "owner".into(), display_name: "Owner".into() }).unwrap();
+        let known = initial.watermark.as_deref().unwrap();
+        assert!(poll(known, false).unchanged);
+        let checked = poll(known, true);
+        assert_eq!(checked.messages.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), ["visible"]);
+    }
+
+    #[test]
     fn non_ack_poll_removes_only_the_returned_messages() {
         let state = route_state();
         state
@@ -3826,6 +4164,7 @@ mod tests {
             Some("route-token"),
             Some("job-service-route-token"),
             handlers,
+            None,
         ) {
             write_http_response(
                 &mut server,

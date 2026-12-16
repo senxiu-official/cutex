@@ -1,4 +1,5 @@
 //! Authenticated loopback host routing on the existing management listener.
+use crate::platform::lock_accounting::checked_operation;
 pub mod auth;
 mod forward;
 pub(crate) mod head;
@@ -230,9 +231,6 @@ fn serve_with_supervisor(
             let _ = error(stream, 401, "ticket_required");
             break;
         }
-        if traffic_guard.is_none() {
-            traffic_guard = Some(super::traffic::begin(slug));
-        }
         let mut record = match store.get(slug) {
             Ok(record) => record,
             Err(e) => {
@@ -253,6 +251,11 @@ fn serve_with_supervisor(
             let _ = error(stream, 409, "service_archived");
             break;
         }
+        let activity = traffic_guard.get_or_insert_with(|| super::traffic::begin_for(&record));
+        if !activity.matches(&record) {
+            let _ = error(stream, 503, "service_changed");
+            break;
+        }
         if record.runtime == ServiceRuntime::Static {
             let headers = relay.map(|p| crate::management::relay::service::response_headers(p.origin())).unwrap_or_default();
             let _ = crate::services::static_files::serve_with_headers(&record, method, target, stream, &headers);
@@ -267,6 +270,10 @@ fn serve_with_supervisor(
                         break;
                     }
                 };
+            }
+            if !activity.matches(&record) {
+                let _ = error(stream, 503, "service_changed");
+                break;
             }
             let snapshot = supervisor
                 .and_then(|s| s.snapshots().remove(slug))
@@ -300,10 +307,10 @@ fn serve_with_supervisor(
         // request; a completed response never leaves a stale socket to reuse.
         // exchange/tunnel retain it until a streaming response/upgrade ends.
         let started = Instant::now();
-        let mut upstream = match TcpStream::connect_timeout(
+        let mut upstream = match checked_operation!(Http, TcpStream::connect_timeout(
                 &([127, 0, 0, 1], record.port).into(),
                 Duration::from_secs(3),
-            ) {
+            )) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
@@ -331,7 +338,7 @@ fn serve_with_supervisor(
             let _ = error(stream, 502, "upstream_unreachable");
             break;
         }
-        super::traffic::touch(slug);
+        activity.mark_used();
         match forward::exchange_with_policy(stream, &mut upstream, buffer, &mut upstream_buffer, &head, slug, relay.map(|p|p.origin())) {
             Ok(forward::Response::Upgrade) => {
                 if let Err(cause) = forward::tunnel(stream, &mut upstream, buffer, slug) {

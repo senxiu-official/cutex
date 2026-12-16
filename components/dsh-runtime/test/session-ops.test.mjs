@@ -196,7 +196,7 @@ test('C-4: revert and fork carry the kept turns\' original image inputs, so thei
   await writeFile(upload, 'png');
   const source = new TimelineStore(a.database);
   try {
-    for (const n of [1, 2]) source.append({ method: 'dsh/turnInputs', params: { threadId: sessionId, turnId: turnId(n), images: [{ type: 'localImage', path: upload }] } });
+    for (const n of [1, 2]) source.append({ method: 'dsh/turnInputs', params: { threadId: sessionId, turnId: turnId(n), clientId: `owner-parent-${n}`, images: [{ type: 'localImage', path: upload }] } });
   } finally { source.close(); }
   const userImages = store => store.replay().filter(e => e.method === 'item/completed' && e.params.item.type === 'userMessage')
     .map(e => [e.params.turnId, e.params.item.content[1].type === 'localImage' ? e.params.item.content[1].path : null]);
@@ -206,6 +206,7 @@ test('C-4: revert and fork carry the kept turns\' original image inputs, so thei
   try {
     assert.deepEqual(userImages(store), [[turnId(1), upload]]);
     assert.deepEqual(store.allTurnInputs().map(e => e.params.turnId), [turnId(1)], 'removed turns\' inputs are not carried');
+    assert.equal(store.turnInputs(turnId(1)).clientId, 'owner-parent-1');
   } finally { store.close(); }
   const child = join(a.dir, 'child');
   await forkCopy({ ...a, sessionId, newSessionId: 'fork-native', afterTurnId: turnId(1), targetSessionsRoot: join(child, 'sessions'), targetDatabase: join(child, 'timeline.sqlite') });

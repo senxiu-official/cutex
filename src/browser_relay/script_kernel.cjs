@@ -25,6 +25,20 @@ class BrowserError extends Error {
   }
 }
 
+function errorDetails(value) {
+  if (!value || typeof value !== "object") return undefined;
+  const code = value => typeof value === "string" && /^[a-z0-9_.]{1,64}$/.test(value);
+  if (Array.isArray(value)) {
+    const fields = value.slice(0, 16).flatMap(issue => {
+      const { field, rule } = issue ?? {};
+      return code(field) && typeof rule === "string" && rule.length <= 200 ? [{ field, rule }] : [];
+    });
+    return fields.length ? fields : undefined;
+  }
+  const details = Object.fromEntries(["stage", "field", "rule", "reason"].filter(key => code(value[key])).map(key => [key, value[key]]));
+  return Object.keys(details).length ? details : undefined;
+}
+
 function call(command, args) {
   const run = activeRun;
   if (!run) return Promise.reject(new BrowserError({ code: "script_not_running", message: "Browser steps run only while a browser_script call is running." }));
@@ -89,6 +103,7 @@ const browser = Object.freeze({
   open: async (url, options) => {
     const result = await call("open", { title: options?.title ?? activeRun?.title, url,
       ...(options?.identity === undefined ? {} : { identity: options.identity }),
+      ...(options?.visible === undefined ? {} : { visible: options.visible }),
       ...(options?.snapshot ? { snapshot: true } : {}) });
     const guestId = result?.tab?.guestId ?? result?.[0]?.tab?.guestId;
     return Object.assign(new Tab(guestId, options?.title), { opened: result });
@@ -125,7 +140,7 @@ async function run(message) {
   } catch (caught) {
     ok = false;
     error = caught instanceof BrowserError
-      ? { name: "BrowserError", code: caught.code, message: caught.message, ...(caught.requestId ? { requestId: caught.requestId } : {}), ...(caught.hint ? { hint: caught.hint } : {}) }
+      ? { name: "BrowserError", code: caught.code, message: caught.message, ...(caught.requestId ? { requestId: caught.requestId } : {}), ...(caught.hint ? { hint: caught.hint } : {}), details: errorDetails(caught.details) }
       : { name: caught?.name ?? "Error", message: String(caught?.message ?? caught).slice(0, 2000), stack: String(caught?.stack ?? "").split("\n").filter(line => !/^\s+at /.test(line) || /cell-\d+\.js/.test(line)).slice(0, 6).join("\n").slice(0, 2000) };
   }
   if (ok && value !== undefined) emitText(describe(value));

@@ -14,6 +14,8 @@ use crate::upgrade::minisign::{verify_text, PublicKey};
 use crate::upgrade::source::Source;
 use crate::upgrade::stage::upgrade_error;
 
+pub(crate) mod public_runtime;
+
 pub const CAPABILITY: &str = "component-index-v1";
 pub const UPDATED_EVENT: &str = "cutex/components/indexUpdated";
 const MAX_INDEX: usize = 4 * 1024 * 1024;
@@ -330,7 +332,30 @@ pub fn kit_managed(layout: &Layout, keys: &[PublicKey]) -> bool {
     };
     verify().is_ok()
 }
-fn active_record<'a>(state: &'a State, policy: &Policy) -> anyhow::Result<Option<&'a Channel>> {
+const PUBLIC: &str = "public-stable";
+const LEGACY_PUBLIC: &str = "private-r269";
+
+fn official_policy(policy: &Policy, source: &Source) -> bool {
+    policy.policy == "releaseManifest"
+        && policy.channel == PUBLIC
+        && matches!(source, Source::Http { base } if base == crate::upgrade::source::DEFAULT_SOURCE)
+}
+
+// v1 stores watermarks by signed label, without a source URL. Only the official
+// reader follows the legacy label, and only until the first stable snapshot.
+fn public_channel(state: &State) -> &'static str {
+    if state.channels.contains_key(PUBLIC) {
+        PUBLIC
+    } else {
+        LEGACY_PUBLIC
+    }
+}
+
+fn active_record<'a>(
+    layout: &Layout,
+    state: &'a State,
+    policy: &'a Policy,
+) -> anyhow::Result<Option<(&'a str, &'a Channel)>> {
     if policy.policy == "privateKit" {
         let kit = state
             .kit
@@ -340,9 +365,15 @@ fn active_record<'a>(state: &'a State, policy: &Policy) -> anyhow::Result<Option
             kit.channel == policy.channel,
             "private kit channel mismatch"
         );
-        return Ok(Some(&kit.record));
+        return Ok(Some((&kit.channel, &kit.record)));
     }
-    Ok(state.channels.get(&policy.channel))
+    let label =
+        if policy.policy == "releaseManifest" && official_policy(policy, &policy.source(layout)?) {
+            public_channel(state)
+        } else {
+            &policy.channel
+        };
+    Ok(state.channels.get(label).map(|record| (label, record)))
 }
 fn active_index(
     layout: &Layout,
@@ -350,8 +381,8 @@ fn active_index(
     state: &State,
     policy: &Policy,
 ) -> anyhow::Result<Option<Index>> {
-    active_record(state, policy)?
-        .map(|r| cached_record(layout, keys, &policy.channel, r))
+    active_record(layout, state, policy)?
+        .map(|(label, r)| cached_record(layout, keys, label, r))
         .transpose()
 }
 
@@ -364,16 +395,30 @@ pub fn accept(
     bytes: &[u8],
     signature: &str,
 ) -> anyhow::Result<Value> {
-    accept_for(layout, keys, channel, bytes, signature, None)
+    accept_for(
+        layout,
+        keys,
+        bytes,
+        signature,
+        Acceptance::Exact(channel, None),
+    )
+    .map(accepted_view)
 }
+
+#[derive(Clone, Copy)]
+enum Acceptance<'a> {
+    Exact(&'a str, Option<&'a Policy>),
+    Refresh(&'a Policy, &'a Source),
+    PublicRuntime,
+}
+
 fn accept_for(
     layout: &Layout,
     keys: &[PublicKey],
-    channel: &str,
     bytes: &[u8],
     signature: &str,
-    expected_policy: Option<&Policy>,
-) -> anyhow::Result<Value> {
+    context: Acceptance<'_>,
+) -> anyhow::Result<Index> {
     ensure!(
         bytes.len() <= MAX_INDEX && signature.len() <= 16 * 1024,
         "component index pair too large"
@@ -381,21 +426,49 @@ fn accept_for(
     let verified = verify_text(keys, bytes, signature)
         .map_err(|e| upgrade_error(409, "component_index_unverified", format!("{e:#}")))?;
     let index = Index::parse(bytes)?;
+    let (expected_channel, expected_policy, official) = match context {
+        Acceptance::Exact(label, policy) => (label, policy, false),
+        Acceptance::Refresh(policy, source) => (
+            policy.channel.as_str(),
+            Some(policy),
+            official_policy(policy, source),
+        ),
+        Acceptance::PublicRuntime => (PUBLIC, None, true),
+    };
+    let channel = index.channel.as_str();
     ensure!(
-        index.channel == channel,
-        "component index is for channel {}, expected {channel}",
-        index.channel
+        channel == expected_channel || (official && channel == LEGACY_PUBLIC),
+        "component index is for channel {}, expected {expected_channel}",
+        channel
     );
     let digest = sha256_hex(bytes);
     let _lock = CommitLock::acquire(layout)?;
     if let Some(expected) = expected_policy {
+        // An inherited upgrade source can change without editing index-policy.json.
         ensure!(
-            Policy::load(layout)? == *expected,
+            Policy::load(layout)? == *expected
+                && match context {
+                    Acceptance::Refresh(_, source) => expected.source(layout)? == *source,
+                    _ => true,
+                },
             "component source policy changed during refresh"
         );
     }
     let mut state = read_state(layout)?;
-    if let Some(previous) = state.channels.get(channel) {
+    let previous_channel = if official {
+        let active = public_channel(&state);
+        if active == PUBLIC && channel == LEGACY_PUBLIC {
+            return Err(upgrade_error(
+                409,
+                "component_index_replay",
+                "public component channel already migrated to public-stable",
+            ));
+        }
+        active
+    } else {
+        channel
+    };
+    if let Some(previous) = state.channels.get(previous_channel) {
         if index.sequence < previous.sequence {
             return Err(upgrade_error(
                 409,
@@ -482,10 +555,15 @@ fn accept_for(
         },
     );
     state.errors.remove(channel);
+    if official {
+        state.errors.remove(PUBLIC);
+    }
     save_state(layout, &state)?;
-    Ok(
-        json!({ "channel": channel, "sequence": index.sequence, "stale": false, "staleReason": null }),
-    )
+    Ok(index)
+}
+
+fn accepted_view(index: Index) -> Value {
+    json!({ "channel": index.channel, "sequence": index.sequence, "stale": false, "staleReason": null })
 }
 
 pub fn refresh(layout: &Layout, keys: &[PublicKey]) -> anyhow::Result<Value> {
@@ -494,8 +572,9 @@ pub fn refresh(layout: &Layout, keys: &[PublicKey]) -> anyhow::Result<Value> {
         "component index requires a managed install"
     );
     let policy = Policy::load(layout)?;
+    let mut fetched_from = None;
     let result = (|| {
-        let source = policy.source(layout)?;
+        let source = fetched_from.insert(policy.source(layout)?);
         let bytes = source.fetch("channel-components", "index.json", MAX_INDEX)?;
         let signature = String::from_utf8(source.fetch(
             "channel-components",
@@ -504,7 +583,8 @@ pub fn refresh(layout: &Layout, keys: &[PublicKey]) -> anyhow::Result<Value> {
         )?)?;
         if policy.policy == "privateKit" {
             let state = read_state(layout)?;
-            let record = active_record(&state, &policy)?.context("missing frozen kit record")?;
+            let (_, record) =
+                active_record(layout, &state, &policy)?.context("missing frozen kit record")?;
             ensure!(
                 sha256_hex(&bytes) == record.digest,
                 "private kit snapshot changed; import the kit explicitly"
@@ -542,14 +622,17 @@ pub fn refresh(layout: &Layout, keys: &[PublicKey]) -> anyhow::Result<Value> {
         accept_for(
             layout,
             keys,
-            &policy.channel,
             &bytes,
             &signature,
-            Some(&policy),
+            Acceptance::Refresh(&policy, source),
         )
+        .map(accepted_view)
     })();
     if let Err(error) = &result {
         let _lock = CommitLock::acquire(layout)?;
+        if Policy::load(layout)? != policy || policy.source(layout).ok() != fetched_from {
+            return result;
+        }
         // Never replace corrupt state with a fresh state just to record an error.
         let mut state = read_state(layout)?;
         let message = format!("{error:#}");
@@ -745,7 +828,7 @@ pub fn resolve(
                             size: asset.size,
                         },
                     };
-                    let record = active_record(&state, &policy)?
+                    let (_, record) = active_record(layout, &state, &policy)?
                         .context("missing component index record")?;
                     return Ok(Resolved {
                         provenance: json!({"kind":policy.policy, "channel":policy.channel, "sequence":index.sequence,
@@ -848,7 +931,7 @@ pub fn view(layout: &Layout, keys: &[PublicKey], name: &str, selected: Option<&s
     let result = (|| -> anyhow::Result<Value> {
         let policy = Policy::load(layout)?;
         let state = read_state(layout)?;
-        let record = active_record(&state, &policy)?;
+        let record = active_record(layout, &state, &policy)?.map(|(_, r)| r);
         let index = if policy.policy == "releaseManifest" {
             None
         } else {
@@ -993,7 +1076,13 @@ pub fn freeze_kit(
     let bytes = source.fetch("channel-components", "index.json", MAX_INDEX)?;
     let sig =
         String::from_utf8(source.fetch("channel-components", "index.json.minisig", 16 * 1024)?)?;
-    accept_for(layout, keys, &policy.channel, &bytes, &sig, Some(&policy))?;
+    accept_for(
+        layout,
+        keys,
+        &bytes,
+        &sig,
+        Acceptance::Exact(&policy.channel, Some(&policy)),
+    )?;
     {
         let _commit = CommitLock::acquire(layout)?;
         let state = read_state(layout)?;
@@ -1011,7 +1100,13 @@ pub fn freeze_kit(
     let bytes = frozen.fetch("channel-components", "index.json", MAX_INDEX)?;
     let sig =
         String::from_utf8(frozen.fetch("channel-components", "index.json.minisig", 16 * 1024)?)?;
-    accept_for(layout, keys, &policy.channel, &bytes, &sig, Some(&policy))?;
+    accept_for(
+        layout,
+        keys,
+        &bytes,
+        &sig,
+        Acceptance::Exact(&policy.channel, Some(&policy)),
+    )?;
     let _commit = CommitLock::acquire(layout)?;
     let state = read_state(layout)?;
     for item in &lock.assets {
@@ -1037,10 +1132,11 @@ pub fn fetch_resolved(
         .join("archives")
         .join(format!("{}.tar.gz", offer.artifact.sha256));
     let signature_path = archive.with_extension("gz.minisig");
+    super::progress("download");
     if !archive.is_file() {
         resolved
             .source
-            .download(&offer.tag, &asset.name, &archive, asset.size, &asset.sha256)?;
+            .download_with_progress(&offer.tag, &asset.name, &archive, asset.size, &asset.sha256, super::download_progress)?;
     }
     ensure!(
         std::fs::metadata(&archive)?.len() == asset.size
@@ -1057,6 +1153,7 @@ pub fn fetch_resolved(
         )?
     };
     let verified = crate::upgrade::minisign::verify_file(keys, &archive, &signature)?;
+    super::download_progress(asset.size, asset.size);
     crate::config::atomic::write_bytes_atomic(&signature_path, signature.as_bytes())?;
     let target = super::version_dir(layout, &handler.metadata().name, &offer.version);
     super::repair_incomplete(handler, &target, false)?;
@@ -1073,6 +1170,7 @@ pub fn fetch_resolved(
         return Ok(target);
     }
     let staging = super::staging_dir(layout, &handler.metadata().name);
+    super::progress("unpack");
     let files = staging.join("files");
     let result = (|| -> anyhow::Result<()> {
         crate::upgrade::archive::unpack_tar_gz_file(&archive, &files)?;

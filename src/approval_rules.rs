@@ -1857,6 +1857,8 @@ mod tests {
             seq: 1,
             name: "review".into(),
             description: "Review the change".into(),
+            reason: Some("Compare independently reviewed modules".into()),
+            initiated: Some(crate::workflows::model::WorkflowInitiator::AgentProposal),
             phases: vec![],
             author: Author::Agent {
                 cutex_session_id: "cutex.agent".into(),

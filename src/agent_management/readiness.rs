@@ -25,7 +25,7 @@ pub fn wait_for_claude_registration_with(
         current.runtime_version = None;
         if current != baseline {
             return Err(LifecycleFailure::outcome_unknown(
-                "claude_readiness_occurrence_changed",
+                "runtime_readiness_occurrence_changed",
                 "Claude occurrence changed during readiness; this readiness wait dispatched no input; inspect the original action for any earlier delivery",
             ));
         }

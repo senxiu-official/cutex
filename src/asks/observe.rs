@@ -286,7 +286,12 @@ fn observe_inner(
                     message_artifact = Some(store.put_artifact(text.as_bytes(), "text/markdown; charset=utf-8", &readers, Some(&ask_id), now)?);
                 }
             }
-            store.with_state(|state| {
+            let job_result = method == "item/completed" && super::awaits::submitted_job(&item).is_some();
+            let mut tool_progress = super::model::Activity::default();
+            if method == "item/completed" {
+                super::continuation::runtime::observe_tool_progress(&mut tool_progress, &item);
+            }
+            let update = |state: &mut AskState| {
                 state.update_ask(&ask_id, now, |ask| {
                     let track_progress = method == "item/completed"
                         && ask.bounded_continuation.current.is_some();
@@ -305,7 +310,7 @@ fn observe_inner(
                         record.activity.last_activity_at = Some(now_rfc3339(now));
                     }
                     if track_progress {
-                        super::continuation::runtime::observe_tool_progress(&mut record.activity, &item);
+                        super::continuation::runtime::merge_tool_progress(&mut record.activity, tool_progress);
                     }
                     if method == "item/started" {
                         if is_tool_item(&kind) || kind == "agentMessage" {
@@ -339,15 +344,20 @@ fn observe_inner(
                         record.compaction_reminder_pending = false;
                     }
                 });
-                if method == "item/completed" {
+                if job_result {
                     super::awaits::observe_item(state, &ask_id, attempt, &item, now);
                 }
-            })?;
+            };
+            if job_result {
+                store.with_state(update)?;
+            } else {
+                store.edit_attempt_metadata(&ask_id, update)?;
+            }
         }
         "turn/diff/updated" => {
             if let Some(diff) = params.get("diff").and_then(Value::as_str) {
                 let artifact = store.put_artifact(diff.as_bytes(), "text/x-diff; charset=utf-8", &[], Some(&ask_id), now)?;
-                store.with_state(|state| {
+                store.edit_attempt_metadata(&ask_id, |state| {
                     state.update_ask(&ask_id, now, |ask| {
                         if let Some(record) = ask.attempts.iter_mut().find(|record| record.n == attempt) {
                             record.native_diff_artifact = Some(artifact);
@@ -358,7 +368,7 @@ fn observe_inner(
         }
         "thread/tokenUsage/updated" => {
             let usage = params.get("tokenUsage").cloned();
-            store.with_state(|state| {
+            store.edit_attempt_metadata(&ask_id, |state| {
                 state.update_ask(&ask_id, now, |ask| {
                     if let Some(record) = ask.attempts.iter_mut().find(|record| record.n == attempt) {
                         record.token_usage = usage;
@@ -460,6 +470,11 @@ fn requeue_quota_failure(
         // r290 P7: Stop can win while the quota callback runs outside this lock.
         if state.asks.get(ask_id).and_then(|a|a.attempts.iter().find(|r|r.n == attempt))
             .is_some_and(|r|r.stop_requested || super::handler_failure::owner_stopped(state, session, r)) {
+            return false;
+        }
+        // A continuation can commit while the quota callback runs. Settle it
+        // through the continuation path instead of requeuing its source turn.
+        if state.asks.get(ask_id).is_some_and(|ask| super::continuation::runtime::has_active_plan(ask, attempt)) {
             return false;
         }
         if workflow_step && state.asks.get(ask_id).is_some_and(|ask| {

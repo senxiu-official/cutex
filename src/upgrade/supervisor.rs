@@ -20,6 +20,7 @@
 //! - If the supervisor itself dies, its children keep running; the next
 //!   supervisor adopts them by the PIDs (and creation times) it recorded.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -546,7 +547,7 @@ impl Spawner for ProcessSpawner {
                     Ok(())
                 });
             }
-            Ok(Box::new(UnixChild(command.spawn().with_context(|| format!("start {}", self.exe.display()))?)))
+            Ok(Box::new(UnixChild(checked_operation!(ProcessStart, command.spawn()).with_context(|| format!("start {}", self.exe.display()))?)))
         }
         #[cfg(windows)]
         {
@@ -566,7 +567,7 @@ impl Spawner for ProcessSpawner {
             Service::Management => self.management_port,
         };
         crate::config::instance::ensure_port_allowed(port).is_ok()
-            && std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500)).is_ok()
+            && checked_operation!(Http, std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500))).is_ok()
     }
 
     fn adopt(&self, service: Service, pid: u32, process_started_at: Option<&str>) -> Option<Box<dyn Child>> {

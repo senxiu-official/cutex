@@ -30,7 +30,6 @@ use crate::agent_bus::service::agent_bus_port;
 use crate::config::env::CUTEX_AGENT_ID_ENV_VAR;
 use crate::config::env::CUTEX_AGENT_NAME_ENV_VAR;
 use crate::http::client::http_json_request;
-use crate::http::client::http_local_root_status_ok;
 use crate::http::client::HttpJsonRequest;
 use crate::profiles::model::CodezConfig;
 use crate::role_revision::RuntimeAgentId;
@@ -147,6 +146,22 @@ impl AgentBusHttpClient {
         self.poll_with_wait(agent_id, "0")
     }
 
+    /// Claude's immediate ack poll. A full recheck uses the same watermark so
+    /// the server can distinguish revalidation from a new batch in the audit.
+    pub fn poll_watermarked(
+        &self, agent_id: &str, known: Option<&str>, recheck: bool,
+    ) -> anyhow::Result<AgentBusPollResponse> {
+        let mut path = agent_bus_poll_path(agent_id, "0");
+        let suffix = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("watermark", known.unwrap_or_default())
+            .append_pair("recheck", if recheck { "1" } else { "0" })
+            .finish();
+        path.push('&');
+        path.push_str(&suffix);
+        serde_json::from_value(self.request("GET", &path, None)?)
+            .context("Failed to parse watermarked agent poll response")
+    }
+
     fn poll_with_wait(&self, agent_id: &str, wait_ms: &str) -> anyhow::Result<Vec<AgentBusMessage>> {
         let response = self.request("GET", &agent_bus_poll_path(agent_id, wait_ms), None)?;
         serde_json::from_value::<AgentBusPollResponse>(response)
@@ -234,6 +249,7 @@ impl AgentBusHttpClient {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> anyhow::Result<Value> {
+        crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::Http);
         agent_bus_http_json(&self.base_url, method, path, self.token.as_deref(), body)
     }
 }
@@ -259,7 +275,10 @@ pub fn agent_bus_fetch_agents(config: &CodezConfig) -> anyhow::Result<Vec<AgentB
 }
 
 pub fn agent_bus_healthy(port: u16, token: Option<&str>) -> bool {
-    http_local_root_status_ok(port, token, Duration::from_millis(250))
+    use super::service_identity::{probe, service_root, Probe};
+    token.filter(|value| !value.is_empty()).is_some_and(|token| {
+        service_root().and_then(|root| probe(port, token, &root)).ok() == Some(Probe::Verified)
+    })
 }
 
 pub fn agent_bus_fetch_agents_if_healthy(config: &CodezConfig) -> Vec<AgentBusAgent> {
@@ -577,6 +596,16 @@ pub fn fetch_mcp_toolset(port: u16, token: &str, sender: &RuntimeAgentId) -> any
         None,
     )?;
     Ok(serde_json::from_slice(&response)?)
+}
+
+pub(super) fn fetch_catalog_revision(port: u16, token: &str, sender: &RuntimeAgentId) -> anyhow::Result<Value> {
+    let response = submit_authenticated_agent_control_with_fence(
+        port, token, sender, crate::agent_bus::agent_auth::TOOLSET_PATH,
+        br#"{"catalogRevisionOnly":true}"#, "MCP catalog revision", Duration::from_secs(2), None,
+    )?;
+    let value: Value = serde_json::from_slice(&response)?;
+    anyhow::ensure!(value["ok"] == true && value["catalogRevision"].is_string(), "MCP catalog revision unavailable");
+    Ok(value)
 }
 
 pub fn submit_mcp_control(

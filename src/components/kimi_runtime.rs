@@ -172,6 +172,9 @@ pub fn check_layout(dir: &Path) -> anyhow::Result<()> {
     ensure!(meta.name == NAME && meta.schema == super::COMPONENT_SCHEMA, "invalid Kimi component identity");
     if dir.join("external-runtime.json").exists() {
         super::external_runtime::load_contract(dir, NAME, &meta.version)?;
+        if super::adapter_round(&meta.version, "kimi-r").is_some_and(|round| round >= 9) {
+            ensure!(dir.join("src/toolPermissions.mjs").is_file(), "Kimi component lacks its tool permissions module");
+        }
         return Ok(());
     }
     package(dir, "runtime/node_modules/@moonshot-ai/kimi-code/package.json", crate::runtime::kimi::KIMI_PACKAGE, PINNED_KIMI_VERSION)?;
@@ -232,6 +235,9 @@ fn selected_is(dir: &Path) -> bool {
 pub(crate) fn verify_payload(dir: &Path) -> anyhow::Result<()> {
     check_layout(dir)?;
     let receipt = super::read_receipt(dir).context("Kimi component has no receipt")?;
+    if super::adapter_round(&receipt.version, "kimi-r").is_some_and(|round| round >= 9) {
+        ensure!(receipt.files.contains_key("src/toolPermissions.mjs"), "Kimi receipt lacks its tool permissions module");
+    }
     for file in payload_files(dir) {
         ensure!(receipt.files.contains_key(*file), "Kimi receipt lacks {file}");
     }
@@ -350,13 +356,7 @@ impl Handler for KimiRuntime {
         self.pins_checked(layout).unwrap_or_default()
     }
     fn pins_checked(&self, layout: &Layout) -> anyhow::Result<BTreeMap<String, usize>> {
-        let store = crate::session::store::load_cutex_session_store_shared().context("cannot read durable Kimi agent pins; refusing to prune")?;
-        let root = super::components_dir(layout).join(NAME);
-        let mut saved = Vec::new();
-        for session in store.sessions.values().filter_map(|s| s.dsh_session.as_ref()) {
-            saved.push(serde_json::to_value(session).context("cannot decode durable Kimi agent pin")?);
-        }
-        Ok(super::dsh_runtime::pins_for(&root, saved))
+        Ok(super::dsh_runtime::component_pins(layout, NAME)?.total)
     }
     fn restart_gate(&self, _layout: &Layout) -> Result<(), String> {
         Ok(())

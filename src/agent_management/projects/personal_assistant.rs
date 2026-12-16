@@ -60,12 +60,17 @@ pub(super) enum CommitContext<'a> {
         key: &'a str,
         digest: &'a str,
         proposal: &'a pa::creation::Proposal,
-        director: &'a ManagedAgentRecord,
+        director: Option<&'a ManagedAgentRecord>,
         plan: &'a pa::creation::CreationPlan,
+        workspace: &'a str,
     },
 }
 
 impl CommitContext<'_> {
+    pub(super) fn prepared_workspace(&self, root: &str) -> bool {
+        matches!(self, Self::ApprovedCreation { workspace, .. } if *workspace == root)
+    }
+
     pub(super) fn actor(&self) -> Value {
         match self {
             Self::Scoped { grant, .. } => json!({
@@ -179,7 +184,7 @@ impl CommitContext<'_> {
             .ok_or(AgentManagementError::InvalidStore)?
             .receipt = receipt.clone();
         let mut result = json!(receipt);
-        if let Self::ApprovedCreation { proposal, director, plan, .. } = self {
+        if let Self::ApprovedCreation { proposal, director: Some(director), plan, .. } = self {
             let seat = state.projects.get(&receipt.project_id).ok_or(AgentManagementError::InvalidStore)?;
             if seat.authorized_director_session != director.cutex_session_id || seat.authority_epoch != 1 {
                 return Err(AgentManagementError::InvalidStore);
@@ -198,6 +203,12 @@ impl CommitContext<'_> {
             }
             result["directorSessionId"] = json!(director.cutex_session_id);
             result["firstTaskDelivery"] = json!(if plan.first_task.is_some() { "pending" } else { "notRequested" });
+        } else if matches!(self, Self::ApprovedCreation { .. }) {
+            if state.projects.contains_key(&receipt.project_id) {
+                return Err(AgentManagementError::InvalidStore);
+            }
+            result["directorSessionId"] = Value::Null;
+            result["firstTaskDelivery"] = json!("notRequested");
         }
         self.finish(state, result)
             .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
@@ -209,7 +220,7 @@ impl CommitContext<'_> {
         state: &mut super::super::AgentManagementSnapshot,
         request: &HumanManagementProjectMutationRequest,
     ) -> std::result::Result<(), AgentManagementError> {
-        let Self::ApprovedCreation { director, .. } = self else { return Ok(()); };
+        let Self::ApprovedCreation { director: Some(director), .. } = self else { return Ok(()); };
         let HumanManagementProjectMutationKind::CreateProject { director_cutex_session_id: Some(id), .. } = &request.operation
         else { return Err(AgentManagementError::InvalidStore); };
         if id != &director.cutex_session_id || director.project_id.is_some() || director.retired_at.is_some()
@@ -320,7 +331,10 @@ impl AgentManagementProvider {
                 return Ok(json!(prior.receipt));
             }
             return authorize(&snapshot, &mut || {
-                Ok(json!(self.execute_operator_action_locked(&request, false)?))
+                Ok(json!(self.execute_operator_action_locked(&request,
+                    crate::agent_bus::operation_notices::Actor::PersonalAssistant {
+                        session: plan.caller_session_id.as_str().into(),
+                    })?))
             });
         }
         let request = plan.rotation_request()
@@ -387,10 +401,20 @@ impl AgentManagementProvider {
         &self,
         store: &Store,
         proposal: &pa::creation::Proposal,
-        director_id: &CutexSessionId,
+        director_id: Option<&CutexSessionId>,
     ) -> Result<Value> {
         let key = pa::receipt_key_for(proposal.assistant_id(), proposal.session_id(), &proposal.request.action_id);
         let digest = pa::request_digest(&proposal.request)?;
+        if let Some(reply) = prior(self.store().snapshot_shared()?.as_ref(), &key, &digest)? {
+            return Ok(reply);
+        }
+        let workspace = match proposal.prepare_workspace_publication(store) {
+            Ok(workspace) => workspace,
+            Err(error) => return match prior(self.store().snapshot_shared()?.as_ref(), &key, &digest)? {
+                Some(reply) => Ok(reply),
+                None => Err(error),
+            },
+        };
         let _execution = super::super::provider::provider_execution_lock().lock()
             .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
         let _mutation = self.store().lock_mutations()?;
@@ -398,12 +422,13 @@ impl AgentManagementProvider {
         if let Some(reply) = prior(&snapshot, &key, &digest)? {
             return Ok(reply);
         }
-        proposal.with_current_approval(store, &snapshot, director_id, |assistant, plan, directory| {
+        proposal.with_current_approval(store, &snapshot, director_id, &workspace, |assistant, plan, directory| {
             if proposal.decision.as_ref().is_some_and(|value| value.decided_by.by == "owner-setting") {
-                crate::personal_assistants::require(pa::creation::can_auto_confirm(assistant, &plan.director)?,
+                crate::personal_assistants::require(pa::creation::can_auto_confirm(assistant, plan.director.as_ref())?,
                     "project_creation_approval_changed")?;
             }
-            let director = staged_director_record(proposal, director_id, &plan.director)?;
+            let director = director_id.zip(plan.director.as_ref())
+                .map(|(id, spec)| staged_director_record(proposal, id, spec)).transpose()?;
             let action = HumanManagementProjectMutationRequest {
                 schema: crate::management::control_plane::HumanManagementProjectMutationSchema::V1,
                 project_id: ProjectId::new(&proposal.request.project_ref.project_id)?,
@@ -413,11 +438,11 @@ impl AgentManagementProvider {
                 operation: HumanManagementProjectMutationKind::CreateProject {
                     presentation: plan.presentation.clone(),
                     workspace_root: Some(directory.path().into()),
-                    director_cutex_session_id: Some(director_id.clone()),
+                    director_cutex_session_id: director_id.cloned(),
                     create_workspace_root: false,
                 },
             };
-            let context = CommitContext::ApprovedCreation { key:&key, digest:&digest, proposal, director:&director, plan };
+            let context = CommitContext::ApprovedCreation { key:&key, digest:&digest, proposal, director:director.as_ref(), plan, workspace: directory.path() };
             self.execute_project_mutation_as_locked(&action, Some(&context))?;
             let committed = self.store().snapshot_shared()?;
             prior(&committed, &key, &digest)?
@@ -466,7 +491,7 @@ impl AgentManagementProvider {
             Err(proposal) => proposal,
             Ok(assistant) => {
                 let plan = CreationPlan::propose(&assistant, request, planner)?;
-                let auto_confirm = creation::can_auto_confirm(&assistant, &plan.director)?;
+                let auto_confirm = creation::can_auto_confirm(&assistant, plan.director.as_ref())?;
                 let _execution = super::super::provider::provider_execution_lock().lock()
                     .map_err(|_| AgentManagementError::PersistenceUnavailable)?;
                 let _mutation = self.store().lock_mutations()?;
@@ -517,6 +542,10 @@ impl AgentManagementProvider {
             );
             return Ok(reply); // Reading a terminal receipt never resumes effects.
         }
+        if let pa::Operation::CreateProject { setup, .. } = &request.operation {
+            anyhow::ensure!(setup.is_some(), super::PROJECT_WORKSPACE_ROOT_REQUIRED);
+            anyhow::bail!("project_creation_confirmation_required");
+        }
         if super::super::provider::project_helper::is_helper_receipt_bound(
             &snapshot,
             caller,
@@ -547,19 +576,8 @@ impl AgentManagementProvider {
                 self.update_project_presentation_as_locked(&payload, Some(&context))?;
             } else {
                 let operation = match &request.operation {
-                    pa::Operation::CreateProject { presentation, setup } => {
-                        anyhow::ensure!(
-                            setup.is_none(),
-                            "project_creation_confirmation_required"
-                        );
-                        HumanManagementProjectMutationKind::CreateProject {
-                            presentation: pa::creation::effective_presentation(presentation, project_id.as_str()),
-                            workspace_root: None,
-                            director_cutex_session_id: None,
-                            create_workspace_root: false,
-                        }
-                    }
-                    pa::Operation::Archive => HumanManagementProjectMutationKind::Archive,
+                    pa::Operation::CreateProject { .. } => unreachable!("creation requires proposal"),
+                    pa::Operation::Archive => HumanManagementProjectMutationKind::Archive { archive_members: false },
                     pa::Operation::Restore => HumanManagementProjectMutationKind::Restore,
                     pa::Operation::AddMember { cutex_session_id } => {
                         self.require_not_reversibly_archived(cutex_session_id)?;

@@ -3,6 +3,7 @@
 //! Discovery and preparation run outside lifecycle locks. The prepared ticket
 //! is checked using bounded metadata only while the engine holds its locks.
 //! Unknown state is never evidence of an unreferenced or regenerable home.
+use crate::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -157,7 +158,7 @@ pub(super) fn prepare_recheck(
             "selected item has wrong type"
         );
         let mut homes = Vec::new();
-        for entry in fs::read_dir(root.join(PREFIX))? {
+        for entry in checked_operation!(DirectoryScan, fs::read_dir(root.join(PREFIX)))? {
             ensure!(
                 homes.len() < MAX_RECHECK_STAMPS,
                 "home provenance budget exceeded"
@@ -685,7 +686,7 @@ pub(super) fn archive_dependency_blocks(
     let mut homes = Vec::new();
     if let Some(meta) = metadata(root, Path::new(PREFIX))? {
         ensure!(meta.is_dir(), "native agents root is not a directory");
-        for entry in fs::read_dir(root.join(PREFIX))? {
+        for entry in checked_operation!(DirectoryScan, fs::read_dir(root.join(PREFIX)))? {
             ensure!(homes.len() < MAX_ENTRIES, "native home inventory limit exceeded");
             homes.push(Path::new(PREFIX).join(entry?.file_name()));
         }
@@ -803,7 +804,7 @@ fn newest(root: &Path) -> Result<SystemTime> {
         let meta = fs::symlink_metadata(&path)?;
         newest = newest.max(meta.modified()?);
         if meta.is_dir() && !linked(&meta) {
-            for entry in fs::read_dir(path)? {
+            for entry in checked_operation!(DirectoryScan, fs::read_dir(path))? {
                 pending.push(entry?.path());
             }
         }
@@ -1187,7 +1188,7 @@ fn retired(
             continue;
         }
         if meta.is_dir() {
-            for entry in fs::read_dir(root.join(&path))? {
+            for entry in checked_operation!(DirectoryScan, fs::read_dir(root.join(&path)))? {
                 pending.push(path.join(entry?.file_name()));
             }
         } else if meta.is_file() && regenerable(path.strip_prefix(relative)?) {
@@ -1225,7 +1226,7 @@ pub(super) fn candidates(home: &Path, action: &str, now: SystemTime) -> Result<V
     };
     ensure!(meta.is_dir(), "native agents root is not a directory");
     let mut homes = Vec::new();
-    for entry in fs::read_dir(root.join(PREFIX))? {
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(root.join(PREFIX)))? {
         homes.push(Path::new(PREFIX).join(entry?.file_name()));
     }
     homes.sort();

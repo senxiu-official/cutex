@@ -8,7 +8,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("__runner") => cutex_job_service::private_runner_main(&args[1..]),
-        Some("__sentinel") => cutex_job_service::private_sentinel_main(&args[1..]),
+        Some("__supervisor") => cutex_job_service::private_supervisor_main(&args[1..]),
         Some("serve") => serve(&args[1..]),
         Some("mcp-stdio") => mcp_stdio(&args[1..]),
         _ => Err(JobError::Invalid(

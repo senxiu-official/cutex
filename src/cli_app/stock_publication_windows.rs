@@ -1,5 +1,6 @@
 //! A suspended native child enters its job atomically at process creation.
 //! Until durable publication releases it, creator death closes the job and kills it.
+use cutex::platform::lock_accounting::checked_operation;
 use anyhow::{ensure, Context};
 use cutex::launch::command::LaunchCommand;
 use cutex::platform::windows_spawn::{Attributes, inheritable};
@@ -317,7 +318,7 @@ pub fn stop_published_job(publication: &cutex::agent_management::StockPublicatio
             std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) })?;
         if info.ActiveProcesses == 0 { break; }
         ensure!(std::time::Instant::now() < deadline, "runtime descendants stop timeout");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_millis(20)));
     }
     Ok(())
 }

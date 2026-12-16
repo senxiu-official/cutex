@@ -190,6 +190,10 @@ fn fit_body(view: &mut StructuredView, body: &str, sections: BodySections) -> Re
     Ok(())
 }
 
+pub(super) fn is_request_notice(text: &str) -> bool {
+    text.starts_with(PREFIX)
+}
+
 pub(super) fn current_creation_notice(store: &Store, text: &str, target: &str) -> Result<bool> {
     let Some((encoded, _)) = text.strip_prefix(PREFIX).and_then(|message| message.split_once('\n')) else {
         return Ok(true);
@@ -204,8 +208,17 @@ pub(super) fn current_creation_notice(store: &Store, text: &str, target: &str) -
     {
         return Ok(false);
     }
-    super::host::read_directory(|snapshot| Ok(super::host::seat(snapshot, &request.project_id)
-        .is_ok_and(|seat| seat == request.director)))
+    super::host::read_directory(|snapshot| {
+        let project = crate::agent_management::ProjectId::new(&request.project_id)?;
+        if snapshot.project_tombstones.contains_key(&project) {
+            return Ok(false);
+        }
+        match super::host::seat(snapshot, &request.project_id) {
+            Ok(seat) => Ok(seat == request.director),
+            Err(error) if error.downcast_ref::<super::Fault>().is_some_and(|fault| fault.0 == "project_inactive") => Ok(false),
+            Err(error) => Err(error),
+        }
+    })
 }
 
 /// Call only after the runtime bridge has authenticated the durable alarm.
@@ -344,6 +357,7 @@ mod tests {
             last_error: None,
             last_attempt: None,
             system_notice_data: data.map(|data| serde_json::from_str(&data).unwrap()),
+            retirement: None,
         }
     }
 

@@ -213,6 +213,9 @@ pub enum WorkClass {
 }
 
 pub fn classify(request: &SimpleHttpRequest) -> WorkClass {
+    if super::file_data::is_data_work(request) {
+        return WorkClass::FileTransfer;
+    }
     let path = request.path.split('?').next().unwrap_or(&request.path);
     // Child ancestry RPCs may wait for native I/O; preserve control capacity.
     if request.method=="POST" && matches!(path,crate::agent_bus::native_subagent::PATH|crate::agent_bus::native_subagent::PROOF_PATH) {
@@ -270,7 +273,7 @@ pub fn classify(request: &SimpleHttpRequest) -> WorkClass {
         return WorkClass::HeavyRead;
     }
     if request.method == "POST"
-        && matches!(path, "/v2/storage/refresh" | "/v2/storage/cleanups/preview")
+        && matches!(path, "/v2/storage/refresh" | "/v2/storage/cleanups/preview" | "/v2/storage/workspace-migrations/preview")
     {
         return WorkClass::HeavyRead;
     }

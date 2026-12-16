@@ -74,6 +74,8 @@ def make_sdk():
                     self.flag_settings['env'] = env
                 if 'effortLevel' in settings:
                     self.options.effort = settings['effortLevel']
+                if 'model' in settings:
+                    self.options.model = settings['model']
             return None
 
         async def set_permission_mode(self, mode):

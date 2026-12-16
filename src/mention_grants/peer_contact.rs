@@ -286,11 +286,7 @@ pub(crate) fn inbound(peer: &Peer, proof: &Proof) -> Result<()> {
 }
 
 pub(crate) fn error(error: anyhow::Error) -> crate::peers::Error {
-    if error.downcast_ref::<crate::peers::Error>().is_some_and(|error| error.is_transport()) {
-        return crate::peers::Error::new("peerUnavailable",503);
-    }
-    let (status, code) = peer::failure(&error);
-    crate::peers::Error::new(code, status)
+    peer::response_error(error)
 }
 
 #[cfg(test)]

@@ -1464,6 +1464,15 @@ mod tests {
         }).unwrap();
         assert_eq!(asks.archive_before(Some(cutoff), cutoff).unwrap().asks, 1);
         let path = home.join("runtime/management-v2/management-state.sqlite3");
+        // Today's AskStore installs a rebuildable change feed that the r262
+        // fixture did not have. Keep its authoritative hot and cold rows.
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "DROP TRIGGER ask_store_change_insert;
+             DROP TRIGGER ask_store_change_delete;
+             DROP TRIGGER ask_store_change_update;
+             DROP TABLE ask_store_change_log;
+             DROP TABLE ask_store_change_epoch;",
+        ).unwrap();
         let dump = || {
             let db = rusqlite::Connection::open(&path).unwrap();
             ["SELECT * FROM hot_store_meta ORDER BY store", "SELECT * FROM hot_store_rows ORDER BY store,collection,row_key",
@@ -1483,14 +1492,20 @@ mod tests {
             assert!(!home.join("unused-displaced").exists());
         }
         assert_eq!(dump(), before, "no metadata/generation/hot/cold bytes may change");
-        assert!(!asks.snapshot().unwrap().asks.contains_key(&cold_id), "no cold promotion");
-        assert!(asks.history_snapshot().unwrap().asks.contains_key(&cold_id));
+        let hot = crate::management::v2::hot_store::verified_rows(&path, "asks").unwrap().unwrap();
+        let hot = crate::asks::store::ask_state_from_rows(&hot.rows).unwrap();
+        assert!(!hot.asks.contains_key(&cold_id), "no cold promotion");
+        let history = crate::asks::archive::history_rows(&path).unwrap();
+        let history = crate::asks::store::ask_state_from_rows(&history).unwrap();
+        assert!(history.asks.contains_key(&cold_id));
         assert_eq!(std::fs::read(home.join("runtime/asks/asks-v1.json")).ok(), legacy_before, "no legacy JSON export");
         assert!(export_hot_stores(&home, "r262", false).is_err(), "writer fence stays required");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute("UPDATE asks_archive_rows SET sha256='invalid'", []).unwrap();
-        assert!(preflight(&home, "r262").is_err(), "corrupt cold history must refuse");
-        assert!(preflight(&home, "r263").is_err(), "r263 also refuses corrupt cold history");
+        for target in ["r262", "r263"] {
+            let error = preflight(&home, target).unwrap_err();
+            assert!(format!("{error:#}").contains("ask archive digest mismatch"), "{target}: {error:#}");
+        }
         drop(db);
         std::fs::remove_dir_all(home).unwrap();
     }

@@ -34,6 +34,9 @@ pub fn execute(
     mutate: impl Fn(&str, &str, Value) -> Result<Value>,
 ) -> Result<Value> {
     require(!super::self_settlement::claimed_in(&store.connection()?,intent)?, "self_action_owner_settlement_required")?;
+    let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(
+        crate::agent_bus::operation_notices::Actor::PersonalAssistant { session: intent.target().actor_session().into() },
+    );
     let operation = intent.operation()?;
     let result = match &operation {
         Operation::Avatar { .. } | Operation::MemoryInjection { .. } => {

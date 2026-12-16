@@ -26,7 +26,8 @@ const MENTION_GRANT_FEATURES: [&str; 6] = [
     crate::mention_grants::peer_child::FEATURE,
 ];
 
-pub const OPTIONAL_FEATURES: [&str; 11] = [
+pub const OPTIONAL_FEATURES: [&str; 12] = [
+    super::relay_auth::FEATURE,
     super::owner_images::FEATURE,
     super::pa_scope::FEATURE,
     crate::personal_assistants::communications::peer::FEATURE,
@@ -230,6 +231,7 @@ fn make_peer(id: &str, host: &str, name: &str, url: &str, inbound: &str) -> Resu
         urls: vec![url.trim_end_matches('/').into()],
         allow_loopback: false,
         last_successful_url: None,
+        relay_url: None,
         enabled: true,
         inbound_token_sha256: token::hash(inbound),
         policy: Policy::default(),

@@ -64,7 +64,7 @@ fn worked_example_picks_the_latest_wall() {
     assert_eq!(scored[1].hours, 8.0);
     assert_eq!(scored[1].binding_window.as_deref(), Some("7d"));
     assert_eq!(scored[2].hours, 3.2);
-    let pick = pick_from("auto:anthropic", "anthropic", &spend, &candidates, Vec::new(), NOW).unwrap();
+    let pick = pick_from("auto:anthropic", "anthropic", &spend, &candidates, Vec::new(), NOW, "account").unwrap();
     assert_eq!(pick.picked, "AlphaProfile");
     assert_eq!(pick.picked_id, "id-AlphaProfile");
     assert_eq!(pick.rule, "latest_wall");
@@ -80,10 +80,10 @@ fn ties_prefer_fewer_agents_then_name() {
     let spend = opus_high();
     let busy = candidate("Alpha", vec![window("5h", 90.0, 4.0, 0.0)], 3);
     let idle = candidate("Beta", vec![window("5h", 88.0, 4.0, 0.0)], 0);
-    let pick = pick_from("auto:anthropic", "anthropic", &spend, &[busy.clone(), idle.clone()], Vec::new(), NOW).unwrap();
+    let pick = pick_from("auto:anthropic", "anthropic", &spend, &[busy.clone(), idle.clone()], Vec::new(), NOW, "account").unwrap();
     assert_eq!((pick.picked.as_str(), pick.rule.as_str()), ("Beta", "tie_fewer_agents"));
     let twin = Candidate { profile: "Aaron".into(), profile_id: "id-Aaron".into(), ..idle.clone() };
-    let pick = pick_from("auto:anthropic", "anthropic", &spend, &[idle, twin], Vec::new(), NOW).unwrap();
+    let pick = pick_from("auto:anthropic", "anthropic", &spend, &[idle, twin], Vec::new(), NOW, "account").unwrap();
     assert_eq!((pick.picked.as_str(), pick.rule.as_str()), ("Aaron", "tie_name"));
 }
 
@@ -92,11 +92,11 @@ fn near_wall_profiles_are_skipped_and_all_near_wall_takes_the_soonest_reset() {
     let spend = opus_high();
     let nearly_out = candidate("Low", vec![window("5h", 5.0, 3.0, 10.0)], 0);
     let fine = candidate("Fine", vec![window("5h", 30.0, 3.0, 10.0)], 0);
-    let pick = pick_from("auto:anthropic", "anthropic", &spend, &[nearly_out.clone(), fine], Vec::new(), NOW).unwrap();
+    let pick = pick_from("auto:anthropic", "anthropic", &spend, &[nearly_out.clone(), fine], Vec::new(), NOW, "account").unwrap();
     assert_eq!(pick.picked, "Fine");
     let soon = candidate("Soon", vec![window("5h", 4.0, 0.2, 10.0)], 0);
     // 4 % at 22 %/h runs out in 0.18 h, before the reset at 0.2 h.
-    let pick = pick_from("auto:anthropic", "anthropic", &spend, &[nearly_out, soon], Vec::new(), NOW).unwrap();
+    let pick = pick_from("auto:anthropic", "anthropic", &spend, &[nearly_out, soon], Vec::new(), NOW, "account").unwrap();
     assert_eq!((pick.picked.as_str(), pick.rule.as_str()), ("Soon", "all_near_wall_soonest_reset"));
 }
 
@@ -115,7 +115,7 @@ fn burn_falls_back_to_open_agents_and_scores_cap_at_a_day() {
 #[test]
 fn no_candidate_is_refused_with_the_reasons() {
     let excluded = vec![Excluded { profile: "ProviderC".into(), reason: "not_opted_in".into() }];
-    let refused = pick_from("auto:zhipu", "zhipu", &Spend::default(), &[], excluded, NOW).unwrap_err();
+    let refused = pick_from("auto:zhipu", "zhipu", &Spend::default(), &[], excluded, NOW, "account").unwrap_err();
     assert_eq!(refused.code, "no_auto_pick_candidate");
     assert!(refused.detail.contains("ProviderC: not_opted_in"), "{}", refused.detail);
 }
@@ -161,6 +161,24 @@ fn reserved_profile_names() {
         assert!(!is_reserved_profile_name(name), "{name:?}");
         assert!(validate_profile_name(name).is_ok(), "{name:?}");
     }
+}
+
+#[test]
+fn agent_auto_pick_refuses_a_provider_with_only_out_of_scope_accounts() {
+    let mut store = crate::profiles::model::AccountsStore::default();
+    store.accounts = [
+        serde_json::json!({"id":"excluded", "name":"Excluded relay", "cli_kind":"dsh", "auto_pick":true}),
+        serde_json::json!({"id":"allowed", "name":"Allowed account", "cli_kind":"kimi"}),
+    ].into_iter().map(|row| serde_json::from_value(row).unwrap()).collect();
+    let policy = crate::agent_management::profile_scope::Policy {
+        allowed_profile_ids: vec!["allowed".into()],
+        ..Default::default()
+    };
+    let refused = live_pick(
+        &store, "auto:deepseek", "deepseek", &Spend::default(), false, "account", Some(&policy),
+    ).unwrap_err();
+    assert_eq!(refused.code, crate::agent_management::profile_scope::OUTSIDE);
+    assert_eq!(refused.detail, "Choose an available account: Allowed account.");
 }
 
 #[test]
@@ -210,7 +228,7 @@ fn auto_pick_opt_in_is_additive_and_drops_to_off() {
 fn explanation_round_trips_and_attaches_to_completed_replies() {
     let spend = opus_high();
     let candidates = vec![candidate("AlphaProfile", vec![window("5h", 80.0, 4.0, 1.0)], 0)];
-    let pick = pick_from("auto:anthropic", "anthropic", &spend, &candidates, Vec::new(), NOW).unwrap();
+    let pick = pick_from("auto:anthropic", "anthropic", &spend, &candidates, Vec::new(), NOW, "account").unwrap();
     assert_eq!(pick.rule, "only_candidate");
     let stored: ProfilePick = serde_json::from_value(serde_json::to_value(&pick).unwrap()).unwrap();
     assert_eq!(stored, pick);
@@ -222,7 +240,7 @@ fn explanation_round_trips_and_attaches_to_completed_replies() {
 #[test]
 fn thread_pick_is_taken_once() {
     let candidates = vec![candidate("AlphaProfile", vec![window("5h", 80.0, 4.0, 1.0)], 0)];
-    let pick = pick_from("auto:anthropic", "anthropic", &Spend::default(), &candidates, Vec::new(), NOW).unwrap();
+    let pick = pick_from("auto:anthropic", "anthropic", &Spend::default(), &candidates, Vec::new(), NOW, "account").unwrap();
     clear_thread_pick();
     assert_eq!(take_thread_pick(), None);
     set_thread_pick(pick.clone());

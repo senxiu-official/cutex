@@ -619,6 +619,7 @@ mod tests {
             delay_seconds: None, message_id: "x".into(), state: state.into(), attempts: 0, next_attempt: 0, receipt: None,
             last_error: None, last_attempt: None,
             system_notice_data: None,
+            retirement: None,
         };
         let alarms = vec![alarm("cutex.a", "cutex.a", "scheduled"), alarm("cutex.b", "cutex.a", "scheduled"), alarm("cutex.a", "cutex.a", "queued")];
         assert_eq!(alarm_count(&alarms, "cutex.a"), 2);

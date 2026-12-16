@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -8,12 +9,12 @@ use uuid::Uuid;
 
 use crate::agent_management::{
     AgentManagementInvocation, AgentManagementSnapshot, AgentManagementStore, ProjectId,
-    ProjectLifecycle, current_project_id, project_entry,
+    ProjectLifecycle, current_project_id, member_scope, project_entry,
 };
 use crate::app_server::manager::AppServerManagedRuntimeStatus;
 use crate::management::server::{ManagementNativeForwardError, ManagementRequestContext};
 use crate::role_revision::CutexSessionId;
-use crate::session::model::CutexSessionRecord;
+use crate::session::model::{CutexAppServerRuntimeBinding, CutexSessionRecord};
 
 use super::model::{CutexMessage, EventCorrelation, EventSource, PendingEvent};
 use super::repository::EventRepository;
@@ -29,23 +30,26 @@ pub const DIRECTOR_PATH: &str = "/v2/agent-management/member-settings/internal";
 pub const EVENT: &str = "cutex/session/memberSettingsChanged";
 pub const UNKNOWN_EVENT: &str = "cutex/session/memberSettingsOutcomeUnknown";
 const UNKNOWN: &str = "member_settings_outcome_unknown";
+const INCOMPLETE: &str = "thread_settings_incomplete";
+const INCOMPLETE_MESSAGE: &str = "The runtime did not report the current model, reasoning effort, and speed. Ask the owner to update the member's model settings from its conversation, then retry.";
 pub const REVERT: &str = "cutex/session/memberSettings/revert";
 
 pub fn tool() -> Value {
     json!({
         "name": TOOL,
-        "description": "Change the model, reasoning effort or speed of a current member of a project you direct. Changes apply to subsequent turns or at next start. The member's Profile and runtime must offer the selection. Ultrafast requires the owner's project policy. Retry only the exact original call with the same action_id.",
+        "description": "Update the scope, model, reasoning effort or speed of a current member of a project you direct. After assigning work clearly outside a member’s scope, update it here. Scope is a routing hint and grants no permissions. Changes apply to subsequent turns or at next start. The member's account and runtime must offer the selection. Ultrafast requires the owner's project policy. Retry only the exact original call with the same action_id.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "required": ["target"],
-            "anyOf": [{"required":["model"]},{"required":["reasoning"]},{"required":["serviceTier"]}],
+            "anyOf": [{"required":["model"]},{"required":["reasoning"]},{"required":["serviceTier"]},{"required":["scope"]}],
             "properties": {
                 "target":{"type":"string","description":"Session ID or exact formal name in your own project."},
                 "project_id":{"type":"string","description":"Required if you direct more than one project."},
                 "model":{"type":"string"},
                 "reasoning":{"type":"string"},
                 "serviceTier":{"type":"string","enum":["default","standard","priority","fast","ultrafast"]},
+                "scope":{"type":["string","null"],"maxLength":80,"description":"Single-line project role. Omit to keep, null to clear. Scope-only writes do not touch the runtime."},
                 "action_id":{"type":"string"}
             }
         }
@@ -58,6 +62,8 @@ pub struct Args {
     pub action_id: crate::agent_management::AgentActionId,
     pub project_id: Option<ProjectId>,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "member_scope::deserialize_update")]
+    pub scope: Option<Option<String>>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     #[serde(rename = "serviceTier")]
@@ -163,17 +169,52 @@ impl Settings {
                 .ok_or("settings_unavailable")?,
             None => &session["runtimeDefaults"],
         };
-        let string = |key: &str| settings[key].as_str().map(str::to_owned);
-        Ok(Self {
-            model: string("model"),
-            reasoning_effort: string(if live.is_some() {
+        Ok(Self::from_values(
+            settings,
+            if live.is_some() {
                 "effort"
             } else {
                 "reasoningEffort"
-            }),
+            },
+        ))
+    }
+
+    fn before_write(
+        session: &Value,
+        live: Option<&AppServerManagedRuntimeStatus>,
+    ) -> Result<Self, &'static str> {
+        let Some(runtime) = live.filter(|runtime| !runtime.thread_settings_complete) else {
+            return Self::current(session, live);
+        };
+        // Bootstrap reports the values we can change and audit, even though it
+        // doesn't provide the full settings notification. Missing differs from null.
+        if !matches!(
+            runtime.thread_settings_source.as_deref(),
+            Some("thread/start" | "thread/resume")
+        ) {
+            return Err(INCOMPLETE);
+        }
+        let values = runtime.thread_settings.as_ref().ok_or(INCOMPLETE)?;
+        if !values["model"]
+            .as_str()
+            .is_some_and(|model| !model.is_empty())
+            || !["effort", "serviceTier"]
+                .into_iter()
+                .all(|key| matches!(values.get(key), Some(Value::Null | Value::String(_))))
+        {
+            return Err(INCOMPLETE);
+        }
+        Ok(Self::from_values(values, "effort"))
+    }
+
+    fn from_values(settings: &Value, effort_key: &str) -> Self {
+        let string = |key: &str| settings[key].as_str().map(str::to_owned);
+        Self {
+            model: string("model"),
+            reasoning_effort: string(effort_key),
             service_tier: string("serviceTier")
                 .map(|tier| canonical_tier(&tier).map(str::to_owned).unwrap_or(tier)),
-        })
+        }
     }
 
     fn changes(&self, after: &Self) -> Map<String, Value> {
@@ -301,6 +342,7 @@ fn authorize_with(
 struct View {
     session: Value,
     runtime: Option<AppServerManagedRuntimeStatus>,
+    binding: Option<CutexAppServerRuntimeBinding>,
     profile: String,
     kind: crate::session::model::CutexSessionRuntimeBackend,
     settings: Settings,
@@ -316,8 +358,29 @@ fn load(
         owner_session_resource(id, &registry, context.load_runtime_status, repository, true)
             .map_err(|_| "settings_unavailable")?
             .ok_or("member_not_found")?;
+    let view = load_current(context, id, session)?;
+    if view.runtime.is_some()
+        && view
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.current_launched_profile())
+            .is_some_and(|launched| launched != view.profile)
+    {
+        return Err("profile_switch_pending");
+    }
+    Ok(view)
+}
+
+fn load_current(
+    context: ManagementRequestContext,
+    id: &str,
+    session: Value,
+) -> Result<View, &'static str> {
     let id = CutexSessionId::new(id).map_err(|_| "member_not_found")?;
     let row = record(&id)?;
+    if session["revision"].as_u64() != Some(row.durable_revision()) {
+        return Err("member_settings_changed");
+    }
     let runtime = (context.load_runtime_status)(id.as_str())
         .map_err(|_| "settings_unavailable")?
         .filter(|runtime| {
@@ -327,17 +390,11 @@ fn load(
         return Err("runtime_unavailable");
     }
     let profile = row.profile.clone().ok_or("profile_unavailable")?;
-    if runtime.is_some()
-        && session["launchedProfile"]
-            .as_str()
-            .is_some_and(|launched| launched != profile)
-    {
-        return Err("profile_switch_pending");
-    }
-    let settings = Settings::current(&session, runtime.as_ref())?;
+    let settings = Settings::before_write(&session, runtime.as_ref())?;
     Ok(View {
         session,
         runtime,
+        binding: row.app_server_runtime.clone(),
         profile,
         kind: row.runtime_backend,
         settings,
@@ -367,11 +424,10 @@ fn catalog_row(
     view: &View,
     model: &str,
 ) -> Result<(Value, Value), &'static str> {
-    let accounts =
-        crate::profiles::settings_api::load_store().map_err(|_| "profile_unavailable")?;
-    let account = crate::profiles::settings_api::find(&accounts, &view.profile)
+    let account = crate::profiles::store::account_by_key(&view.profile)
+        .map_err(|_| "profile_unavailable")?
         .ok_or("profile_unavailable")?;
-    let profile = crate::profiles::catalog_api::models_resource(account)
+    let profile = crate::profiles::catalog_api::models_resource(&account)
         .map_err(|_| "catalog_unavailable")?;
     let models = profile["models"]
         .as_array()
@@ -571,6 +627,8 @@ struct Receipt {
     target_session_id: String,
     project_id: ProjectId,
     actor: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice_actor: Option<crate::agent_bus::operation_notices::Actor>,
     action_id: String,
     effective_when: String,
     before: Settings,
@@ -614,14 +672,44 @@ fn read_receipt(id: Uuid) -> anyhow::Result<Option<Receipt>> {
 }
 
 fn save_receipt(id: Uuid, receipt: &Receipt) -> anyhow::Result<()> {
+    use crate::agent_bus::operation_notices::{Actor, Change, Fact, Setting, SettingsSummary};
+    let mut value = serde_json::to_value(receipt)?;
+    let actor = receipt.notice_actor.clone().or_else(|| (receipt.actor["kind"] == "owner").then_some(Actor::Owner));
+    if let Some(actor) = actor.filter(|_| !receipt.terminal_unknown && receipt.refusal.is_none()) {
+        if let Some(changes) = receipt.observed_after.as_ref().map(|after| receipt.before.changes(after))
+            .filter(|changes| !changes.is_empty())
+        {
+            let mut summary = SettingsSummary::default();
+            for (key, field) in [("model", Setting::Model), ("reasoningEffort", Setting::Effort)] {
+                if let Some(diff) = changes.get(key) {
+                    summary.change(field, diff["before"].as_str(), diff["after"].as_str().or(Some("default")));
+                }
+            }
+            if let Some(diff) = changes.get("serviceTier") {
+                summary.tier(diff["before"].as_str(), diff["after"].as_str().or(Some("default")));
+            }
+            let change = if receipt.effective_when == "nextTurn" {
+                Change::LiveSettings
+            } else {
+                Change::NextLaunchSettings
+            };
+            let at = chrono::DateTime::parse_from_rfc3339(&receipt.changed_at)?.timestamp();
+            value["operationNotice"] = serde_json::to_value(Fact::member(id.to_string(), at, receipt.before_revision,
+                actor, change, receipt.target_session_id.clone(), Some(receipt.project_id.as_str().into()))
+                .with_settings(summary))?;
+        }
+    }
     crate::config::atomic::write_private_pretty_json_atomic(
         &receipt_path(id)?,
-        receipt,
+        &value,
         "member settings receipt",
     )
 }
 
 fn refused(code: &str) -> Value {
+    if code == INCOMPLETE {
+        return json!({"ok":false,"code":code,"message":INCOMPLETE_MESSAGE});
+    }
     json!({"ok":false,"code":code})
 }
 
@@ -806,7 +894,7 @@ fn settle_observed(
         if Instant::now() >= deadline {
             return publish_unknown(id, receipt, repository, same_call);
         }
-        std::thread::sleep(Duration::from_millis(15));
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(15)));
     }
 }
 
@@ -816,16 +904,20 @@ fn apply(
     view: View,
     context: ManagementRequestContext,
     repository: &EventRepository,
+    authority_fence: Option<crate::platform::lock_accounting::FileGuard>,
 ) -> anyhow::Result<Value> {
     if receipt.before == receipt.expected {
         receipt.observed_after = Some(receipt.expected.clone());
         save_receipt(id, &receipt)?;
+        drop(authority_fence);
         return publish(id, receipt, repository);
     }
 
-    // The durable intent precedes both effects. If the process stops after the
-    // send but before acknowledgement, exact replay never re-sends the write.
+    // Commit the authorized intent before giving up the roster fence. The
+    // session lane still orders the effect and its observation. Exact replay
+    // can settle the receipt if the process stops, without re-sending the write.
     save_receipt(id, &receipt)?;
+    drop(authority_fence);
     let mut patch = receipt
         .before
         .patch(&receipt.expected, view.runtime.is_some());
@@ -868,6 +960,93 @@ fn apply(
     settle(id, receipt, context, repository, true)
 }
 
+fn scope_receipt_key(id: Uuid) -> String {
+    format!("member-settings-scope:{id}")
+}
+
+fn pa_notice_actor(request: &Forward) -> Option<crate::agent_bus::operation_notices::Actor> {
+    let caller = request.invocation.caller_cutex_session.as_str();
+    crate::personal_assistants::Store::open_default()
+        .and_then(|store| store.for_session(caller))
+        .ok()
+        .filter(|row| row.enabled && row.session_id.as_deref() == Some(caller))
+        .map(|_| crate::agent_bus::operation_notices::Actor::PersonalAssistant { session: caller.into() })
+}
+
+fn write_scope(
+    roster: &AgentManagementStore,
+    request: &Forward,
+    id: Uuid,
+    digest: &str,
+    scope: Option<String>,
+) -> anyhow::Result<Value> {
+    let actor = pa_notice_actor(request);
+    let _authority_fence = roster.lock_mutations()?;
+    if read_receipt(id)?.is_some_and(|receipt| receipt.request_sha != digest) {
+        return Ok(refused("action_id_payload_conflict"));
+    }
+    if !member_scope::local_active_session(&request.invocation.caller_cutex_session) {
+        return Ok(refused("director_required"));
+    }
+    let snapshot = roster.directory_snapshot_shared()?;
+    let authority = match authorize(&snapshot, request) {
+        Ok(authority) => authority,
+        Err(code) => return Ok(refused(code)),
+    };
+    let key = scope_receipt_key(id);
+    Ok(roster.with_operation_state(true, |mut state, facts| {
+        if let Some(previous) = state.tool_action_receipts.get(&key) {
+            let response = if previous["digest"] == digest
+                && previous["projectId"] == authority.project.as_str()
+                && previous["targetSessionId"] == authority.target.as_str()
+            {
+                previous["response"].clone()
+            } else {
+                refused("action_id_payload_conflict")
+            };
+            return Ok((state, response, false));
+        }
+        let changed = member_scope::set(&mut state, &authority.project, &authority.target, scope)?;
+        if let Some(actor) = actor.filter(|_| changed) {
+            use crate::agent_bus::operation_notices::{Change, Fact};
+            facts.push(Fact::member(key.clone(), chrono::Utc::now().timestamp(), Some(state.store_revision + 1),
+                actor, Change::PermissionsChanged, authority.target.as_str().into(),
+                Some(authority.project.as_str().into())));
+        }
+        let response = json!({
+            "ok":true, "state":if changed { "applied" } else { "unchanged" },
+            "actionId":request.args.action_id, "targetSessionId":authority.target, "effectiveWhen":"immediate"
+        });
+        state.tool_action_receipts.insert(key, json!({
+            "digest":digest, "projectId":authority.project, "targetSessionId":authority.target, "response":response
+        }));
+        Ok((state, response, true))
+    })?)
+}
+
+fn finish_scope(
+    mut runtime_result: Value,
+    roster: &AgentManagementStore,
+    request: &Forward,
+    id: Uuid,
+    digest: &str,
+    scope: Option<Option<String>>,
+    project: &ProjectId,
+) -> anyhow::Result<Value> {
+    if let Some(scope) = scope.filter(|_| matches!(runtime_result["state"].as_str(), Some("applied" | "unchanged"))) {
+        let mut scoped_request = request.clone();
+        scoped_request.args.project_id = Some(project.clone());
+        scoped_request.args.target = runtime_result["targetSessionId"].as_str()
+            .ok_or_else(|| anyhow::anyhow!("member settings receipt has no target"))?.to_owned();
+        let result = write_scope(roster, &scoped_request, id, digest, scope)?;
+        runtime_result["scopeState"] = json!(result["state"].as_str().unwrap_or("refused"));
+        if result["ok"] != true {
+            runtime_result["scopeCode"] = result["code"].clone();
+        }
+    }
+    Ok(runtime_result)
+}
+
 pub(super) fn invoke(
     request: Forward,
     context: ManagementRequestContext,
@@ -879,29 +1058,39 @@ pub(super) fn invoke(
         args.action_id.as_str(),
     );
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(args)?));
+    let runtime_change = args.model.is_some() || args.reasoning.is_some() || args.service_tier.is_some();
+    let scope = match args.scope.as_ref().map(|value| member_scope::clean(value.as_deref())).transpose() {
+        Ok(scope) => scope,
+        Err(_) => return Ok(refused("invalid_scope")),
+    };
+    let roster = AgentManagementStore::open_default()?;
+    if roster.snapshot_shared()?.tool_action_receipt(&scope_receipt_key(id))
+        .is_some_and(|receipt| receipt["digest"] != digest)
+    {
+        return Ok(refused("action_id_payload_conflict"));
+    }
     if let Some(receipt) = read_receipt(id)? {
         if receipt.request_sha != digest {
             return Ok(refused("action_id_payload_conflict"));
         }
+        let project = receipt.project_id.clone();
         let lane = cutex_request_lock(&receipt.target_session_id)?;
         let _session = lane.reserve()?;
-        return settle(
-            id,
-            read_receipt(id)?.unwrap_or(receipt),
-            context,
-            repository,
-            false,
-        );
+        let result = settle(id, read_receipt(id)?.unwrap_or(receipt), context, repository, false)?;
+        drop(_session);
+        return finish_scope(result, &roster, &request, id, &digest, scope, &project);
     }
     if !args.model.as_deref().is_none_or(valid_argument)
         || !args.reasoning.as_deref().is_none_or(valid_argument)
         || !valid_argument(&args.target)
-        || (args.model.is_none() && args.reasoning.is_none() && args.service_tier.is_none())
+        || (!runtime_change && scope.is_none())
     {
         return Ok(refused("invalid_arguments"));
     }
 
-    let roster = AgentManagementStore::open_default()?;
+    if !runtime_change {
+        return write_scope(&roster, &request, id, &digest, scope.expect("validated scope-only input"));
+    }
     let snapshot = roster.directory_snapshot_shared()?;
     let authority = match authorize(&snapshot, &request) {
         Ok(authority) => authority,
@@ -916,10 +1105,16 @@ pub(super) fn invoke(
         Ok(expected) => expected,
         Err(code) => return Ok(refused(code)),
     };
+    let notice_actor = pa_notice_actor(&request);
 
     // Host authority precedes the session lane (the same order used by
     // lifecycle). Catalog reads can wait on Native, so they run outside both.
     let _authority_fence = roster.lock_mutations()?;
+    if roster.snapshot_shared()?.tool_action_receipt(&scope_receipt_key(id))
+        .is_some_and(|receipt| receipt["digest"] != digest)
+    {
+        return Ok(refused("action_id_payload_conflict"));
+    }
     let lane = cutex_request_lock(target)?;
     let _session = match lane.try_lock() {
         Ok(reservation) => reservation,
@@ -932,13 +1127,17 @@ pub(super) fn invoke(
         if receipt.request_sha != digest {
             return Ok(refused("action_id_payload_conflict"));
         }
-        return settle(id, receipt, context, repository, false);
+        let project = receipt.project_id.clone();
+        drop(_authority_fence);
+        let result = settle(id, receipt, context, repository, false)?;
+        drop(_session);
+        return finish_scope(result, &roster, &request, id, &digest, scope, &project);
     }
     let snapshot = roster.directory_snapshot_shared()?;
     if authorize(&snapshot, &request).ok().as_ref() != Some(&authority) {
         return Ok(refused("director_authority_changed"));
     }
-    let fresh = match load(context, repository, target) {
+    let fresh = match load_current(context, target, view.session.clone()) {
         Ok(fresh) => fresh,
         Err(code) => return Ok(refused(code)),
     };
@@ -950,7 +1149,7 @@ pub(super) fn invoke(
     if view.profile != fresh.profile
         || view.kind != fresh.kind
         || view.settings != fresh.settings
-        || view.session["revision"] != fresh.session["revision"]
+        || view.binding != fresh.binding
         || occurrence(&view) != occurrence(&fresh)
     {
         return Ok(refused("member_settings_changed"));
@@ -967,13 +1166,14 @@ pub(super) fn invoke(
         .runtime
         .as_ref()
         .map(|runtime| runtime.runtime_generation);
-    apply(
+    let result = apply(
         id,
         Receipt {
-            request_sha: digest,
+            request_sha: digest.clone(),
             target_session_id: target.to_owned(),
             project_id: authority.project.clone(),
             actor: actor_json,
+            notice_actor,
             action_id: args.action_id.as_str().to_owned(),
             effective_when: if generation.is_some() {
                 "nextTurn"
@@ -991,7 +1191,7 @@ pub(super) fn invoke(
                 .runtime
                 .as_ref()
                 .map(|runtime| runtime.thread_id.clone()),
-            before_observed_at: view
+            before_observed_at: fresh
                 .runtime
                 .as_ref()
                 .and_then(|runtime| runtime.thread_settings_observed_at.clone()),
@@ -1007,7 +1207,10 @@ pub(super) fn invoke(
         fresh,
         context,
         repository,
-    )
+        Some(_authority_fence),
+    )?;
+    drop(_session);
+    finish_scope(result, &roster, &request, id, &digest, scope, &authority.project)
 }
 
 fn valid_argument(value: &str) -> bool {
@@ -1018,7 +1221,7 @@ fn operation_error(code: &str) -> UserInputExecutionError {
     UserInputExecutionError {
         stage: "member_settings".into(),
         code: code.into(),
-        message: code.into(),
+        message: if code == INCOMPLETE { INCOMPLETE_MESSAGE } else { code }.into(),
         retryable: false,
         details: json!({}),
         outcome_unknown: false,
@@ -1065,6 +1268,7 @@ pub(super) fn revert(
             .map_err(|_| operation_error("invalid_arguments"))?,
         project_id: None,
         target: target.into(),
+        scope: None,
         model: None,
         reasoning: None,
         service_tier: None,
@@ -1122,6 +1326,7 @@ pub(super) fn revert(
                 target_session_id: target.into(),
                 project_id: original.project_id,
                 actor: json!({"kind":"owner"}),
+                notice_actor: None,
                 action_id: request.request_id.clone(),
                 effective_when: if generation.is_some() {
                     "nextTurn"
@@ -1154,6 +1359,7 @@ pub(super) fn revert(
             view,
             context,
             repository,
+            None,
         )
         .map_err(persist)?,
     )
@@ -1175,6 +1381,288 @@ fn owner_result(result: Value) -> Result<Value, UserInputExecutionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RESUMED_MEMBER: &str = "cutex.member";
+    const RESUMED_THREAD: &str = "resumed-native-thread";
+    const RESUMED_GENERATION: u64 = 8;
+
+    thread_local! {
+        static RESUMED_RUNTIME: std::cell::RefCell<Option<AppServerManagedRuntimeStatus>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn resumed_runtime(settings: Value) -> AppServerManagedRuntimeStatus {
+        AppServerManagedRuntimeStatus {
+            cutex_session_id: RESUMED_MEMBER.into(),
+            thread_id: RESUMED_THREAD.into(),
+            runtime_generation: RESUMED_GENERATION,
+            connected: true,
+            thread_settings: Some(settings),
+            thread_settings_source: Some("thread/resume".into()),
+            thread_settings_complete: false,
+            thread_settings_observed_at: Some("2026-12-02T00:00:00Z".into()),
+            claude_diagnostics: None,
+            background_work: None,
+            active_turn_id: None,
+            active_turn_observed_at: None,
+            thread_status: None,
+            thread_status_observed_at: None,
+            runtime_workspace_roots: None,
+            instruction_sources: None,
+            resume_snapshot_observed_at: None,
+            event_method_counts: Default::default(),
+            initialized_user_agent: None,
+            last_event_at: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn incomplete_resume_cannot_supply_before_values() {
+        for (source, settings) in [
+            (
+                "thread/resume",
+                json!({"model":"","effort":null,"serviceTier":null}),
+            ),
+            ("thread/resume", json!({"model":"model","serviceTier":null})),
+            ("thread/resume", json!({"model":"model","effort":"high"})),
+            (
+                "thread/settings/updated",
+                json!({"model":"model","effort":null,"serviceTier":null}),
+            ),
+        ] {
+            let mut runtime = resumed_runtime(settings);
+            runtime.thread_settings_source = Some(source.into());
+            assert_eq!(
+                Settings::before_write(&Value::Null, Some(&runtime)),
+                Err(INCOMPLETE)
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_adapter_settings_distinguish_omitted_and_null_values() {
+        // These are the manager's projected keys after mapping reasoningEffort to effort.
+        let claude = resumed_runtime(json!({
+            "model":"sonnet","modelProvider":"anthropic","effort":null,"serviceTier":null
+        }));
+        assert_eq!(
+            Settings::before_write(&Value::Null, Some(&claude)),
+            Ok(Settings {
+                model: Some("sonnet".into()),
+                ..Settings::default()
+            })
+        );
+        for provider in ["dsh", "kimi", "antigravity"] {
+            let mut runtime = resumed_runtime(json!({
+                "model":"adapter-model","modelProvider":provider,"effort":"high"
+            }));
+            assert_eq!(
+                Settings::before_write(&Value::Null, Some(&runtime)),
+                Err(INCOMPLETE),
+                "{provider}"
+            );
+            runtime.thread_settings_source = Some("thread/settings/updated".into());
+            runtime.thread_settings_complete = true;
+            assert_eq!(
+                Settings::before_write(&Value::Null, Some(&runtime)),
+                Ok(Settings {
+                    model: Some("adapter-model".into()),
+                    reasoning_effort: Some("high".into()),
+                    service_tier: None,
+                }),
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn member_settings_updates_model_and_effort_immediately_after_resume() {
+        use crate::agent_management::{ManagedAgentRecord, ManagedAgentSpec, ProjectAuthority};
+        use crate::profiles::{catalog_api, lifecycle, model, store};
+        use crate::session::model::CutexSessionStore;
+
+        let home = lifecycle::tests::TestHome::new();
+        let cwd = home.root().display().to_string();
+        let host = crate::platform::host::current_host_name();
+        let repository = EventRepository::open(&home.root().join("events"), host.clone()).unwrap();
+        let account = lifecycle::base_account("Fixture", model::CliKind::Codex, "manual");
+        store::save_store(&model::AccountsStore {
+            accounts: vec![account.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        let profile_dir = catalog_api::profile_dir(&account).unwrap();
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        std::fs::write(
+            profile_dir.join("config.toml"),
+            "model_catalog_json = 'models.json'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profile_dir.join("models.json"),
+            br#"{"models":[{"slug":"new-model"}]}"#,
+        )
+        .unwrap();
+
+        let director = "cutex.director";
+        let occurrence = "director-runtime";
+        let mut sessions = CutexSessionStore::default();
+        for (id, native_id) in [
+            (director, "director-thread"),
+            (RESUMED_MEMBER, RESUMED_THREAD),
+        ] {
+            let mut row = CutexSessionRecord::new(
+                id.into(),
+                Some(native_id.into()),
+                host.clone(),
+                cwd.clone(),
+                Some(account.id.clone()),
+            )
+            .unwrap();
+            row.current_runtime_agent_id = (id == director).then(|| occurrence.into());
+            row.runtime_generation = RESUMED_GENERATION;
+            sessions.sessions.insert(id.into(), row);
+        }
+        crate::session::store::save_cutex_session_store(&sessions).unwrap();
+        let project = ProjectId::new("team").unwrap();
+        let director_id = CutexSessionId::new(director).unwrap();
+        let member_id = CutexSessionId::new(RESUMED_MEMBER).unwrap();
+        AgentManagementStore::open_default()
+            .unwrap()
+            .with_state(true, |mut snapshot| {
+                let at = crate::agent_management::now();
+                snapshot.projects.insert(
+                    project.clone(),
+                    ProjectAuthority {
+                        project_id: project.clone(),
+                        authorized_director_session: director_id.clone(),
+                        authority_epoch: 1,
+                        updated_at: at.clone(),
+                    },
+                );
+                snapshot.agents.insert(
+                    member_id.clone(),
+                    ManagedAgentRecord {
+                        project_id: Some(project.clone()),
+                        created_by_director_session: Some(director_id.clone()),
+                        created_by_operator_session: None,
+                        cutex_session_id: member_id,
+                        native_session_id: RESUMED_THREAD.into(),
+                        created_at: at,
+                        retired_at: None,
+                        spec: ManagedAgentSpec {
+                            name: "Member".into(),
+                            cwd: cwd.clone(),
+                            profile: Some(account.id.clone()),
+                            runtime_backend: "host".into(),
+                            model: "old-model".into(),
+                            reasoning: "medium".into(),
+                            permissions: "default".into(),
+                            approval_policy: "on-request".into(),
+                            sandbox_mode: "workspace-write".into(),
+                            memory_injection: true,
+                            expose_to_im: false,
+                            pin: false,
+                            groups: Vec::new(),
+                        },
+                    },
+                );
+                Ok((snapshot, (), true))
+            })
+            .unwrap();
+
+        let before = json!({
+            "model": "old-model", "effort": "medium", "serviceTier": "priority",
+            "cwd": cwd, "approvalPolicy": "on-request",
+            "sandboxPolicy": {"type":"workspaceWrite"}
+        });
+        let mut partial = before.clone();
+        partial.as_object_mut().unwrap().remove("serviceTier");
+        RESUMED_RUNTIME.with(|runtime| {
+            runtime.replace(Some(resumed_runtime(partial)))
+        });
+        let context = ManagementRequestContext {
+            load_registry: || Ok(Default::default()),
+            load_runtime_status: |id| {
+                assert_eq!(id, RESUMED_MEMBER);
+                Ok(RESUMED_RUNTIME.with(|runtime| runtime.borrow().clone()))
+            },
+            forward_native_request: |id, rpc| {
+                assert_eq!(id, RESUMED_MEMBER);
+                assert_eq!(rpc["_cutexMemberSettingsGeneration"], RESUMED_GENERATION);
+                match rpc["method"].as_str() {
+                    Some("model/list") => Ok(json!({"result":{"data":[{
+                        "id":"new-model", "model":"new-model",
+                        "supportedReasoningEfforts":[{"reasoningEffort":"high"}],
+                        "availableServiceTiers":[{"id":"priority"}]
+                    }]}})),
+                    Some("thread/settings/update") => {
+                        crate::platform::lock_accounting::check_slow_operation(
+                            crate::platform::lock_accounting::SlowOperation::ThreadWait,
+                        );
+                        assert_eq!(
+                            rpc["params"],
+                            json!({
+                                "threadId": RESUMED_THREAD, "model":"new-model", "effort":"high"
+                            })
+                        );
+                        RESUMED_RUNTIME.with(|runtime| {
+                            let mut runtime = runtime.borrow_mut();
+                            let runtime = runtime.as_mut().unwrap();
+                            let settings = runtime.thread_settings.as_mut().unwrap();
+                            settings["model"] = rpc["params"]["model"].clone();
+                            settings["effort"] = rpc["params"]["effort"].clone();
+                            runtime.thread_settings_source = Some("thread/settings/updated".into());
+                            runtime.thread_settings_observed_at =
+                                Some("2026-12-02T00:00:01Z".into());
+                            runtime.thread_settings_complete = true;
+                        });
+                        Ok(json!({"result":{}}))
+                    }
+                    _ => panic!("unexpected Native RPC: {rpc}"),
+                }
+            },
+            ..super::super::server::personal_assistant_fixture_context()
+        };
+        let request = Forward {
+            invocation: AgentManagementInvocation {
+                caller_cutex_session: director_id,
+                caller_runtime_agent_id: occurrence.into(),
+            },
+            args: serde_json::from_value(json!({
+                "target": RESUMED_MEMBER, "action_id":"after-resume",
+                "model":"new-model", "reasoning":"high"
+            }))
+            .unwrap(),
+        };
+        let reply = invoke(request.clone(), context, &repository).unwrap();
+        assert_eq!(reply["code"], INCOMPLETE, "{reply}");
+        assert!(reply["message"].as_str().unwrap().contains("conversation"));
+        RESUMED_RUNTIME.with(|runtime| {
+            runtime.borrow_mut().as_mut().unwrap().thread_settings = Some(before.clone())
+        });
+
+        let reply = invoke(request, context, &repository).unwrap();
+        assert_eq!(reply["state"], "applied", "{reply}");
+        assert_eq!(reply["effectiveWhen"], "nextTurn");
+        let events = repository.page(Default::default()).unwrap().events;
+        assert_eq!(events.len(), 1);
+        let audit = events[0].cutex.as_ref().unwrap();
+        assert_eq!(audit.method, EVENT);
+        assert_eq!(
+            audit.params["changes"],
+            json!({
+                "model":{"before":"old-model","after":"new-model"},
+                "reasoningEffort":{"before":"medium","after":"high"}
+            })
+        );
+        let mut expected = before;
+        expected["model"] = json!("new-model");
+        expected["effort"] = json!("high");
+        let runtime = RESUMED_RUNTIME.with(|runtime| runtime.take().unwrap());
+        assert_eq!(runtime.thread_settings.unwrap(), expected);
+    }
 
     fn model_response() -> Value {
         json!({"result":{"data":[{"id":"model","serviceTiers":[
@@ -1242,6 +1730,7 @@ mod tests {
         View {
             session: Value::Null,
             runtime: None,
+            binding: None,
             profile: "Codex".into(),
             kind: crate::session::model::CutexSessionRuntimeBackend::Host,
             settings: Settings {
@@ -1345,6 +1834,7 @@ mod tests {
             target_session_id: "cutex.member".into(),
             project_id: ProjectId::new("team").unwrap(),
             actor: json!({"kind":"director","sessionId":"cutex.director"}),
+            notice_actor: None,
             action_id: "test".into(),
             effective_when: if live { "nextTurn" } else { "nextStart" }.into(),
             before: Settings::default(),
@@ -1366,6 +1856,21 @@ mod tests {
             published: false,
             refusal: None,
         }
+    }
+
+    #[test]
+    fn confirmed_member_settings_receipt_reports_fast_from_an_unset_tier() {
+        let _home = crate::profiles::lifecycle::tests::TestHome::new();
+        let id = Uuid::new_v4();
+        let mut receipt = uncertain_receipt(true);
+        receipt.actor = json!({"kind":"owner"});
+        receipt.observed_after = Some(receipt.expected.clone());
+        save_receipt(id, &receipt).unwrap();
+        let stored: Value = serde_json::from_slice(&std::fs::read(receipt_path(id).unwrap()).unwrap()).unwrap();
+        assert_eq!(stored["before"]["serviceTier"], Value::Null);
+        assert_eq!(stored["operationNotice"]["settings_summary"], json!([
+            {"field":"fast","before":"off","after":"on"}
+        ]));
     }
 
     fn assert_uncertain_write_is_audited(live: bool) {

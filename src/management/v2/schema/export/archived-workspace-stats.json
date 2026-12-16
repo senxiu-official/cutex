@@ -1,0 +1,488 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cutex:management-v2:archived-workspace-stats",
+  "title": "Archived workspace statistics",
+  "description": "Owner-only; logical bytes of regular file entries, never added to host storage totals. Counts ahead are based on local tracking refs, summed over tracking branches.",
+  "$defs": {
+    "count": {
+      "type": "object",
+      "required": [
+        "files",
+        "bytes"
+      ],
+      "properties": {
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "warning": {
+      "enum": [
+        "gitUncommitted",
+        "gitUnpushed",
+        "gitStash",
+        "gitExternalWorktree"
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "complete",
+        "partial",
+        "cancelled",
+        "missingRoot",
+        "unavailableRoot"
+      ]
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "finishedAt",
+        "outcome",
+        "total",
+        "lastModifiedAt",
+        "linkCount",
+        "repositoryCount",
+        "warnings",
+        "reason"
+      ],
+      "properties": {
+        "finishedAt": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        },
+        "total": {
+          "$ref": "#/$defs/count"
+        },
+        "lastModifiedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "linkCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repositoryCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/warning"
+          }
+        },
+        "reason": {
+          "$ref": "#/$defs/reason"
+        }
+      }
+    },
+    "job": {
+      "type": "object",
+      "required": [
+        "id",
+        "cancelRequested",
+        "progress",
+        "status",
+        "lastProgressAt",
+        "blocksWorkspaceDeletion"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "cancelRequested": {
+          "type": "boolean"
+        },
+        "progress": {
+          "type": "object",
+          "required": [
+            "phase",
+            "entries",
+            "bytes",
+            "repositoriesChecked"
+          ],
+          "properties": {
+            "phase": {
+              "enum": [
+                "queued",
+                "walking",
+                "git",
+                "finished",
+                "publishing"
+              ]
+            },
+            "entries": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "repositoriesChecked": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "running",
+            "cancelling",
+            "publishing"
+          ]
+        },
+        "lastProgressAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "blocksWorkspaceDeletion": {
+          "type": "boolean"
+        }
+      }
+    },
+    "row": {
+      "type": "object",
+      "required": [
+        "projectId",
+        "name",
+        "workspaceRoot",
+        "archivedAt",
+        "state",
+        "insideCutexHome",
+        "overlappingStorageBuckets",
+        "summary",
+        "scan",
+        "lastScanOutcome"
+      ],
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "workspaceRoot": {
+          "type": "string"
+        },
+        "archivedAt": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "pending",
+            "scanning",
+            "ready",
+            "storageError",
+            "notScanned"
+          ]
+        },
+        "insideCutexHome": {
+          "type": "boolean"
+        },
+        "overlappingStorageBuckets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/summary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/job"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastScanOutcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/outcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "repository": {
+      "type": "object",
+      "required": [
+        "path",
+        "uncommittedChanges",
+        "untrackedCount",
+        "unpushedCommits",
+        "branchesWithoutUpstream",
+        "stashCount",
+        "externalWorktrees",
+        "incomplete",
+        "bare"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "uncommittedChanges": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "untrackedCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "unpushedCommits": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "branchesWithoutUpstream": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "stashCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "externalWorktrees": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "incomplete": {
+          "type": "boolean"
+        },
+        "bare": {
+          "type": "boolean"
+        }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "required": [
+        "startedAt",
+        "finishedAt",
+        "outcome",
+        "limits",
+        "statErrors",
+        "entriesVisited",
+        "total",
+        "breakdown",
+        "lastModifiedAt",
+        "linkCount",
+        "links",
+        "repositories",
+        "warnings",
+        "reason"
+      ],
+      "properties": {
+        "startedAt": {
+          "type": "string"
+        },
+        "finishedAt": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "statErrors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entriesVisited": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "$ref": "#/$defs/count"
+        },
+        "breakdown": {
+          "type": "object",
+          "required": [
+            "git",
+            "dependencies",
+            "buildCaches",
+            "other"
+          ],
+          "properties": {
+            "git": {
+              "$ref": "#/$defs/count"
+            },
+            "dependencies": {
+              "$ref": "#/$defs/count"
+            },
+            "buildCaches": {
+              "$ref": "#/$defs/count"
+            },
+            "other": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        },
+        "lastModifiedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "linkCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "target"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "target": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/repository"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/warning"
+          }
+        },
+        "reason": {
+          "$ref": "#/$defs/reason"
+        }
+      }
+    },
+    "reason": {
+      "enum": [
+        "notFound",
+        "parentLink",
+        "rootLink",
+        "notDirectory",
+        "permissionDenied",
+        "invalidPath",
+        "ioError",
+        null
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "projects",
+        "nextAfter"
+      ],
+      "properties": {
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/row"
+          }
+        },
+        "nextAfter": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "project",
+        "snapshot"
+      ],
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/row"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/snapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "scan"
+      ],
+      "properties": {
+        "scan": {
+          "$ref": "#/$defs/job"
+        }
+      }
+    }
+  ]
+}

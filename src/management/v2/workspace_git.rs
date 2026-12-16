@@ -3,6 +3,7 @@
 //! responses are relative to the workspace root, which may be a
 //! subdirectory of the repository.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -110,21 +111,21 @@ impl Drop for GitDeadline { fn drop(&mut self) { STATUS_DEADLINE.set(self.0); } 
 // own a kill-on-close job for descendants (see docs/security/workspace-git.md).
 fn git_output(mut command: Command, input: Option<&[u8]>) -> std::io::Result<Output> {
     let Some(deadline) = STATUS_DEADLINE.get() else {
-        if input.is_none() { return command.output(); }
+        if input.is_none() { return checked_operation!(ProcessStart, command.output()); }
         command.stdin(Stdio::piped());
-        let mut child = command.spawn()?;
+        let mut child = checked_operation!(ProcessStart, command.spawn())?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let bytes = input.unwrap_or_default().to_vec();
         let writer = std::thread::spawn(move || { let _ = stdin.write_all(&bytes); });
-        let output = child.wait_with_output();
-        let _ = writer.join();
+        let output = checked_operation!(ProcessWait, child.wait_with_output());
+        let _ = checked_operation!(ThreadWait, writer.join());
         return output;
     };
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git scan timed out"));
     }
     if input.is_some() { command.stdin(Stdio::piped()); }
-    let mut child = command.spawn()?;
+    let mut child = checked_operation!(ProcessStart, command.spawn())?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let out = std::thread::spawn(move || { let mut bytes = Vec::new(); stdout.read_to_end(&mut bytes).map(|_| bytes) });
@@ -137,10 +138,10 @@ fn git_output(mut command: Command, input: Option<&[u8]>) -> std::io::Result<Out
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(10))),
             result => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = checked_operation!(ProcessStop, child.kill());
+                let _ = checked_operation!(ProcessWait, child.wait());
                 break match result {
                     Err(error) => Err(error),
                     _ => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git scan timed out")),
@@ -148,38 +149,104 @@ fn git_output(mut command: Command, input: Option<&[u8]>) -> std::io::Result<Out
             }
         }
     };
-    if let Some(writer) = writer { let _ = writer.join(); }
-    let stdout = out.join().map_err(|_| std::io::Error::other("git stdout reader panicked"))??;
-    let stderr = err.join().map_err(|_| std::io::Error::other("git stderr reader panicked"))??;
+    if let Some(writer) = writer { let _ = checked_operation!(ThreadWait, writer.join()); }
+    let stdout = checked_operation!(ThreadWait, out.join()).map_err(|_| std::io::Error::other("git stdout reader panicked"))??;
+    let stderr = checked_operation!(ThreadWait, err.join()).map_err(|_| std::io::Error::other("git stderr reader panicked"))??;
     Ok(Output { status: status?, stdout, stderr })
 }
 
 /// Run git in `dir`; `input` is written to stdin when present.
 pub(super) fn run_git(dir: &Path, args: &[&str], input: Option<&[u8]>) -> std::io::Result<Output> {
+    run_git_with(dir, args, input, git_command, false)
+}
+
+pub(super) fn run_worktree_git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+    run_git_with(dir, args, None, |dir| {
+        let mut command = git_command(dir);
+        // A daemon may have been launched from a shell inside another worktree.
+        for key in [
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_QUARANTINE_PATH", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+        ] {
+            command.env_remove(key);
+        }
+        command.env("GIT_NO_REPLACE_OBJECTS", "1");
+        command
+    }, true)
+}
+
+pub(super) fn inspect_worktree_git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+    let _deadline = GitDeadline::within(Duration::from_secs(5));
+    run_worktree_git(dir, args)
+}
+
+pub(super) fn checkout_worktree_git(dir: &Path, args: &[&str]) -> std::io::Result<Output> {
+    let _deadline = GitDeadline::within(Duration::from_secs(120));
+    run_worktree_git(dir, args)
+}
+
+pub(super) fn worktree_status(bytes: &[u8]) -> (Option<String>, Option<String>, usize) {
+    let status = parse_porcelain_v2(bytes, "");
+    let count = status.files.iter().map(|entry| &entry.path).collect::<HashSet<_>>().len();
+    (status.branch, status.oid, count)
+}
+
+pub(super) fn git_repository_missing(output: &Output) -> bool {
+    output.status.code() == Some(128)
+        && output.stderr.starts_with(b"fatal: not a git repository")
+}
+
+#[derive(Debug)]
+pub(super) struct GitRepositoryMissing;
+
+impl std::fmt::Display for GitRepositoryMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Git repository is missing")
+    }
+}
+
+impl std::error::Error for GitRepositoryMissing {}
+
+fn run_git_with(
+    dir: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    command_for: impl Fn(&Path) -> Command,
+    disable_all_filters: bool,
+) -> std::io::Result<Output> {
     crate::artifacts::paths::validate_resolved_local_path(dir).map_err(|_|std::io::ErrorKind::PermissionDenied)?;
     crate::artifacts::paths::validate_resolved_local_path(&dir.join(".git")).map_err(|_|std::io::ErrorKind::PermissionDenied)?;
-    let mut command = git_command(dir);
+    let mut command = command_for(dir);
     // These reads execute in the daemon, outside the agent's sandbox. Git
     // status/diff may otherwise run repository-defined clean/process filters.
     // Config inspection itself invokes no filters or hooks. Override every
     // driver, including drivers brought in through config includes.
-    let mut inspect = git_command(dir);
+    let mut inspect = command_for(dir);
     inspect.args([
         "config", "--null", "--show-scope", "--name-only", "--get-regexp",
         r"^filter\..*\.(clean|smudge|process|required)$",
     ]);
     let config = git_output(inspect, None)?;
     if !config.status.success() && config.status.code() != Some(1) {
+        if disable_all_filters && git_repository_missing(&config) {
+            return Err(std::io::Error::other(GitRepositoryMissing));
+        }
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
             "cannot inspect Git filter configuration"));
     }
     let records=config.stdout.split(|byte|*byte==0).filter(|field|!field.is_empty()).collect::<Vec<_>>();
     if records.len()%2!=0 {return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid scoped Git configuration"));}
     let mut overrides=fixed_git_config();
+    #[cfg(windows)]
+    if disable_all_filters {
+        overrides.push(("core.longpaths".into(), "true".into()));
+    }
     for record in records.chunks_exact(2) {
         // Global/system filters (e.g. owner-installed LFS) are trusted. Included
         // files inherit their including scope; local/worktree includes are blocked.
-        if record[0]!=b"local" && record[0]!=b"worktree" {continue;}
+        if !disable_all_filters && record[0]!=b"local" && record[0]!=b"worktree" {continue;}
         let key=std::str::from_utf8(record[1]).map_err(|_|std::io::Error::new(
             std::io::ErrorKind::InvalidData,"invalid Git filter configuration key"))?;
         let value=if key.ends_with(".required"){"false"}else{""};

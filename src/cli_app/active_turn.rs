@@ -20,6 +20,29 @@ pub(crate) fn active_turn_id(
     active_turn_id_with(thread_id, |method, params| handle.request(method, params))
 }
 
+/// Maintenance must wait if a transport gives an incomplete turn snapshot.
+pub(super) fn migration_idle(id: &str, thread: &str, generation: u64) -> anyhow::Result<bool> {
+    let handle = super::app_server_user_input::session_manager(id).handle_for_generation(id, generation)?;
+    Ok(active_turn_id_with(thread, |method, params| {
+        let value = handle.request(method, params)?;
+        let turns = if method == "thread/turns/list" {
+            value.get("data")
+        } else {
+            value.pointer("/thread/turns")
+        };
+        let snapshot = turns.and_then(Value::as_array)
+            .ok_or_else(|| AppServerClientError::Protocol("missing turn status snapshot".into()))?;
+        if !snapshot.iter().all(|turn| match turn.get("status").and_then(Value::as_str) {
+            Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled") => true,
+            Some("inProgress") => turn.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()),
+            _ => false,
+        }) {
+            return Err(AppServerClientError::Protocol("unknown turn status during migration".into()));
+        }
+        Ok(value)
+    })?.is_none())
+}
+
 pub(crate) fn active_turn_id_with(
     thread_id: &str,
     call: impl Fn(&str, Value) -> Result<Value, AppServerClientError>,

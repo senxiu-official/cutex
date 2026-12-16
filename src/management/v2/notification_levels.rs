@@ -184,13 +184,21 @@ mod tests {
         let config = crate::profiles::model::CodezConfig::default();
         let body = resource(&config);
         assert_eq!(body["contractVersion"], 1);
-        assert_eq!(body["registryVersion"], 2);
+        assert_eq!(body["registryVersion"], 3);
         assert_eq!(body["settings"]["eventPreset"], "default");
         assert_eq!(body["settings"]["methodPreset"], "default");
         assert_eq!(body["effective"]["eventPreset"], "default");
         assert_eq!(body["effective"]["methodPreset"], "default");
         assert_eq!(body["effective"]["eventLevels"]["ownerNotify.info"], "record");
         assert_eq!(body["effective"]["methods"]["urgent"]["bigAlert"], true);
+        assert_eq!(body["effective"]["eventLevels"]["turn.owner.completed"], "inform");
+        assert_eq!(body["effective"]["methods"]["inform"]["desktop"], true);
+        assert_eq!(body["effective"]["eventMethods"], json!({
+            "turn.owner.completed": {
+                "mark": true, "needsYou": false, "desktop": false,
+                "phone": false, "sound": false, "bigAlert": false,
+            }
+        }));
         assert_eq!(body["effective"]["legacyNeedsYouRequiresChannel"], false);
         let ids: Vec<&str> = body["methodPresets"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["quiet", "default", "all"]);
@@ -286,6 +294,10 @@ mod tests {
         assert_eq!(project, Some(None));
         let owner = OwnerNotifySettings::default();
         let defaults = Evaluator::with_owner(&owner);
+        let completion = evaluate(&defaults, &["turn.owner.completed".into()], None, None);
+        assert_eq!(completion["level"], "inform");
+        assert_eq!(completion["actions"], json!(["mark"]));
+        assert_eq!(completion["channels"], json!([]));
         let decided = evaluate(&defaults, &events, agent.as_deref(), None);
         assert_eq!(decided["level"], "needsYou");
         assert_eq!(decided["channels"], json!(["desktop", "phone"]));

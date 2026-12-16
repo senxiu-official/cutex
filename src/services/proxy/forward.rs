@@ -1,7 +1,8 @@
 //! Streaming HTTP/1 transport. Parse just enough response framing to ensure an
 //! error for a later request is never injected into an earlier response body.
+use crate::platform::lock_accounting::checked_operation;
 use super::head::{invalid, read_head, Body, Head, MAX_HEAD};
-use crate::services::{store::ServiceRecord, traffic};
+use crate::services::store::ServiceRecord;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -174,7 +175,6 @@ fn copy_n(
     writer: &mut impl Write,
     buffer: &mut Vec<u8>,
     mut n: u64,
-    slug: &str,
 ) -> io::Result<()> {
     let mut scratch = [0; 16384];
     while n > 0 {
@@ -195,7 +195,6 @@ fn copy_n(
             writer.write_all(&scratch[..read])?;
             n -= read as u64;
         }
-        traffic::touch(slug);
     }
     Ok(())
 }
@@ -223,16 +222,15 @@ pub fn copy_body(
     writer: &mut impl Write,
     buffer: &mut Vec<u8>,
     body: Body,
-    slug: &str,
+    _slug: &str,
 ) -> io::Result<()> {
     match body {
         Body::Empty => Ok(()),
-        Body::Length(n) => copy_n(reader, writer, buffer, n, slug),
+        Body::Length(n) => copy_n(reader, writer, buffer, n),
         Body::UntilClose => {
             if !buffer.is_empty() {
                 writer.write_all(buffer)?;
                 buffer.clear();
-                traffic::touch(slug);
             }
             let mut part = [0; 16384];
             loop {
@@ -241,7 +239,6 @@ pub fn copy_body(
                     return Ok(());
                 }
                 writer.write_all(&part[..n])?;
-                traffic::touch(slug);
             }
         }
         Body::Chunked => loop {
@@ -257,7 +254,6 @@ pub fn copy_body(
             }
             let n = u64::from_str_radix(size, 16).map_err(|_| invalid())?;
             writer.write_all(&size_line)?;
-            traffic::touch(slug);
             if n == 0 {
                 let mut total = 0;
                 loop {
@@ -291,7 +287,7 @@ pub fn copy_body(
                     writer.write_all(&trailer)?;
                 }
             }
-            copy_n(reader, writer, buffer, n, slug)?;
+            copy_n(reader, writer, buffer, n)?;
             if line(reader, buffer, 2)? != b"\r\n" {
                 return Err(invalid());
             }
@@ -343,7 +339,6 @@ fn response(
                 stage = "response_write";
                 client.write_all(&raw)?;
                 started = true;
-                traffic::touch(slug);
                 // The request buffer's pre-read bytes are handled by the caller.
                 if !buffer.is_empty() {
                     client.write_all(buffer)?;
@@ -375,7 +370,6 @@ fn response(
             stage = "response_write";
             client.write_all(&raw)?;
             started = true;
-            traffic::touch(slug);
             // SSE and other streaming bodies can remain silent for over 30 seconds.
             upstream.set_read_timeout(Some(Duration::from_secs(1)))?;
             let peer = client.try_clone()?;
@@ -494,8 +488,8 @@ pub(crate) fn exchange_with_policy(
             let _ = client.shutdown(Shutdown::Read);
             let _ = upstream.shutdown(Shutdown::Write);
         }
-        let upload_result = upload
-            .join()
+        let upload_result = checked_operation!(ThreadWait, upload
+            .join())
             .map_err(|_| io::Error::other("proxy upload thread failed"))?;
         client.set_read_timeout(Some(Duration::from_secs(30)))?;
         if early || upload_result.is_err() {
@@ -513,7 +507,6 @@ pub fn tunnel(
     if !pending.is_empty() {
         upstream.write_all(pending)?;
         pending.clear();
-        traffic::touch(slug);
     }
     client.set_read_timeout(Some(Duration::from_secs(1)))?;
     upstream.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -550,7 +543,7 @@ pub fn tunnel(
         cancelled.store(true, Ordering::Release);
         let _ = client.shutdown(Shutdown::Both);
         let _ = upstream.shutdown(Shutdown::Both);
-        let _ = out.join();
+        let _ = checked_operation!(ThreadWait, out.join());
         result
     })
 }

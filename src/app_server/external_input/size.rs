@@ -27,6 +27,61 @@ pub const TRANSPORT_TEXT_MAX: usize = 65_536;
 /// Default safety margin on the item limit (`documents.marginPercent`).
 pub const DEFAULT_MARGIN_PERCENT: u8 = 10;
 
+/// The canonical item budget recorded for this runtime occurrence.
+pub fn canonical_policy(
+    session: &str,
+    record: &crate::session::model::CutexSessionRecord,
+    generation: u64,
+) -> anyhow::Result<crate::launch::stock::CanonicalBytePolicy> {
+    use anyhow::Context;
+    use crate::agent_management::{ExplicitLaunchActionReceipt, StockRuntimeStage};
+
+    if record.claude_session.is_some() {
+        // Claude measures raw text only; Off still enforces the common
+        // 65,536-byte transport cap in the renderer and envelope validator.
+        return Ok(crate::launch::stock::CanonicalBytePolicy::Off(
+            crate::launch::stock::OffPolicy::Off,
+        ));
+    }
+    let Some(contract) = record.explicit_launch.as_ref() else {
+        // Legacy debug fixtures use the native default and have no stock
+        // launch receipt. Capable production stock runtimes carry one.
+        return Ok(Default::default());
+    };
+    let runtime = record
+        .app_server_runtime
+        .as_ref()
+        .context("owner ingress runtime missing")?;
+    crate::session::store::with_cutex_session_store(|store| {
+        let mut ready =
+            store
+                .explicit_launch_receipts
+                .values()
+                .filter_map(|receipt| match receipt {
+                    ExplicitLaunchActionReceipt::Runtime(receipt)
+                        if receipt.stage == StockRuntimeStage::Ready
+                            && receipt.review.subject.cutex_session_id.as_str() == session
+                            && receipt.review.contract == *contract
+                            && receipt.expected_generation == generation
+                            && receipt.binding.as_ref() == Some(runtime)
+                            && record.current_runtime_agent_id.as_deref()
+                                == Some(receipt.runtime_agent_id.as_str()) =>
+                    {
+                        Some(receipt)
+                    }
+                    _ => None,
+                });
+        let receipt = ready
+            .next()
+            .context("owner ingress Ready receipt missing")?;
+        anyhow::ensure!(
+            ready.next().is_none(),
+            "owner ingress Ready receipt ambiguous"
+        );
+        Ok(receipt.review.receiver_canonical_byte_limit.clone())
+    })?
+}
+
 /// A receiver's limit as cutex knows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReceiverLimit {

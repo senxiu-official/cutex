@@ -1,4 +1,5 @@
 //! Read-only discovery and reference authority for owner-triggered runtime pruning.
+use crate::platform::lock_accounting::checked_operation;
 #[path = "runtime_prune_budget.rs"]
 pub(super) mod budget;
 #[path = "runtime_prune_path_index.rs"]
@@ -14,6 +15,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+pub(super) const RUNTIME_COMPONENTS: &[(&str, &str)] = &[
+    ("claude", "claude-runtime"),
+    ("dsh", "dsh-runtime"),
+    ("kimi", "kimi-runtime"),
+    ("antigravity", crate::runtime::antigravity::COMPONENT),
+];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,6 +249,8 @@ struct SessionPaths {
 }
 
 fn session_references(
+    home: &Path,
+    layout: Option<&Layout>,
     store: &crate::session::store::RuntimeReferenceSnapshot,
     live: &mut SessionPaths,
     archived: &mut SessionPaths,
@@ -295,6 +305,15 @@ fn session_references(
         if let Some(session) = &record.dsh_session {
             data.push(session.state_dir.clone());
             references(&serde_json::to_value(session)?, &mut pins);
+            if let Some(layout) = layout {
+                if session.flavor == crate::runtime::dsh::AcpFlavor::Antigravity
+                    && crate::upgrade::layout::valid_label(&session.deployment_version)
+                {
+                    pins.push(crate::components::version_dir(
+                        layout, crate::runtime::antigravity::COMPONENT, &session.deployment_version,
+                    ));
+                }
+            }
         }
         data.push(PathBuf::from(&record.cwd));
         if let Some(binding) = &record.profile_binding {
@@ -303,6 +322,7 @@ fn session_references(
         paths.pins.extend(pins.drain(..));
         paths.data.extend(data.drain(..));
     }
+    live.pins.extend(super::acp_runtime_repin::referenced_adapters_at(home)?);
     Ok(())
 }
 
@@ -312,7 +332,7 @@ fn selected(
     out: &mut Vec<PathBuf>,
     data: &mut Vec<PathBuf>,
 ) -> anyhow::Result<()> {
-    for kind in ["light", "claude", "dsh", "kimi"] {
+    for kind in ["light", "claude", "dsh", "kimi", "antigravity"] {
         if let Some(value) = optional_json(&home.join(kind).join("deployment.json"))? {
             references(&value, out);
             data_references(&value, data);
@@ -324,7 +344,7 @@ fn selected(
             let state = value
                 .as_object()
                 .context("invalid component selection state")?;
-            for name in ["claude-runtime", "dsh-runtime", "kimi-runtime"] {
+            for &(_, name) in RUNTIME_COMPONENTS {
                 if let Some(entry) = state.get(name) {
                     let version = entry
                         .get("selected")
@@ -392,7 +412,7 @@ fn rollback(home: &Path, layout: Option<&Layout>, out: &mut Vec<PathBuf>) -> any
     let runs = home.join("package-upgrade-runs");
     if runs.exists() {
         let mut all = Vec::new();
-        for entry in std::fs::read_dir(runs)? {
+        for entry in checked_operation!(DirectoryScan, std::fs::read_dir(runs))? {
             let path = entry?.path();
             if path.extension().is_some_and(|e| e == "json") {
                 all.push(serde_json::from_value::<super::runtime_packages::Run>(
@@ -417,7 +437,7 @@ fn direct_children(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     }
     let mut paths = Vec::new();
-    for entry in std::fs::read_dir(root)? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(root))? {
         budget::check()?;
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -516,7 +536,7 @@ pub fn tree_bytes(path: &Path) -> anyhow::Result<u64> {
     }
     ensure!(metadata.is_dir(), "special runtime artifact");
     let mut bytes = 0u64;
-    for entry in std::fs::read_dir(path)? {
+    for entry in checked_operation!(DirectoryScan, std::fs::read_dir(path))? {
         bytes = bytes
             .checked_add(tree_bytes(&entry?.path())?)
             .context("runtime size overflow")?;
@@ -636,11 +656,7 @@ pub(super) fn inspect_reference_snapshot(
         }
     }
     if let Some(layout) = layout {
-        for (kind, component) in [
-            ("claude", "claude-runtime"),
-            ("dsh", "dsh-runtime"),
-            ("kimi", "kimi-runtime"),
-        ] {
+        for &(kind, component) in RUNTIME_COMPONENTS {
             for path in direct_children(&crate::components::components_dir(layout).join(component))?
             {
                 let label = path
@@ -694,7 +710,7 @@ pub(super) fn inspect_reference_snapshot(
     // Keep generic inspection_failed for existing clients, and report which
     // authority was unavailable without exposing paths or credential metadata.
     let selected_complete = selected(home, layout, &mut chosen, &mut data).is_ok();
-    let pins_complete = session_references(store, &mut live, &mut archived).is_ok();
+    let pins_complete = session_references(home, layout, store, &mut live, &mut archived).is_ok();
     let rollback_complete = rollback(home, layout, &mut recovery).is_ok();
     drop(authority_stage);
     let all_targets = versions

@@ -9,6 +9,9 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+#[path = "workspace_copy.rs"]
+pub(super) mod workspace_copy;
 fn leaf(name: &OsStr) -> io::Result<()> {
     let text = name
         .to_str()
@@ -290,7 +293,7 @@ mod unix {
             libc::openat(
                 dir.file.as_raw_fd(),
                 name(child)?.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 0o600,
             )
         })?;
@@ -700,8 +703,11 @@ mod windows {
     }
 
     pub(super) fn snapshot(dir: &Dir, child: &OsStr) -> io::Result<Entry> {
+        snapshot_with_volume(dir, child).map(|(entry, _)| entry)
+    }
+    pub(super) fn snapshot_with_volume(dir: &Dir, child: &OsStr) -> io::Result<(Entry, u64)> {
         let file = child_handle(dir, child, FILE_READ_ATTRIBUTES, 1, 0, true)?;
-        entry(&file)
+        entry_with_volume(&file)
     }
     pub(super) fn pin_file(dir: &Dir, child: &OsStr) -> io::Result<File> {
         let file = child_handle(dir, child, FILE_READ_ATTRIBUTES, 1, 0x40, true)?;
@@ -711,14 +717,18 @@ mod windows {
         Ok(file)
     }
     fn entry(file: &File) -> io::Result<Entry> {
+        entry_with_volume(file).map(|(entry, _)| entry)
+    }
+    fn entry_with_volume(file: &File) -> io::Result<(Entry, u64)> {
         let meta = file.metadata()?;
+        let identity = crate::platform::private_fs::identity(file).map_err(io::Error::other)?;
         let kind = match kind(&meta) {
             Kind::Directory => "directory",
             Kind::File => "file",
             Kind::Link => "link",
             Kind::Other => return Err(io::Error::other("special cleanup object")),
         };
-        Ok(Entry {
+        Ok((Entry {
             kind: kind.into(),
             bytes: if kind == "file" { meta.len() } else { 0 },
             mtime_ns: meta
@@ -726,8 +736,8 @@ mod windows {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(io::Error::other)?
                 .as_nanos(),
-            identity: file_identity(file)?,
-        })
+            identity: identity.publication_key(),
+        }, identity.volume))
     }
     pub(super) fn move_child(
         from: &Dir,
@@ -1033,7 +1043,7 @@ pub(super) struct Entry {
     identity: (u64, u64),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Fingerprint {
+pub(crate) struct Fingerprint {
     pub(super) bytes: u64,
     pub(super) files: u64,
     pub(super) mtime_ns: u128,
@@ -1080,6 +1090,14 @@ pub(super) fn stock_directory_identity(root: &Path, path: &Path) -> anyhow::Resu
     Ok(file_identity(&parent.directory(&name)?.file)?)
 }
 
+pub(super) fn remove_empty_directory(root: &Path, path: &Path, identity: (u64, u64)) -> anyhow::Result<()> {
+    let (dir, name) = parent(root, path, false)?;
+    let entry = snapshot(&dir, &name)?;
+    ensure!(entry.kind == "directory" && entry.identity == identity, "directory changed");
+    unlink(&dir, &name, &entry)?;
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) fn test_stock_claim(root: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let (parent, name) = parent(root, path, true)?;
@@ -1095,6 +1113,46 @@ pub(super) fn test_stock_claim_identity(root: &Path, path: &Path) -> anyhow::Res
 
 pub(super) fn stock_children(root: &Path, path: &Path) -> io::Result<Vec<OsString>> {
     Dir::absolute(&root.join(path))?.entries()
+}
+
+/// Inspect a prospective external root without following descendant links.
+/// A caller must treat exhaustion of the traversal budget as inconclusive.
+pub(super) fn archive_tree_find(
+    root: &Path,
+    mut marked: impl FnMut(&Path) -> anyhow::Result<bool>,
+) -> Result<Option<PathBuf>, PathBuf> {
+    fn visit(
+        directory: &Arc<Dir>,
+        depth: usize,
+        deadline: Instant,
+        budget: &mut usize,
+        marked: &mut impl FnMut(&Path) -> anyhow::Result<bool>,
+    ) -> Result<Option<PathBuf>, PathBuf> {
+        let path = &directory.path;
+        if depth > 64 || Instant::now() >= deadline {
+            return Err(path.clone());
+        }
+        if marked(path).map_err(|_| path.clone())? {
+            return Ok(Some(path.clone()));
+        }
+        for name in directory.entries_before(Some(deadline)).map_err(|_| path.clone())? {
+            *budget = budget.checked_sub(1).ok_or_else(|| path.join(&name))?;
+            if matches!(directory.kind(&name).map_err(|_| path.join(&name))?, Kind::Directory) {
+                let child = directory.directory(&name).map_err(|_| path.join(&name))?;
+                if let Some(found) = visit(&child, depth + 1, deadline, budget, marked)? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        Ok(None)
+    }
+    visit(
+        &Dir::absolute(root).map_err(|_| root.to_owned())?,
+        0,
+        Instant::now() + std::time::Duration::from_secs(3),
+        &mut 20_000,
+        &mut marked,
+    )
 }
 
 /// Refuse an already open reader/writer on Windows, including handles whose
@@ -1157,11 +1215,20 @@ pub(super) fn open_archive_rollout(root: &Path, path: &Path) -> anyhow::Result<F
     let file = parent.read_file(&name)?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "rollout is not a regular file");
+    require_single_data_file(&file, &metadata)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(metadata.nlink() == 1, "rollout has additional hard links");
         ensure!(metadata.dev() == fs::metadata(root)?.dev(), "rollout is on a nested volume");
+    }
+    Ok(file)
+}
+
+fn require_single_data_file(_file: &File, _metadata: &fs::Metadata) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(_metadata.nlink() == 1, "file has additional hard links");
     }
     #[cfg(windows)]
     {
@@ -1172,7 +1239,7 @@ pub(super) fn open_archive_rollout(root: &Path, path: &Path) -> anyhow::Result<F
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         ensure!(
-            unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0
+            unsafe { GetFileInformationByHandle(_file.as_raw_handle(), &mut info) } != 0
                 && info.nNumberOfLinks == 1,
             "rollout link identity is unavailable or shared"
         );
@@ -1180,7 +1247,7 @@ pub(super) fn open_archive_rollout(root: &Path, path: &Path) -> anyhow::Result<F
         ensure!(
             unsafe {
                 GetFileInformationByHandleEx(
-                    file.as_raw_handle(), FileStreamInfo,
+                    _file.as_raw_handle(), FileStreamInfo,
                     stream_buffer.as_mut_ptr().cast(),
                     std::mem::size_of_val(&stream_buffer) as u32,
                 )
@@ -1201,7 +1268,7 @@ pub(super) fn open_archive_rollout(root: &Path, path: &Path) -> anyhow::Result<F
             "rollout has an unexpected data stream"
         );
     }
-    Ok(file)
+    Ok(())
 }
 /// Bind an archive location to the physical directory, retaining no-follow
 /// ancestors while checking privacy and the pathname's current identity.
@@ -1281,10 +1348,44 @@ pub(super) fn publish_archive_file(
     Ok(move_child(&from, &name, &to, &destination, expected)?)
 }
 
+pub(super) fn publish_archive_directory(root: &Path, stage: &Path, destination: &Path) -> anyhow::Result<()> {
+    let (from, name) = parent(root, stage, false)?;
+    let entry = snapshot(&from, &name)?;
+    ensure!(entry.kind == "directory", "archive staging is not a directory");
+    let (to, destination) = parent(root, destination, false)?;
+    Ok(move_child(&from, &name, &to, &destination, &entry)?)
+}
+
 pub(super) fn unlink_archive_file(root: &Path, path: &Path, expected: &Entry) -> anyhow::Result<()> {
     let (dir, name) = parent(root, path, false)?;
     unlink(&dir, &name, expected)?;
     dir.sync()?;
+    Ok(())
+}
+
+pub(super) fn unlink_project_memory_entry(
+    root: &Path,
+    project: &crate::agent_management::ProjectId,
+    filename: Option<&str>,
+) -> anyhow::Result<()> {
+    let base = Path::new("projects")
+        .join(crate::memory::project_memory_key(project.as_str()))
+        .join("memory");
+    let (path, directory) = match filename {
+        Some(filename) => {
+            leaf(OsStr::new(filename))?;
+            (base.join(filename), false)
+        }
+        None => (base, true),
+    };
+    let (parent, name) = parent(root, &path, false)?;
+    let entry = snapshot(&parent, &name)?;
+    ensure!(
+        if directory { entry.kind == "directory" } else { entry.kind == "file" },
+        "managed memory entry changed type"
+    );
+    // Directory unlinks use the non-recursive OS operation.
+    unlink(&parent, &name, &entry)?;
     Ok(())
 }
 pub(super) enum MoveOutcome {
@@ -1429,7 +1530,15 @@ fn parent(root: &Path, path: &Path, create: bool) -> anyhow::Result<(Arc<Dir>, O
 #[cfg(unix)]
 use unix::{move_child, snapshot, unlink};
 #[cfg(windows)]
-use windows::{move_child, snapshot, unlink};
+use windows::{move_child, snapshot, snapshot_with_volume, unlink};
+
+#[cfg(unix)]
+fn snapshot_with_volume(dir: &Dir, child: &OsStr) -> io::Result<(Entry, u64)> {
+    unix::snapshot(dir, child).map(|entry| {
+        let volume = entry.identity.0;
+        (entry, volume)
+    })
+}
 
 fn collect_tree(
     parent: &Arc<Dir>,
@@ -1672,6 +1781,12 @@ fn same_remaining(current: &Entry, expected: &Entry) -> bool {
         && current.identity == expected.identity
         && (current.kind == "directory" || current == expected)
 }
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_REMOVE_CHILD: std::cell::RefCell<Option<Box<dyn FnOnce(&str)>>> = const { std::cell::RefCell::new(None) };
+}
+
 fn remove_tree(
     parent: &Arc<Dir>,
     name: &OsStr,
@@ -1682,6 +1797,14 @@ fn remove_tree(
         .entries
         .get(key)
         .context("unpreviewed trash entry")?;
+    #[cfg(test)]
+    if !key.is_empty() {
+        BEFORE_REMOVE_CHILD.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(key);
+            }
+        });
+    }
     ensure!(
         same_remaining(&snapshot(parent, name)?, entry),
         "trash entry changed"
@@ -1721,6 +1844,59 @@ pub(super) fn delete_trash(
         trash_relative(run, item)? == path,
         "invalid cleanup trash IDs"
     );
+    let container = path.parent().context("trash run directory")?;
+    let identity = match stock_directory_identity(root, container) {
+        Ok(identity) => identity,
+        Err(error) if missing(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // A missing descendant may interrupt deletion after we have removed other
+    // files. Propagate it so the receipt can retry the remaining staged tree.
+    let deleted = delete_fingerprinted_tree(root, path, expected)?;
+    let _ = remove_empty_directory(root, container, identity);
+    Ok(deleted)
+}
+
+pub(super) fn prune_empty_trash_run(root: &Path, run_id: &str) {
+    let Ok(item) = trash_relative(run_id, run_id) else { return };
+    let Some(directory) = item.parent() else { return };
+    if let Ok(identity) = stock_directory_identity(root, directory) {
+        let _ = remove_empty_directory(root, directory, identity);
+    }
+}
+
+pub(super) fn project_recovery_fingerprint(
+    root: &Path,
+    key: &crate::role_revision::Sha256,
+) -> anyhow::Result<Option<Fingerprint>> {
+    let path = super::session_delete::project_recovery_relative(key);
+    let (dir, name) = match parent(root, &path, false) {
+        Ok(binding) => binding,
+        Err(error) if error.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if !dir.exists(&name)? {
+        return Ok(None);
+    }
+    Ok(Some(fingerprint(root, &path)?))
+}
+
+pub(super) fn delete_project_recovery(
+    root: &Path,
+    key: &crate::role_revision::Sha256,
+    expected: &Fingerprint,
+) -> anyhow::Result<()> {
+    delete_fingerprinted_tree(root, &super::session_delete::project_recovery_relative(key), expected)?;
+    Ok(())
+}
+
+fn delete_fingerprinted_tree(
+    root: &Path,
+    path: &Path,
+    expected: &Fingerprint,
+) -> anyhow::Result<bool> {
     let (dir, name) = parent(root, path, false)?;
     if !dir.exists(&name)? {
         return Ok(false);
@@ -2027,6 +2203,28 @@ mod tests {
         fs::write(root.join(&trash).join("a"), b"changed").unwrap();
         assert!(delete_trash(&root, &trash, &expected).is_err());
         assert!(root.join(&trash).join("a").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trash_partial_delete_propagates_missing_descendant_and_can_be_retried() {
+        let root = home();
+        file(&root, "old/a");
+        file(&root, "old/b");
+        let expected = fingerprint(&root, Path::new("old")).unwrap();
+        let trash = moved(&root, Path::new("old"), &expected);
+        let staged = root.join(&trash);
+        let concurrent = staged.clone();
+        BEFORE_REMOVE_CHILD.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |key| {
+                fs::remove_file(concurrent.join(key)).unwrap();
+            }));
+        });
+        let error = delete_trash(&root, &trash, &expected).unwrap_err();
+        assert!(missing(&error), "{error:#}");
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 1);
+        assert!(delete_trash(&root, &trash, &expected).unwrap());
+        assert!(!staged.parent().unwrap().exists());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

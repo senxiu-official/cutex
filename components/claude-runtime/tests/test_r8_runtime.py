@@ -254,6 +254,8 @@ async def test_agent_tool_inherits_policy_and_cannot_create_unbound_turns(ph):
         call = str(uuid.uuid4())
         assert await bridge.pre_tool({**data, 'tool_input': args}, call, {}) == {}
         assert bridge.background_spawns[call] == bridge.binding
+        await bridge.native.post({**data, 'hook_event_name': 'PostToolUseFailure', 'error': 'denied'}, call, {})
+        assert call not in bridge.background_spawns
     # A subagent's own subagents stay foreground.
     child = {**data, 'agent_id': 'child', 'tool_input': {'prompt': 'nested'}}
     bridge.children['child'] = bridge.binding

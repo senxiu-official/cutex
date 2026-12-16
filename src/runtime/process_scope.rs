@@ -15,6 +15,7 @@
 //! and the PID-based stop signals its whole process family
 //! (`platform::process::terminate_process_and_wait`).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::fmt;
 #[cfg(any(target_os = "linux", windows))]
 use std::time::Duration;
@@ -36,6 +37,9 @@ use crate::launch::command::LaunchCommand;
 #[cfg(target_os = "linux")]
 use crate::platform::command::command_exists_in_path;
 
+#[cfg(target_os = "linux")]
+mod linux_stop;
+
 pub const CUTEX_MANAGED_AGENT_ISOLATION_ENV_VAR: &str = "CUTEX_MANAGED_AGENT_ISOLATION";
 pub const CUTEX_MANAGED_AGENT_SCOPE_UNIT_ENV_VAR: &str = "CUTEX_MANAGED_AGENT_SCOPE_UNIT";
 
@@ -44,8 +48,8 @@ const MANAGED_AGENT_SLICE: &str = "cutex-agents.slice";
 /// stop issued from another logon session (SSH, service) finds the same job;
 /// the job's DACL admits only the current user.
 const WINDOWS_JOB_NAMESPACE: &str = "Global\\";
-#[cfg(any(target_os = "linux", windows))]
-const SCOPE_STOP_WAIT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const JOB_STOP_WAIT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const SCOPE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -563,7 +567,7 @@ fn terminate_systemd_scope(
         });
     };
     if !state.populated {
-        wait_for_scope_collection(unit_name)?;
+        wait_for_scope_collection(unit_name, linux_stop::COLLECTION_GRACE)?;
         return Ok(ManagedAgentScopeStopOutcome {
             found: false,
             stopped: true,
@@ -572,39 +576,22 @@ fn terminate_systemd_scope(
         });
     }
 
-    signal_scope(unit_name, "TERM", &state.cgroup_path)?;
-    if wait_for_scope_empty(&state.cgroup_path, SCOPE_STOP_WAIT)? {
-        wait_for_scope_collection(unit_name)?;
-        return Ok(ManagedAgentScopeStopOutcome {
-            found: true,
-            stopped: true,
-            forced: false,
-            detail: "scope_terminated".to_string(),
-        });
-    }
-    if !force {
-        return Ok(ManagedAgentScopeStopOutcome {
-            found: true,
-            stopped: false,
-            forced: false,
-            detail: "scope_terminate_timeout".to_string(),
-        });
-    }
-
-    signal_scope(unit_name, "KILL", &state.cgroup_path)?;
-    let stopped = wait_for_scope_empty(&state.cgroup_path, SCOPE_STOP_WAIT)?;
-    if stopped {
-        wait_for_scope_collection(unit_name)?;
-    }
+    use linux_stop::{Outcome, Signal};
+    let outcome = linux_stop::stop(force, |signal| {
+        let name = match signal { Signal::Term => "TERM", Signal::Kill => "KILL" };
+        signal_scope(unit_name, name, &state.cgroup_path)
+    }, |grace| wait_for_scope_empty(&state.cgroup_path, grace), |grace| wait_for_scope_collection(unit_name, grace))?;
+    let (stopped, forced, detail) = match outcome {
+        Outcome::Terminated => (true, false, "scope_terminated"),
+        Outcome::ForceKilled => (true, true, "scope_force_killed"),
+        Outcome::TermTimeout => (false, false, "scope_terminate_timeout"),
+        Outcome::KillTimeout => (false, true, "scope_force_kill_timeout"),
+    };
     Ok(ManagedAgentScopeStopOutcome {
         found: true,
         stopped,
-        forced: true,
-        detail: if stopped {
-            "scope_force_killed".to_string()
-        } else {
-            "scope_force_kill_timeout".to_string()
-        },
+        forced,
+        detail: detail.into(),
     })
 }
 
@@ -638,7 +625,7 @@ pub fn terminate_managed_agent_scope(
         });
     }
     windows_job::terminate_job(&job)?;
-    let stopped = windows_job::wait_for_job_empty(&job, SCOPE_STOP_WAIT)?;
+    let stopped = windows_job::wait_for_job_empty(&job, JOB_STOP_WAIT)?;
     Ok(ManagedAgentScopeStopOutcome {
         found: true,
         stopped,
@@ -720,10 +707,10 @@ fn current_systemd_scope_support(_require_launcher: bool) -> SystemdScopeSupport
 
 #[cfg(target_os = "linux")]
 fn systemd_run_has_required_options() -> bool {
-    let output = Command::new("systemd-run")
+    let output = checked_operation!(ProcessStart, Command::new("systemd-run")
         .arg("--help")
         .stdin(Stdio::null())
-        .output();
+        .output());
     let Ok(output) = output else {
         return false;
     };
@@ -754,6 +741,23 @@ fn scope_systemctl() -> anyhow::Result<Command> {
 
 #[cfg(target_os = "linux")]
 fn query_scope_state(unit_name: &str) -> anyhow::Result<Option<SystemdScopeState>> {
+    let (load_state, control_group) = query_scope_properties(unit_name)?;
+    if load_state == "not-found" {
+        return Ok(None);
+    }
+    if load_state != "loaded" {
+        anyhow::bail!("managed Agent scope {unit_name} has unexpected LoadState={load_state}");
+    }
+    let control_group = control_group
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("managed Agent scope {unit_name} omitted ControlGroup"))?;
+    let cgroup_path = cgroup_fs_path(unit_name, &control_group)?;
+    let populated = cgroup_is_populated(&cgroup_path)?;
+    Ok(Some(SystemdScopeState { control_group, cgroup_path, populated }))
+}
+
+#[cfg(target_os = "linux")]
+fn query_scope_properties(unit_name: &str) -> anyhow::Result<(String, Option<String>)> {
     let output = scope_systemctl()?
         .args([
             "--user",
@@ -785,25 +789,9 @@ fn query_scope_state(unit_name: &str) -> anyhow::Result<Option<SystemdScopeState
             control_group = Some(value.trim());
         }
     }
-    if load_state == Some("not-found") {
-        return Ok(None);
-    }
-    if load_state != Some("loaded") {
-        anyhow::bail!(
-            "managed Agent scope {unit_name} has unexpected LoadState={}",
-            load_state.unwrap_or("missing")
-        );
-    }
-    let control_group = control_group
-        .filter(|value| !value.is_empty())
-        .with_context(|| format!("managed Agent scope {unit_name} omitted ControlGroup"))?;
-    let cgroup_path = cgroup_fs_path(unit_name, control_group)?;
-    let populated = cgroup_is_populated(&cgroup_path)?;
-    Ok(Some(SystemdScopeState {
-        control_group: control_group.to_string(),
-        cgroup_path,
-        populated,
-    }))
+    let load_state = load_state.filter(|value| !value.is_empty())
+        .with_context(|| format!("managed Agent scope {unit_name} omitted LoadState"))?;
+    Ok((load_state.to_string(), control_group.map(str::to_owned)))
 }
 
 #[cfg(target_os = "linux")]
@@ -885,15 +873,46 @@ fn wait_for_scope_empty(cgroup_path: &Path, timeout: Duration) -> anyhow::Result
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_scope_collection(unit_name: &str) -> anyhow::Result<()> {
-    let started = Instant::now();
-    while started.elapsed() < SCOPE_STOP_WAIT {
-        if query_scope_state(unit_name)?.is_none() {
+fn wait_for_scope_collection(unit_name: &str, timeout: Duration) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // During collection the manager can still report `loaded` after
+        // dropping ControlGroup. Only `not-found` proves the unit was removed.
+        if query_scope_properties(unit_name)?.0 == "not-found" {
             return Ok(());
         }
-        thread::sleep(SCOPE_POLL_INTERVAL);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("managed Agent scope stopped but was not collected: {unit_name}");
+        }
+        thread::sleep(remaining.min(SCOPE_POLL_INTERVAL));
     }
-    anyhow::bail!("managed Agent scope stopped but was not collected: {unit_name}")
+}
+
+/// After stopping legacy PIDs, finish the Linux scope confirmation instead
+/// of treating process exit as proof that systemd has released the unit name.
+#[cfg(target_os = "linux")]
+pub fn confirm_managed_agent_scope_stop(cutex_session_id: &str) -> anyhow::Result<bool> {
+    let unit = managed_agent_scope_unit_name(cutex_session_id);
+    let (load_state, group) = query_scope_properties(&unit)?;
+    match load_state.as_str() {
+        "not-found" => return Ok(true),
+        "loaded" => {
+            if let Some(group) = group.filter(|value| !value.is_empty()) {
+                if cgroup_is_populated(&cgroup_fs_path(&unit, &group)?)? {
+                    return Ok(false);
+                }
+            }
+        }
+        _ => anyhow::bail!("managed Agent scope {unit} has unexpected LoadState={load_state}"),
+    }
+    wait_for_scope_collection(&unit, linux_stop::COLLECTION_GRACE)?;
+    Ok(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn confirm_managed_agent_scope_stop(cutex_session_id: &str) -> anyhow::Result<bool> {
+    managed_agent_scope_is_absent(cutex_session_id)
 }
 
 #[cfg(test)]

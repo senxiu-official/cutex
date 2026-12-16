@@ -201,30 +201,54 @@ automatic retry. Explicit owner `/start` or `/open` resets the budget. Persisten
 services retain the existing exponential backoff. The exhausted state and
 restart count are persisted with runtime state.
 
+### Process resources
+
+Views of running `managed` services may include `process.rssBytes`,
+`process.cpuPercent` and `process.sampledAt` (RFC 3339 UTC). The supervisor
+samples all running managed services in one background sweep, at most once
+every 12 seconds. The supervisor atomically replaces the separate
+`services/resources.json` cache after each sweep. Agent Bus views match cached
+samples to the registration and launch in `state.json`. A sample expires
+after 36 seconds. Unknown fields are omitted, including CPU before a
+comparable second sample.
+
+RSS is the sum of live process-tree resident or working-set bytes. Shared pages
+can be counted once per process. CPU is normalized to one logical core at 100%.
+Windows Job Objects provide cumulative CPU including exited descendants. The
+tree fallback validates each child's creation time against its immediate
+parent. All samples verify the root's creation time captured at launch. The
+fallback reports CPU only between samples with comparable process membership.
+Tree walks are bounded at 128 members and omit incomplete totals. Static,
+external and worker views omit these fields.
+
 ### Persistent managed idle stop (capability `service-idle-presets-v1`)
 
 `idleStopPreset` on register/update is `1h`, `24h`, `7d` or `forever`.
-Agent tools spell it `idle_stop_preset`. Only `runtime: managed` with
-`lifetime: persistent` accepts a preset. New eligible registrations default to
-`24h`; records written before this capability retain `forever`. Ephemeral
-reclamation, external processes and static registrations are unchanged.
+Agent tools spell it `idle_stop_preset`. Persistent managed services and
+workers accept a preset. New foreground or uncategorised managed services
+use `24h` by default. Background managed services and workers default to
+`forever`.
 
 Idle stop kills only the owned process tree, retaining registration and its
 reserved port. Views show `health: stoppedIdle`, `stoppedIdleAt`, `idleStopAt`
 and `lastTrafficAt`. The durable idle marker is separate from `stopped` (the
 owner's manual stop), and sleepers remain asleep after daemon restart and
 prior-run process cleanup. Idle sleep/wake does not consume crash restarts.
-Management calculates deadlines from its live lifecycle facts. Agent Bus lists
-read the supervisor's persisted `idleStopAt` projection, on the existing
-last-traffic persistence cadence (up to one minute), rather than using the Bus
-process's own startup time or lease memory.
+Management and Agent Bus views combine the activity ledger with the
+supervisor's connection and lease projection to report idle deadlines.
 
 Authenticated proxy traffic, active proxy connections and viewing leases count
 as use. Health probes and tile reads neither renew idle time nor start a service.
 Direct port traffic is outside the proxy: it neither counts as use nor wakes a
 stopped process. Choose `forever` for direct-port-only services or always-needed
-backends. The deadline uses the latest creation, daemon/process start, proxy traffic or
-final lease release; live connections and leases suspend it.
+backends. The deadline uses the latest registration or recorded use. Daemon and process
+starts do not extend it. Live connections and leases suspend the deadline.
+
+A service view may include `idleBlockedReason: usage_ledger_unreadable` when
+the daemon cannot verify the activity ledger. `idleStopAt` and `idleReclaimAt`
+are null while their timed actions are deferred. Archive-triggered reclamation
+still runs for eligible ephemeral services. The reason clears when a current
+ledger snapshot is available.
 
 The first admitted proxy request or view-ticket open wakes an idle service and
 waits up to 15 seconds for readiness. Concurrent requests share one startup.

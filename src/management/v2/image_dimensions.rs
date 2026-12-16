@@ -7,7 +7,7 @@
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const PNG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-pub(super) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     dimensions_in(bytes, bytes.len())
 }
 

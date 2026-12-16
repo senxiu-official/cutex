@@ -15,6 +15,7 @@
 //! With the runtime connected, or without the flag, the request behaves
 //! exactly like a plain submit.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -97,7 +98,7 @@ fn retry_host_busy(
                 let pause = std::time::Duration::from_millis(after + jitter);
                 #[cfg(test)]
                 let pause = pause.min(std::time::Duration::from_millis(20));
-                std::thread::sleep(pause);
+                checked_operation!(RetrySleep, std::thread::sleep(pause));
             }
             other => return other,
         }
@@ -420,7 +421,9 @@ fn spawn_start(
     let spawned = std::thread::Builder::new()
         .name("cutex-offline-submit-start".to_string())
         .spawn(move || {
-            let outcome = management_v2_repository().and_then(|repository| {
+            let outcome = (|| {
+                let _dispatch = crate::maintenance::reserve_recipient_dispatch(&plan.cutex_session_id)?;
+                let repository = management_v2_repository()?;
                 run_start(
                     repository,
                     &plan,
@@ -429,10 +432,15 @@ fn spawn_start(
                     queued_queue_ids,
                     crate::asks::wake::note_owner_start,
                 )
-            });
+            })();
             if let Err(error) = outcome {
+                let (code, message) = if error.is::<crate::maintenance::Hold>() {
+                    ("maintenance_in_progress", error.to_string())
+                } else {
+                    ("persistence_unavailable", format!("{error:#}"))
+                };
                 note_start_outcome(&plan.cutex_session_id, StartOutcome::Failed {
-                    code: "persistence_unavailable".into(), message: format!("{error:#}"), retryable: true,
+                    code: code.into(), message, retryable: true,
                 });
                 eprintln!(
                     "\x1b[33mwarning:\x1b[0m offline submit start for {} failed: {error:#}",

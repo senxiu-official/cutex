@@ -1,5 +1,6 @@
 //! One-use, certificate-bound service channels. No browser-side control is an
 //! authorization boundary here: every channel is checked again by the daemon.
+use crate::platform::lock_accounting::checked_operation;
 use super::*;
 use crate::http::server::SimpleHttpRequest;
 use crate::management::client_tokens::DeviceScope;
@@ -265,7 +266,7 @@ impl Policy {
                     let _ = socket.shutdown(Shutdown::Both);
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(250)));
             }
         });
         Ok(Watch {
@@ -282,7 +283,7 @@ impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = checked_operation!(ThreadWait, worker.join());
         }
     }
 }

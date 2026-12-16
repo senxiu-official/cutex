@@ -1,6 +1,39 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn image_capability_distinguishes_transport_model_and_unknown() {
+    use ImageCapability::*;
+    let row = |modalities| json!({"data":[{"model":"active","inputModalities":modalities}]});
+    assert_eq!(classify_image_capability(false, Some("active"), |_| panic!()), RuntimeUnsupported);
+    assert_eq!(classify_image_capability(true, None, |_| panic!()), Unknown);
+    assert_eq!(classify_image_capability(true, Some("active"), |_| None), Unknown);
+    assert_eq!(
+        classify_image_capability(true, Some("active"), |_| Some(json!({"data":[]}))),
+        Unknown
+    );
+    assert_eq!(classify_image_capability(true, Some("active"), |_| Some(row(json!(null)))), Unknown);
+    assert_eq!(
+        classify_image_capability(true, Some("active"), |_| Some(row(json!(["text"])))),
+        ModelUnsupported
+    );
+    let cap = classify_image_capability(true, Some("active"), |params| {
+        if params["cursor"].is_null() {
+            Some(json!({"data":[],"nextCursor":"next"}))
+        } else {
+            assert_eq!(params["cursor"], "next");
+            Some(row(json!(["text","image"])))
+        }
+    });
+    assert_eq!(cap, Supported);
+    let mut calls = 0;
+    let cap = classify_image_capability(true, Some("active"), |_| {
+        calls += 1;
+        Some(json!({"data":[],"nextCursor":"repeated"}))
+    });
+    assert_eq!((calls, cap), (2, Unknown));
+}
+
 #[cfg(unix)]
 #[test]
 fn pinned_artifact_fence_detects_same_length_write_and_symlink_replacement() {
@@ -335,4 +368,27 @@ fn image_digest_matches_independent_framing_and_ignores_local_transport_path() {
     e.message.images[0].origin.session_id="different-source".into();
     e.semantic_sha256=e.digest();
     assert!(e.validate().is_err());
+}
+#[test]
+fn occurrence_evidence_rechecks_revision_after_unlocked_verification() {
+    use crate::session::store::{try_with_session_store_lock, with_locked_session_rows, with_session_store_lock};
+
+    let work = std::env::temp_dir().join(format!("external-occurrence-{}", uuid::Uuid::new_v4()));
+    let path = work.join("cutex-sessions.json");
+    let (check, evidence) = super::prepare_occurrence_revision(&path, |_| {
+        assert!(try_with_session_store_lock(&path, || Ok(()))?.is_some());
+        Ok("verified before either business fence")
+    }).unwrap();
+    assert_eq!(evidence, "verified before either business fence");
+    with_locked_session_rows(&path, |rows| {
+        let id = format!("cutex.{}", uuid::Uuid::new_v4());
+        rows.insert_session(&id, crate::session::model::CutexSessionRecord::new(
+            id.clone(), None, "host".into(), "/workspace".into(), None,
+        )?);
+        rows.commit()
+    }).unwrap();
+    assert!(with_session_store_lock(&path, check).unwrap_err().to_string().contains("durable occurrence changed"));
+    let (replay, ()) = super::prepare_occurrence_revision(&path, |_| Ok(())).unwrap();
+    with_session_store_lock(&path, replay).unwrap();
+    std::fs::remove_dir_all(work).unwrap();
 }

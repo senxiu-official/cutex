@@ -29,6 +29,7 @@
 //! Precedence: a profile with an enabled quota-config (primary or extra)
 //! keeps the HTTP reader exclusively; native gauges are used only without one.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -885,7 +886,7 @@ pub fn start_refresher() {
     let spawned = std::thread::Builder::new()
         .name("cutex-profile-quota-refresher".to_string())
         .spawn(|| {
-            std::thread::sleep(REFRESHER_FIRST_DELAY);
+            checked_operation!(RetrySleep, std::thread::sleep(REFRESHER_FIRST_DELAY));
             loop {
                 if let Err(error) = refresher_pass() {
                     eprintln!("profile quota: refresher pass failed: {error:#}");
@@ -893,7 +894,7 @@ pub fn start_refresher() {
                 if let Err(error) = super::profile_quota_claude::refresher_pass() {
                     eprintln!("Claude quota: refresher pass failed: {error:#}");
                 }
-                std::thread::sleep(REFRESHER_TICK);
+                checked_operation!(RetrySleep, std::thread::sleep(REFRESHER_TICK));
             }
         });
     if let Err(error) = spawned {

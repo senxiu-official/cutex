@@ -31,6 +31,8 @@ struct Create {
     permission_mode: Option<pa::runtime_policy::PermissionMode>,
     #[serde(default)]
     approval_rules: Option<pa::creation_rules::Choices>,
+    #[serde(default)]
+    project_creation: Option<pa::project_admin::ProjectCreationPolicyInput>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -113,7 +115,7 @@ fn numeric(cursor: &str, default: i64) -> anyhow::Result<i64> {
 #[serde(rename_all = "camelCase")]
 struct ListItem {
     #[serde(flatten)]
-    assistant: Assistant,
+    assistant: Value,
     availability: &'static str,
     availability_reason: Option<&'static str>,
     active_profile: Option<String>,
@@ -132,12 +134,14 @@ fn list_item(store:&Store,row: Assistant, scopes: &pa::readiness::RemoteScopes) 
         .flatten();
     let (availability, availability_reason) =
         pa::readiness::availability_details(&row, record.as_deref());
+    let mut assistant = serde_json::to_value(&row)?;
+    assistant["config"]["chatBubble"] = json!(crate::chat_bubbles::assistant_selection(store, &row.id)?);
     Ok(ListItem {
         lifecycle:pa::lifecycle::status(store,&row.id)?,
         name_sync:pa::naming_host::status(store,&row.id)?,
         capability_details: pa::readiness::capability_details_with_scopes(&row, availability, scopes),
         runtime: pa::runtime_policy::view(&row, record.as_deref()),
-        assistant: row,
+        assistant,
         availability,
         availability_reason,
         active_profile: record.and_then(|r| r.profile.clone()),
@@ -350,8 +354,9 @@ fn dispatch(
         }
         ("POST", []) => {
             let a: Create = decode(request)?;
+            let project_creation = a.project_creation.map(|policy| policy.prepare());
             let row = host::with_directory(|dir| {
-                store.begin_agent_with_rules(actor, &a.action_id, a.config, a.permission_mode, a.approval_rules, |cfg| {
+                store.begin_agent_with_creation_options(actor, &a.action_id, a.config, a.permission_mode, a.approval_rules, project_creation, |cfg| {
                     host::preflight_registry_name(cfg)?;
                     host::validate_scope(cfg, dir)?;
                     pa::readiness::validate_profile(&cfg.profile)
@@ -451,6 +456,12 @@ fn dispatch(
         }
         ("PATCH", [id]) => {
             let a: Edit = decode(request)?;
+            if matches!(&a.change, Update::ChatBubble { .. }) {
+                pa::require(crate::management::users::caller_is_explicit_owner(), "owner_required")?;
+                let row = store.configure(actor, id, &a.action_id, a.expected_revision, &a.change, |_| Ok(()))
+                    .map_err(crate::chat_bubbles::storage_error)?;
+                return Ok((200, view(&store, row)?));
+            }
             if matches!(&a.change, Update::ProjectCreation { .. } | Update::ProjectRoles { .. }
                 | Update::StandaloneAgents { .. } | Update::ProfileAccess { .. }) {
                 pa::require(crate::management::users::caller_is_explicit_owner(), "owner_required")?;
@@ -744,6 +755,7 @@ pub fn handle(
                     403 => "Forbidden",
                     404 => "Not Found",
                     409 => "Conflict",
+                    507 => "Insufficient Storage",
                     _ => "Service Unavailable",
                 },
                 code,

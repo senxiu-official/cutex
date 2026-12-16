@@ -26,7 +26,12 @@ pub fn compose_native_subagent_instructions(
     sections.push(super::render_file_citation_instructions(
         memory.map(|m| m.file_reference_root(cwd)).unwrap_or(cwd)).trim_end().to_owned());
     if let Some(memory) = memory {
-        sections.push(format!("# Project memory reference\n\nProject memory is available for task reference at {}. Read MEMORY.md and relevant files when useful. Leave memory updates and persistent records to your parent.", memory.scope.dir.display()));
+        if memory.enabled {
+            sections.push(format!("# Project memory reference\n\nProject memory is available for task reference at {}. Read MEMORY.md and relevant files when useful. Leave memory updates and persistent records to your parent.", memory.scope.dir.display()));
+        } else {
+            // A disabled launch still has a scope for file citations and a single off notice.
+            sections.push(super::instructions::memory_off_notice(&memory.scope).trim_end().to_owned());
+        }
     }
     sections.join("\n\n") + "\n"
 }
@@ -45,5 +50,6 @@ mod tests {
         assert!(!text.contains("You are a persistent agent managed by cutex"));
         assert!(!text.contains("you can create, archive"));
         assert!(!text.contains("How to save a memory"));
+        assert!(!text.contains("Project memory"));
     }
 }

@@ -44,7 +44,7 @@ def tool_response(calls, number=1):
 @pytest.mark.parametrize('mode', ['bash', 'write', 'mcp', 'parallel', 'exhausted', 'effect-before-journal',
                                   'journal-before-sdk', 'sdk-before-native', 'partial-text', 'partial-tool', 'cancel',
                                   'project-hooks', 'project-no-hooks', 'subagent', 'duplicate-native'])
-async def test_real_cli_counted_effect_and_checkpoint_windows(tmp_path, monkeypatch, mode):
+async def test_real_cli_counted_effect_and_checkpoint_windows(tmp_path, monkeypatch, native_git_bash, mode):
     for name in CONFLICTING_ENV:
         monkeypatch.delenv(name, raising=False)
     for name in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR'):

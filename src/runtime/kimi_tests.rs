@@ -267,6 +267,11 @@ fn catalog_and_node_requirements() {
     assert!(coding.image_input() && coding.capabilities.contains(&"thinking".to_string()));
     assert_eq!((coding.support_efforts.len(), coding.default_effort.as_deref()), (3, Some("max")));
     assert_eq!(catalog_model("k3").default_effort.as_deref(), Some("high"));
+    for id in ["k3.1-pro", "kimi-k3.1-pro"] {
+        let model = catalog_model(id);
+        assert!(model.capabilities.iter().any(|capability| capability == "always_thinking"));
+        assert!(model.support_efforts.is_empty());
+    }
     let unknown = catalog_model("some-relay-model");
     assert_eq!((unknown.max_context_size, unknown.capabilities.clone()), (262_144, vec!["tool_use".to_string()]));
     // An API-key launch declares the endpoint's models and the agent's own.

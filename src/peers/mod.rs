@@ -21,11 +21,12 @@ pub mod policy;
 pub mod profiles;
 pub(crate) mod receipt;
 pub mod routes;
+pub(crate) mod relay_auth;
 pub mod store;
 pub mod strip;
 pub mod tells;
 #[cfg(test)]
-mod tells_tests;
+pub(crate) mod tells_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod token;

@@ -12,6 +12,7 @@ use crate::http::server::{SimpleHttpRequest, write_json_response};
 use crate::management::server::ManagementSessionMutationHandler;
 use crate::management::user_profiles::{ImageRules, parse_upload_limited, validate_image};
 use crate::session::model::{is_session_avatar_picture_tag, session_avatar_picture};
+use crate::platform::lock_accounting::checked_operation;
 
 pub const INTERNAL_METHOD: &str = "cutex/internal/session-avatar-picture";
 pub const DIR: &str = "session-avatar-images";
@@ -118,44 +119,99 @@ pub(crate) fn start_sweeper() -> anyhow::Result<()> {
                 if let Err(error) = sweep(&dir, &store) {
                     eprintln!("session avatar cleanup incomplete: {error:#}");
                 }
-                std::thread::sleep(SWEEP_INTERVAL);
+                checked_operation!(RetrySleep, std::thread::sleep(SWEEP_INTERVAL));
             }
         })?;
     Ok(())
 }
 
 fn sweep(dir: &Path, store_path: &Path) -> anyhow::Result<()> {
+    sweep_with(dir, store_path, || Ok(()), || Ok(()))
+}
+
+fn sweep_with(
+    dir: &Path,
+    store_path: &Path,
+    after_scan: impl FnOnce() -> anyhow::Result<()>,
+    after_quarantine: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     use std::collections::HashSet;
+    use crate::session::store;
+    const QUARANTINED: &str = ".swept-";
 
     match fs::symlink_metadata(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
-        Ok(_) => {}
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_dir() && !super::archive_location::linked(&metadata),
+            "unsafe avatar directory"
+        ),
     }
-    let _picture_lock = lock_directory(dir)?;
-    crate::session::store::with_session_store_lock(store_path, || {
-        crate::session::store::with_cutex_session_store_at(store_path, |store| {
-            let referenced: HashSet<_> = store
-                .sessions
-                .values()
-                .filter_map(|row| row.avatar_picture_sha256.as_deref())
-                .collect();
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let Some(tag) = name
-                    .to_str()
-                    .filter(|name| is_session_avatar_picture_tag(name))
-                else {
-                    continue;
-                };
-                if !referenced.contains(tag) && entry.file_type()?.is_file() {
-                    fs::remove_file(entry.path())?;
-                }
+    let read_revision = store::prepare_session_revision_read(store_path)?;
+    let (revision, referenced) = store::with_cutex_session_store_at(store_path, |snapshot| {
+        let references: HashSet<_> = snapshot.sessions.values()
+            .filter_map(|row| row.avatar_picture_sha256.clone())
+            .collect();
+        (snapshot.store_revision.get(), references)
+    })?;
+    let mut candidates = Vec::new();
+    let mut quarantined = Vec::new();
+    for entry in checked_operation!(DirectoryScan, fs::read_dir(dir))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if name.strip_prefix(QUARANTINED).is_some_and(|key| {
+            is_session_avatar_picture_tag(key) || key.split_once('-').is_some_and(|(tag, id)| {
+                is_session_avatar_picture_tag(tag)
+                    && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.simple().to_string() == id)
+            })
+        }) {
+            quarantined.push(entry.path());
+        } else if is_session_avatar_picture_tag(name) && !referenced.contains(name) {
+            let id = uuid::Uuid::new_v4().simple();
+            candidates.push((entry.path(), dir.join(format!("{QUARANTINED}{name}-{id}"))));
+        }
+    }
+    // Retirement names are unique so concurrent sweepers can drain them safely.
+    for path in quarantined {
+        remove_swept_picture(&path)?;
+    }
+    after_scan()?;
+    let mut quarantined = Vec::new();
+    for (source, destination) in candidates {
+        let _picture_lock = lock_directory(dir)?;
+        let claimed = store::with_session_store_lock(store_path, || {
+            if read_revision()? != revision {
+                return Ok(false);
             }
-            Ok(())
-        })?
-    })
+            // The name disappears atomically with respect to adding a durable
+            // reference. Only this rename runs under the session writer fence.
+            match fs::rename(source, &destination) {
+                Ok(()) => quarantined.push(destination),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            Ok(true)
+        })?;
+        if !claimed {
+            break;
+        }
+    }
+    after_quarantine()?;
+    for path in quarantined {
+        remove_swept_picture(&path)?;
+    }
+    Ok(())
+}
+
+fn remove_swept_picture(path: &Path) -> anyhow::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.map_err(Into::into),
+    }
 }
 
 /// Called while the durable session writer lock is held, so a fork cannot
@@ -586,7 +642,8 @@ mod tests {
         let live = tag(b"live");
         let retired = tag(b"retired");
         let orphan = tag(b"orphan");
-        for version in [&live, &retired, &orphan] {
+        let newly_linked = tag(b"newly-linked");
+        for version in [&live, &retired, &orphan, &newly_linked] {
             crate::config::atomic::write_private_bytes_atomic(
                 &dir.join(version),
                 version.as_bytes(),
@@ -597,11 +654,37 @@ mod tests {
         put(record(live.clone(), CutexSessionArchiveState::default())).unwrap();
         put(record(retired.clone(), CutexSessionArchiveState::Retired)).unwrap();
         drop(guard);
+        sweep_with(&dir, &path, || {
+            assert!(crate::session::store::try_with_session_store_lock(&path, || Ok(()))?.is_some());
+            let picture = OpenOptions::new().read(true).write(true).open(dir.join(".sweep.lock"))?;
+            fs2::FileExt::try_lock_exclusive(&picture)?;
+            drop(picture);
+            put(record(newly_linked.clone(), CutexSessionArchiveState::default())).unwrap();
+            Ok(())
+        }, || Ok(())).unwrap();
+        assert!(dir.join(&newly_linked).is_file());
+        assert!(dir.join(&orphan).is_file(), "a changed revision invalidated the scan");
+
+        let error = sweep_with(&dir, &path, || Ok(()), || {
+            assert!(crate::session::store::try_with_session_store_lock(&path, || Ok(()))?.is_some());
+            anyhow::bail!("simulated interruption after quarantine")
+        }).unwrap_err();
+        assert_eq!(error.to_string(), "simulated interruption after quarantine");
+        let quarantine = fs::read_dir(&dir).unwrap().flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with(&format!(".swept-{orphan}-")))
+            .unwrap().path();
+        assert!(quarantine.is_file());
+        assert!(!dir.join(&orphan).exists());
+        assert!(put(record(orphan.clone(), CutexSessionArchiveState::default())).is_err());
+
+        sweep(&dir, &path).unwrap();
         sweep(&dir, &path).unwrap();
         assert!(dir.join(live).is_file());
         assert!(dir.join(retired).is_file());
+        assert!(dir.join(newly_linked).is_file());
         assert!(dir.join("keep.txt").is_file());
         assert!(!dir.join(&orphan).exists());
+        assert!(!quarantine.exists());
         assert!(put(record(orphan, CutexSessionArchiveState::default())).is_err());
     }
 

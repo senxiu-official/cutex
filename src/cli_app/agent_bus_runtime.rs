@@ -1,6 +1,8 @@
+use cutex::platform::lock_accounting::checked_operation;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io;
+use std::net::{Ipv4Addr, TcpListener};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -13,20 +15,42 @@ use cutex::agent_bus::model::AgentGroupUpdateMode;
 use cutex::agent_bus::service::{
     agent_bus_health_url, agent_bus_port, validate_agent_bus_port, AGENT_BUS_BRIDGE_ID,
 };
+use cutex::agent_bus::service_identity::{probe, probe_daemon_peer, service_root, Probe};
 use cutex::config::paths::runtime_dir;
 use cutex::config::store::load_codez_config;
 use cutex::platform::command::command_exists_in_path;
 use cutex::platform::host::current_host_name;
 use cutex::profiles::model::CodezConfig;
 
+const LOCAL_STARTUP_WAIT: Duration = Duration::from_secs(2);
+const COMPANION_STARTUP_WAIT: Duration = Duration::from_secs(60);
+
 pub(crate) fn ensure_agent_bus_running(
     config: &CodezConfig,
     register_handoff_if_healthy: bool,
 ) -> anyhow::Result<()> {
+    ensure_agent_bus_running_with_probe(config, register_handoff_if_healthy, probe, false)
+}
+
+pub(crate) fn ensure_management_agent_bus_running(config: &CodezConfig) -> anyhow::Result<()> {
+    ensure_agent_bus_running_with_probe(config, true, probe_daemon_peer, true)
+}
+
+type IdentityProbe = fn(u16, &str, &std::path::Path) -> anyhow::Result<Probe>;
+
+fn ensure_agent_bus_running_with_probe(
+    config: &CodezConfig,
+    register_handoff_if_healthy: bool,
+    identity_probe: IdentityProbe,
+    wait_for_owned_companion: bool,
+) -> anyhow::Result<()> {
     let port = agent_bus_port(config);
     validate_agent_bus_port(port)?;
-    cutex::config::instance::ensure_port_allowed(port)?;
-    if agent_bus_healthy(port, config.agent_bus_token.as_deref()) {
+    let token = config.agent_bus_token.as_deref().filter(|value| !value.is_empty())
+        .context("agent_bus_identity_mismatch: Agent Bus root credential is missing")?;
+    let root = service_root()?;
+    let initial = check_listener_with(port, token, &root, identity_probe)?;
+    if initial == Probe::Verified {
         if register_handoff_if_healthy {
             register_agent_bus_handoff(port);
         }
@@ -35,16 +59,138 @@ pub(crate) fn ensure_agent_bus_running(
     // Under a service manager (`cutex service install` units / supervisor)
     // the bus is its own service: wait for it instead of starting an
     // unsupervised second one that would then hold its port.
-    if std::env::var_os(cutex::upgrade::service_manager::SERVICE_MANAGER_ENV).is_some() {
-        for _ in 0..600 {
-            std::thread::sleep(Duration::from_millis(100));
-            if agent_bus_healthy(port, config.agent_bus_token.as_deref()) {
-                return Ok(());
+    let managed = std::env::var_os(cutex::upgrade::service_manager::SERVICE_MANAGER_ENV).is_some();
+    let started_here = !managed && initial == Probe::Vacant
+        && !super::agent_bus_server::agent_bus_host_lock_held(&root)?;
+    let owned_companion = !managed && wait_for_owned_companion
+        && super::agent_bus_server::agent_bus_host_lock_held(&root)?;
+    if started_here {
+        start_agent_bus(port, token)?;
+    }
+    let wait = if managed || owned_companion { COMPANION_STARTUP_WAIT } else { LOCAL_STARTUP_WAIT };
+    let deadline = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < deadline {
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(100)));
+        if check_listener_with(port, token, &root, identity_probe)? == Probe::Verified {
+            if started_here || register_handoff_if_healthy {
+                register_agent_bus_handoff(port);
+            }
+            return Ok(());
+        }
+    }
+    if super::agent_bus_server::agent_bus_host_lock_held(&root)? {
+        anyhow::bail!("agent_bus_unresponsive: this instance owns its Agent Bus lock but did not answer on port {port}");
+    }
+    anyhow::bail!("agent_bus_start_timeout: the expected Agent Bus did not start on port {port}");
+}
+
+fn check_listener_with(port: u16, token: &str, root: &std::path::Path, identity_probe: IdentityProbe) -> anyhow::Result<Probe> {
+    let state = identity_probe(port, token, root)?;
+    if matches!(
+        state,
+        Probe::ConnectTimedOut | Probe::Unresponsive | Probe::Unverified
+    ) {
+        if !super::agent_bus_server::agent_bus_host_lock_held(root)? {
+            // Windows can time out before reporting ConnectionRefused for a
+            // vacant loopback port. A successful bind distinguishes it from
+            // an occupied port without increasing the credential probe budget.
+            // A connected but silent listener is already proven to exist.
+            if state == Probe::ConnectTimedOut {
+                match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                    Ok(_) => return Ok(Probe::Vacant),
+                    Err(error) if matches!(error.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => {}
+                    Err(error) => return Err(error).context("check availability of the Agent Bus port"),
+                }
+            }
+            anyhow::bail!("agent_bus_port_in_use: port {port} is occupied by an unverified listener");
+        }
+        if state == Probe::Unverified {
+            anyhow::bail!("agent_bus_identity_mismatch: listener on port {port} did not prove this instance; check the configured port, credential and Bus version");
+        }
+    }
+    Ok(state)
+}
+
+pub(crate) fn reject_legacy_bus(config: &CodezConfig) -> anyhow::Result<()> {
+    let port = agent_bus_port(config);
+    // A private first-start fixture without a saved port allocates one later.
+    if port == 0 && cutex::config::instance::default_ports_forbidden() {
+        return Ok(());
+    }
+    let root = service_root()?;
+    check_compatible_listener(port, config.agent_bus_token.as_deref().unwrap_or_default(), &root)
+}
+
+fn check_compatible_listener(port: u16, token: &str, root: &std::path::Path) -> anyhow::Result<()> {
+    validate_agent_bus_port(port)?;
+    wait_for_compatible_listener(port, root, || probe_daemon_peer(port, token, root))
+}
+
+fn wait_for_compatible_listener(
+    port: u16,
+    root: &std::path::Path,
+    mut probe: impl FnMut() -> anyhow::Result<Probe>,
+) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        let state = probe()?;
+        match state {
+            Probe::Verified => return Ok(()),
+            Probe::Unverified => break,
+            _ => (),
+        }
+        let has_owner = super::agent_bus_server::agent_bus_host_lock_held(root)?;
+        if !has_owner {
+            match state {
+                Probe::Vacant => return Ok(()),
+                Probe::ConnectTimedOut => match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                    Ok(_) => return Ok(()),
+                    Err(error) if matches!(error.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => (),
+                    Err(error) => return Err(error).context("check Agent Bus listener before management startup"),
+                },
+                _ => (),
             }
         }
-        anyhow::bail!("cutex agent bus (service) did not become healthy on port {port}");
+        let wait = if has_owner { COMPANION_STARTUP_WAIT } else { LOCAL_STARTUP_WAIT };
+        let remaining = wait.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        checked_operation!(RetrySleep, std::thread::sleep(Duration::from_millis(20).min(remaining)));
     }
+    anyhow::bail!("agent_bus_daemon_conflict: listener on port {port} did not prove companion compatibility; stop the old Agent Bus before starting Management")
+}
 
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn management_waits_past_local_timeout_for_owned_bus_startup() {
+        let _home = super::super::test_home::IsolatedTestHome::new("bus-startup-guard").unwrap();
+        let root = service_root().unwrap();
+        cutex::management::client_tokens::ensure_private_dir(&root).unwrap();
+        let lock = cutex::platform::file_lock::open_private(&root.join(cutex::agent_bus::service_identity::HOST_LOCK), true).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let port = cutex::config::instance::allocate_isolated_port().unwrap();
+        let started = std::time::Instant::now();
+        wait_for_compatible_listener(port, &root, || {
+            let elapsed = started.elapsed();
+            Ok(if elapsed < LOCAL_STARTUP_WAIT {
+                Probe::Vacant
+            } else if elapsed < LOCAL_STARTUP_WAIT + Duration::from_millis(100) {
+                Probe::Unresponsive
+            } else {
+                Probe::Verified
+            })
+        }).unwrap();
+        assert!(started.elapsed() > LOCAL_STARTUP_WAIT);
+        let rejected = wait_for_compatible_listener(port, &root, || Ok(Probe::Unverified));
+        assert!(rejected.unwrap_err().to_string().contains("agent_bus_daemon_conflict"));
+    }
+}
+
+fn start_agent_bus(port: u16, token: &str) -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("Failed to resolve current cutex executable")?;
     let log_dir = runtime_dir()?;
     fs::create_dir_all(&log_dir)
@@ -68,11 +214,7 @@ pub(crate) fn ensure_agent_bus_running(
         .stderr(Stdio::from(stderr));
     // Never on the command line (`ps` shows it to every local user): the
     // child reads it from its environment (owner-only) and clears it.
-    if let Some(token) = config.agent_bus_token.as_ref() {
-        child.env(cutex::agent_bus::service::AGENT_BUS_SERVE_TOKEN_ENV, token);
-    } else {
-        child.env_remove(cutex::agent_bus::service::AGENT_BUS_SERVE_TOKEN_ENV);
-    }
+    child.env(cutex::agent_bus::service::AGENT_BUS_SERVE_TOKEN_ENV, token);
     #[cfg(unix)]
     unsafe {
         child.pre_exec(|| {
@@ -82,22 +224,10 @@ pub(crate) fn ensure_agent_bus_running(
             Ok(())
         });
     }
-    child
-        .spawn()
+    let child = checked_operation!(ProcessStart, child.spawn())
         .with_context(|| format!("Failed to start cutex agent bus on port {port}"))?;
-
-    for _ in 0..20 {
-        std::thread::sleep(Duration::from_millis(100));
-        if agent_bus_healthy(port, config.agent_bus_token.as_deref()) {
-            register_agent_bus_handoff(port);
-            return Ok(());
-        }
-    }
-
-    anyhow::bail!(
-        "cutex agent bus did not become healthy on port {port}. See {}",
-        log_path.display()
-    )
+    eprintln!("started local Agent Bus PID {} on port {port}", child.id());
+    Ok(())
 }
 
 pub(crate) fn maybe_patch_live_agent_groups(
@@ -131,7 +261,7 @@ fn register_agent_bus_handoff_id(id: &str, owner_host: &str, port: u16) {
     let id = id.to_string();
     let owner_host = owner_host.to_string();
     std::thread::spawn(move || {
-        let _ = Command::new("bridgeboard")
+        let _ = checked_operation!(ProcessStart, Command::new("bridgeboard")
             .arg("handoff")
             .arg("--id")
             .arg(id)
@@ -154,7 +284,7 @@ fn register_agent_bus_handoff_id(id: &str, owner_host: &str, port: u16) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status());
     });
 }
 

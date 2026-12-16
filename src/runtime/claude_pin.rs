@@ -27,7 +27,7 @@ use super::claude::{ClaudeDeployment, ClaudeSession};
 use crate::config::atomic::write_private_pretty_json_atomic;
 use crate::session::model::CutexSessionRecord;
 use crate::session::store::{
-    cutex_sessions_path, save_locked_session_store, with_locked_session_store,
+    cutex_sessions_path, update_session_row,
 };
 
 pub const PENDING_FILE: &str = "pending-deployment.json";
@@ -191,19 +191,15 @@ fn commit_pin(
     std::fs::create_dir_all(&expected.state_dir)?;
     write_private_pretty_json_atomic(&previous_file, &expected.deployment, "previous Claude deployment")?;
     let path = cutex_sessions_path()?;
-    with_locked_session_store(&path, |store| {
-        let current = store
-            .sessions
-            .get_mut(id)
-            .context("session removed during re-pin")?;
+    update_session_row(&path, id, |current| {
         ensure!(
             current.claude_session.as_ref() == Some(expected),
             "Claude configuration changed during re-pin; retry"
         );
         current.claude_session.as_mut().unwrap().deployment = next.clone();
         current.updated_at = chrono::Utc::now().to_rfc3339();
-        save_locked_session_store(&path, store)
-    })?;
+        Ok(())
+    })?.context("session removed during re-pin")?;
     remove_if_present(&expected.state_dir.join(PENDING_FILE))?;
     Ok(previous_file)
 }

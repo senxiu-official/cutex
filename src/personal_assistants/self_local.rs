@@ -17,6 +17,8 @@ pub(crate) fn apply(tx: &Transaction<'_>, action: &LocalAction<'_>) -> Result<Va
         action.source().session_id() == action.actor_session(),
         "owner_source_unverified",
     )?;
+    let _notice_actor = crate::agent_bus::operation_notices::ActorScope::enter(
+        crate::agent_bus::operation_notices::Actor::PersonalAssistant { session: action.actor_session().into() });
     match action.operation() {
         Operation::MemoryWrite {
             key,
@@ -351,6 +353,9 @@ pub(super) fn scope_selection_in(
     row.track_scope_change(&prior);
     Store::save(tx, &row)?;
     project_scope::save_state(tx, &format!("effective:{}", row.id), &projection)?;
+    if let Some(actor) = crate::agent_bus::operation_notices::Actor::current() {
+        super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &prior, &row, actor)?;
+    }
     let effective: Vec<_> = projection.projects.iter().take(100).collect();
     let cursor = (projection.projects.len() > 100)
         .then(|| effective.last().map(|r| r.project_id.as_str()))
@@ -383,6 +388,9 @@ pub(super) fn scope_roles_in(
     row.revision = next_revision(row.revision)?;
     row.track_scope_change(&prior);
     Store::save(tx, &row)?;
+    if let Some(actor) = crate::agent_bus::operation_notices::Actor::current() {
+        super::operation_notices::changed(|fact| crate::agent_bus::operation_notices::append(tx, fact), &prior, &row, actor)?;
+    }
     Ok(phase1::scope_view(&row))
 }
 

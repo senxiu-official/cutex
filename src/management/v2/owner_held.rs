@@ -10,6 +10,7 @@
 //! route. Every later owner input of that session is held behind it (per
 //! session FIFO). An input not admitted within `HELD_BUDGET` fails visibly
 //! (`admission_timeout`); it is never resent in another mode.
+use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -41,6 +42,10 @@ pub struct HeldOwnerInput {
     pub held_by: String,
     pub held_since: String,
     pub deadline: String,
+    /// The original HTTP request created this identity. Older held rows
+    /// have no such proof and take the full history path.
+    #[serde(default)]
+    pub fresh_ingress: bool,
     /// Taken by the worker (lane + fence held). An expired claim is never
     /// timed out underneath the worker; a restart re-runs it, and the C-010
     /// delivery record of the identity decides whether it was already sent.
@@ -78,6 +83,7 @@ impl HeldOwnerInput {
             held_by: HELD_BY_HOST_BUSY.into(),
             held_since: now.to_rfc3339(),
             deadline: deadline.to_rfc3339(),
+            fresh_ingress: false,
             claimed: false,
             claimed_at: None,
             owner_authorized: Some(crate::management::users::caller_is_owner()),
@@ -222,6 +228,43 @@ pub fn has_session(session: &str) -> anyhow::Result<bool> {
             .iter()
             .any(|held| held.cutex_session_id == session)
     })
+}
+
+static PENDING_ADMISSION: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub struct PendingAdmission<'a>(&'a str);
+
+impl Drop for PendingAdmission<'_> {
+    fn drop(&mut self) {
+        let mut pending = PENDING_ADMISSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = pending.get_mut(self.0).expect("pending admission exists");
+        *count -= 1;
+        if *count == 0 {
+            pending.remove(self.0);
+        }
+    }
+}
+
+/// Bridge the interval between cancelling a lane ticket and persisting the
+/// owner input. No file I/O is performed while holding this counter lock.
+pub fn pending_admission(session: &str) -> PendingAdmission<'_> {
+    let mut pending = PENDING_ADMISSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *pending.entry(session.to_owned()).or_default() += 1;
+    PendingAdmission(session)
+}
+
+pub(crate) fn blocks_delivery(session: &str) -> anyhow::Result<bool> {
+    let now = Utc::now();
+    with_file(|file| {
+        file.inputs.iter().any(|held| {
+            held.cutex_session_id == session && (held.claimed || !held.expired(now))
+        }) || PENDING_ADMISSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(session)
+    })
+}
+
+pub(crate) fn has_claim(session: &str) -> anyhow::Result<bool> {
+    with_file(|file| file.inputs.iter().any(|held| held.cutex_session_id == session && held.claimed))
 }
 
 pub fn held_for(session: &str) -> anyhow::Result<Vec<HeldOwnerInput>> {

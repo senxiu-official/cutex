@@ -1,8 +1,10 @@
+use crate::platform::lock_accounting::checked_operation;
 pub mod catalog;
 pub mod estimate;
 pub mod external;
 mod index;
 mod model;
+pub(crate) mod price_periods;
 mod pricing;
 mod prices;
 mod query;
@@ -68,7 +70,7 @@ pub use index::ReadStats as UsageReadStats;
 pub use index::SyncStats as UsageIndexSync;
 pub use store::UsageIndexVerification;
 pub use query::UsageGroupKey;
-pub use query::UsageLabels;
+pub use query::{UsageBillingMode, UsageLabels};
 pub use query::UsageQuery;
 pub use query::UsageQueryResult;
 pub use query::UsageSourceLabel;
@@ -321,7 +323,7 @@ pub fn sync_usage_index() -> anyhow::Result<UsageIndexSync> {
             return Ok(synced);
         }
         if attempt < 7 {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(2)));
         }
     }
     anyhow::bail!("archive usage backfill was overtaken by ledger changes")
@@ -356,10 +358,13 @@ mod ledger_query_tests;
 pub fn load_price_context(
     manual: Option<UsagePriceTable>,
     profile_categories: std::collections::HashMap<String, crate::profiles::provider_category::ProviderCategory>,
+    scheduled_profiles: std::collections::HashMap<String, &'static str>,
 ) -> anyhow::Result<(PriceContext, Vec<String>)> {
-    let settings = crate::config::usage_pricing::current();
+    let mut settings = crate::config::usage_pricing::current();
+    settings.display_currency = crate::config::usage_pricing::Currency::Usd;
     let (mut context, warnings) = PriceContext::load_at(&catalog::cache_dir()?, &settings, manual);
     context.profile_categories = profile_categories;
+    context.scheduled_profiles = scheduled_profiles;
     Ok((context, warnings))
 }
 
@@ -395,7 +400,7 @@ pub fn start_index_catch_up() {
                     Ok(false) => {}
                     Err(error) => eprintln!("usage index: startup catch-up will retry: {error:#}"),
                 }
-                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                checked_operation!(RetrySleep, std::thread::sleep(std::time::Duration::from_secs(delay_secs)));
                 delay_secs = (delay_secs * 2).min(60);
             }
         });

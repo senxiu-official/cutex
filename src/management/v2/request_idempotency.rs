@@ -435,6 +435,16 @@ impl RequestIdempotencyRepository {
         request_id: &str,
         canonical_body: &Value,
     ) -> anyhow::Result<BeginRequest> {
+        self.begin_recoverable(cutex_session_id, request_id, canonical_body, false)
+    }
+
+    pub(super) fn begin_recoverable(
+        &self,
+        cutex_session_id: &str,
+        request_id: &str,
+        canonical_body: &Value,
+        recover_before_native: bool,
+    ) -> anyhow::Result<BeginRequest> {
         let body_sha256 = canonical_request_sha256(canonical_body)?;
         self.maybe_prune();
         self.with_connection(|connection| {
@@ -470,6 +480,23 @@ impl RequestIdempotencyRepository {
                         && row.process_instance_id == self.process_instance_id =>
                 {
                     BeginRequest::InProgress
+                }
+                Some(_) if recover_before_native => {
+                    transaction.execute(
+                        "UPDATE requests SET state = ?3, process_instance_id = ?4, updated_at = ?5,
+                                response_status = NULL, response_reason = NULL, response_body = NULL,
+                                response_sha256 = NULL
+                         WHERE cutex_session_id = ?1 AND request_id = ?2",
+                        params![cutex_session_id, request_id, STATE_FORWARDED, self.process_instance_id, now],
+                    )?;
+                    BeginRequest::Forward(RequestClaim {
+                        cutex_session_id: cutex_session_id.to_owned(),
+                        request_id: request_id.to_owned(),
+                        body_sha256: body_sha256.clone(),
+                        process_instance_id: self.process_instance_id.clone(),
+                        durable: true,
+                        browser_settled: Arc::new(OnceLock::new()),
+                    })
                 }
                 Some(row) if row.state == STATE_FORWARDED => {
                     transaction.execute(
@@ -530,6 +557,11 @@ impl RequestIdempotencyRepository {
         reason: &str,
         body: Value,
     ) -> anyhow::Result<()> {
+        self.complete_with_notice(claim, status, reason, body, None)
+    }
+
+    pub(super) fn complete_with_notice(&self, claim: &RequestClaim, status: u16, reason: &str, body: Value,
+        notice: Option<&crate::agent_bus::operation_notices::Fact>) -> anyhow::Result<()> {
         if !claim.durable {
             return Ok(());
         }
@@ -571,7 +603,7 @@ impl RequestIdempotencyRepository {
         if !settle_browser_claim(claim) {
             return Ok(());
         }
-        self.update_claim(claim, |connection| {
+        let update = |connection: &Connection| -> anyhow::Result<usize> {
             Ok(connection.execute(
                 "UPDATE requests SET state = ?5, updated_at = ?6, response_status = ?7,
                         response_reason = ?8, response_body = ?9, response_sha256 = ?10
@@ -590,11 +622,31 @@ impl RequestIdempotencyRepository {
                     sha
                 ],
             )?)
-        })
+        };
+        if let Some(notice) = notice {
+            self.with_connection(|connection| {
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                anyhow::ensure!(update(&tx)? == 1, "idempotency claim no longer exists or its ownership changed");
+                crate::agent_bus::operation_notices::append(&tx, notice)?;
+                tx.commit()?;
+                Ok(())
+            })
+        } else {
+            self.update_claim(claim, update)
+        }
     }
 
     pub fn mark_outcome_unknown(&self, claim: &RequestClaim) -> anyhow::Result<()> {
         self.mark_unknown_with_metadata(claim, None)
+    }
+
+    pub(super) fn record_operation_notice(&self, fact: &crate::agent_bus::operation_notices::Fact) -> anyhow::Result<()> {
+        self.with_connection(|connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            crate::agent_bus::operation_notices::append(&tx, fact)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Diagnostic metadata is not a replayable response. The state, CAS,
@@ -1246,6 +1298,29 @@ fn secure_sqlite_files(db_path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_worktree_may_resume_only_the_original_body_before_native_creation() {
+        let root = temp_root("managed-worktree");
+        let original = json!({"worktree":{"baseSha":"a".repeat(40)}});
+        let changed = json!({"worktree":{"baseSha":"b".repeat(40)}});
+        let first = RequestIdempotencyRepository::open(&root, "first".into()).unwrap();
+        assert!(matches!(first.begin("scope", "fork", &original).unwrap(), BeginRequest::Forward(_)));
+        drop(first);
+        let restarted = RequestIdempotencyRepository::open(&root, "restarted".into()).unwrap();
+        assert!(matches!(restarted.begin_recoverable("scope", "fork", &changed, true).unwrap(), BeginRequest::Conflict));
+        let BeginRequest::Forward(claim) = restarted.begin_recoverable("scope", "fork", &original, true).unwrap()
+            else { panic!("the reserved checkout can resume") };
+        restarted.mark_outcome_unknown(&claim).unwrap();
+        assert!(matches!(restarted.begin_recoverable("scope", "fork", &original, false).unwrap(), BeginRequest::OutcomeUnknown));
+        let BeginRequest::Forward(claim) = restarted.begin_recoverable("scope", "fork", &original, true).unwrap()
+            else { panic!("the pre-native failure can retry") };
+        restarted.complete(&claim, 200, "OK", json!({"created":true})).unwrap();
+        assert!(matches!(restarted.begin_recoverable("scope", "fork", &original, true).unwrap(), BeginRequest::Completed(_)));
+        drop(restarted);
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn browser_clear_is_namespace_and_session_scoped_and_allows_reexecution() {
         let root = temp_root("browser-clear");

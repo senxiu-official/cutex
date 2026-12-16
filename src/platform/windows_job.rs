@@ -218,12 +218,14 @@ pub fn active_processes(job: &OwnedHandle) -> anyhow::Result<u32> {
 }
 
 pub fn terminate_job(job: &OwnedHandle) -> anyhow::Result<()> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessStop);
     check(unsafe { TerminateJobObject(job.as_raw_handle(), AGENT_JOB_EXIT_CODE) })
         .context("failed to terminate managed Agent job")
 }
 
 /// Wait until no process of the job is alive.
 pub fn wait_for_job_empty(job: &OwnedHandle, timeout: Duration) -> anyhow::Result<bool> {
+    crate::platform::lock_accounting::check_slow_operation(crate::platform::lock_accounting::SlowOperation::ProcessWait);
     let started = Instant::now();
     loop {
         if active_processes(job)? == 0 {

@@ -311,15 +311,23 @@ fn missed_runs_catch_up_once_without_a_backlog_after_restart() {
     let now = at("2026-01-01T00:00:00Z");
     let row = create(&store, "catch-up", now);
     let after = now + chrono::Duration::days(30);
-    let claimed = store.claim(after, &Utc, 8).unwrap();
-    assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].scheduled_at, now + chrono::Duration::hours(1));
+    store.plan_while_held(after, &Utc).unwrap();
+    let planned = store.get(&row.id).unwrap().last_run.unwrap();
+    assert_eq!((planned.outcome.as_str(), planned.attempts), ("pending", 0));
+    assert!(planned.started_at.is_none());
+    drop(store);
+    let store = Store::open(&root.0).unwrap();
+    assert!(store.lease_occurrence("not-the-held-run", after).unwrap().is_none());
+    let claimed = store.lease_occurrence(&planned.id, after).unwrap().unwrap();
+    assert!(store.lease_occurrence(&planned.id, after).unwrap().is_none());
+    assert_eq!(claimed.id, planned.id);
+    assert_eq!(claimed.scheduled_at, now + chrono::Duration::hours(1));
     assert!(store.get(&row.id).unwrap().next_run_at.unwrap() > after);
     drop(store);
     let store = Store::open(&root.0).unwrap();
     assert_eq!(store.recover_dispatching(after).unwrap(), 1);
     let retry = store.claim(after, &Utc, 8).unwrap();
-    assert_eq!(retry[0].id, claimed[0].id);
+    assert_eq!(retry[0].id, claimed.id);
     store
         .finish(
             &retry[0],

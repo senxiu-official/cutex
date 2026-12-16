@@ -1,5 +1,6 @@
 //! Secret-free quota planning for managing agents.
 pub mod alerts;
+pub mod alert_mode;
 pub mod attribution;
 pub mod load;
 mod snapshot;
@@ -19,14 +20,15 @@ pub fn manager(roster: &crate::agent_management::AgentManagementSnapshot, caller
             .any(|g| g.keys().any(|id| id.as_str() == caller))
 }
 pub fn tool() -> serde_json::Value {
-    serde_json::json!({"name":"profile_list","description":"Read profile quota windows, freshness, busy members and estimated exhaustion. Directors and project operators only. Unknown readings are not healthy quota. Optional model and reasoning preview automatic placement without creating an agent.","inputSchema":{"type":"object","properties":{"provider":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"model":{"type":"string"},"reasoning":{"type":"string"}},"additionalProperties":false}})
+    serde_json::json!({"name":"profile_list","description":"Read quota windows, freshness, busy members and estimated exhaustion for the provider accounts available to a project you manage. A provider account is the login and quota pool an agent runs on, with its default model and runtime. Specify projectId if you manage multiple projects. Unknown readings are not healthy quota. Optional model and reasoning preview automatic placement without creating an agent.","inputSchema":{"type":"object","properties":{"projectId":{"type":"string"},"provider":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"model":{"type":"string"},"reasoning":{"type":"string"}},"additionalProperties":false}})
 }
 
 pub fn list(caller: &str, args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     use anyhow::ensure;
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Args {
+        project_id: Option<crate::agent_management::ProjectId>,
         provider: Option<String>,
         cursor: Option<String>,
         limit: Option<usize>,
@@ -52,6 +54,15 @@ pub fn list(caller: &str, args: &serde_json::Value) -> anyhow::Result<serde_json
         manager(&roster, caller),
         "Director or project operator required"
     );
+    let caller_id = crate::role_revision::CutexSessionId::new(caller)
+        .map_err(|error| anyhow::anyhow!("Invalid manager session ID: {error}"))?;
+    let home_project = directory.agents.get(caller).and_then(|agent| agent.project.as_deref())
+        .and_then(|id| crate::agent_management::ProjectId::new(id).ok());
+    let project = crate::agent_management::managed_project_for(&roster, &caller_id, args.project_id.as_ref())
+        .or_else(|| args.project_id.is_none().then(|| home_project.as_ref()
+            .and_then(|project| crate::agent_management::managed_project_for(&roster, &caller_id, Some(project)))).flatten())
+        .ok_or_else(|| anyhow::anyhow!("Specify a projectId you manage"))?;
+    let policy = crate::agent_management::profile_scope::read(&roster, &project)?;
     let now = chrono::Utc::now().timestamp();
     let profiles = profiles()?;
     let members = members()?;
@@ -61,7 +72,7 @@ pub fn list(caller: &str, args: &serde_json::Value) -> anyhow::Result<serde_json
     let mut more = false;
     for account in profiles
         .iter()
-        .filter(|a| args.cursor.as_ref().is_none_or(|c| a.id > *c))
+        .filter(|a| policy.allows_id(&a.id) && args.cursor.as_ref().is_none_or(|c| a.id > *c))
     {
         let provider = crate::profiles::providers::provider_family(account).0;
         if args.provider.as_ref().is_some_and(|p| p != &provider) {
@@ -86,13 +97,14 @@ pub fn list(caller: &str, args: &serde_json::Value) -> anyhow::Result<serde_json
         rows.push(row);
     }
     let ranking = args.provider.as_ref().map(|provider| {
-        crate::management::v2::profile_auto_pick::resolve_live(
+        crate::management::v2::profile_auto_pick::resolve_live_scoped_for_agent(
             &format!("auto:{provider}"),
             &crate::management::v2::profile_auto_pick::Spend::new(
                 args.model.as_deref(),
                 args.reasoning.as_deref(),
             ),
             false,
+            &policy,
         )
         .map(|r| match r {
             crate::management::v2::profile_auto_pick::Resolution::Picked(p) => serde_json::json!(p),
@@ -101,6 +113,6 @@ pub fn list(caller: &str, args: &serde_json::Value) -> anyhow::Result<serde_json
         .unwrap_or_else(|e| serde_json::json!({"state":"unknown","reason":e.code}))
     });
     Ok(
-        serde_json::json!({"observedAt":now,"data":rows,"nextCursor":if more{rows.last().map(|r|r.id.clone())}else{None},"ranking":ranking}),
+        serde_json::json!({"projectId":project,"observedAt":now,"data":rows,"nextCursor":if more{rows.last().map(|r|r.id.clone())}else{None},"ranking":ranking}),
     )
 }

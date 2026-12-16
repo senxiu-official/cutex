@@ -19,7 +19,8 @@ pub enum DomainKind {
 pub struct TxDomain {
     pub id: &'static str,
     pub kind: DomainKind,
-    /// Relative to the cutex home. Empty for `OwnFile`.
+    /// Relative to the cutex home, except for the detached maintenance inbox.
+    /// Empty for `OwnFile`.
     pub path: &'static str,
     pub note: &'static str,
 }
@@ -43,6 +44,16 @@ sqlite_domain!(
 );
 sqlite_domain!(SESSIONS, "sessions", "cutex-sessions.sqlite3", "session rows and receipts");
 sqlite_domain!(
+    OPERATION_NOTICES,
+    "operation-notices",
+    "runtime/operation-notices/outbox.sqlite3",
+    "operation notice imports, batches and delivery receipts"
+);
+sqlite_domain!(SERVICE_ACTIVITY, "service-activity", "services/activity.sqlite",
+    "last use by service registration");
+sqlite_domain!(FILE_TRANSFERS, "file-transfers", "runtime/file-transfers/v1/index.sqlite3",
+    "file upload, attachment, download and deletion authority");
+sqlite_domain!(
     INPUT_LEDGER,
     "input-ledger",
     "runtime/management-v2/input-ledger.sqlite3",
@@ -53,6 +64,12 @@ sqlite_domain!(
     "input-dispositions",
     "runtime/management-v2/input-dispositions.sqlite3",
     "durable owner disposal authority; independent of the rebuildable input ledger; standalone user_version=1, retained without expiry"
+);
+sqlite_domain!(
+    INCOMING_REVIEW,
+    "incoming-review",
+    "runtime/management-v2/incoming-review.sqlite3",
+    "incoming review decisions, revert and hold state, and replay receipts"
 );
 sqlite_domain!(
     SUBMITTED_INPUT_INDEX,
@@ -76,6 +93,8 @@ sqlite_domain!(PAN, "pan", "pan/pan.sqlite", "Pan download tasks and audit entri
 sqlite_domain!(PROFILE_QUOTA_NOTES, "profile-quota-notes", "runtime/profile-quota-notes/quota-notes-v1.sqlite3", "passive quota note outbox and per-window dedupe"); // r290 P12.
 // r290 P5: schedule cursor, occurrence audit and owner receipts are atomic.
 sqlite_domain!(SCHEDULES, "schedules", "runtime/schedules/schedules-v1.sqlite3", "owner recurring schedules, occurrence audit and idempotent writes");
+sqlite_domain!(MAINTENANCE_INBOX, "maintenance-inbox", "inbox-v1.sqlite3",
+    "relative to the owner-private maintenance root outside the installation snapshot; holds, receipts and release clocks");
 sqlite_domain!(INTERACTION_HISTORY, "interaction-history", "runtime/management-v2/interaction-history/history.sqlite3", "submitted question and approval replies; keyed retention within each session");
 sqlite_domain!(PERSONAL_ASSISTANTS, "personal-assistants", "runtime/personal-assistants/assistants-v1.sqlite3", "assistant bindings, Director requests, confirmations and audit");
 sqlite_domain!(MENTION_GRANTS, "mention-grants", "runtime/mention-grants/mention-grants-v1.sqlite3", "mention grant authority and submission receipts");
@@ -121,6 +140,10 @@ sqlite_domain!(ARCHIVE, "archive", "archive/index-v1.sqlite3", "archive index");
 sqlite_domain!(SUMMARY, "summary", "summary/summary.sqlite3", "summary journal and projections");
 sqlite_domain!(NOTES, "notes", "notes/notes.sqlite3", "notes, pins and nonces");
 sqlite_domain!(OWNER_PINS, "owner-pins", "runtime/owner-pins/owner-pins.sqlite3", "备忘: pins agents put up for the owner, and their action receipts");
+sqlite_domain!(OWNER_VARIABLES, "owner-variables", "runtime/owner-variables.sqlite3", "owner variable revisions, history, and explicit reminders commit together");
+sqlite_domain!(MEMBER_REQUESTS, "member-requests", "runtime/member-requests/requests.sqlite3", "local project member requests and Director response receipts");
+sqlite_domain!(WORK_MODES, "work-modes", "runtime/work-modes/policy.sqlite3", "project policy revisions and owner command receipts");
+sqlite_domain!(PROJECT_AGENDAS, "project-agendas", "runtime/project-agendas/agendas.sqlite3", "project agenda settings, directions, references and event history");
 sqlite_domain!(
     NOTIFY_STATES,
     "notify-states",
@@ -192,14 +215,19 @@ pub static EXTERNAL: TxDomain = TxDomain {
 pub static DOMAINS: &[&TxDomain] = &[
     &INTERACTION_HISTORY,
     &SCHEDULES, // r290 P5 schedules.
+    &MAINTENANCE_INBOX,
     &PERSONAL_ASSISTANTS,
     &BROWSER_IDENTITIES,
     &OWNER_NOTIFY,
     &APPROVALS,
     &MANAGEMENT_STATE,
     &SESSIONS,
+    &OPERATION_NOTICES,
+    &SERVICE_ACTIVITY,
+    &FILE_TRANSFERS,
     &INPUT_LEDGER,
     &INPUT_DISPOSITIONS,
+    &INCOMING_REVIEW,
     &SUBMITTED_INPUT_INDEX,
     &MEMBER_SETTINGS_INDEX,
     &REQUEST_IDEMPOTENCY,
@@ -217,6 +245,10 @@ pub static DOMAINS: &[&TxDomain] = &[
     &SUMMARY,
     &NOTES,
     &OWNER_PINS,
+    &OWNER_VARIABLES,
+    &MEMBER_REQUESTS,
+    &WORK_MODES,
+    &PROJECT_AGENDAS,
     &NOTIFY_STATES,
     &NOTIFY_OUTBOUND,
     &SERVICE_NOTIFICATIONS,

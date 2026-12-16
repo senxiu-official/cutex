@@ -2,6 +2,7 @@
 //! A dirty flight still delivers its snapshot (`possiblyStale`); the next
 //! request starts one shared successor. New-scan queue admission uses WAIT;
 //! bounded joiners share the longer running-scan deadline.
+use crate::platform::lock_accounting::checked_operation;
 use crate::management::v2::workspace::{WorkspaceError, WorkspaceResult};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -166,7 +167,7 @@ impl Coordinator {
             } else {
                 let completed = flight.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).result.clone();
                 if let Some(completed) = completed { completed } else {
-                    let _joiner = self.pool.join()?;
+                    let _joiner = checked_operation!(ThreadWait, self.pool.join())?;
                     flight.wait(Instant::now() + SCAN_TIMEOUT)?
                 }
             };

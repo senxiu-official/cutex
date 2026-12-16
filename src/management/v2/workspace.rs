@@ -492,7 +492,6 @@ fn reason(status: u16) -> &'static str {
         409 => "Conflict",
         416 => "Range Not Satisfiable",
         501 => "Not Implemented",
-        503 => "Service Unavailable",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         503 => "Service Unavailable",

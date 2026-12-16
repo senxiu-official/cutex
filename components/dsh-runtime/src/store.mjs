@@ -245,8 +245,7 @@ export class TimelineStore {
    * still exists stays, anything else (data URL digests, deleted uploads) is
    * null, so its block keeps the placeholder.
    */
-  #projectionInputs(sessionId, turn) {
-    const images = this.turnInputs(nativeTurnId(sessionId, turn))?.images;
+  #projectionInputs(images) {
     if (!Array.isArray(images)) return undefined;
     return images.map(image => {
       if (image?.type !== 'localImage' || typeof image.path !== 'string' || !isAbsolute(image.path)) return null;
@@ -360,8 +359,10 @@ export class TimelineStore {
     // Item snapshots are needed only for the terminal projection; loading them
     // for every event would make a long turn quadratic.
     const items = turn === null || event.type !== 'turn/end' ? [] : this.#prepare('SELECT body FROM native_items WHERE session_id=? AND native_turn=? ORDER BY rowid').all(sessionId, turn).map(row => JSON.parse(row.body));
-    const inputs = turn !== null && event.type === 'user/message' && isOwnerInput(event) ? this.#projectionInputs(sessionId, turn) : undefined;
-    const projected = projectNativeEvent(record, { turn, toolCall: call ? JSON.parse(call.body) : undefined, items, inputs });
+    const ownerInput = event.type === 'user/message' && isOwnerInput(event);
+    const metadata = turn !== null && (ownerInput || event.type === 'tool/result') ? this.turnInputs(nativeTurnId(sessionId, turn)) : undefined;
+    const projected = projectNativeEvent(record, { turn, toolCall: call ? JSON.parse(call.body) : undefined,
+      items, inputs: this.#projectionInputs(metadata?.images), clientId: metadata?.clientId, policyDenials: metadata?.denials });
     this.#prepare('INSERT INTO native_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
       sessionId, nativeSeq, nativeId, event.type, turn, typeof callId === 'string' ? callId : null, JSON.stringify(event), JSON.stringify(updates));
     for (const projectedEvent of projected) {

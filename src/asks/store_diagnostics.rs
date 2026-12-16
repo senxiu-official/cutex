@@ -345,7 +345,7 @@ impl Drop for Span {
                 return;
             }
             use std::io::Write;
-            let _ = writeln!(std::io::stderr().lock(), "cutex-asks-lock-slow {value}");
+            let _ = writeln!(std::io::stderr().lock(), "cutex-delegations-lock-slow {value}");
         }
     }
 }
@@ -435,6 +435,25 @@ impl LockGuard {
             }
         }
     }
+    #[track_caller]
+    pub fn try_acquire_exclusive(file: File, operation: Operation) -> io::Result<Option<Self>> {
+        Self::try_acquire(file, operation, Mode::Exclusive)
+    }
+
+    #[track_caller]
+    pub fn try_acquire(file: File, operation: Operation, mode: Mode) -> io::Result<Option<Self>> {
+        let waiter = Waiter::new(operation, mode);
+        let result = match mode {
+            Mode::Shared => fs2::FileExt::try_lock_shared(&file),
+            Mode::Exclusive => fs2::FileExt::try_lock_exclusive(&file),
+        };
+        match result {
+            Ok(()) => Ok(Some(waiter.acquired(file))),
+            Err(error) if crate::platform::file_lock::lock_contended(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// File close releases the OS lock BEFORE any reclaim or slow-log output.
     pub fn release(mut self) -> Released {
         drop(self.file.take());

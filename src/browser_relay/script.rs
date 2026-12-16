@@ -8,6 +8,7 @@
 //! to a direct tool call. Steps are admitted only while the script call
 //! that started them is running. Variables live in the kernel process; an
 //! idle kernel is reclaimed (pages and leases are not touched).
+use crate::platform::lock_accounting::checked_operation;
 use super::{auth, model::*};
 use crate::{
     http::server::SimpleHttpRequest,
@@ -182,7 +183,7 @@ fn spawn(node: &Path, epoch: u64) -> anyhow::Result<Kernel> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn()?;
+    let mut child = checked_operation!(ProcessStart, command.spawn())?;
     let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("kernel stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("kernel stdout"))?;
     let (sender, lines) = mpsc::channel();
@@ -203,7 +204,7 @@ fn spawn(node: &Path, epoch: u64) -> anyhow::Result<Kernel> {
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         let left = deadline.checked_duration_since(Instant::now()).ok_or_else(|| anyhow::anyhow!("kernel start timeout"))?;
-        let line = kernel.lines.recv_timeout(left)?;
+        let line = checked_operation!(ThreadWait, kernel.lines.recv_timeout(left))?;
         if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["t"] == "ready") { return Ok(kernel); }
     }
 }
@@ -404,9 +405,6 @@ fn pause_refusal_with(wait: Duration, mut gate: impl FnMut() -> anyhow::Result<c
     }
 }
 
-/// Codes the broker answers itself: no step was sent, so no request id.
-const UNSENT: &[&str] = &["turn_ended", "agent_paused", "host_busy", "pause_state_unavailable", "step_limit", "script_timeout", "invalid_request"];
-
 fn refusal(code: &str) -> Value {
     let message = match code {
         "turn_ended" => "This turn has ended; no step was sent. Browser steps run only in the turn that started the script.",
@@ -446,7 +444,7 @@ pub fn run(session: &str, request: &str, title: &str, code: &str, send: &mut dyn
         writeln!(guard.stdin, "{started}").and_then(|_| guard.stdin.flush()).map_err(|_| "kernel_lost")?;
         loop {
             let left = deadline.checked_duration_since(Instant::now()).ok_or("script_timeout")?;
-            let line = match guard.lines.recv_timeout(left) {
+            let line = match checked_operation!(ThreadWait, guard.lines.recv_timeout(left)) {
                 Ok(line) => line,
                 Err(mpsc::RecvTimeoutError::Timeout) => return Err("script_timeout"),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("kernel_lost"),
@@ -474,7 +472,7 @@ pub fn run(session: &str, request: &str, title: &str, code: &str, send: &mut dyn
             drop(guard);
             drop_kernel(session, &kernel);
             let body = json!({"ok": false, "error": {"code": code, "message": if code == "script_timeout" {
-                "The script ran past its time budget; the kernel was stopped and its variables are gone. Steps it already started keep their own results: check them with browser.status(requestId)."
+                "The script ran past its time budget; the kernel was stopped and its variables are gone. Use browser.status(requestId) with the IDs in steps, then check the page or business state. Do not automatically run the script again."
             } else { "The script kernel stopped; its variables are gone." }}, "steps": steps, "kernel": kernel_view});
             return Ok(RunResult { content: text_content(&body), failed: true });
         }
@@ -563,7 +561,12 @@ fn step(request: &str, message: &Value, steps: &mut Vec<Value>, images: &mut Vec
         }
     }
     let error_code = parsed.first().and_then(|v| v.pointer("/error/code")).and_then(Value::as_str).map(str::to_string);
-    let mut record = json!({"step": ordinal, "command": command, "requestId": step_id, "ok": !failed});
+    let mut record = json!({"step": ordinal, "command": command, "ok": !failed});
+    if let Some(id) = parsed.first().and_then(|v| v.pointer("/error/requestId")).and_then(Value::as_str) {
+        record["requestId"] = json!(id);
+    } else if !failed && !matches!(command.as_str(), "docs" | "status" | "list" | "identities" | "read" | "find" | "screenshot") {
+        record["requestId"] = json!(step_id);
+    }
     // The owner's timeline names act steps by kind (never their values).
     if let Some(kind) = message.pointer("/args/action/kind").and_then(Value::as_str)
         .filter(|kind| command == "act" && (1..=32).contains(&kind.len()) && kind.chars().all(|c| c.is_ascii_alphabetic())) {
@@ -571,17 +574,10 @@ fn step(request: &str, message: &Value, steps: &mut Vec<Value>, images: &mut Vec
     }
     if let Some(code) = &error_code {
         record["error"] = json!(code);
-        if UNSENT.contains(&code.as_str()) { record.as_object_mut().unwrap().remove("requestId"); }
     }
     steps.push(record);
     if failed {
-        let mut error = parsed.into_iter().next().and_then(|v| v.get("error").cloned()).unwrap_or_else(|| json!({"code":"browser_unavailable"}));
-        if error["code"].as_str().is_some_and(|code| UNSENT.contains(&code)) {
-            // Nothing was sent: no request id to look up.
-            if let Some(error) = error.as_object_mut() { error.remove("requestId"); }
-        } else if error.get("requestId").is_none() {
-            error["requestId"] = json!(step_id);
-        }
+        let error = parsed.into_iter().next().and_then(|v| v.get("error").cloned()).unwrap_or_else(|| json!({"code":"browser_unavailable"}));
         return reply_error(error);
     }
     let value = match (parsed.len(), image) {
@@ -744,7 +740,6 @@ mod tests {
         assert_eq!(pause_refusal_with(Duration::from_secs(5), || Ok(Gate::Paused)), Some("agent_paused"));
         assert_eq!(pause_refusal_with(Duration::from_secs(5), || anyhow::bail!("store")), Some("pause_state_unavailable"));
         for code in ["host_busy", "pause_state_unavailable"] {
-            assert!(UNSENT.contains(&code));
             assert!(!refusal(code).to_string().contains("owner paused"), "{code}");
         }
         assert!(refusal("host_busy").to_string().contains("Send this step again"));
@@ -784,7 +779,7 @@ mod tests {
                 "browser_open" => text(json!({"kind":"tabs.open","tab":{"guestId":"g1","url":args["url"],"title":"T","pageGeneration":1}})),
                 "browser_read" => text(json!({"kind":"tab.snapshot","nodes":[{"ref":"r1"},{"ref":"r2"}]})),
                 "browser_screenshot" => json!({"content":[{"type":"image","mimeType":"image/png","data":png}]}),
-                _ => crate::agent_bus::mcp_browser::failure("outcome_unknown"),
+                _ => crate::agent_bus::mcp_browser::tag_request(crate::agent_bus::mcp_browser::failure("outcome_unknown"), request),
             }
         };
         let first = run(&session, "browser-outer-1", "Shop", r#"
@@ -836,6 +831,33 @@ mod tests {
         let sixth = run(&session, "browser-outer-6", "Shop", "return await late", &mut wire).unwrap();
         let output = body(&sixth)["output"].clone();
         assert!(output == "script_not_running" || body(&sixth)["steps"].as_array().unwrap().len() <= 1, "{output}");
+        reset(&session);
+    }
+
+    #[test]
+    fn uncaught_script_error_keeps_the_dispatched_receipt_and_bounded_detail() {
+        if !node_or_skip() { return; }
+        let session = format!("cutex.script-{}", uuid::Uuid::new_v4());
+        let mut wire = |request: &str, _tool: &str, _: &Value| {
+            let error_body = json!({"error":{"code":"invalid_request","requestId":request,"details":{
+                "field":"reservation","rule":"match_pending_tab_and_partition","reason":"mount_reservation_mismatch","private":"drop"}}});
+            json!({"isError":true,"content":[{"type":"text","text":error_body.to_string()}]})
+        };
+        let dispatched = run(&session, "mount", "Mount", "await browser.open('https://example.com/')", &mut wire).unwrap();
+        let result = body(&dispatched);
+        assert_eq!(result["steps"][0]["requestId"], result["error"]["requestId"]);
+        assert!(result["error"]["requestId"].is_string());
+        assert_eq!(result["error"]["details"], json!({"field":"reservation","rule":"match_pending_tab_and_partition","reason":"mount_reservation_mismatch"}));
+        let local = run(&session, "bad-url", "Mount", "await browser.open('not a URL')", &mut |_, _, _| panic!("invalid input reached wire")).unwrap();
+        let result = body(&local);
+        assert!(result["error"].get("requestId").is_none());
+        assert!(result["steps"][0].get("requestId").is_none());
+        assert_eq!(result["error"]["details"][0]["field"], "args.url");
+        let unknown = run(&session, "unknown", "Mount", "await browser.tab('g1').click('r1')", &mut |id, _, _|
+            crate::agent_bus::mcp_browser::tag_request(crate::agent_bus::mcp_browser::failure("outcome_unknown"), id)).unwrap();
+        let result = body(&unknown);
+        assert!(result["error"]["message"].as_str().unwrap().contains("First call browser.status(requestId)"));
+        assert_eq!(result["steps"][0]["requestId"], result["error"]["requestId"]);
         reset(&session);
     }
 

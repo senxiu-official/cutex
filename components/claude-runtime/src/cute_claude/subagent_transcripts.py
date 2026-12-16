@@ -43,7 +43,9 @@ parent timeline. Full transcripts stay in Claude Code's own session files.
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -61,6 +63,7 @@ REF_PREFIX = 'claude:'
 TERMINAL = {'completed', 'failed', 'interrupted'}
 USAGE_KEYS = {'input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'}
 TASK_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
+NATIVE_AGENT_ID = re.compile(r'a[0-9a-f]{16}')
 # A background run's transcript larger than this is not read for usage.
 TRANSCRIPT_BYTES = 256 * 1024 * 1024
 
@@ -118,8 +121,13 @@ class SubagentTranscripts:
             started REAL NOT NULL, completed REAL)''')
         db.execute('CREATE INDEX IF NOT EXISTS subagent_runs_task ON subagent_runs(session_id,task_id)')
         db.execute('CREATE INDEX IF NOT EXISTS subagent_runs_thread ON subagent_runs(thread_id,started)')
-        if 'background' not in {row[1] for row in db.execute('PRAGMA table_info(subagent_runs)')}:
-            db.execute('ALTER TABLE subagent_runs ADD COLUMN background INTEGER NOT NULL DEFAULT 0')
+        columns = {row[1] for row in db.execute('PRAGMA table_info(subagent_runs)')}
+        for name, kind in (('background', 'INTEGER NOT NULL DEFAULT 0'), ('account_scope', 'TEXT'),
+                           ('native_run_id', 'TEXT'), ('resume_state', 'TEXT'),
+                           ('resume_call_id', 'TEXT'), ('resume_turn_id', 'TEXT'),
+                           ('pending_resume_call_id', 'TEXT')):
+            if name not in columns:
+                db.execute(f'ALTER TABLE subagent_runs ADD COLUMN {name} {kind}')
         db.execute('''CREATE TABLE IF NOT EXISTS subagent_items(
             seq INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL, item_id TEXT NOT NULL,
             thread_id TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(call_id,item_id))''')
@@ -129,6 +137,9 @@ class SubagentTranscripts:
             for row in lost:
                 self._close_items(row['call_id'], 'Adapter restarted while the subagent was running.')
             db.execute("UPDATE subagent_runs SET status='interrupted',completed=? WHERE status='running'", (time.time(),))
+            db.execute("""UPDATE subagent_runs SET resume_state='completed' WHERE resume_state='sending'
+                AND status='completed' AND pending_resume_call_id IS NOT NULL""")
+            db.execute("UPDATE subagent_runs SET resume_state='interrupted' WHERE resume_state IN ('running','sending')")
         self.lost_notices([row for row in lost if row['background'] and row['task_id']])
         # In-memory correlation (per adapter process): child tool id -> spawning call id
         # (stream) and child tool id -> child agent id (hooks), plus child agent ids
@@ -145,12 +156,13 @@ class SubagentTranscripts:
         of them once a client resumes its thread (``Store.recovered_events``)."""
         from .runtime_tasks import notice
         for row in rows:
-            task = {'taskId': row['task_id'], 'turnId': row['turn_id'], 'taskType': 'local_agent',
-                    'status': 'lost', 'background': True, 'toolUseId': row['call_id']}
+            task = {'taskId': row['task_id'], 'turnId': row['resume_turn_id'] or row['turn_id'], 'taskType': 'local_agent',
+                    'status': 'lost', 'background': True, 'toolUseId': row['resume_call_id'] or row['call_id']}
             if row['description']:
                 task['description'] = row['description']
             task['notifyParent'] = notice(task, 'lost', None, transcript=self.thread_ref(row),
-                                          reason='The Claude runtime restarted while it ran.')
+                                          reason='The Claude runtime restarted while it ran.',
+                                          notice_id=self.resume_notice_id(row['task_id'], row['resume_call_id']))
             params = self.store.stamp_event('claude/task/updated', {'threadId': row['thread_id'], 'task': task})
             self.store.event(row['thread_id'], 'claude/task/updated', params)
             self.store.recovered_events.setdefault(row['thread_id'], []).append(('claude/task/updated', params))
@@ -159,6 +171,105 @@ class SubagentTranscripts:
 
     def _row(self, call_id: str):
         return self.store.db.execute('SELECT * FROM subagent_runs WHERE call_id=?', (call_id,)).fetchone()
+
+    def account_scope(self):
+        config_dir = getattr(self.engine.driver, 'config_dir', None)
+        if config_dir is None:
+            return None
+        return sha256(os.path.normcase(str(Path(config_dir).resolve())).encode('utf-8')).hexdigest()
+
+    @staticmethod
+    def resume_notice_id(task_id, call_id):
+        return f'{task_id}:resume:{sha256(call_id.encode()).hexdigest()}' if call_id else None
+
+    def native_started(self, tid, sid, task_id, call_id, run_id, *, restarted):
+        """Grant lineage only from a direct SDK start tied to an admitted Agent call."""
+        row = self._row(call_id)
+        if (row is None or row['thread_id'] != tid or row['session_id'] != sid
+                or row['task_id'] not in (None, task_id)
+                or (row['status'] != 'running' and not restarted)
+                or row['resume_state'] in {'sending', 'interrupted', 'failed'}):
+            return
+        scope = self.account_scope()
+        if scope is not None:
+            self.store.db.execute("""UPDATE subagent_runs SET task_id=?,account_scope=?,native_run_id=?,resume_state='running'
+                WHERE call_id=?""", (task_id, scope, run_id, call_id))
+            return True
+        return False
+
+    def native_finished(self, tid, sid, task_id, run_id, call_id, status):
+        if status not in {'completed', 'failed', 'stopped', 'killed', 'cancelled', 'lost'}:
+            return
+        self.store.db.execute("""UPDATE subagent_runs SET resume_state=? WHERE thread_id=? AND session_id=?
+            AND task_id=? AND native_run_id=? AND COALESCE(resume_call_id,call_id)=? AND resume_state='running'""",
+                              ('completed' if status == 'completed' else 'failed', tid, sid, task_id, run_id, call_id))
+
+    def stop_requested(self, tid, sid, task_id):
+        # An ambiguous stop receipt is sufficient to revoke eligibility.
+        self.store.db.execute("""UPDATE subagent_runs SET resume_state='interrupted' WHERE thread_id=? AND session_id=?
+            AND task_id=? AND (resume_state IS NULL OR resume_state IN ('sending','running','completed'))""",
+                              (tid, sid, task_id))
+
+    def reserve_resume(self, tid, sid, target, call_id):
+        """Persist the send fence before releasing the native tool hook."""
+        scope = self.account_scope()
+        visible = self.store.visible_turns_filter('t.')
+        row = self.store.db.execute(f"""SELECT r.* FROM subagent_runs r JOIN turns t
+            ON t.id=r.turn_id AND t.thread_id=r.thread_id
+            WHERE r.thread_id=? AND r.session_id=? AND r.task_id=? AND r.account_scope=?
+            AND r.resume_state='completed' AND r.status='completed' AND {visible}
+            AND NOT EXISTS (SELECT 1 FROM turns p WHERE p.id=r.resume_turn_id AND p.reverted=1)""",
+                                    (tid, sid, target, scope)).fetchone()
+        if row is None or call_id in (row['resume_call_id'], row['pending_resume_call_id']):
+            return None
+        path = self.native_transcript(sid, target)
+        seen = self.read_transcript_usage(path, identity=(sid, target)) if path else None
+        if seen is None:
+            return None
+        self.store.db.execute("""UPDATE subagent_runs SET resume_state='sending',pending_resume_call_id=?
+            WHERE call_id=?""", (call_id, row['call_id']))
+        return row['call_id'], frozenset(seen)
+
+    def release_resume(self, tid, sid, task_id, call_id):
+        # Only release the unclaimed reservation. A stop or matched SDK start
+        # wins, and the last confirmed run still supplies rollback lineage.
+        self.store.db.execute("""UPDATE subagent_runs SET resume_state='completed' WHERE thread_id=? AND session_id=?
+            AND task_id=? AND pending_resume_call_id=? AND resume_state='sending' AND status='completed'""",
+                              (tid, sid, task_id, call_id))
+
+    def reject_resume_start(self, tid, sid, task_id, call_id):
+        self.store.db.execute("""UPDATE subagent_runs SET resume_state='interrupted' WHERE thread_id=? AND session_id=?
+            AND task_id=? AND pending_resume_call_id=? AND resume_state='sending'""",
+                              (tid, sid, task_id, call_id))
+
+    def resume_pending(self, spawn_call, call_id):
+        row = self._row(spawn_call)
+        return row is not None and row['resume_state'] == 'sending' and row['pending_resume_call_id'] == call_id
+
+    def resume_reverted(self, tid, target):
+        """Describe rollback only for a child whose lineage this thread already proved."""
+        return self.store.db.execute("""SELECT 1 FROM subagent_runs r JOIN turns t
+            ON t.id=r.turn_id AND t.thread_id=r.thread_id
+            LEFT JOIN turns p ON p.id=r.resume_turn_id AND p.thread_id=r.thread_id
+            WHERE r.thread_id=? AND r.task_id=? AND r.account_scope=?
+            AND (t.reverted=1 OR p.reverted=1 OR EXISTS (
+                SELECT 1 FROM session_operations o WHERE o.thread_id=r.thread_id AND o.kind='revert'
+                AND json_extract(o.data,'$.historyCommitted')=1
+                AND json_extract(o.data,'$.sourceSessionId')=r.session_id)) LIMIT 1""",
+                                     (tid, target, self.account_scope())).fetchone() is not None
+
+    async def resume_started(self, tid, sid, task_id, spawn_call, call_id, turn_id, run_id, message):
+        row = self._row(spawn_call)
+        if (row is None or row['thread_id'] != tid or row['session_id'] != sid or row['task_id'] != task_id
+                or row['resume_state'] != 'sending' or row['pending_resume_call_id'] != call_id):
+            return
+        self.store.db.execute("""UPDATE subagent_runs SET native_run_id=?,resume_state='running',background=1,
+            resume_call_id=?,resume_turn_id=?,pending_resume_call_id=NULL
+            WHERE call_id=?""", (run_id, call_id, turn_id, spawn_call))
+        self.usage.pop(spawn_call, None)
+        await self.background_restarted(sid, task_id, spawn_call)
+        await self._put(spawn_call, {'type': 'userMessage', 'id': f'{call_id}:prompt',
+                                     'content': [{'type': 'text', 'text': bounded(message, TEXT_BYTES), 'text_elements': []}]})
 
     def thread_ref(self, row) -> str:
         return reference(row['session_id'], row['task_id'] or row['call_id'])
@@ -311,45 +422,73 @@ class SubagentTranscripts:
         await self._view(row, 'turn/started', {'threadId': reference(sid, task_id),
                                              'turn': self._turn(row, include_items=False)})
 
-    def take_usage(self, sid: str, task_id: str) -> dict | None:
+    def take_usage(self, sid: str, task_id: str, *, after=None) -> dict | None:
         """Cumulative model usage, retained across restarted phases of one spawn."""
         row = self.store.db.execute('SELECT call_id FROM subagent_runs WHERE session_id=? AND task_id=?',
                                     (sid, task_id)).fetchone()
         seen = self.usage.get(row[0]) if row else None
-        streamed, written = summed(seen or {}), summed(self.transcript_usage(sid, task_id))
+        written = self.transcript_usage(sid, task_id)
+        if after is not None:
+            current = {key: value for key, value in (seen or {}).items() if key not in after}
+            for key, counts in written.items():
+                if key not in after:
+                    note(current, key, counts)
+            return summed(current) or None
+        streamed, written = summed(seen or {}), summed(written)
         total = {key: max(streamed.get(key, 0), written.get(key, 0)) for key in streamed.keys() | written.keys()}
         return total or None
 
     def transcript_usage(self, sid: str, task_id: str) -> dict[str, dict]:
         """Final usage per API message id from the run's Claude Code transcript."""
+        path = self.native_transcript(sid, task_id)
+        return (self.read_transcript_usage(path) or {}) if path else {}
+
+    def native_transcript(self, sid, task_id):
         config_dir = getattr(getattr(self.engine, 'driver', None), 'config_dir', None)
         if config_dir is None or not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
-            return {}
+            return None
         try:
-            uuid.UUID(sid)
+            if str(uuid.UUID(sid)) != sid:
+                return None
         except (TypeError, ValueError, AttributeError):
-            return {}
+            return None
         root = Path(config_dir) / 'projects'
+        try:
+            paths = list(root.glob(f'*/{sid}/subagents/agent-{task_id}.jsonl'))
+            if len(paths) == 1:
+                path = paths[0]
+                if path.is_file() and path.resolve() == root.resolve() / path.relative_to(root):
+                    return path
+        except OSError:
+            pass
+        return None
+
+    @staticmethod
+    def read_transcript_usage(path, *, identity=None):
         seen: dict[str, dict] = {}
-        if not root.is_dir():
-            return seen
-        for path in root.glob(f'*/{sid}/subagents/agent-{task_id}.jsonl'):
-            try:
-                if (path.is_symlink() or not path.resolve().is_relative_to(root.resolve())
-                        or path.stat().st_size > TRANSCRIPT_BYTES):
-                    continue
-                with path.open('rb') as lines:
-                    for line in lines:
-                        try:
-                            entry = json.loads(line)
-                        except ValueError:
-                            continue  # a line still being written
-                        message = entry.get('message') if isinstance(entry, dict) else None
-                        if entry.get('type') != 'assistant' or not isinstance(message, dict):
-                            continue
+        try:
+            if path.stat().st_size > TRANSCRIPT_BYTES:
+                return None
+            with path.open('rb') as lines:
+                if identity is not None:
+                    first = json.loads(lines.readline())
+                    if (not isinstance(first, dict) or (first.get('sessionId'), first.get('agentId')) != identity
+                            or first.get('isSidechain') is not True):
+                        return None
+                for line in lines:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        if identity is not None:
+                            return None
+                        continue  # a line still being written
+                    if not isinstance(entry, dict) or entry.get('type') != 'assistant':
+                        continue
+                    message = entry.get('message')
+                    if isinstance(message, dict):
                         note(seen, message.get('id'), message.get('usage'))
-            except OSError:
-                continue
+        except (OSError, ValueError):
+            return None
         return seen
 
     async def turn_ended(self, tid: str, turn_id: str) -> None:

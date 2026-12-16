@@ -61,6 +61,9 @@ pub(super) fn reclaimable(home: &Path, relative: &Path) -> anyhow::Result<u64> {
 }
 
 pub(super) fn compact(home: &Path, relative: &Path) -> anyhow::Result<u64> {
+    crate::platform::lock_accounting::check_slow_operation(
+        crate::platform::lock_accounting::SlowOperation::SqliteMaintenance,
+    );
     allowed(relative)?;
     let _path_guard = super::storage_cleanup_fs::pin_regular(home, relative)?;
     let path = home.join(relative);

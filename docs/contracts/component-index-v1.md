@@ -15,9 +15,14 @@ There are no document-supplied keys. The JSON schema is
 `component-index-v1.schema.json`; the example is deliberately unsigned fixture
 data, not a publishable asset list. Schema validation alone does not establish trust.
 
-The schema name is `cutex/components-index/v1`. `channel` is `public-stable` for
-the public channel; private snapshots use a distinct named channel, such as
-the opaque channel identifier in the configured signed index. `sequence` is a positive JSON safe integer, increasing within each
+The schema name is `cutex/components-index/v1`. The public channel is
+`public-stable`. Starting with 0.2.10, the official feed also accepts its
+historical signed label `private-r269`. This compatibility rule is limited to
+the official URL and preserves signature and sequence checks. After accepting
+a public-stable snapshot, a client rejects a return to the historical label.
+Custom sources must match their configured channel.
+
+`sequence` is a positive JSON safe integer, increasing within each
 channel. `publishedAt` is UTC RFC3339, for display rather than a security clock.
 There is no expiry that disables installed components.
 

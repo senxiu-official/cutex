@@ -163,6 +163,33 @@ impl Batch {
 }
 
 #[cfg(test)]
+pub(crate) fn test_batch_params(
+    owner: &str, thread: &str, generation: u64, id: &str, event: &str, delivery: Delivery,
+) -> Value {
+    use super::{Message, Source, SourceKind};
+
+    let trigger = (delivery != Delivery::Passive).then(|| id.to_owned());
+    let mut envelope = Envelope {
+        version: 1,
+        owner_id: owner.into(),
+        thread_id: thread.into(),
+        runtime_generation: generation,
+        message: Message {
+            id: id.into(),
+            source: Source { kind: SourceKind::Service, id: "cutex-fixture".into() },
+            event_type: event.into(),
+            delivery,
+            text: "Original test input".into(),
+            images: Vec::new(),
+        },
+        view: None,
+        semantic_sha256: String::new(),
+    };
+    envelope.semantic_sha256 = envelope.digest();
+    Batch::new(vec![envelope], trigger).unwrap().submit_params()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::app_server::external_input::{Message, Source, SourceKind};

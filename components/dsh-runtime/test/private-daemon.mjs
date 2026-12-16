@@ -80,7 +80,7 @@ export async function privateDaemon(t, { label, patch = null, env: extraEnv = {}
   const busPort = await freePort([managementPort]);
   const rootToken = `${label}-root-credential-only-${uuid()}`;
   writeFileSync(join(configDir, 'config.json'), JSON.stringify({ agent_bus_enabled: true, agent_bus_port: busPort, agent_bus_token: `${label}-bus-${uuid()}`,
-    management_port: managementPort, agent_security: { cross_project: 'host' }, ...config }));
+    management_port: managementPort, management_api_token: rootToken, agent_security: { cross_project: 'host' }, ...config }));
   const env = Object.fromEntries(['PATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'].filter(name => process.env[name]).map(name => [name, process.env[name]]));
   Object.assign(env, { HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home, CUTEX_TEST_PRIVATE_HOME: home, CUTEX_TEST_FORBID_REAL_HOME: '1', CUTEX_DSH_SPIKE: '1' });
   if (patch !== null) {

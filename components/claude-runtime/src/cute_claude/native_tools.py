@@ -35,12 +35,11 @@ from .approvals import is_allowed
 # config dir, so one session registry) without cutex's project boundary,
 # identity or approvals. Agents talk through the cutex tools only. The real
 # switch is CLAUDE_CODE_HARBOR_KITE=0 in the subscription env (it also closes
-# the inbox); this list is defence in depth. Foreground Agent/Task delegation is
-# enabled; SendMessage stays disabled because it also addresses peer sessions.
+# the inbox). The bridge admits SendMessage only for a verified local resume.
 UNSUPPORTED = ['EnterPlanMode', 'ExitPlanMode',
                'ScheduleWakeup', 'CronCreate', 'CronDelete', 'CronList', 'RemoteTrigger',
                'Monitor', 'Workflow', 'EnterWorktree', 'ExitWorktree',
-               'SendMessage', 'ListAgents', 'SendFile']
+               'ListAgents', 'SendFile']
 
 SHELL_TOOLS = {'Bash', 'PowerShell'}
 COMMAND_TOOLS = SHELL_TOOLS | {'Read', 'Grep', 'Glob', 'LS'}
@@ -56,6 +55,8 @@ TURN_DIFF_BYTES = 4 * 1024 * 1024
 
 def exclusions(settings):
     result = list(UNSUPPORTED)
+    if not getattr(settings, 'can_resume_subagents', True):
+        result.append('SendMessage')
     if not settings.allow_write:
         result += ['Write', 'Edit', 'MultiEdit', 'NotebookEdit']
     if not settings.allow_exec:
@@ -570,8 +571,11 @@ class NativeTools:
             return
         binding, name, arguments, item, started = call
         duration = int((time.monotonic() - started) * 1000)
-        if name in {'Agent', 'Task'} and getattr(b.engine, 'subagents', None) is not None:
-            await b.engine.subagents.finished(call_id, success, declined=declined)
+        if name in {'Agent', 'Task'}:
+            if not success and b.background_spawns.get(call_id) == binding:
+                b.background_spawns.pop(call_id)
+            if getattr(b.engine, 'subagents', None) is not None:
+                await b.engine.subagents.finished(call_id, success, declined=declined)
         if name in SHELL_TOOLS and success and isinstance(result, dict):
             task_id = result.get('backgroundTaskId') or result.get('task_id') or result.get('background_task_id')
             owner = getattr(b.engine.driver, 'owners', {}).get(b.tid)

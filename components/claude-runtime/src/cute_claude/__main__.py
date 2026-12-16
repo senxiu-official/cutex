@@ -39,6 +39,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--file-checkpointing", choices=["enabled", "disabled"], default="disabled",
                    help="subscription: opt into native file snapshots for rewind (default disabled); "
                         "disabling stops new snapshots and preserves existing native history")
+    p.add_argument("--subagent-resume", choices=["enabled", "disabled"],
+                   help="subscription: continue completed native subagents (default enabled; "
+                        "overrides CUTEX_CLAUDE_SUBAGENT_RESUME)")
     p.add_argument("--workspace", type=Path, required=True)
     p.add_argument("--personal-assistant-agent", action="store_true", help="normal Personal Assistant agent with ordinary tools and approvals")
     p.add_argument("--personal-assistant", action="store_true", help="use only the assistant tools in the cutex descriptor")
@@ -104,10 +107,14 @@ async def run(args) -> None:
     if args.mcp_servers_config:
         from .config import load_mcp_servers_config
         mcp_servers, mcp_tool_filters = load_mcp_servers_config(args.mcp_servers_config)
+    subagent_resume = args.subagent_resume or os.getenv("CUTEX_CLAUDE_SUBAGENT_RESUME", "enabled")
+    if subagent_resume not in {"enabled", "disabled"}:
+        raise ValueError("CUTEX_CLAUDE_SUBAGENT_RESUME must be enabled or disabled")
     settings = Settings(workspace, state, model=model, mock=args.mock, backend=args.backend,
             api_base=args.api_base, max_tokens=args.max_tokens if args.max_tokens is not None else 4096, max_steps=args.max_steps,
             effort=args.effort, thinking=args.thinking, thinking_display=args.thinking_display, allow_write=args.allow_write, allow_exec=args.allow_exec,
             file_checkpointing=args.file_checkpointing == "enabled", personal_assistant=args.personal_assistant, personal_assistant_agent=args.personal_assistant_agent,
+            subagent_resume=subagent_resume == "enabled",
             api_timeout=args.api_timeout, tool_timeout=args.tool_timeout, system=system, system_append=system_append,
             agent_turn_questions=args.agent_turn_questions,
             managed_skills_roots=tuple(root.expanduser().resolve() for root in args.managed_skills_root),

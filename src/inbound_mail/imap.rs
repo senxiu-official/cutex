@@ -1,4 +1,5 @@
 //! Bounded IMAP transport. Credentials and server replies never enter error messages.
+use crate::platform::lock_accounting::checked_operation;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{
@@ -597,7 +598,7 @@ fn validate_config(config: &TransportConfig) -> Result<(), MailError> {
 
 fn connect_tcp(server: &str, port: u16) -> Result<TcpStream, MailError> {
     if let Ok(address) = server.parse::<std::net::IpAddr>() {
-        return TcpStream::connect_timeout(&std::net::SocketAddr::new(address, port), IO_TIMEOUT)
+        return checked_operation!(Http, TcpStream::connect_timeout(&std::net::SocketAddr::new(address, port), IO_TIMEOUT))
             .map_err(|_| MailError::Connection);
     }
     // A bounded wait and one outstanding resolver prevent blocked DNS from accumulating workers.
@@ -623,8 +624,8 @@ fn connect_tcp(server: &str, port: u16) -> Result<TcpStream, MailError> {
         RESOLVING.store(false, Ordering::Release);
         return Err(MailError::Connection);
     }
-    let addresses = rx
-        .recv_timeout(IO_TIMEOUT)
+    let addresses = checked_operation!(ThreadWait, rx
+        .recv_timeout(IO_TIMEOUT))
         .map_err(|_| MailError::Connection)?
         .map_err(|_| MailError::Connection)?;
     let deadline = Instant::now() + IO_TIMEOUT;
@@ -632,7 +633,7 @@ fn connect_tcp(server: &str, port: u16) -> Result<TcpStream, MailError> {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
-        if let Ok(stream) = TcpStream::connect_timeout(&address, remaining) {
+        if let Ok(stream) = checked_operation!(Http, TcpStream::connect_timeout(&address, remaining)) {
             return Ok(stream);
         }
     }

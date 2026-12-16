@@ -1,3 +1,4 @@
+use crate::platform::lock_accounting::checked_operation;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -239,9 +240,9 @@ fn native_turn(
     // The expected state layout confirms the pinned SQLite path before the
     // draft crosses stdin. Reject a changed layout instead of risking logs.
     verify_native_log_block(work, &logs)?;
-    runtime
+    checked_operation!(ThreadWait, runtime
         .log_disabled
-        .recv_timeout(Duration::from_millis(500))
+        .recv_timeout(Duration::from_millis(500)))
         .map_err(|_| Failure::ProfileUnavailable)?;
     let thread = started["thread"]["id"].as_str().ok_or(Failure::Upstream)?;
     let startup_ms = Some(start.elapsed().as_millis());
@@ -288,8 +289,8 @@ fn native_turn(
 
 fn verify_native_log_block(work: &Path, logs: &Path) -> Result<(), Failure> {
     use std::fs;
-    let entries = fs::read_dir(work).map_err(|_| Failure::ProfileUnavailable)?;
-    let blocker_empty = fs::read_dir(logs)
+    let entries = checked_operation!(DirectoryScan, fs::read_dir(work)).map_err(|_| Failure::ProfileUnavailable)?;
+    let blocker_empty = checked_operation!(DirectoryScan, fs::read_dir(logs))
         .map_err(|_| Failure::ProfileUnavailable)?
         .next()
         .is_none();
@@ -368,8 +369,8 @@ pub(super) fn claude(
         }
         serde_json::from_slice::<Result<Answer, Failure>>(&bytes).map_err(|_| Failure::Upstream)?
     })();
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = checked_operation!(ProcessStop, child.kill());
+    let _ = checked_operation!(ProcessWait, child.wait());
     result
 }
 

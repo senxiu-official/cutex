@@ -20,8 +20,11 @@
 //!   (`runtime/claude/sessions/<sid>/…`; `state: "completed"`,
 //!   `historyCommitted: true`).
 //!
-//! Both need a non-empty `removedTurnIds`.
+//! - DSH / Kimi: the same `runtime/history-reverts` directory, with
+//!   `status: "completed"` and matching Cutex, facade and native session ids.
+//!   The receipt's ledger fence protects later executions of reused turn ids.
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -59,11 +62,22 @@ pub fn retraction(record: &InputRecord, action_id: Option<&str>) -> Next {
 /// record is terminal and no candidate). Publishes each changed record.
 /// A record that moves meanwhile (rev conflict) is read again, at most
 /// three times. Returns the changed transitions.
-pub fn retract(
+#[cfg(test)]
+fn retract(
     ledger: &InputLedger,
     session: &str,
     removed: &[String],
     action_id: Option<&str>,
+) -> Result<Vec<Transition>, LedgerError> {
+    retract_matching(ledger, session, removed, action_id, |_| true)
+}
+
+fn retract_matching(
+    ledger: &InputLedger,
+    session: &str,
+    removed: &[String],
+    action_id: Option<&str>,
+    matches_execution: impl Fn(&InputRecord) -> bool,
 ) -> Result<Vec<Transition>, LedgerError> {
     let mut out = Vec::new();
     if removed.is_empty() {
@@ -72,7 +86,8 @@ pub fn retract(
     let mut last_conflict = None;
     for _ in 0..3 {
         let records: Vec<InputRecord> =
-            ledger.turn_records(session, removed)?.into_iter().filter(|record| candidate(record, removed)).collect();
+            ledger.turn_records(session, removed)?.into_iter()
+                .filter(|record| candidate(record, removed) && matches_execution(record)).collect();
         if records.is_empty() {
             return Ok(out);
         }
@@ -108,7 +123,7 @@ pub fn retract(
 /// `history_revert::dispatch` after the native commit: retract on the
 /// process ledger (switch on only). A failure is logged, never returned:
 /// the revert is committed, and the startup recovery repairs the ledger.
-pub fn after_revert(session: &str, removed: &[String], action_id: Option<&str>) {
+pub fn after_revert(session: &str, removed: &[String], action_id: Option<&str>, runtime: &Value) {
     if removed.is_empty() || !il::enabled() {
         return;
     }
@@ -119,7 +134,17 @@ pub fn after_revert(session: &str, removed: &[String], action_id: Option<&str>) 
             return;
         }
     };
-    match retract(ledger, session, removed, action_id) {
+    let acp_fence = if runtime["method"] == "dsh/thread/revert" {
+        let Some(fence) = read_acp_fence(&runtime["result"]) else {
+            eprintln!("{LOG}: {session}: ACP revert did not record a usable ledger fence");
+            return;
+        };
+        Some(fence)
+    } else {
+        None
+    };
+    match retract_matching(ledger, session, removed, action_id,
+        |record| acp_fence.as_ref().is_none_or(|fence| fence.matches(record))) {
         Ok(transitions) => {
             if !transitions.is_empty() {
                 super::input_ledger_settle::mark_dirty(session);
@@ -138,6 +163,25 @@ pub struct Receipt {
     pub session: String,
     pub action_id: Option<String>,
     pub removed: Vec<String>,
+    pub acp_fence: Option<AcpLedgerFence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpLedgerFence {
+    /// Durable snapshot taken while the runtime was stopped before the swap.
+    Records(std::collections::BTreeMap<String, u64>),
+    /// Legacy receipt: only rows last changed before the old log was swapped.
+    LegacyStartedAt(chrono::DateTime<chrono::FixedOffset>),
+}
+
+impl AcpLedgerFence {
+    fn matches(&self, record: &InputRecord) -> bool {
+        match self {
+            Self::Records(records) => records.get(&record.input_id) == Some(&record.rev),
+            Self::LegacyStartedAt(cutoff) => chrono::DateTime::parse_from_rfc3339(&record.updated_at)
+                .is_ok_and(|updated| updated < *cutoff),
+        }
+    }
 }
 
 /// What the recovery needs of a session record.
@@ -149,6 +193,7 @@ pub struct SessionView {
     pub claude_state_dir: Option<PathBuf>,
     /// A Codex session (neither Claude nor DSH).
     pub codex: bool,
+    pub acp_native_session_id: Option<String>,
 }
 
 impl SessionView {
@@ -158,6 +203,9 @@ impl SessionView {
             thread_id: record.app_server_thread_id().map(str::to_string),
             claude_state_dir: record.claude_session.as_ref().map(|session| session.state_dir.clone()),
             codex: record.claude_session.is_none() && record.dsh_session.is_none(),
+            acp_native_session_id: record.dsh_session.as_ref()
+                .filter(|session| session.flavor != crate::runtime::dsh::AcpFlavor::Antigravity)
+                .and_then(|session| session.native_session_id.clone()),
         }
     }
 }
@@ -192,6 +240,7 @@ pub fn codex_receipt(receipt: &Value, sessions: &[SessionView]) -> Option<Receip
         session: session.id.clone(),
         action_id: receipt.get("actionId").and_then(Value::as_str).map(str::to_string),
         removed,
+        acp_fence: None,
     })
 }
 
@@ -213,7 +262,37 @@ pub fn claude_receipt(receipt: &Value, session: &SessionView) -> Option<Receipt>
         session: session.id.clone(),
         action_id: receipt.get("actionId").and_then(Value::as_str).map(str::to_string),
         removed,
+        acp_fence: None,
     })
+}
+
+fn acp_receipt(receipt: &Value, sessions: &[SessionView]) -> Option<Receipt> {
+    if receipt["status"].as_str()? != "completed" {
+        return None;
+    }
+    let session_id = receipt["cutexSessionId"].as_str()?;
+    let thread_id = receipt["threadId"].as_str()?;
+    let native_id = receipt["nativeSessionId"].as_str()?;
+    let session = sessions.iter().find(|session| {
+        session.id == session_id
+            && session.thread_id.as_deref() == Some(thread_id)
+            && session.acp_native_session_id.as_deref() == Some(native_id)
+    })?;
+    Some(Receipt {
+        session: session.id.clone(),
+        action_id: Some(receipt["actionId"].as_str()?.to_string()),
+        removed: removed_turns(receipt)?,
+        acp_fence: Some(read_acp_fence(receipt)?),
+    })
+}
+
+fn read_acp_fence(receipt: &Value) -> Option<AcpLedgerFence> {
+    match receipt.get("inputLedgerTargets") {
+        Some(value) => Some(AcpLedgerFence::Records(serde_json::from_value(value.clone()).ok()?)),
+        None => Some(AcpLedgerFence::LegacyStartedAt(
+            chrono::DateTime::parse_from_rfc3339(receipt["startedAt"].as_str()?).ok()?,
+        )),
+    }
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -225,18 +304,19 @@ fn read_json(path: &Path) -> Option<Value> {
 /// state directory. Unreadable or other receipts are skipped.
 pub fn receipts(runtime_dir: &Path, sessions: &[SessionView]) -> Vec<Receipt> {
     let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(runtime_dir.join("history-reverts")) {
+    if let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(runtime_dir.join("history-reverts"))) {
         let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
         dirs.sort();
         for dir in dirs {
-            if let Some(receipt) = read_json(&dir.join("receipt.json")).and_then(|value| codex_receipt(&value, sessions)) {
+            if let Some(receipt) = read_json(&dir.join("receipt.json"))
+                .and_then(|value| codex_receipt(&value, sessions).or_else(|| acp_receipt(&value, sessions))) {
                 out.push(receipt);
             }
         }
     }
     for session in sessions {
         let Some(state_dir) = &session.claude_state_dir else { continue };
-        let Ok(entries) = std::fs::read_dir(state_dir.join("session-operations")) else { continue };
+        let Ok(entries) = checked_operation!(DirectoryScan, std::fs::read_dir(state_dir.join("session-operations"))) else { continue };
         let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|entry| entry.path())
@@ -256,7 +336,8 @@ pub fn receipts(runtime_dir: &Path, sessions: &[SessionView]) -> Vec<Receipt> {
 pub fn recover(ledger: &InputLedger, receipts: &[Receipt]) -> (usize, usize) {
     let mut retracted = 0;
     for receipt in receipts {
-        match retract(ledger, &receipt.session, &receipt.removed, receipt.action_id.as_deref()) {
+        match retract_matching(ledger, &receipt.session, &receipt.removed, receipt.action_id.as_deref(),
+            |record| receipt.acp_fence.as_ref().is_none_or(|fence| fence.matches(record))) {
             Ok(transitions) => {
                 if !transitions.is_empty() {
                     retracted += transitions.len();

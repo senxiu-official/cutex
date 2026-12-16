@@ -135,6 +135,7 @@
         "unpricedTokens": { "type": "integer", "minimum": 0 },
         "unpricedRequests": { "type": "integer", "minimum": 0 },
         "priceSources": { "type": "array", "items": { "type": "string" } },
+        "billingMode": { "enum": ["subscription", "api", "mixed"] },
         "apiEquivalentUsd": { "type": "number" }
       }
     },

@@ -178,6 +178,9 @@ pub fn resolve(
     record.state = QuestionState::Resolved;
     record.resolution = Some(QuestionResolution { by, answers: answers.clone(), at: now_rfc3339(now) });
     let resolved = record.clone();
+    if matches!(responder, Responder::Owner | Responder::Human(crate::management::v2::interaction_history::Actor::Owner)) {
+        super::wake::record_owner_activity(state, &ask.target_cutex_session_id, now);
+    }
     let human_actor = match responder {
         Responder::Human(actor) => Some(actor.clone()),
         _ => None,

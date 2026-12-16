@@ -6,6 +6,7 @@
 //! [`KimiLaunch::install_into`] which links the agent's `credentials/` and
 //! `oauth/` to the account home (§4: one credential file, one refresh lock).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -307,13 +308,13 @@ pub fn link_dir(target: &Path, link: &Path) -> anyhow::Result<()> {
     {
         // `mklink /J` refuses a path that mixes `/` and `\` separators.
         let native = |path: &Path| PathBuf::from(path.as_os_str().to_string_lossy().replace('/', "\\"));
-        let status = std::process::Command::new("cmd")
+        let status = checked_operation!(ProcessStart, std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(native(link))
             .arg(native(target))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()?;
+            .status())?;
         anyhow::ensure!(status.success(), "create the Kimi credentials junction {}", link.display());
     }
     Ok(())

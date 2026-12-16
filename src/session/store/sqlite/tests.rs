@@ -342,6 +342,31 @@ fn a_crashed_import_resumes() {
 }
 
 #[test]
+fn import_recovery_reconciles_changes_after_unlocked_scan() {
+    let (root, path) = temp_store("recovery-after-scan");
+    let db = database_path(&path);
+    let moved = root.join(format!("{}{IMPORTING_INFIX}old-attempt", file_name(&db).unwrap()));
+    fs::write(&moved, b"old attempt").unwrap();
+    let stale = scan_stale_imports(&db).unwrap();
+    assert_eq!(stale, vec![moved.clone()]);
+    // Another importer can change its staging files before we obtain the
+    // writer lock. The fixed stage covers a crash after the scan.
+    fs::remove_file(&moved).unwrap();
+    let late = import_stage(&db).unwrap();
+    fs::write(&late, b"interrupted after the scan").unwrap();
+    let untouched = root.join("unrelated.sqlite3");
+    fs::write(&untouched, b"unrelated").unwrap();
+    let lock = super::super::open_store_lock(&root.join(super::super::CUTEX_SESSIONS_LOCK_FILE)).unwrap();
+    let lock = FileGuard::acquire(lock, Lock::SessionStore).unwrap();
+    assert_eq!(ensure_ready_locked(&path, &db, true, stale).unwrap(), OpenOutcome::Created);
+    lock.unlock().unwrap();
+    assert!(db.is_file());
+    assert!(!late.exists());
+    assert_eq!(fs::read(untouched).unwrap(), b"unrelated");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_json_store_changed_before_the_import_finished_is_imported_again() {
     let (root, path) = temp_store("reimport");
     let legacy = legacy_store();

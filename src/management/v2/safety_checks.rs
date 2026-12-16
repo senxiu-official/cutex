@@ -18,7 +18,7 @@
 //! - `cutex/safetyCheck/grant {blockId}`: the adapter stores a grant for
 //!   exactly that (thread, tool, input), used once, valid 30 minutes; cutex
 //!   then hands the agent one owner input
-//!   「主人已批准一次：<command>（30 分钟内有效，仅此一次）」 (`auto`: a busy
+//!   with the code `safety_grant_once` (`auto`: a busy
 //!   agent reads it at its running turn's next step).
 //! - `cutex/safetyCheck/dismiss {blockId}`: closes the item, no grant.
 //!
@@ -32,6 +32,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use super::server::ValidatedCutexRequest;
+use crate::agent_bus::alarms::{self, Alarm};
+use crate::app_server::external_input::view::StructuredView;
 use super::user_input::UserInputExecutionError;
 use crate::http::server::{write_json_response, SimpleHttpRequest};
 use crate::management::control_plane::HumanManagementPrincipal;
@@ -83,8 +85,62 @@ fn unavailable(e: anyhow::Error) -> UserInputExecutionError {
     error("owner_notify_unavailable", format!("owner notify store: {e:#}"), json!({}))
 }
 
-/// The owner input a grant hands to the agent.
+/// Keep the command verbatim and on its own line, including embedded newlines.
 pub fn grant_text(block: &SafetyBlock) -> String {
+    let minutes = (block.grant_seconds / 60).max(1);
+    let deadline = match &block.hard_expires_at {
+        Some(at) => format!(" of reading this notice and no later than {at}"),
+        None => String::new(),
+    };
+    let header = format!("[safety_grant_once] The owner approved this command for one use within {minutes} minutes{deadline}.");
+    if header.len() + 1 + block.command.len() > 65536 {
+        // Near the existing alarm byte limit, preserve the full authorized command.
+        return match &block.hard_expires_at {
+            Some(at) => format!("[safety_grant_once] Owner approved once: {minutes}m from read, by {at}\n{}", block.command),
+            None => format!("[safety_grant_once] Owner approved once: {minutes}m\n{}", block.command),
+        };
+    }
+    format!("{header}\n{}", block.command)
+}
+
+fn grant_data(block: &SafetyBlock) -> Option<Value> {
+    let mut view = StructuredView {
+        schema: alarms::ALARM_VIEW_SCHEMA.into(),
+        data: json!({
+            "kind": "safetyGrant", "code": "safety_grant_once", "blockId": block.block_id,
+            "sourceName": alarms::ALARM_SYSTEM_SENDER,
+            "grantSeconds": block.grant_seconds, "validMinutes": (block.grant_seconds / 60).max(1),
+            "startsOnRead": block.hard_expires_at.is_some(), "hardExpiresAt": block.hard_expires_at,
+            "command": "", "commandTruncated": true,
+        }),
+    };
+    let base = view.canonical_json().ok()?.len();
+    let (command, truncated) = crate::agent_bus::projection::fit_json_string(&block.command, 16384usize.saturating_sub(base));
+    view.data["command"] = json!(command);
+    if !truncated {
+        view.data.as_object_mut()?.remove("commandTruncated");
+    }
+    Some(view.data)
+}
+
+/// Only called after durable alarm authentication. Never infer approval from text.
+pub fn grant_view(alarm: &Alarm) -> Option<StructuredView> {
+    if alarm.owner != alarms::APPROVAL_NOTICE_OWNER {
+        return None;
+    }
+    let data = alarm.system_notice_data.as_ref()?;
+    let key = alarms::safety_notice_key(data["blockId"].as_str()?);
+    if data["kind"] != "safetyGrant" || data["code"] != "safety_grant_once"
+        || alarm.alarm_id != key || alarm.message_id != alarms::safety_notice_message_id(&alarm.to, &key) {
+        return None;
+    }
+    let view = StructuredView { schema: alarms::ALARM_VIEW_SCHEMA.into(), data: data.clone() };
+    view.canonical_json().ok()?;
+    Some(view)
+}
+
+/// Used only for exact comparison with an existing pre-upgrade alarm.
+fn legacy_grant_text(block: &SafetyBlock) -> String {
     let minutes = (block.grant_seconds / 60).max(1);
     if block.hard_expires_at.is_some() {
         format!("主人已批准一次：{}（读到后 {minutes} 分钟内有效，且不晚于 {}；仅此一次）", block.command, block.hard_expires_at.as_deref().unwrap())
@@ -408,9 +464,8 @@ pub(super) fn dispatch(
         request,
         |block, method, params| runtime_call(cutex_session_id, block, method, params),
         |block| {
-            let key = crate::agent_bus::alarms::safety_notice_key(&block.block_id);
-            let alarm = crate::agent_bus::alarms::set_system_notice(
-                crate::agent_bus::alarms::APPROVAL_NOTICE_OWNER, &key, cutex_session_id, &grant_text(block))
+            let alarm = alarms::set_safety_notice(
+                &block.block_id, cutex_session_id, &grant_text(block), grant_data(block).as_ref(), &legacy_grant_text(block))
                 .map_err(|e| error("approval_notice_unavailable", format!("{e:#}"), json!({})))?;
             Ok(json!({"inputId":alarm.message_id,"messageId":alarm.message_id}))
         },

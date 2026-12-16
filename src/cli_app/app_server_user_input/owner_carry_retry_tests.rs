@@ -78,6 +78,7 @@ fn owner_carry_retry_reserve_source(
             let (ask, _) = state
                 .create_ask(
                     cutex::asks::store::NewAsk {
+                        owner_project: None,
                         ask_id: None,
                         action_id: format!("owner-retry-{}", uuid::Uuid::new_v4()),
                         requester: cutex::asks::model::Requester::Agent {

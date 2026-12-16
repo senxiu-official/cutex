@@ -2,6 +2,7 @@
 //! (`cutex::management::v2::quota_continue`, capability
 //! `claude-quota-auto-continue`): observes Claude turn ends, finds when the
 //! exhausted limit resets, and sends the due continuations.
+use cutex::platform::lock_accounting::checked_operation;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -142,7 +143,52 @@ fn claim_due(store:&qc::Store,asks:&cutex::asks::store::AskStore,session:&str,ex
         }))?.transpose().map(Option::flatten)
 }
 
+fn prepare_maintenance(
+    store: &qc::Store,
+    session: &str,
+    expected: &qc::Pending,
+    now: chrono::DateTime<Utc>,
+) -> anyhow::Result<qc::MaintenanceAction> {
+    use qc::MaintenanceAction;
+    if let Some((account, reset)) = estimated_account_reset(store, session, now) {
+        store.update_and_publish(session, "scheduled", |state| {
+            state.reschedule_estimated(session, &account, reset, now)
+        })?;
+        return Ok(MaintenanceAction::Defer);
+    }
+    let asks = cutex::asks::store::AskStore::open_default()?;
+    let workflow = open_workflow_asks(asks.peek()?.as_ref(), session, expected);
+    for (ask_id, must_stop) in &workflow {
+        if *must_stop {
+            cutex::asks::tools::close_ask_with(&asks, None, ask_id, "stop", false, now)
+                .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))?;
+        }
+    }
+    let skip = skip_reason(session, expected);
+    if claim_due(store, &asks, session, expected, now)?.is_none() {
+        return Ok(MaintenanceAction::Defer);
+    }
+    Ok(if let Some(reason) = skip {
+        MaintenanceAction::Skip(reason)
+    } else if asks_requeued(session) {
+        cutex::asks::control::quota_reset_reopen_default(session);
+        MaintenanceAction::Skip("asksRedelivered")
+    } else if !workflow.is_empty() {
+        MaintenanceAction::Skip("workflowOwnsContinuation")
+    } else {
+        MaintenanceAction::Submit
+    })
+}
+
 fn fire(session: &str) {
+    let _dispatch = match cutex::maintenance::reserve_background_dispatch() {
+        Ok(Some(permit)) => permit,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("quota auto-continue: maintenance admission unavailable: {error:#}");
+            return;
+        }
+    };
     let now = Utc::now();
     let store = match qc::Store::open_default() {
         Ok(store) => store,
@@ -154,9 +200,8 @@ fn fire(session: &str) {
     // An estimated probe whose account meanwhile reports the exhausted
     // window's reset (another agent on it learned it): wait for that.
     if let Some((account, reset)) = estimated_account_reset(&store, session, now) {
-        if let Ok(Some(state)) = store.with_state(|state| state.reschedule_estimated(session, &account, reset, now).then(|| state.clone())) {
+        if let Ok(true) = store.update_and_publish(session, "scheduled", |state| state.reschedule_estimated(session, &account, reset, now)) {
             eprintln!("quota auto-continue: {session}: estimated probe moved to the account's reset at {reset}");
-            qc::publish(&state, session, "scheduled");
         }
         return;
     }
@@ -276,19 +321,44 @@ fn record(store: &qc::Store, session: &str, result: &str, reason: &str, reset_at
 
 /// The worker: sends due continuations (management process only).
 pub(super) fn spawn_worker() -> anyhow::Result<()> {
-    std::thread::Builder::new().name("cutex-quota-continue".into()).spawn(|| loop {
-        let state = qc::Store::open_default().and_then(|store| store.snapshot()).unwrap_or_default();
-        let now = Utc::now();
-        for session in state.due(now) {
-            fire(&session);
+    std::thread::Builder::new().name("cutex-quota-continue".into()).spawn(|| {
+        let mut cursor = 0;
+        loop {
+            let now = Utc::now();
+            let tick = (|| -> anyhow::Result<_> {
+                let store = qc::Store::open_default()?;
+                let state = store.snapshot()?;
+                if cutex::maintenance::reserve_background_dispatch()?.is_some() {
+                    for session in state.due(now) {
+                        fire(&session);
+                    }
+                } else {
+                    qc::maintenance_tick(
+                        super::management_context::management_request_context(),
+                        &store, &state, now, &mut cursor, prepare_maintenance,
+                    )?;
+                }
+                Ok(state)
+            })();
+            let sleep = match tick {
+                Ok(state) => state.next_at()
+                    .and_then(|at| (at - Utc::now()).to_std().ok())
+                    .map(|until| until.min(MAX_SLEEP))
+                    .unwrap_or_else(|| {
+                        if cutex::maintenance::reserve_background_dispatch().is_ok_and(|permit| permit.is_none()) {
+                            Duration::from_secs(1)
+                        } else {
+                            MAX_SLEEP
+                        }
+                    })
+                    .max(Duration::from_millis(200)),
+                Err(error) => {
+                    eprintln!("quota auto-continue: maintenance or source unavailable: {error:#}");
+                    MAX_SLEEP
+                }
+            };
+            checked_operation!(RetrySleep, std::thread::sleep(sleep));
         }
-        let sleep = state
-            .next_at()
-            .and_then(|at| (at - Utc::now()).to_std().ok())
-            .map(|until| until.min(MAX_SLEEP))
-            .unwrap_or(MAX_SLEEP)
-            .max(Duration::from_millis(200));
-        std::thread::sleep(sleep);
     })?;
     Ok(())
 }
@@ -307,6 +377,7 @@ mod pause_tests {
         let now = Utc::now();
         let session = "cutex.quota";
         let (ask, _) = asks.create_ask(NewAsk {
+            owner_project: None,
             ask_id: None,
             action_id: "wr-0123456789abcdef:fedcba9876543210#1".into(),
             requester: Requester::Owner,

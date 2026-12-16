@@ -35,6 +35,7 @@
 //! Every new behaviour stays behind the internal switch
 //! `management.inputLedger.enabled` (config.json, default off; [`enabled`]).
 
+use crate::platform::lock_accounting::checked_operation;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -614,6 +615,11 @@ fn carrier_unread_return(kind: InputKind, to: &Next) -> bool {
 pub fn edge_allowed(kind: InputKind, from: Option<InputState>, to: &Next) -> bool {
     use InputState::*;
     let owner = kind == InputKind::Owner;
+    if kind == InputKind::SystemNotice && to.state == InContext
+        && to.evidence == Some(Evidence::ContextPersisted) && to.surface == Some(Surface::None)
+        && to.details.as_ref().is_some_and(|details| details["continuationHandoff"] == true) {
+        return matches!(from, None | Some(Received | Held | Waiting | Sending | Accepted | Uncertain));
+    }
     let Some(from) = from else {
         return matches!(to.state, Received | Held | Waiting | Sending | Rejected | Failed);
     };
@@ -903,6 +909,9 @@ pub fn record_actions(record: &InputRecord, delivery: Option<&Value>) -> Vec<Act
     if owner_stuck(record) || owner_batch_blocked(record) {
         return vec![Action::Retry, Action::Dismiss];
     }
+    if is_maintenance_hold(record) {
+        return Vec::new();
+    }
     let mut actions = actions_with_delivery(record.kind, record.state, record.reason.as_deref(), record.turn_id.as_deref(), shown_to_agent(record), delivery);
     if record.state == InputState::Waiting && record.reason.as_deref() == Some("staleHeld")
         && matches!(record.kind, InputKind::AgentMessage | InputKind::PeerMessage | InputKind::Alarm | InputKind::SystemNotice)
@@ -1025,11 +1034,19 @@ impl Deadlines {
 /// §2.3 "after the deadline" column: what an expired record becomes. The
 /// settle code (C5) runs the bounded reconcile (§2.10) before applying the
 /// `accepted` outcome; `None` means nothing is due.
+pub(super) fn is_maintenance_hold(record: &InputRecord) -> bool {
+    record.state == InputState::Held
+        && record.kind == InputKind::Owner
+        && record.reason.as_deref() == Some("hostBusy")
+        && record.details["maintenanceOperationId"].is_string()
+}
+
 pub fn deadline_next(record: &InputRecord) -> Option<Next> {
     let owner = record.kind == InputKind::Owner;
     match record.state {
         InputState::Received if owner => Some(Next::failed("routeLost")),
         InputState::Received => Some(Next::waiting("autoRetry")),
+        InputState::Held if is_maintenance_hold(record) => None,
         InputState::Held => Some(Next::failed("admission_timeout")),
         InputState::Sending => Some(Next::uncertain("outcomeUnknown")),
         InputState::Accepted => Some(Next::uncertain("receiptTimeout")),
@@ -1240,12 +1257,18 @@ fn apply(
         // The next attempt is another native item (a new event id).
         record.timeline_item_id = None;
     }
+    let notice = record.details.get("notice").cloned();
     let passive_notes=record.details.get("passiveNotes").cloned();
     let interrupt_batch=record.details.get("interruptBatch").cloned();
     if let Some(details) = &next.details {
         record.details = details.clone();
     } else if state_changed {
         record.details = json!({});
+    }
+    // Notice facts describe the input, independent of its delivery stage.
+    if let Some(notice) = notice.filter(|_| record.details.get("notice").is_none()) {
+        if !record.details.is_object() { record.details = json!({}); }
+        record.details["notice"] = notice;
     }
     // Admission omissions are audit facts of this trigger, also returned in
     // its response. Progress/receipts do not erase them or prove the note read.
@@ -3216,7 +3239,7 @@ impl InputLedger {
     pub(crate) fn ensure_sweeper(&'static self) {
         self.sweeper.get_or_init(|| {
             let spawned = std::thread::Builder::new().name("cutex-input-publish".into()).spawn(move || loop {
-                std::thread::sleep(SWEEP_EVERY);
+                checked_operation!(RetrySleep, std::thread::sleep(SWEEP_EVERY));
                 if !self.outbox_on() || !self.outbox_pending().unwrap_or(false) {
                     continue;
                 }
@@ -3393,7 +3416,7 @@ pub fn record(session: &str, input_id: &str, expect: Expect, next: Next) -> Opti
 // `cutex/input/lease/release`, HTTP)
 
 pub fn is_method(method: &str) -> bool {
-    matches!(method, GET_METHOD | LIST_METHOD | DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_disposal::METHOD)
+    matches!(method, GET_METHOD | LIST_METHOD | DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_disposal::METHOD | super::input_ledger_wake::METHOD)
 }
 
 /// Unread tracking that can be disposed by logical identity. Native read evidence
@@ -3513,12 +3536,13 @@ fn dispatch_with_redrive(
     if !enabled() {
         return Err(disabled_error());
     }
-    if matches!(method, DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD) && !owner {
+    if matches!(method, DISMISS_METHOD | LEASE_RELEASE_METHOD | RETRY_METHOD | HOLD_METHOD | super::input_ledger_wake::METHOD) && !owner {
         return Err(route_error("owner_required", format!("{method} is the owner's (Management root credential)"), false));
     }
     let object = params.as_object().ok_or_else(|| route_error("invalid_request", "params must be an object".into(), false))?;
     let ledger = default_ledger().map_err(|error| ledger_error(LedgerError::Storage(error)))?;
     match method {
+        super::input_ledger_wake::METHOD => super::input_ledger_wake::skip_wait(ledger, cutex_session_id, params),
         GET_METHOD => {
             if object.keys().any(|key| key != "inputIds") {
                 return Err(route_error("invalid_request", "cutex/input/get accepts only inputIds".into(), false));

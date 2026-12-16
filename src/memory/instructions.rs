@@ -8,9 +8,14 @@ use super::ProjectMemoryScope;
 pub const MEMORY_INDEX_MAX_LINES: usize = 200;
 pub const MEMORY_INDEX_MAX_BYTES: usize = 25 * 1024;
 
+pub(super) const MEMORY_FILE_EDITING_INSTRUCTION: &str =
+    "Use your built-in file editor (`apply_patch` for Codex/Native, `Write` or `Edit` for Claude, or the equivalent) to create and edit one Markdown file per fact in that directory, without shell redirection or scripted writes.";
+
 /// Launch-time memory context for one project Agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchMemoryContext {
+    /// Whether project memory is enabled for this session, independent of index availability.
+    pub enabled: bool,
     /// Metadata of the exact read used for this launch, never a preview side effect.
     pub index_snapshot: Option<super::idle_note::Snapshot>,
     pub scope: ProjectMemoryScope,
@@ -72,6 +77,10 @@ pub fn launch_memory_context(
     launch_memory_context_for_scope(scope, project_workspace_root, enabled)
 }
 
+pub(super) fn memory_off_notice(scope: &ProjectMemoryScope) -> String {
+    format!("Project memory is off for this agent; do not read or change it ({}) unless the owner personally and explicitly asks.\n", scope.dir.display())
+}
+
 fn launch_memory_context_for_scope(
     scope: ProjectMemoryScope,
     project_workspace_root: Option<PathBuf>,
@@ -79,8 +88,9 @@ fn launch_memory_context_for_scope(
 ) -> anyhow::Result<Option<LaunchMemoryContext>> {
     if !enabled {
         return Ok(Some(LaunchMemoryContext {
+            enabled,
             index_snapshot: None,
-            instructions: format!("Project memory is off for this agent; do not read or change it ({}) unless the owner personally and explicitly asks.\n", scope.dir.display()),
+            instructions: memory_off_notice(&scope),
             scope,
             project_workspace_root,
         }));
@@ -93,6 +103,7 @@ fn launch_memory_context_for_scope(
         .map(|document| document.content);
     let instructions = render_memory_instructions(&scope, index.as_deref());
     Ok(Some(LaunchMemoryContext {
+        enabled,
         index_snapshot: Some(super::idle_note::Snapshot::new(&scope, index.as_deref().unwrap_or(""))),
         scope,
         instructions,
@@ -387,17 +398,20 @@ pub fn render_memory_instructions(scope: &ProjectMemoryScope, index: Option<&str
     let mut out = format!(
         r#"# Memory
 
-You have a persistent, file-based memory shared by every agent in project `{project}` (and across model providers). It lives in this directory:
+All agents in project `{project}` share this persistent memory across model providers. It lives in this directory:
 
 `{dir}`
 
 Full index: `{index_path}`
 
-Use it to remember what will matter in future conversations: who the user is and how they like to work, feedback they have given, decisions and context about this project that are not in the code, and where to find things outside the repository.
+Honor the owner's explicit requests to remember things within the requested scope. If asked to remember something for yourself alone, explain that this memory is shared. Keep it in this conversation only. Do not save it here or create a personal notes file.
+
+Otherwise ask yourself before saving: "What would another member do differently on a future task if they knew this?" Usually save the owner's corrections and preferences, project decisions absent from the code, and verified fixes for recurring problems. If there is nothing new another member could use, skip the update.
 
 ## How to save a memory
 
-Write one fact per markdown file in that directory with your normal file tools. File names use only lowercase letters, digits, `.`, `_` and `-`, and end in `.md` (for example `feedback-integration-tests.md`). Every file starts with YAML frontmatter:
+{MEMORY_FILE_EDITING_INSTRUCTION}
+File names use only lowercase letters, digits, `.`, `_` and `-`, and end in `.md` (for example `feedback-integration-tests.md`). Every file starts with YAML frontmatter:
 
 ```markdown
 ---
@@ -426,10 +440,11 @@ The index is loaded into every agent's context at launch and truncated after {ME
 
 ## Rules
 
-- Save when the user asks you to remember something, or when you learn something non-obvious that a future agent in this project would need. If the user asks you to forget something, delete the topic file.
+- For recurring issues, include the conditions and symptoms with the fix. For temporary handoffs the owner wants remembered, include completion or cancellation criteria and a `metadata.review` date.
+- If the user asks you to forget something, delete the topic file.
 - Check the index first and update an existing memory instead of creating a duplicate. Fix or delete memories that turn out to be wrong or outdated.
 - Convert relative dates to absolute dates (YYYY-MM-DD).
-- Do not save: anything derivable from the code, git history or AGENTS.md; temporary task state or the progress of the current conversation; secrets, credentials, tokens or personal data the user did not ask you to keep.
+- Do not save: anything derivable from the code, git history or AGENTS.md; routine task progress or temporary state outside an owner-requested handoff; secrets, credentials, tokens or personal data the user did not ask you to keep.
 - Memories can be stale. Before acting on a memory that names specific files, functions or flags, check that they still exist.
 - Only write memory inside the directory above. It is private to this project's agents.
 
@@ -474,6 +489,7 @@ mod tests {
         assert!(text.starts_with("# Memory\n"));
         assert!(text.contains("`/home/u/.cutex/projects/proj-1-abc/memory`"));
         assert!(text.contains("project `proj-1`"));
+        assert!(text.lines().any(|line| line == "Use your built-in file editor (`apply_patch` for Codex/Native, `Write` or `Edit` for Claude, or the equivalent) to create and edit one Markdown file per fact in that directory, without shell redirection or scripted writes."));
         assert!(text.contains("metadata:\n  type: user | feedback | project | reference"));
         assert!(text.contains("Write only your topic files. Cutex generates the index"));
         assert!(text.contains("areas: [browser, testing]"));
@@ -534,6 +550,7 @@ mod tests {
         assert_eq!(independent.runtime_workspace_roots, None);
 
         let memory = LaunchMemoryContext {
+            enabled: true,
             index_snapshot: None,
             scope: scope(),
             instructions: render_memory_instructions(&scope(), None),
@@ -562,6 +579,7 @@ mod tests {
     #[test]
     fn file_references_use_project_workspace_root_when_set() {
         let memory = LaunchMemoryContext {
+            enabled: true,
             index_snapshot: None,
             scope: scope(),
             instructions: render_memory_instructions(&scope(), None),
@@ -584,6 +602,7 @@ mod tests {
             native_subagent: None,
             harness: None,
             memory: Some(LaunchMemoryContext {
+                enabled: true,
                 index_snapshot: None,
                 scope: scope(),
                 instructions: render_memory_instructions(&scope(), None),
@@ -606,7 +625,9 @@ mod tests {
         assert!(child.contains("PROFILE_RULE") && child.contains("CHILD_PROFILE_RULE"));
         assert!(child.contains("native subagent working for Cutex agent Parent"));
         assert!(child.contains("Project memory reference"));
+        assert!(child.contains("Read MEMORY.md and relevant files when useful."));
         assert!(!child.contains("PARENT_IDENTITY") && !child.contains("How to save a memory"));
+        assert!(!child.contains(MEMORY_FILE_EDITING_INSTRUCTION));
         assert!(resolved.developer_instructions.unwrap().contains("PARENT_IDENTITY"));
     }
 
@@ -756,6 +777,7 @@ mod tests {
     #[test]
     fn merges_with_existing_instructions_and_builds_roots() {
         let context = LaunchMemoryContext {
+            enabled: true,
             index_snapshot: None,
             scope: scope(),
             instructions: "# Memory\nbody\n".to_string(),
@@ -783,11 +805,29 @@ mod memory_injection_switch_tests {
         let fixture = crate::memory::switch_test_support::disabled();
         let augmentation = launch_augmentation_for_session(&fixture.record).unwrap();
         let context = augmentation.memory.as_ref().unwrap();
+        assert!(!context.enabled);
         assert!(context.index_snapshot.is_none());
         assert_eq!(context.instructions.lines().count(), 1);
         assert!(context.instructions.contains(&fixture.memory_dir.display().to_string()));
         let text = compose_launch_instructions(None, None, &fixture.cwd, Some(context));
         crate::memory::switch_test_support::assert_disabled(&text.developer_instructions);
+        let resolved = resolve_launch_augmentation(
+            &augmentation, Some("Profile rules".into()), Some(&fixture.cwd), None, None,
+        );
+        let child = resolved.native_subagent_instructions.unwrap();
+        crate::memory::switch_test_support::assert_disabled(&child);
+        assert!(child.contains(context.instructions.trim_end()));
+        assert!(child.contains("Profile rules"));
+        assert!(!child.contains("Project memory reference"));
+        assert!(!child.contains("Read MEMORY.md"));
+        // A cached snapshot must never re-enable a disabled child's memory reference.
+        let mut stale = context.clone();
+        stale.index_snapshot = Some(super::super::idle_note::Snapshot::new(&stale.scope, "stale"));
+        let child = super::super::compose_native_subagent_instructions(
+            augmentation.native_subagent.as_ref().unwrap(), None, &fixture.cwd, Some(&stale),
+        );
+        crate::memory::switch_test_support::assert_disabled(&child);
+        assert!(!child.contains("Read MEMORY.md"));
         // No memory directory creation is needed either.
         let absent = ProjectMemoryScope { project_id: context.scope.project_id.clone(), dir: fixture.cwd.join("absent") };
         let disabled = launch_memory_context_for_scope(absent.clone(), None, false).unwrap().unwrap();
@@ -804,6 +844,15 @@ mod memory_injection_switch_tests {
         let scope = ProjectMemoryScope {project_id: crate::agent_management::ProjectId::new("enabled").unwrap(),dir:dir.clone()};
         let context = launch_memory_context_for_scope(scope, None, true).unwrap().unwrap();
         assert!(context.instructions.contains("marker"));
+        assert!(context.enabled);
+        assert!(context.instructions.contains("for yourself alone"));
+        assert!(context.instructions.contains("Keep it in this conversation only."));
+        assert!(context.instructions.contains("ask yourself before saving: \"What would another member do differently"));
+        assert!(!context.instructions.contains("one-off failures"));
+        assert!(context.instructions.contains("routine task progress or temporary state outside an owner-requested handoff; secrets, credentials, tokens or personal data the user did not ask you to keep."));
+        assert!(context.instructions.contains("Usually save the owner's corrections and preferences"));
+        assert!(context.instructions.contains("skip the update"));
+        assert!(context.instructions.contains("completion or cancellation criteria"));
         assert!(context.index_snapshot.is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
